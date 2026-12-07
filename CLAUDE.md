@@ -264,6 +264,11 @@ and for what the code is built from.
 - **Decisions:** the issue body (what users get, the design) and the commit or PR that closes it
   (what was built, the choice made and why, the source it was learned from). An architecture choice
   also gets the label `decision`, so `gh issue list --label decision --state all` lists them all.
+  A `decision` issue is only for a choice that binds later work and that a later session might undo by mistake (an
+  architecture, a module's contract, a cross-cutting rule, a trade-off the owner chose): a few per big PR at most,
+  with related choices together in one issue. Tuning values, bug-fix details and small implementation choices stay in
+  the commit message and the PR description (owner, 2026-12-08, after one engine PR opened 53 decision issues, most of
+  them tuning values).
 - **Frozen history:** `docs/decisions/` (D1 to D1374, indexed in `docs/decisions.md`) and the
   "What is left, per milestone" lists in `docs/roadmap.md` take no new entries. Read them only to
   trace an old choice; code and docs that cite a D-number keep it, and the docs site still builds
