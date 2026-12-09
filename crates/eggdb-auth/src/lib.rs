@@ -11,6 +11,7 @@ mod json;
 pub mod jwt;
 pub mod kerberos;
 pub mod ldap;
+pub mod oauthbearer;
 pub mod rules;
 pub mod saml;
 /// SCRAM-SHA-256 (RFC 5802, RFC 7677): verifiers, the server's side of the exchange and

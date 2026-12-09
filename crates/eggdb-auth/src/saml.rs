@@ -942,4 +942,58 @@ mod tests {
         let other = configured(test_certificate());
         assert!(other.accept_response(&posted, now).unwrap_err().0.contains("does not verify"));
     }
+
+    fn decoded(posted: &str) -> String {
+        String::from_utf8(eggdb_crypto::base64_decode(posted.as_bytes()).unwrap()).unwrap()
+    }
+
+    fn posted(response: &str) -> String {
+        eggdb_crypto::base64_encode(response.as_bytes())
+    }
+
+    fn parts(response: &str) -> (String, String, String) {
+        let start = response.find("<saml:Assertion").unwrap();
+        let end = response.find("</saml:Assertion>").unwrap() + "</saml:Assertion>".len();
+        (response[..start].to_owned(), response[start..end].to_owned(), response[end..].to_owned())
+    }
+
+    fn unsigned_copy(assertion: &str, id: &str, name: &str) -> String {
+        let start = assertion.find("<ds:Signature").unwrap();
+        let end = assertion.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+        format!("{}{}", &assertion[..start], &assertion[end..])
+            .replace("ID=\"_a1\"", &format!("ID=\"{id}\""))
+            .replace("<saml:NameID>erin</saml:NameID>", &format!("<saml:NameID>{name}</saml:NameID>"))
+    }
+
+    #[test]
+    fn signature_wrapping_and_comment_tricks_are_refused() {
+        let now = 1_900_000_000;
+        let (signed_posted, certificate) = signed_response("erin", now, false);
+        let config = configured(certificate);
+        assert!(config.accept_response(&signed_posted, now).is_ok());
+        let response = decoded(&signed_posted);
+        let (before, signed, after) = parts(&response);
+        let evil = unsigned_copy(&signed, "_evil", "root");
+        let evil_same_id = unsigned_copy(&signed, "_a1", "root");
+        let signature_start = signed.find("<ds:Signature").unwrap();
+        let signature_end = signed.find("</ds:Signature>").unwrap() + "</ds:Signature>".len();
+        let signature = &signed[signature_start..signature_end];
+        let evil_with_signature = evil_same_id.replacen("</saml:Issuer>", &format!("</saml:Issuer>{signature}"), 1);
+        let attacks = [
+            format!("{before}{evil}{signed}{after}"),
+            format!("{before}{signed}{evil}{after}"),
+            format!("{before}<samlp:Extensions>{signed}</samlp:Extensions>{evil}{after}"),
+            format!("{before}{}{after}", evil.replacen("<saml:Subject>", &format!("<saml:Advice>{signed}</saml:Advice><saml:Subject>"), 1)),
+            format!("{before}<samlp:Extensions>{signed}</samlp:Extensions>{evil_with_signature}{after}"),
+            format!("{before}{evil_with_signature}<samlp:Extensions>{signed}</samlp:Extensions>{after}"),
+            format!("{before}{evil_with_signature}{after}"),
+            format!("{before}{}{after}", signed.replace("<saml:NameID>erin</saml:NameID>", "<saml:NameID>erin<!---->.evil</saml:NameID>")),
+            format!("{before}{}{after}", signed.replace("<saml:NameID>erin</saml:NameID>", "<saml:NameID>root<!-- -->erin</saml:NameID>")),
+            format!("{before}{}{after}", signed.replace("<saml:Audience>eggdb</saml:Audience>", "<saml:Audience>other</saml:Audience>")),
+        ];
+        for (index, attack) in attacks.iter().enumerate() {
+            let outcome = config.accept_response(&posted(attack), now);
+            assert!(outcome.is_err(), "attack {index} signed {outcome:?} in");
+        }
+    }
 }

@@ -1,4 +1,5 @@
 use crate::mutate::Random;
+use crate::sign_in::SignIn;
 use eggdb_parquet::{Cell, Column, ColumnType};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -14,6 +15,7 @@ pub(crate) enum Target {
     Arrow,
     Parquet,
     Bson,
+    SignIn(SignIn),
 }
 
 fn sample_text(random: &mut Random) -> Vec<u8> {
@@ -23,12 +25,13 @@ fn sample_text(random: &mut Random) -> Vec<u8> {
         text.extend_from_slice(words[random.below(words.len())]);
     }
     if random.below(3) == 0 {
-        text.extend(random.bytes(random.below(200)));
+        let length = random.below(200);
+        text.extend(random.bytes(length));
     }
     text
 }
 
-fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+pub(crate) fn guarded<T>(work: impl FnOnce() -> T) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(work)).map_err(|panic| {
         panic
             .downcast_ref::<&str>()
@@ -47,8 +50,23 @@ impl Target {
             "arrow" => Self::Arrow,
             "parquet" => Self::Parquet,
             "bson" => Self::Bson,
-            _ => return None,
+            other => return SignIn::named(other).map(Self::SignIn),
         })
+    }
+
+    /// Whether the target could make the keys and fixtures it needs.
+    pub(crate) fn ready(self) -> Result<(), String> {
+        match self {
+            Self::SignIn(target) => target.ready(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Every target's name, as the command line takes it.
+    pub(crate) fn names() -> Vec<&'static str> {
+        let mut names = vec!["zstd", "lz4", "sqlite", "arrow", "parquet", "bson"];
+        names.extend(SignIn::names());
+        names
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -59,11 +77,19 @@ impl Target {
             Self::Arrow => "arrow",
             Self::Parquet => "parquet",
             Self::Bson => "bson",
+            Self::SignIn(target) => target.name(),
         }
     }
 
     /// Valid inputs to start mutating from.
     pub(crate) fn corpus(self, random: &mut Random) -> Vec<Vec<u8>> {
+        if let Self::SignIn(target) = self {
+            let mut corpus = target.corpus(random);
+            if corpus.is_empty() {
+                corpus.push(Vec::new());
+            }
+            return corpus;
+        }
         (0..CORPUS_SIZE)
             .map(|_| match self {
                 Self::Zstd => eggdb_storage::compress_zstd(&sample_text(random)),
@@ -72,6 +98,7 @@ impl Target {
                 Self::Arrow => arrow_sample(random),
                 Self::Parquet => eggdb_parquet::write(&sample_columns(random)).unwrap_or_default(),
                 Self::Bson => bson_sample(random),
+                Self::SignIn(_) => Vec::new(),
             })
             .collect()
     }
@@ -80,6 +107,7 @@ impl Target {
     /// where the format allows (a decompressed frame compresses and decompresses back).
     pub(crate) fn check(self, input: &[u8]) -> Result<(), String> {
         match self {
+            Self::SignIn(target) => target.check(input),
             Self::Zstd => {
                 let decoded = guarded(|| eggdb_storage::decompress_zstd(input, LARGEST_DECODED))?;
                 if let Ok(plain) = decoded {

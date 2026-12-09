@@ -1,9 +1,14 @@
 //! `eggdb-fuzz TARGET [--seconds N] [--seed S] [--out DIR]`: mutates valid inputs of one of
 //! EggDB's decoders of untrusted bytes for as long as asked, and checks that each mutated input
-//! is decoded or refused without a panic, and that each valid input round-trips. An input that
-//! panics or fails its round trip is written to `DIR` and the run exits with status 1.
+//! is decoded or refused without a panic, and that each valid input round-trips. The sign-in
+//! targets (SAML responses, Kerberos tokens, keytabs, LDAP answers, JWTs and key sets, SigV4 and
+//! SigV2 requests, SCRAM exchanges, OAUTHBEARER messages, PostgreSQL, MySQL and TDS logins, and
+//! one-time codes) also fail when a forged input signs someone in, or a Kerberos token is
+//! accepted twice. An input that panics or fails its check is written to `DIR` and the run exits
+//! with status 1; `eggdb-fuzz list` prints every target.
 
 mod mutate;
+mod sign_in;
 mod targets;
 
 use std::path::PathBuf;
@@ -11,8 +16,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 const DEFAULT_SECONDS: u64 = 60;
-const USAGE: &str =
-    "usage: eggdb-fuzz zstd|lz4|sqlite|arrow|parquet|bson [--seconds N] [--seed S] [--out DIR]";
+const USAGE: &str = "usage: eggdb-fuzz TARGET|list [--seconds N] [--seed S] [--out DIR]";
 
 struct Options {
     target: targets::Target,
@@ -45,6 +49,12 @@ fn options(arguments: &[String]) -> Result<Options, String> {
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments.first().map(String::as_str) == Some("list") {
+        for name in targets::Target::names() {
+            println!("{name}");
+        }
+        return ExitCode::SUCCESS;
+    }
     let options = match options(&arguments) {
         Ok(options) => options,
         Err(message) => {
@@ -52,6 +62,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(problem) = options.target.ready() {
+        eprintln!("{problem}");
+        return ExitCode::from(2);
+    }
     std::panic::set_hook(Box::new(|_| {}));
     let deadline = Instant::now() + Duration::from_secs(options.seconds);
     let mut random = mutate::Random::new(options.seed);

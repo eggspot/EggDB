@@ -304,7 +304,10 @@ fn start_tls(stream: &mut (impl Read + Write)) -> Result<(), LdapError> {
 }
 
 impl LdapConfig {
-    fn check(&self, stream: &mut (impl Read + Write), user: &str, password: &str) -> Result<bool, LdapError> {
+    /// Signs `user` in with `password` over `stream`, a connection to the directory that is
+    /// already open and protected as [`LdapConfig::security`] asks: `Ok(true)` when the directory
+    /// accepts the password, `Ok(false)` for a wrong password or a user it cannot find.
+    pub fn authenticate_over(&self, stream: &mut (impl Read + Write), user: &str, password: &str) -> Result<bool, LdapError> {
         let Some(search) = &self.search else {
             let name = format!("{}{}{}", self.prefix, escape_dn_value(user), self.suffix);
             return simple_bind(stream, &name, password);
@@ -361,7 +364,7 @@ impl LdapConfig {
             .and_then(|()| stream.set_write_timeout(Some(self.timeout)))
             .map_err(|error| LdapError::Unreachable(error.to_string()))?;
         match self.security {
-            LdapSecurity::Plain => self.check(&mut stream, user, password),
+            LdapSecurity::Plain => self.authenticate_over(&mut stream, user, password),
             LdapSecurity::Ldaps | LdapSecurity::StartTls => {
                 let config = self.tls_config()?;
                 if self.security == LdapSecurity::StartTls {
@@ -369,7 +372,7 @@ impl LdapConfig {
                 }
                 let mut secured = eggdb_tls::TlsStream::connect(stream, &config)
                     .map_err(|error| LdapError::Unreachable(error.to_string()))?;
-                self.check(&mut secured, user, password)
+                self.authenticate_over(&mut secured, user, password)
             }
         }
     }
@@ -514,7 +517,7 @@ mod tests {
                 bind_password: Some("secret".to_owned()),
             }),
         };
-        assert_eq!(config.check(&mut directory, "ada", "pw"), Ok(true));
+        assert_eq!(config.authenticate_over(&mut directory, "ada", "pw"), Ok(true));
         let sent = String::from_utf8_lossy(&directory.sent);
         assert!(sent.contains("cn=reader,dc=x") && sent.contains("uid=ada,ou=people,dc=x"));
         let mut empty = message(1, ber::BIND_RESPONSE, &result(SUCCESS));
@@ -523,7 +526,7 @@ mod tests {
             answer: Cursor::new(empty),
             sent: Vec::new(),
         };
-        assert_eq!(config.check(&mut nobody, "eve", "pw"), Ok(false));
+        assert_eq!(config.authenticate_over(&mut nobody, "eve", "pw"), Ok(false));
     }
 }
 
