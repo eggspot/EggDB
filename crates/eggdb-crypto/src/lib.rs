@@ -11,6 +11,9 @@
 //! - [`ChaCha20`], [`Poly1305`] and the AEAD [`ChaCha20Poly1305`] (RFC 8439);
 //! - [`Aes`] (FIPS 197) and the AEAD [`AesGcm`] (NIST SP 800-38D), with a computed S-box and a
 //!   masked GHASH, so neither looks up memory by a secret;
+//! - [`cbc_encrypt`], [`cbc_decrypt`], [`pkcs7_padded`], [`pkcs7_unpadded_length`],
+//!   [`aes_cbc_pkcs7_encrypt`] and [`aes_cbc_pkcs7_decrypt`]: AES in CBC mode (NIST SP 800-38A)
+//!   with PKCS#7 padding (RFC 5652), whose padding check takes the same time however wrong it is;
 //! - [`x25519`], [`x25519_public_key`] and [`x25519_shared_secret`]: the X25519 key exchange
 //!   (RFC 7748), by a constant-time Montgomery ladder;
 //! - [`ed25519_verify`], [`ed25519_sign`] and [`ed25519_public_key`]: Ed25519 (RFC 8032) on the same
@@ -37,6 +40,7 @@
 mod aead;
 mod aes;
 mod base64;
+mod cbc;
 mod bignum;
 mod chacha20;
 mod constant_time;
@@ -62,6 +66,10 @@ mod x25519;
 pub use aead::{AEAD_NONCE_BYTES, AEAD_TAG_BYTES, AeadError, ChaCha20Poly1305};
 pub use aes::{AES_BLOCK_BYTES, Aes, AesKeyLengthError};
 pub use base64::{Base64Error, base64_decode, base64_encode};
+pub use cbc::{
+    CbcError, aes_cbc_pkcs7_decrypt, aes_cbc_pkcs7_encrypt, cbc_decrypt, cbc_encrypt, pkcs7_padded,
+    pkcs7_unpadded_length,
+};
 pub use chacha20::{CHACHA20_BLOCK_BYTES, CHACHA20_KEY_BYTES, CHACHA20_NONCE_BYTES, ChaCha20};
 pub use constant_time::constant_time_eq;
 pub use ed25519::{

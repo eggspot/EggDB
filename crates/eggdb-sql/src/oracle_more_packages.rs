@@ -1124,36 +1124,46 @@ impl CipherSuite {
         }
     }
 
-    fn encrypt(self, key: &[u8], iv: Option<&[u8]>, source: &[u8]) -> SqlResult<Vec<u8>> {
-        let cipher = Self::cipher(key)?;
-        let mut data = source.to_vec();
-        match self.padding {
-            Padding::Pkcs5 => {
-                let pad = BLOCK - data.len() % BLOCK;
-                data.extend(std::iter::repeat_n(pad as u8, pad));
-            }
-            Padding::Zero => {
-                let pad = (BLOCK - data.len() % BLOCK) % BLOCK;
-                data.extend(std::iter::repeat_n(0u8, pad));
-            }
-            Padding::Nothing => {
-                if data.len() % BLOCK != 0 {
-                    return Err(crypto_error(28_817, "PL/SQL function returned an error"));
-                }
-            }
+    fn chained(self, cipher: &eggdb_crypto::Aes, iv: Option<&[u8]>, data: &mut [u8], sealing: bool) -> SqlResult<()> {
+        let refused = |_: eggdb_crypto::CbcError| crypto_error(28_817, "PL/SQL function returned an error");
+        if self.chain == Chain::Cbc {
+            let start = Self::start(iv)?;
+            return if sealing {
+                eggdb_crypto::cbc_encrypt(cipher, &start, data).map_err(refused)
+            } else {
+                eggdb_crypto::cbc_decrypt(cipher, &start, data).map_err(refused)
+            };
         }
-        let mut chained = Self::start(iv)?;
-        for chunk in data.chunks_mut(BLOCK) {
-            let mut block: [u8; BLOCK] = chunk.try_into().unwrap_or([0u8; BLOCK]);
-            if self.chain == Chain::Cbc {
-                for (byte, previous) in block.iter_mut().zip(chained) {
-                    *byte ^= previous;
-                }
+        for chunk in data.chunks_exact_mut(BLOCK) {
+            let mut block = [0u8; BLOCK];
+            block.copy_from_slice(chunk);
+            if sealing {
+                cipher.encrypt_block(&mut block);
+            } else {
+                cipher.decrypt_block(&mut block);
             }
-            cipher.encrypt_block(&mut block);
-            chained = block;
             chunk.copy_from_slice(&block);
         }
+        Ok(())
+    }
+
+    fn encrypt(self, key: &[u8], iv: Option<&[u8]>, source: &[u8]) -> SqlResult<Vec<u8>> {
+        let cipher = Self::cipher(key)?;
+        let mut data = match self.padding {
+            Padding::Pkcs5 => eggdb_crypto::pkcs7_padded(source),
+            Padding::Zero => {
+                let mut data = source.to_vec();
+                data.resize(source.len().div_ceil(BLOCK) * BLOCK, 0);
+                data
+            }
+            Padding::Nothing => {
+                if source.len() % BLOCK != 0 {
+                    return Err(crypto_error(28_817, "PL/SQL function returned an error"));
+                }
+                source.to_vec()
+            }
+        };
+        self.chained(&cipher, iv, &mut data, true)?;
         Ok(data)
     }
 
@@ -1163,29 +1173,12 @@ impl CipherSuite {
         }
         let cipher = Self::cipher(key)?;
         let mut data = source.to_vec();
-        let mut chained = Self::start(iv)?;
-        for chunk in data.chunks_mut(BLOCK) {
-            let mut block: [u8; BLOCK] = chunk.try_into().unwrap_or([0u8; BLOCK]);
-            let stored = block;
-            cipher.decrypt_block(&mut block);
-            if self.chain == Chain::Cbc {
-                for (byte, previous) in block.iter_mut().zip(chained) {
-                    *byte ^= previous;
-                }
-            }
-            chained = stored;
-            chunk.copy_from_slice(&block);
-        }
+        self.chained(&cipher, iv, &mut data, false)?;
         match self.padding {
             Padding::Pkcs5 => {
-                let pad = usize::from(*data.last().unwrap_or(&0));
-                if pad == 0
-                    || pad > BLOCK
-                    || data[data.len() - pad..].iter().any(|byte| usize::from(*byte) != pad)
-                {
-                    return Err(crypto_error(28_817, "PL/SQL function returned an error"));
-                }
-                data.truncate(data.len() - pad);
+                let length = eggdb_crypto::pkcs7_unpadded_length(&data)
+                    .map_err(|_| crypto_error(28_817, "PL/SQL function returned an error"))?;
+                data.truncate(length);
             }
             Padding::Zero => {
                 while data.last() == Some(&0) {
