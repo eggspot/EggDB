@@ -312,10 +312,16 @@ name = "eggdb-fuzz"
 version = "0.5.0"
 dependencies = [
  "eggdb-arrow",
+ "eggdb-auth",
  "eggdb-bson",
+ "eggdb-crypto",
+ "eggdb-mysqlwire",
  "eggdb-parquet",
+ "eggdb-pgwire",
  "eggdb-sqlite-format",
  "eggdb-storage",
+ "eggdb-tdswire",
+ "eggdb-tls",
 ]
 
 [[package]]

@@ -93,6 +93,17 @@ git_in rm -q docs/releases/v0.5.0.md
 sha=$(commit 0.5.0 '' "$(printf 'Batch 7\n\nRelease: v0.5.0')")
 expect 'missing notes file' failed '' "$(run "$sha")" 'has no docs/releases/v0.5.0.md'
 
+mkdir -p "$work/repo/scripts/release"
+printf 'decision\tarea\tsubject\tchecked_by\treviews\nD1\tcryptography\ta cipher\t-\tpending\nD2\tauthentication\ta login\t-\tpassed 2026-12-09\nD3\tauthorization\ta grant\t-\tpending\n' \
+  > "$work/repo/scripts/release/d35-reviews.tsv"
+sha=$(commit 0.5.0 v0.5.0 "$(printf 'Batch 7\n\nRelease: v0.5.0')")
+expect 'D35 reviews still pending' failed '' "$(run "$sha")" 'have not passed: D1, D3'
+
+printf 'decision\tarea\tsubject\tchecked_by\treviews\nD1\tcryptography\ta cipher\t-\tpassed 2026-12-09\n' \
+  > "$work/repo/scripts/release/d35-reviews.tsv"
+sha=$(commit 0.5.0 v0.5.0 "$(printf 'Batch 7\n\nRelease: v0.5.0')")
+expect 'every D35 review passed' ok "$(printf 'tag=v0.5.0\ntagged=false')" "$(run "$sha")"
+
 sha=$(commit 0.5.0 v0.5.0 "$(printf 'Batch 7\n\nRelease: v0.5.0')")
 git_in tag -a v0.5.0 "$sha" -m 'EggDB v0.5.0'
 git_in push -q origin v0.5.0

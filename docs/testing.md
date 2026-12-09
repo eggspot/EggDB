@@ -658,10 +658,33 @@ workflow on the release libraries of the Linux and macOS targets its runners can
 ## TLS (D161)
 
 - **Cryptography.** Every primitive in `eggdb-crypto` is checked against its standard's vectors
-  (FIPS 180-4, RFC 4231, RFC 5869, RFC 8439, FIPS 197 and the GCM specification, RFC 7748,
-  RFC 6979) and against Project Wycheproof's cases for AES-GCM, ChaCha20-Poly1305, X25519, P-256
-  ECDH and ECDSA, and RSA PKCS#1 v1.5 and PSS. The cases are kept in
-  `crates/eggdb-crypto/tests/data`.
+  (FIPS 180-4, RFC 4231, RFC 5869, RFC 8439, FIPS 197 and the GCM specification, NIST SP 800-38A,
+  RFC 7748, RFC 6979, RFC 8032, FIPS 202) and against Project Wycheproof's cases for AES-GCM,
+  AES-CBC with PKCS#5 padding, ChaCha20-Poly1305, X25519, Ed25519, ML-KEM-768 (key generation,
+  encapsulation and decapsulation), P-256 ECDH and ECDSA, and RSA PKCS#1 v1.5 and PSS. SHA-3 and
+  SHAKE256 are also compared with Python's hashlib for every message length up to 300 bytes, and
+  the private set intersection blinding with Python's own big integers. The cases are kept in
+  `crates/eggdb-crypto/tests/data`; `scripts/crypto-vectors/convert.py` rebuilds them from
+  Wycheproof's JSON. `crates/eggdb-tls/tests/all/hybrid_kem.rs` checks both sides of the
+  X25519MLKEM768 key exchange against a vector composed from OpenSSL 4.1's ML-KEM-768 and
+  RFC 7748's keys.
+- **Sign-in parsers.** `eggdb-fuzz` has a target for every parser of what a client, an identity
+  provider or a directory sends while a user signs in (`eggdb-fuzz list`): SAML responses,
+  Kerberos tokens and keytabs, LDAP answers, JWTs and key sets, SigV4 and SigV2 requests, SCRAM
+  exchanges, OAUTHBEARER messages, PostgreSQL, MySQL and TDS logins, and one-time codes. Besides
+  panics, a target fails when a forged input signs someone in. The `fuzz` workflow runs every
+  target for ten minutes each night and for a minute on pull requests that touch these parsers.
+- **Real identity providers.** CI signs psql in through Keycloak's SAML and OpenID Connect
+  (`scripts/keycloak/check.sh`), and refuses a SAML response with a changed NameID, an unsigned
+  assertion put before the signed one, a signed assertion moved into Extensions, a SAML ticket
+  used twice and a token with a changed user claim; through MIT Kerberos (`scripts/kerberos`);
+  through OpenLDAP over plain LDAP, StartTLS and LDAPS, refusing a directory whose certificate
+  another authority signed (`scripts/ldap`); through libpq's OAuth flow (`scripts/oauth`); and
+  with client certificates and the X25519MLKEM768 group from openssl 3.5 (`scripts/tls-clients`).
+- **Reviews before release.** `scripts/release/d35-reviews.tsv` lists every decision on
+  cryptography, sign-in or authorization written without a build, with what checks it and the
+  state of its two D35 reviews; `tag-from-trailer.sh` refuses to tag a release while any of them
+  is not `passed`.
 - **TLS 1.3 against RFC 8448.** `crates/eggdb-tls/tests/all/rfc8448.rs` checks every published value
   of RFC 8448's "Simple 1-RTT Handshake": hellos decoded and re-encoded byte for byte, every
   secret, key and IV, both Finished messages, the CertificateVerify signature, and every

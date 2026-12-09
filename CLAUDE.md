@@ -340,7 +340,8 @@ A release comes from the merge commit itself (D353):
    `Release: vX.Y.Z`; never rely on GitHub's default squash body.
 3. When CI passes on `main` for that commit, `.github/workflows/tag-release.yml` checks the trailer
    with `scripts/release/tag-from-trailer.sh` (one `Release:` line, the workspace version, the
-   notes file, the tag absent or already there), pushes the annotated tag and calls
+   notes file, every D35 review in `scripts/release/d35-reviews.tsv` passed, the tag absent or
+   already there), pushes the annotated tag and calls
    `release.yml`, which builds the binaries, attests them, publishes the GitHub Release (a draft
    until every asset is up) and pushes the image (`latest` only for the newest version).
 4. Check that every asset, the attestations and the image were published. A failed release is

@@ -18,7 +18,8 @@ the tests check with eggdb-crypto's own SHA-256 (itself checked against FIPS 180
 
 It also writes sha3_reference.txt: SHA3-256, SHA3-512 and SHAKE256 of messages of every length
 up to 300 bytes and of FIPS 202's 1600-bit 0xa3 message, from Python's hashlib (OpenSSL's or
-its own Keccak), as a differential reference, and psi_reference.txt: elements blinded and
+its own Keccak), as a differential reference; hash_reference.txt, the same for MD5, SHA-1,
+SHA-224, SHA-256, SHA-384 and SHA-512; and psi_reference.txt: elements blinded and
 reblinded as eggdb-crypto's private set intersection does, H(x)^(2a) then ^b modulo RFC 3526's
 2048-bit MODP prime, by Python's own big integers.
 """
@@ -113,6 +114,16 @@ def sha3(out):
     write(out, "sha3_reference.txt", ["SHA3-256, SHA3-512 and SHAKE256 (FIPS 202) from Python's hashlib, written by scripts/crypto-vectors/convert.py.", "function message digest; message byte i of a length-n message is (31i + 7n + 1) mod 256, then FIPS 202's 200 bytes of 0xa3; '-' stands for empty."], lines)
 
 
+def hashes(out):
+    lines = []
+    for length in range(301):
+        data = message(length)
+        hex_data = text(data.hex())
+        for name in ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"]:
+            lines.append(f"{name} {hex_data} {hashlib.new(name, data).hexdigest()}")
+    write(out, "hash_reference.txt", ["MD5, SHA-1 and SHA-2 from Python's hashlib, written by scripts/crypto-vectors/convert.py.", "function message digest; message byte i of a length-n message is (31i + 7n + 1) mod 256; '-' stands for empty."], lines)
+
+
 def psi_hashed(element):
     out = b"".join(hashlib.sha256(PSI_DOMAIN + counter.to_bytes(4, "big") + element).digest() for counter in range(8))
     return int.from_bytes(b"\x00" + out[1:], "big")
@@ -138,6 +149,7 @@ def main():
     aes_cbc(source, out)
     mlkem(source, out)
     sha3(out)
+    hashes(out)
     psi(out)
 
 

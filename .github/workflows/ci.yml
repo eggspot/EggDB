@@ -1806,12 +1806,16 @@ jobs:
           tool=$(find "$PWD" -maxdepth 2 -type f -name sqlcmd | head -n 1)
           [ -n "$tool" ] || { echo "::error::no sqlcmd in the go-sqlcmd archive"; exit 1; }
           echo "SQLCMD=$tool" >> "$GITHUB_ENV"
+      - name: Get openssl 3.5 from Alpine 3.22 for the X25519MLKEM768 group (test client only, never shipped)
+        run: printf 'FROM alpine:3.22\nRUN apk add --no-cache openssl\n' | docker build --quiet -t eggdb-openssl-pq -
       - name: Build eggdb
         run: cargo build -p eggdb
       - name: Connect psql, mysql, sqlcmd, redis-cli, curl and openssl to eggdb serve over TLS (D1155)
         run: |
           mkdir -p "$RUNNER_TEMP/tls-clients"
           PSQL="docker run --rm -i --network host -v $RUNNER_TEMP/tls-clients:$RUNNER_TEMP/tls-clients -e PGPASSWORD postgres:17 psql" \
+          OPENSSL_PQ="docker run --rm -i --network host -v $RUNNER_TEMP/tls-clients:$RUNNER_TEMP/tls-clients eggdb-openssl-pq openssl" \
+          REQUIRE_PQ=1 \
             scripts/tls-clients/check.sh target/debug/eggdb "$RUNNER_TEMP/tls-clients"
       - name: Keep the server log and client outputs
         if: always()
@@ -2447,12 +2451,26 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-      - name: Start an OpenLDAP directory (OpenLDAP Public License; a test service only, never shipped)
+      - name: Make a test authority and the directory's certificate for localhost
         run: |
-          docker run -d --name ldap --network host \
+          certs="$RUNNER_TEMP/ldap-certs"
+          mkdir -p "$certs"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$certs/ca.key" \
+            -out "$certs/ca.pem" -subj "/CN=EggDB LDAP check authority" -days 2
+          openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$certs/server.key" \
+            -out "$certs/server.csr" -subj "/CN=localhost"
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > "$certs/server.ext"
+          openssl x509 -req -in "$certs/server.csr" -CA "$certs/ca.pem" -CAkey "$certs/ca.key" -CAcreateserial \
+            -days 2 -sha256 -extfile "$certs/server.ext" -out "$certs/server.pem"
+          chmod 644 "$certs/server.key"
+      - name: Start an OpenLDAP directory with StartTLS and LDAPS (OpenLDAP Public License; a test service only, never shipped)
+        run: |
+          docker run -d --name ldap --network host -v "$RUNNER_TEMP/ldap-certs:/certs:ro" \
             -e LDAP_PORT_NUMBER=1389 -e LDAP_ROOT=dc=example,dc=org \
             -e LDAP_ADMIN_USERNAME=admin -e LDAP_ADMIN_PASSWORD=ldap-admin-password \
             -e LDAP_USERS=alice,bob -e LDAP_PASSWORDS=alice-ldap-password,bob-ldap-password \
+            -e LDAP_ENABLE_TLS=yes -e LDAP_LDAPS_PORT_NUMBER=1636 \
+            -e LDAP_TLS_CERT_FILE=/certs/server.pem -e LDAP_TLS_KEY_FILE=/certs/server.key -e LDAP_TLS_CA_FILE=/certs/ca.pem \
             bitnami/openldap:2.6
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client > /dev/null
       - name: Install the pinned toolchain
@@ -2470,15 +2488,18 @@ jobs:
       - name: Wait for the directory
         run: |
           for _ in $(seq 1 60); do
-            (exec 3<> /dev/tcp/127.0.0.1/1389) 2> /dev/null && break
+            (exec 3<> /dev/tcp/127.0.0.1/1389) 2> /dev/null && (exec 4<> /dev/tcp/127.0.0.1/1636) 2> /dev/null && break
             sleep 1
           done
-      - name: Sign alice and bob in through the directory with psql
+      - name: Sign alice and bob in through the directory with psql, over plain LDAP, StartTLS and LDAPS
         env:
           LDAP_ADMIN_PASSWORD: ldap-admin-password
           ALICE_PASSWORD: alice-ldap-password
           BOB_PASSWORD: bob-ldap-password
-        run: scripts/ldap/check.sh target/debug/eggdb "$RUNNER_TEMP/ldap"
+          LDAP_URL: ldap://localhost:1389
+          LDAPS_URL: ldaps://localhost:1636
+          REQUIRE_LDAP_TLS: 1
+        run: LDAP_CA="$RUNNER_TEMP/ldap-certs/ca.pem" scripts/ldap/check.sh target/debug/eggdb "$RUNNER_TEMP/ldap"
       - if: failure()
         run: docker logs ldap | tail -n 50
 
@@ -2511,8 +2532,42 @@ jobs:
       - name: Log in with libpq's device flow against an issuer of the check's own
         run: scripts/oauth/check.sh target/debug/eggdb "$RUNNER_TEMP/oauth"
 
+  keycloak:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Start Keycloak 26 in development mode, and get psql (Apache-2.0 and PostgreSQL licences; test services only, never shipped)
+        run: |
+          docker run -d --name keycloak --network host \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=keycloak-admin-password \
+            quay.io/keycloak/keycloak:26.0 start-dev --http-port=8080
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-client > /dev/null
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: ./.github/actions/cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-v2-keycloak-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-v2-keycloak-${{ runner.os }}-
+      - name: Build eggdb
+        run: cargo build -p eggdb
+      - name: Sign in through Keycloak by SAML and OpenID Connect, and refuse forged responses and tokens
+        env:
+          KEYCLOAK_ADMIN_PASSWORD: keycloak-admin-password
+        run: scripts/keycloak/check.sh target/debug/eggdb "$RUNNER_TEMP/keycloak"
+      - if: failure()
+        run: docker logs keycloak 2>&1 | tail -n 80
+
   check:
-    needs: [changes, lint-and-test, platforms, musl, kubernetes, resp-clients, redis-compare, broker-compare, cql-compare, tsdb-compare, cortex-m, opensearch-compare, mongo-compare, ldbc-compare, tpcc-compare, driver-bench, installers, system-allocator, release-compat, cross, bench, compare, pg-restore, pg-catalog, pg-functions, pg-apps, tds-apps, gui-tools, kerberos, ldap, oauth, oracle-apps, metrics-senders, syslog-senders, tls-clients, pg-follow, ss-follow, sqlalchemy-suite, unix-vms, browser, mobile, android, apple-mobile, other-cpus, deploy-templates, reproducible, unicode, arrow, compatibility]
+    needs: [changes, lint-and-test, platforms, musl, kubernetes, resp-clients, redis-compare, broker-compare, cql-compare, tsdb-compare, cortex-m, opensearch-compare, mongo-compare, ldbc-compare, tpcc-compare, driver-bench, installers, system-allocator, release-compat, cross, bench, compare, pg-restore, pg-catalog, pg-functions, pg-apps, tds-apps, gui-tools, kerberos, ldap, oauth, keycloak, oracle-apps, metrics-senders, syslog-senders, tls-clients, pg-follow, ss-follow, sqlalchemy-suite, unix-vms, browser, mobile, android, apple-mobile, other-cpus, deploy-templates, reproducible, unicode, arrow, compatibility]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

@@ -1,0 +1,83 @@
+name: fuzz
+
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/eggdb-auth/**"
+      - "crates/eggdb-crypto/**"
+      - "crates/eggdb-tls/**"
+      - "crates/eggdb-pgwire/src/messages.rs"
+      - "crates/eggdb-mysqlwire/src/packets.rs"
+      - "crates/eggdb-tdswire/src/messages.rs"
+      - "crates/eggdb-fuzz/**"
+      - ".github/workflows/fuzz.yml"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "How long each target runs, in seconds"
+        required: false
+        default: "600"
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  FUZZ_SECONDS: ${{ inputs.seconds || (github.event_name == 'pull_request' && '60') || '600' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: ./.github/actions/cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-v2-fuzz-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-v2-fuzz-${{ runner.os }}-
+      - name: Build eggdb-fuzz
+        run: cargo build --release -p eggdb-fuzz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: eggdb-fuzz-${{ github.run_id }}
+          path: target/release/eggdb-fuzz
+          retention-days: 1
+
+  fuzz:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [zstd, lz4, sqlite, arrow, parquet, bson, saml, kerberos, keytab, ldap, jwt, jwks, sigv4, sigv2, scram, oauthbearer, pg-login, mysql-login, tds-login, totp]
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: eggdb-fuzz-${{ github.run_id }}
+      - name: Fuzz ${{ matrix.target }} (D9, D35)
+        run: |
+          chmod +x eggdb-fuzz
+          ./eggdb-fuzz "${{ matrix.target }}" --seconds "$FUZZ_SECONDS" --seed "${{ github.run_id }}" --out "$RUNNER_TEMP/findings"
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-finding-${{ matrix.target }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/findings
+          retention-days: 14
+          if-no-files-found: ignore

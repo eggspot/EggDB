@@ -15,7 +15,9 @@ with each protocol's own client over TLS:
 Then it serves the RESP, REST and MQTT listeners on a non-loopback address, where serve ends TLS in
 front of each protocol (D1155), and connects with redis-cli --tls, curl over HTTPS and an
 openssl s_client handshake, all checking the chain against the authority, signs in with a client
-certificate (a cert rule) through psql over TLS 1.3 and TLS 1.2 (D803, D1185), and resumes a TLS 1.3
+certificate (a cert rule) through psql over TLS 1.3 and TLS 1.2 (D803, D1185); where OPENSSL_PQ names
+an openssl of 3.5 or later, it also completes a handshake with that certificate in the hybrid
+post-quantum group X25519MLKEM768 only (D805), REQUIRE_PQ=1 making its absence a failure; and resumes a TLS 1.3
 session from the server's ticket with openssl s_client -sess_out and -sess_in (D1159). Where aioquic
 is installed for HTTP3_PYTHON (default python3) it also sends a GET over HTTP/3 to --http3-listen,
 checking the chain against the authority (D1163); REQUIRE_HTTP3=1 makes its absence a failure. Then it serves with
@@ -135,6 +137,17 @@ if "${psql_words[@]}" "host=localhost port=$pg_port user=carol dbname=tls sslmod
   -X -A -t -c 'SELECT current_user' > "$work/no-cert.out" 2>&1 < /dev/null; then
   fail "carol logged in without a client certificate"
 fi
+if [ -n "${OPENSSL_PQ:-}" ]; then
+  read -r -a openssl_pq <<< "$OPENSSL_PQ"
+  "${openssl_pq[@]}" s_client -starttls postgres -connect "127.0.0.1:$pg_port" -servername localhost \
+    -CAfile "$work/ca.pem" -verify_return_error -tls1_3 -groups X25519MLKEM768 \
+    -cert "$work/client.pem" -key "$work/client.key" < /dev/null > "$work/hybrid.out" 2>&1 \
+    || fail "the X25519MLKEM768 handshake failed: $(tail -n 5 "$work/hybrid.out")"
+  grep -q 'Negotiated TLS1.3 group: X25519MLKEM768' "$work/hybrid.out" \
+    || fail "the handshake did not use X25519MLKEM768: $(grep -i 'group' "$work/hybrid.out")"
+elif [ -n "${REQUIRE_PQ:-}" ]; then
+  fail "OPENSSL_PQ names no openssl, so X25519MLKEM768 was not checked"
+fi
 stop_server
 
 start_server --tls-certificate "$work/server.pem" --tls-key "$work/server-pkcs8.key" \
@@ -174,4 +187,4 @@ start_server --tls-self-signed --tls-min-version 1.3
 psql_tls "host=127.0.0.1 port=$pg_port user=eggdb dbname=tls sslmode=require"
 stop_server
 
-echo "tls-clients check passed: psql (verify-full, direct TLS, self-signed), mysql (VERIFY_CA), sqlcmd (-N true, -N strict), redis-cli --tls, HTTPS REST, MQTT over TLS"
+echo "tls-clients check passed: psql (verify-full, direct TLS, self-signed, client certificates), mysql (VERIFY_CA), sqlcmd (-N true, -N strict), redis-cli --tls, HTTPS REST, MQTT over TLS${OPENSSL_PQ:+, X25519MLKEM768}"

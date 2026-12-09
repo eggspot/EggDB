@@ -1,10 +1,11 @@
 //! The published test vectors of the SHA-2 family's longer hashes and of the keyed functions TLS
-//! builds on (D35): FIPS 180-4's examples for SHA-512 and SHA-384, RFC 4231 for HMAC-SHA-384 and
-//! HMAC-SHA-512, RFC 5869 for HKDF-SHA-256.
+//! builds on (D35): FIPS 180-4's examples for SHA-512, SHA-384 and SHA-224, RFC 4231 for
+//! HMAC-SHA-384 and HMAC-SHA-512, RFC 5869 for HKDF-SHA-256; and MD5, SHA-1 and every SHA-2 hash
+//! compared with Python's hashlib for every message length up to 300 bytes.
 
 use eggdb_crypto::{
-    HashFunction, HkdfError, Hmac, Sha256, Sha384, Sha512, hkdf_expand, hkdf_extract, hmac, sha384,
-    sha512,
+    HashFunction, HkdfError, Hmac, Sha256, Sha384, Sha512, hkdf_expand, hkdf_extract, hmac,
+    md5_checksum, sha1, sha224, sha256, sha384, sha512,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -215,4 +216,45 @@ fn hkdf_refuses_more_than_255_blocks() {
     );
     let mut empty = [0u8; 0];
     assert_eq!(hkdf_expand::<Sha384>(&prk, b"", &mut empty), Ok(()));
+}
+
+#[test]
+fn sha224_matches_the_fips_180_examples() {
+    assert_eq!(
+        hex(&sha224(b"abc")),
+        "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    );
+    assert_eq!(
+        hex(&sha224(
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+        )),
+        "75388b16512776cc5dba5da1fd890150b0c6455cb4f58b1952522525"
+    );
+}
+
+#[test]
+fn every_hash_agrees_with_the_reference_digests() {
+    let mut checked = 0;
+    for line in include_str!("../data/hash_reference.txt").lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [function, message, digest] = fields[..] else {
+            panic!("a malformed reference line: {line}");
+        };
+        let message = if message == "-" { Vec::new() } else { unhex(message) };
+        let ours = match function {
+            "md5" => md5_checksum(&message).to_vec(),
+            "sha1" => sha1(&message).to_vec(),
+            "sha224" => sha224(&message).to_vec(),
+            "sha256" => sha256(&message).to_vec(),
+            "sha384" => sha384(&message).to_vec(),
+            "sha512" => sha512(&message).to_vec(),
+            other => panic!("an unknown hash {other}"),
+        };
+        assert_eq!(hex(&ours), digest, "{function} of {} bytes", message.len());
+        checked += 1;
+    }
+    assert_eq!(checked, 1806);
 }

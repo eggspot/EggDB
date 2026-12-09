@@ -61,6 +61,13 @@ if ! git cat-file -e "$sha:docs/releases/$value.md" 2>/dev/null; then
   exit 1
 fi
 
+pending=$(git show "$sha:scripts/release/d35-reviews.tsv" 2>/dev/null |
+  awk -F '\t' 'NR > 1 && $5 !~ /^passed/ { printf "%s%s", separator, $1; separator = ", " }')
+if [ -n "$pending" ]; then
+  echo "::error::$value would ship cryptography, sign-in or authorization whose two D35 reviews have not passed: $pending (scripts/release/d35-reviews.tsv)" >&2
+  exit 1
+fi
+
 tagged=$(remote_tag "$value")
 if [ -n "$tagged" ] && [ "$tagged" != "$(git rev-parse "$sha^{commit}")" ]; then
   echo "::error::$value already tags $tagged, not $sha" >&2
