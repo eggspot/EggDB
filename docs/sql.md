@@ -2932,6 +2932,19 @@ as their rows by every `INSERT` (with `IGNORE`, `REPLACE` and upserts), `UPDATE`
 at a time within the statement's 1 GiB work memory; `DROP INDEX` and `DROP TABLE` remove the
 entries.
 
+**Building and rebuilding while writes go on.** `CREATE INDEX CONCURRENTLY` (outside a transaction
+block) builds the index in commits of 4,096 rows while other sessions keep writing (D1122);
+`pg_index` shows it with `indisvalid` false until it is done, and queries do not use it before.
+The other dialects ask for the same build in their own words: MySQL's `ALGORITHM=INPLACE` or
+`LOCK=NONE` on `CREATE INDEX` or on an `ALTER TABLE` that only adds an index, SQL Server's
+`WITH (ONLINE = ON)` and Oracle's `ONLINE`; inside a transaction those build at once instead.
+`REINDEX { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } name` rebuilds indexes in one commit,
+which repairs entries that were damaged (`SYSTEM` has nothing to rebuild: EggDB keeps its catalog
+indexes itself). `REINDEX ... CONCURRENTLY` (or `REINDEX (CONCURRENTLY) ...`) builds a copy of each
+index beside it the same way, while the old index keeps serving queries and checking uniqueness,
+then swaps the copy in under the old name, keeping its comment, in one short commit; a failure
+drops the copy and leaves the index as it was.
+
 **Method and order.** An index remembers what made it: its access method (`USING hash` in the
 PostgreSQL dialect), each column's `ASC` or `DESC` and `NULLS FIRST` or `NULLS LAST`, and
 whether a unique index backs a `UNIQUE` constraint or was made by `CREATE UNIQUE INDEX`. The
@@ -5271,7 +5284,7 @@ The other differences:
   is built in memory before it prints (a `SELECT` without `ORDER BY` holds only the rows it
   returns; `ORDER BY` holds every matching row and sorts them, unless a key gives the order or
   a `LIMIT` lets it keep only the first rows, D341).
-- Indexes: partial indexes (`WHERE`), indexes on expressions, `INCLUDE`, `CONCURRENTLY`,
+- Indexes: partial indexes (`WHERE`), indexes on expressions, `INCLUDE`,
   `NULLS [NOT] DISTINCT` and index methods other than B-tree and hash answer `0A000`; a `USING
   hash` index is kept and shown as `hash` but stored like a B-tree, so it also serves ranges and
   `ORDER BY`. `DESC` and `NULLS FIRST` in an index are kept and shown, and the index is stored in

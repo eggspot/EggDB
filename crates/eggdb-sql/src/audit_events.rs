@@ -119,6 +119,7 @@ pub(crate) fn statement_kind(statement: &crate::ast::Statement) -> Option<AuditK
         | Statement::Truncate(_)
         | Statement::Database(_)
         | Statement::CreateIndex(_)
+        | Statement::Reindex(_)
         | Statement::DropIndex(_)
         | Statement::CreateSequence(_)
         | Statement::AlterSequence(_)

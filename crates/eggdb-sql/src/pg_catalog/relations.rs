@@ -1376,6 +1376,7 @@ fn trigger_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
 
 fn index_is_valid(snapshot: &CatalogSnapshot, owner: &TableDefinition, index: IndexSource) -> bool {
     match index {
+        IndexSource::Secondary(at) if owner.indexes.get(at).is_some_and(|index| index.building) => false,
         IndexSource::Secondary(at) if snapshot.partitions.key_of(&owner.name).is_some() => {
             owner.indexes.get(at).is_none_or(|index| {
                 snapshot

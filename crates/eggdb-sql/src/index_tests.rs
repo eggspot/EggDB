@@ -1258,6 +1258,68 @@ fn a_concurrent_unique_index_over_duplicates_fails_and_leaves_no_index() {
 }
 
 #[test]
+fn reindex_rebuilds_an_index_in_place_or_concurrently_beside_it() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE big (id integer PRIMARY KEY, tag integer, code integer)");
+    last(&mut session, "INSERT INTO big SELECT g, g % 97, g FROM generate_series(1, 10000) AS g");
+    last(&mut session, "CREATE INDEX big_tag ON big (tag)");
+    last(&mut session, "CREATE UNIQUE INDEX big_code ON big (code)");
+    last(&mut session, "COMMENT ON INDEX big_tag IS 'by tag'");
+    assert_eq!(last(&mut session, "REINDEX INDEX big_tag"), "REINDEX");
+    assert_eq!(last(&mut session, "REINDEX TABLE CONCURRENTLY big"), "REINDEX");
+    assert_eq!(last(&mut session, "REINDEX (VERBOSE) SCHEMA public"), "REINDEX");
+    assert_eq!(last(&mut session, "REINDEX DATABASE"), "REINDEX");
+    assert_eq!(
+        last(&mut session, "SELECT count(*) FROM big WHERE tag = 5"),
+        "count\n103\nSELECT 1"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT indexrelid::regclass::text, indisvalid, indisready FROM pg_index WHERE indrelid = 'big'::regclass ORDER BY 1"),
+        "indexrelid|indisvalid|indisready\nbig_code|t|t\nbig_pkey|t|t\nbig_tag|t|t\nSELECT 3"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT obj_description('big_tag'::regclass, 'pg_class')"),
+        "obj_description\nby tag\nSELECT 1"
+    );
+    let duplicate = fails(&mut session, "INSERT INTO big VALUES (10001, 1, 5)");
+    assert_eq!(duplicate.state().code(), "23505");
+    let missing = fails(&mut session, "REINDEX INDEX no_such_index");
+    assert_eq!(missing.state().code(), "42P01");
+    last(&mut session, "BEGIN");
+    let inside = fails(&mut session, "REINDEX INDEX CONCURRENTLY big_tag");
+    assert_eq!(inside.state().code(), "25001");
+}
+
+#[test]
+fn other_dialects_ask_for_an_online_index_build_in_their_own_words() {
+    for (dialect, sql) in [
+        (Dialect::MySql, "CREATE INDEX by_tag ON big (tag) ALGORITHM=INPLACE LOCK=NONE"),
+        (Dialect::MySql, "ALTER TABLE big ADD INDEX by_tag (tag), ALGORITHM=INPLACE, LOCK=NONE"),
+        (Dialect::SqlServer, "CREATE INDEX by_tag ON big (tag) WITH (ONLINE = ON)"),
+        (Dialect::Oracle, "CREATE INDEX by_tag ON big (tag) ONLINE"),
+    ] {
+        let tokens = crate::lexer::tokenize_in(sql, dialect).unwrap();
+        let statement = crate::parser::Parser::new(sql, &tokens).in_dialect(dialect).statement().unwrap();
+        let crate::ast::Statement::CreateIndex(create) = statement else {
+            panic!("{sql} is not CREATE INDEX");
+        };
+        assert!(create.online, "{sql}");
+    }
+    for (dialect, sql) in [
+        (Dialect::MySql, "CREATE INDEX by_tag ON big (tag) LOCK=EXCLUSIVE"),
+        (Dialect::SqlServer, "CREATE INDEX by_tag ON big (tag) WITH (ONLINE = OFF)"),
+        (Dialect::Oracle, "CREATE INDEX by_tag ON big (tag)"),
+    ] {
+        let tokens = crate::lexer::tokenize_in(sql, dialect).unwrap();
+        let statement = crate::parser::Parser::new(sql, &tokens).in_dialect(dialect).statement().unwrap();
+        if let crate::ast::Statement::CreateIndex(create) = statement {
+            assert!(!create.online, "{sql}");
+        }
+    }
+}
+
+#[test]
 fn for_update_skip_locked_hands_each_session_its_own_queue_rows() {
     let store = MemoryStore::new();
     let mut setup = Session::with_dialect(&store, Dialect::PostgreSql);

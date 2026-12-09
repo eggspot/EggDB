@@ -1,4 +1,4 @@
-use crate::ast::{CreateIndex, DropIndex, IndexSpec, Name};
+use crate::ast::{CreateIndex, DropIndex, IndexSpec, Name, Reindex, ReindexTarget};
 use crate::dialect::Dialect;
 use crate::encoding::{
     IndexDefinition, MAX_INDEXES, NAMESPACE, TableDefinition, corrupt, decode_key_values,
@@ -636,6 +636,195 @@ pub(crate) fn abandon_online_index(
         return Ok(());
     };
     remove_index(writer, &mut definition, position)
+}
+
+/// One index `REINDEX` rebuilds: the table that holds it and the index's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReindexTargetIndex {
+    pub(crate) table: Name,
+    pub(crate) index: String,
+}
+
+fn targets_of(table: &TableDefinition) -> impl Iterator<Item = ReindexTargetIndex> + '_ {
+    table
+        .indexes
+        .iter()
+        .filter(|index| !index.building)
+        .map(|index| ReindexTargetIndex {
+            table: Name {
+                text: table.name.clone(),
+                position: 0,
+            },
+            index: index.name.clone(),
+        })
+}
+
+/// The indexes a `REINDEX` names: one index, a table's, a schema's or every one of the
+/// database; none for `SYSTEM`, whose catalogs EggDB keeps inside its own catalog. Indexes still
+/// being built online are left out.
+pub(crate) fn reindex_targets(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    reindex: &Reindex,
+) -> SqlResult<Vec<ReindexTargetIndex>> {
+    let every = every_table(reader)?;
+    Ok(match (reindex.target, &reindex.name) {
+        (ReindexTarget::System, _) => Vec::new(),
+        (ReindexTarget::Database, _) => every.iter().flat_map(targets_of).collect(),
+        (ReindexTarget::Schema, Some(schema)) => {
+            let found: Vec<ReindexTargetIndex> = every
+                .iter()
+                .filter(|table| crate::schemas::schema_of(&table.name) == schema.text)
+                .flat_map(targets_of)
+                .collect();
+            if found.is_empty() && !crate::schemas::relation_path(reader)?.contains(&schema.text) && schema.text != "public" {
+                return Err(SqlError::new(
+                    SqlState::INVALID_SCHEMA_NAME,
+                    format!("schema \"{}\" does not exist", schema.text),
+                )
+                .at(schema.position));
+            }
+            found
+        }
+        (ReindexTarget::Table, Some(name)) => {
+            let table = tables.require(reader, name)?;
+            targets_of(&table).collect()
+        }
+        (ReindexTarget::Index, Some(name)) => {
+            let wanted = crate::schemas::base_name(&name.text);
+            let schemas_to_search = match name.text.split_once(crate::schemas::QUALIFIER) {
+                Some((schema, _)) => vec![schema.to_owned()],
+                None => crate::schemas::relation_path(reader)?,
+            };
+            let holder = schemas_to_search.iter().find_map(|schema| {
+                every.iter().find(|table| {
+                    crate::schemas::schema_of(&table.name) == schema && has_index_named(table, wanted, Dialect::PostgreSql)
+                })
+            });
+            let Some(table) = holder else {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_TABLE,
+                    format!("relation \"{}\" does not exist", name.text),
+                )
+                .at(name.position));
+            };
+            vec![ReindexTargetIndex {
+                table: Name {
+                    text: table.name.clone(),
+                    position: name.position,
+                },
+                index: wanted.to_owned(),
+            }]
+        }
+        (_, None) => Vec::new(),
+    })
+}
+
+/// Rebuilds index `target` in this one commit: its entries are dropped and made again from every
+/// row, which repairs an index whose entries were damaged.
+pub(crate) fn rebuild_index_now(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    target: &ReindexTargetIndex,
+) -> SqlResult<()> {
+    let table = tables.require(writer, &target.table)?;
+    let Some(index) = table.indexes.iter().find(|index| index.name == target.index).cloned() else {
+        return Ok(());
+    };
+    let prefix = index_prefix(table.id, index.id);
+    delete_index_entries(writer, &prefix, &prefix_end(&prefix))?;
+    let mut memory = WorkMemory::new();
+    backfill(writer, &table, &index, &mut memory)
+}
+
+/// An index `REINDEX ... CONCURRENTLY` is rebuilding: the copy built online beside it, and the id
+/// of the index the copy replaces.
+#[derive(Debug, Clone)]
+pub(crate) struct OnlineRebuild {
+    pub(crate) build: OnlineBuild,
+    pub(crate) replaced: u32,
+}
+
+fn copy_name(table: &TableDefinition, others: &[TableDefinition], name: &str) -> String {
+    let base = format!("{name}_ccnew");
+    let mut candidate = base.clone();
+    let mut suffix = 1;
+    while name_taken(others, table, &candidate, Dialect::PostgreSql) {
+        candidate = format!("{base}{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+/// The first commit of `REINDEX ... CONCURRENTLY` for `target`: a copy of the index's definition
+/// under a new id and a temporary name, marked as building, so every write maintains it while
+/// the old index keeps serving queries and checking uniqueness. `None` when the index is gone,
+/// or belongs to a partitioned table, which is rebuilt in one commit instead.
+pub(crate) fn begin_index_rebuild(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    target: &ReindexTargetIndex,
+) -> SqlResult<Option<OnlineRebuild>> {
+    let table = tables.require(writer, &target.table)?;
+    let Some(index) = table.indexes.iter().find(|index| index.name == target.index && !index.building).cloned() else {
+        return Ok(None);
+    };
+    if crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some() {
+        rebuild_index_now(writer, tables, target)?;
+        return Ok(None);
+    }
+    if table.indexes.len() >= MAX_INDEXES {
+        return Err(too_many_indexes(&table));
+    }
+    let mut definition = (*table).clone();
+    let others = other_tables(writer, &table)?;
+    let copy = IndexDefinition {
+        id: next_index_id(&definition)?,
+        name: copy_name(&definition, &others, &index.name),
+        building: true,
+        ..index.clone()
+    };
+    definition.indexes.push(copy);
+    let position = definition.indexes.len() - 1;
+    past_linked_ids(&*writer, &mut definition, position)?;
+    let leftover = index_prefix(definition.id, definition.indexes[position].id);
+    delete_index_entries(writer, &leftover, &prefix_end(&leftover))?;
+    writer.put(&table_key(&definition.name), &definition.encode())?;
+    Ok(Some(OnlineRebuild {
+        build: OnlineBuild {
+            table: target.table.clone(),
+            index_id: definition.indexes[position].id,
+            next_row: rows_prefix(definition.id),
+        },
+        replaced: index.id,
+    }))
+}
+
+/// The last commit of `REINDEX ... CONCURRENTLY`: the finished copy takes the old index's name
+/// and place, so constraints, comments and the stored schema text that name it keep it, and the
+/// old index and its entries go.
+pub(crate) fn swap_rebuilt_index(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    rebuild: &OnlineRebuild,
+) -> SqlResult<()> {
+    let table = tables.require(writer, &rebuild.build.table)?;
+    let mut definition = (*table).clone();
+    let (Some(old), Some(copy)) = (
+        definition.indexes.iter().position(|index| index.id == rebuild.replaced),
+        definition.indexes.iter().position(|index| index.id == rebuild.build.index_id && !index.building),
+    ) else {
+        return Ok(());
+    };
+    let name = definition.indexes[old].name.clone();
+    definition.indexes[copy].name = name;
+    let replaced = definition.indexes[old].clone();
+    definition.indexes[old] = definition.indexes[copy].clone();
+    definition.indexes.remove(copy);
+    crate::partitions::forget_index_links(writer, &definition.name, &[replaced.id])?;
+    let prefix = index_prefix(definition.id, replaced.id);
+    delete_index_entries(writer, &prefix, &prefix_end(&prefix))?;
+    writer.put(&table_key(&definition.name), &definition.encode())
 }
 
 pub(crate) fn create_index_as(

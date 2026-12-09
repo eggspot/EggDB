@@ -382,6 +382,7 @@ pub(crate) fn classify(
         | Statement::Pragma(_)
         | Statement::VacuumInto(_)
         | Statement::CreateIndex(_)
+        | Statement::Reindex(_)
         | Statement::Explain(_)
         | Statement::CreateSequence(_)
         | Statement::AlterSequence(_)

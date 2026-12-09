@@ -3929,6 +3929,34 @@ impl<'s> Session<'s> {
                     (outcome, _) => outcome,
                 }
             }
+            Statement::Reindex(reindex) if reindex.concurrently && matches!(self.block, Block::None) => {
+                let targets = self.read(|reader, tables| crate::indexes::reindex_targets(reader, tables, reindex))?;
+                for target in targets {
+                    let mut rebuild = None;
+                    self.write("REINDEX", |writer, tables| {
+                        rebuild = crate::indexes::begin_index_rebuild(writer, tables, &target)?;
+                        Ok(QueryResult::command("REINDEX"))
+                    })?;
+                    if let Some(rebuild) = rebuild {
+                        self.build_index_online(rebuild.build.clone())?;
+                        self.write("REINDEX", |writer, tables| {
+                            crate::indexes::swap_rebuilt_index(writer, tables, &rebuild)?;
+                            Ok(QueryResult::command("REINDEX"))
+                        })?;
+                    }
+                }
+                Ok(QueryResult::command("REINDEX"))
+            }
+            Statement::Reindex(reindex) if reindex.concurrently => Err(SqlError::new(
+                SqlState::ACTIVE_SQL_TRANSACTION,
+                "REINDEX CONCURRENTLY cannot run inside a transaction block",
+            )),
+            Statement::Reindex(reindex) => self.write("REINDEX", |writer, tables| {
+                for target in crate::indexes::reindex_targets(writer, tables, reindex)? {
+                    crate::indexes::rebuild_index_now(writer, tables, &target)?;
+                }
+                Ok(QueryResult::command("REINDEX"))
+            }),
             Statement::CreateIndex(create) if create.online && matches!(self.block, Block::None) => {
                 let mut build = None;
                 let started = self.write("CREATE INDEX", |writer, tables| {
@@ -3942,7 +3970,7 @@ impl<'s> Session<'s> {
                     None => Ok(started),
                 }
             }
-            Statement::CreateIndex(create) if create.online => Err(SqlError::new(
+            Statement::CreateIndex(create) if create.online && dialect == Dialect::PostgreSql => Err(SqlError::new(
                 SqlState::ACTIVE_SQL_TRANSACTION,
                 "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
             )),

@@ -57,6 +57,7 @@ pub(crate) enum Statement {
     VacuumInto(VacuumInto),
     Truncate(TableReference),
     CreateIndex(CreateIndex),
+    Reindex(Reindex),
     DropIndex(DropIndex),
     Explain(Explain),
     CreateSequence(CreateSequence),
@@ -1147,6 +1148,29 @@ pub(crate) struct CreateIndex {
     pub(crate) if_not_exists: bool,
     pub(crate) online: bool,
     pub(crate) sqlite_text: Option<String>,
+}
+
+/// What a `REINDEX` statement names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReindexTarget {
+    /// One index.
+    Index,
+    /// Every index of one table.
+    Table,
+    /// Every index of the tables in one schema.
+    Schema,
+    /// Every index of the current database.
+    Database,
+    /// The system catalogs' indexes, which EggDB keeps inside its own catalog: nothing to do.
+    System,
+}
+
+/// `REINDEX [ (options) ] { INDEX | TABLE | SCHEMA | DATABASE | SYSTEM } [ CONCURRENTLY ] name`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Reindex {
+    pub(crate) target: ReindexTarget,
+    pub(crate) name: Option<Name>,
+    pub(crate) concurrently: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

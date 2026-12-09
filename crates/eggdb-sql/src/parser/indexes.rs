@@ -1,5 +1,6 @@
 use super::Parser;
 use crate::ast::{
+    Reindex, ReindexTarget,
     CreateIndex, DropIndex, Explain, ExplainStyle, IndexSpec, Name, PlanTableTarget, Statement,
 };
 use crate::encoding::{IndexMethod, SortOptions};
@@ -123,12 +124,15 @@ impl Parser<'_> {
                 format!("access method \"{}\" does not support {refused}", method.name()),
             ));
         }
+        let tail_start = self.at;
         if self.sqlserver() {
             self.sqlserver_index_tail(unique, &columns.names)?;
+            online |= self.words_since(tail_start).windows(2).any(|pair| pair[0] == "online" && pair[1] == "on");
         } else if self.oracle() {
             self.skip_physical_properties()?;
+            online |= self.words_since(tail_start).iter().any(|word| word == "online");
         } else {
-            self.index_tail()?;
+            online |= self.index_tail()?;
         }
         let name = match name {
             Some(name) if self.oracle() => Some(self.oracle_index_name(name, &table)?),
@@ -155,6 +159,60 @@ impl Parser<'_> {
                 )
             }),
         }))
+    }
+
+    pub(super) fn reindex(&mut self) -> SqlResult<Statement> {
+        self.expect_word("reindex")?;
+        let mut concurrently = false;
+        if self.take(&TokenKind::LeftParen) {
+            loop {
+                let option = self.label()?.to_ascii_lowercase();
+                let value = if matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RightParen) {
+                    true
+                } else {
+                    let word = self.label()?.to_ascii_lowercase();
+                    !matches!(word.as_str(), "false" | "off" | "0")
+                };
+                match option.as_str() {
+                    "concurrently" => concurrently = value,
+                    "verbose" => {}
+                    "tablespace" => return Err(self.not_supported("REINDEX (TABLESPACE ...)")),
+                    other => return Err(self.not_supported(&format!("the REINDEX option {other}"))),
+                }
+                if !self.take(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RightParen)?;
+        }
+        let target = if self.take_word("index") {
+            ReindexTarget::Index
+        } else if self.take_word("table") {
+            ReindexTarget::Table
+        } else if self.take_word("schema") {
+            ReindexTarget::Schema
+        } else if self.take_word("database") {
+            ReindexTarget::Database
+        } else if self.take_word("system") {
+            ReindexTarget::System
+        } else {
+            return Err(self.unexpected());
+        };
+        concurrently |= self.take_word("concurrently");
+        let name = if matches!(target, ReindexTarget::Database | ReindexTarget::System)
+            && matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::End)
+        {
+            None
+        } else {
+            Some(self.table_name()?)
+        };
+        if concurrently && target == ReindexTarget::System {
+            return Err(SqlError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot reindex system catalogs concurrently",
+            ));
+        }
+        Ok(Statement::Reindex(Reindex { target, name, concurrently }))
     }
 
     fn oracle_index_name(&self, name: Name, table: &Name) -> SqlResult<Name> {
@@ -189,14 +247,42 @@ impl Parser<'_> {
         }
     }
 
-    fn index_tail(&mut self) -> SqlResult<()> {
+    pub(super) fn words_since(&self, start: usize) -> Vec<String> {
+        self.tokens
+            .get(start.min(self.at)..self.at)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|token| match &token.kind {
+                TokenKind::Word(word) => Some(word.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn mysql_online_option(&mut self, algorithm: &mut Option<String>, lock: &mut Option<String>) -> SqlResult<bool> {
+        if !(self.mysql() && (self.is_word("algorithm") || self.is_word("lock"))) {
+            return Ok(false);
+        }
+        let locking = self.is_word("lock");
+        self.at += 1;
+        self.take_operator("=");
+        let value = self.label()?.to_ascii_lowercase();
+        if locking {
+            *lock = Some(value);
+        } else {
+            *algorithm = Some(value);
+        }
+        Ok(true)
+    }
+
+    fn index_tail(&mut self) -> SqlResult<bool> {
+        let mut algorithm = None;
+        let mut lock = None;
         loop {
             if self.mysql() && (self.is_word("using") || self.is_word("comment")) {
                 self.index_options_mysql()?;
-            } else if self.mysql() && (self.is_word("algorithm") || self.is_word("lock")) {
-                self.at += 1;
-                self.take_operator("=");
-                self.label()?;
+            } else if self.mysql_online_option(&mut algorithm, &mut lock)? {
+                continue;
             } else if self.is_word("where") && !self.mysql() && !self.oracle() {
                 return Err(self.not_supported("partial indexes (CREATE INDEX ... WHERE)"));
             } else if self.postgresql() && self.is_word("with") && self.peek_kind_at(1) == &TokenKind::LeftParen {
@@ -227,7 +313,7 @@ impl Parser<'_> {
             {
                 return Err(self.not_supported("index options"));
             } else {
-                return Ok(());
+                return Ok(mysql_online(algorithm.as_deref(), lock.as_deref()));
             }
         }
     }
@@ -600,4 +686,11 @@ impl Parser<'_> {
             plan_table: Some(target),
         }))
     }
+}
+
+/// Whether MySQL's `ALGORITHM` and `LOCK` options ask for an index build that lets writes go on:
+/// `LOCK=NONE`, or `ALGORITHM=INPLACE` without a lock that stops writes, which for an index is
+/// MySQL's own default lock.
+pub(super) fn mysql_online(algorithm: Option<&str>, lock: Option<&str>) -> bool {
+    lock == Some("none") || (algorithm == Some("inplace") && !matches!(lock, Some("shared" | "exclusive")))
 }

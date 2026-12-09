@@ -1355,6 +1355,7 @@ pub(crate) fn defines_objects(statement: &Statement) -> bool {
             | Statement::CreateTableLike(_)
             | Statement::AlterTable(_)
             | Statement::CreateIndex(_)
+            | Statement::Reindex(_)
             | Statement::CreateView(_)
             | Statement::AlterView(_)
             | Statement::CreateSequence(_)

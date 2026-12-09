@@ -1053,6 +1053,7 @@ impl<'t> Parser<'t> {
             "create" => self.create(),
             "drop" => self.drop(),
             "merge" if self.postgresql() => self.postgresql_merge(),
+            "reindex" if self.postgresql() => self.reindex(),
             "insert" => self.insert(),
             "select" | "with" => self.query_or_select_into(),
             "update" => self.update(),

@@ -624,12 +624,29 @@ impl Parser<'_> {
             self.sqlserver_alter_actions(&mut actions)?;
         } else if self.mysql() && self.alter_system_versioning(&mut actions) {
         } else {
+            let mut algorithm = None;
+            let mut lock = None;
             loop {
                 check_action_count(&actions)?;
-                self.alter_action(&mut actions)?;
+                if !self.mysql_online_option(&mut algorithm, &mut lock)? {
+                    self.alter_action(&mut actions)?;
+                }
                 if self.sqlite() || !self.take(&TokenKind::Comma) {
                     break;
                 }
+            }
+            if super::indexes::mysql_online(algorithm.as_deref(), lock.as_deref())
+                && let [AlterAction::AddIndex(index)] = actions.as_slice()
+            {
+                self.rowversion_column = None;
+                return Ok(Statement::CreateIndex(crate::ast::CreateIndex {
+                    index: index.clone(),
+                    table: name,
+                    only: false,
+                    if_not_exists: false,
+                    online: true,
+                    sqlite_text: None,
+                }));
             }
         }
         self.rowversion_column = None;
