@@ -20,6 +20,7 @@ pub(super) struct ServedDirectory<'d> {
     others: Mutex<BTreeMap<String, Arc<OwnedStore>>>,
     listing_version: AtomicU64,
     tenants: Option<TenantFiles>,
+    numa: Option<super::serve_numa::NumaPlacement>,
 }
 
 /// Databases per tenant (D1113): kept under `<directory>/tenants/<aa>/<bb>/<name>.eggdb`, the
@@ -129,6 +130,7 @@ pub(super) struct ServedDirectorySetup<'d> {
     pub(super) read_only: bool,
     pub(super) others: Vec<(String, Database)>,
     pub(super) tenants: Option<TenantFiles>,
+    pub(super) numa: Option<super::serve_numa::NumaPlacement>,
 }
 
 impl<'d> ServedDirectory<'d> {
@@ -154,13 +156,22 @@ impl<'d> ServedDirectory<'d> {
             others: Mutex::new(others),
             listing_version: AtomicU64::new(0),
             tenants,
+            numa: setup.numa,
         }
     }
 
-    fn tenant_options(&self, key: Option<[u8; 32]>) -> eggdb::Options {
-        match key {
+    fn tenant_options(&self, name: &str, key: Option<[u8; 32]>) -> eggdb::Options {
+        let options = match key {
             Some(key) => self.options.clone().encryption_key(key),
             None => self.options.clone(),
+        };
+        self.placed(name, options)
+    }
+
+    fn placed(&self, name: &str, options: eggdb::Options) -> eggdb::Options {
+        match &self.numa {
+            Some(numa) => numa.options_for(name, options),
+            None => options,
         }
     }
 
@@ -247,7 +258,7 @@ impl<'d> ServedDirectory<'d> {
             return None;
         }
         let key = tenants.key_of(name).ok()?;
-        let options = self.tenant_options(key).create_if_missing(false).read_only(self.read_only);
+        let options = self.tenant_options(name, key).create_if_missing(false).read_only(self.read_only);
         let db = Database::open_with(&path, options).ok()?;
         let store = Arc::new(OwnedStore(db));
         let mut others = self.others();
@@ -285,7 +296,7 @@ impl<'d> ServedDirectory<'d> {
 
     /// Starts serving the database file at `path`, which a move just put in place, as `name`.
     pub(super) fn adopt(&self, name: &str, path: &std::path::Path) -> Result<(), ServedDatabaseError> {
-        let options = self.options.clone().create_if_missing(false).read_only(false);
+        let options = self.placed(name, self.options.clone().create_if_missing(false).read_only(false));
         let db = Database::open_with(path, options)
             .map_err(|error| ServedDatabaseError::Failed(format!("cannot open {}: {error}", path.display())))?;
         self.others().insert(name.to_owned(), Arc::new(OwnedStore(db)));
@@ -340,7 +351,7 @@ impl ServedDatabases for ServedDirectory<'_> {
             Some(tenants) => tenants.new_key(name).map_err(ServedDatabaseError::Failed)?,
             None => None,
         };
-        let options = self.tenant_options(key).create_if_missing(true).read_only(false);
+        let options = self.tenant_options(name, key).create_if_missing(true).read_only(false);
         let db = Database::open_with(&path, options).map_err(|error| {
             ServedDatabaseError::Failed(format!("cannot create {}: {error}", path.display()))
         })?;
@@ -397,7 +408,7 @@ impl ServedDatabases for ServedDirectory<'_> {
                 };
                 let key = tenants.new_key(name).map_err(ServedDatabaseError::Failed)?;
                 if let Some(key) = key {
-                    Database::open_with(&path, self.tenant_options(template_key).create_if_missing(false).read_only(false))
+                    Database::open_with(&path, self.tenant_options(name, template_key).create_if_missing(false).read_only(false))
                         .and_then(|copy| copy.compact_with_key(key))
                         .map_err(|error| {
                             ServedDatabaseError::Failed(format!("cannot seal {} under its own key: {error}", path.display()))
@@ -407,7 +418,7 @@ impl ServedDatabases for ServedDirectory<'_> {
             }
             _ => None,
         };
-        let options = self.tenant_options(key).create_if_missing(false).read_only(false);
+        let options = self.tenant_options(name, key).create_if_missing(false).read_only(false);
         let db = Database::open_with(&path, options).map_err(|error| {
             ServedDatabaseError::Failed(format!("cannot open {}: {error}", path.display()))
         })?;
@@ -492,6 +503,9 @@ impl DatabaseDirectory for ServedDirectory<'_> {
         Self: 'a;
 
     fn attach(&self, name: &str) -> Option<AttachedDatabase<'_>> {
+        if let Some(numa) = &self.numa {
+            numa.run_here_for(name);
+        }
         if name == self.default_name {
             return Some(AttachedDatabase::Default(self.default));
         }
@@ -589,6 +603,7 @@ mod tests {
             read_only: false,
             others: Vec::new(),
             tenants: None,
+            numa: None,
         })
     }
 
@@ -605,6 +620,7 @@ mod tests {
             read_only: false,
             others: Vec::new(),
             tenants: Some(TenantFiles::new(&scratch.0, 1, BTreeSet::new())),
+            numa: None,
         });
         served.create("alice").expect("alice");
         served.create("bob").expect("bob");

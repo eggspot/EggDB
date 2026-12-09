@@ -431,7 +431,8 @@ impl CommandName {
             | OptionName::TlsKey
             | OptionName::TlsSelfSigned
             | OptionName::TlsMinVersion
-            | OptionName::Fips => self == Self::Serve,
+            | OptionName::Fips
+            | OptionName::Numa => self == Self::Serve,
             OptionName::PasswordFile => matches!(self, Self::Serve | Self::Follow),
             OptionName::Publication
             | OptionName::Poll
@@ -702,6 +703,7 @@ enum OptionName {
     TlsSelfSigned,
     TlsMinVersion,
     Fips,
+    Numa,
     Publication,
     Poll,
     ReconnectFor,
@@ -912,6 +914,7 @@ impl OptionName {
             b"tls-self-signed" => Self::TlsSelfSigned,
             b"tls-min-version" => Self::TlsMinVersion,
             b"fips" => Self::Fips,
+            b"numa" => Self::Numa,
             b"publication" => Self::Publication,
             b"poll" => Self::Poll,
             b"reconnect-for" => Self::ReconnectFor,
@@ -1004,6 +1007,7 @@ impl OptionName {
                 | Self::RespCluster
                 | Self::TlsSelfSigned
                 | Self::Fips
+                | Self::Numa
                 | Self::IfAbsent
                 | Self::Delete
                 | Self::Differential
@@ -1329,6 +1333,7 @@ pub(crate) struct ServeOptions {
     pub(crate) tls_self_signed: bool,
     pub(crate) tls_min_version: Option<eggdb_tls::MinimumVersion>,
     pub(crate) fips: bool,
+    pub(crate) numa: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1771,6 +1776,7 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             OptionName::RespCluster => request.serve.resp_cluster = true,
             OptionName::TlsSelfSigned => request.serve.tls_self_signed = true,
             OptionName::Fips => request.serve.fips = true,
+            OptionName::Numa => request.serve.numa = true,
             OptionName::OnConflict => {
                 request.on_conflict = parse_on_conflict(value).map_err(usage)?
             }

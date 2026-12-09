@@ -961,7 +961,27 @@ impl Session<'_> {
                 create: self.request.create,
             }
         };
-        let mut directory = self.directory_databases(access)?;
+        let numa = if options.numa {
+            if !self.request.file.is_dir() {
+                return Err(Failure::usage(
+                    "--numa spreads the databases of a data directory over the machine's NUMA nodes: serve a directory".to_owned(),
+                    Some(CommandName::Serve),
+                ));
+            }
+            let placement = super::serve_numa::NumaPlacement::of_this_machine();
+            if placement.is_none() {
+                eprintln!("eggdb serve: --numa: this process can use fewer than two NUMA nodes here, so databases are not placed");
+            }
+            placement
+        } else {
+            None
+        };
+        let mut directory = self.directory_databases(access, numa.as_ref())?;
+        if let Some(placement) = &numa {
+            for line in placement.describe(directory.iter().map(|(name, _)| name.as_str())) {
+                eprintln!("eggdb serve: {line}");
+            }
+        }
         let (db, served_name) = if directory.is_empty() {
             (
                 self.open(access, None)?,
@@ -1101,6 +1121,7 @@ impl Session<'_> {
             read_only,
             others: directory,
             tenants: tenant_files,
+            numa,
         });
         self.fire_instance_triggers(&store, InstanceEvent::Startup);
         let (events, received) = std::sync::mpsc::channel::<String>();
@@ -2391,6 +2412,7 @@ impl Session<'_> {
     fn directory_databases(
         &self,
         access: Access,
+        numa: Option<&super::serve_numa::NumaPlacement>,
     ) -> Result<Vec<(String, eggdb::Database)>, Failure> {
         if !self.request.file.is_dir() {
             return Ok(Vec::new());
@@ -2427,8 +2449,13 @@ impl Session<'_> {
         paths
             .into_iter()
             .map(|path| {
-                eggdb::Database::open_with(&path, self.database_options(access, None))
-                    .map(|db| (database_name_of(&path), db))
+                let name = database_name_of(&path);
+                let options = match numa {
+                    Some(placement) => placement.options_for(&name, self.database_options(access, None)),
+                    None => self.database_options(access, None),
+                };
+                eggdb::Database::open_with(&path, options)
+                    .map(|db| (name, db))
                     .map_err(|error| {
                         Failure::database(
                             format!("cannot open {}: {error}", path.display()),
