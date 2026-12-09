@@ -119,6 +119,7 @@ impl ScramSha1Verifier {
 enum State {
     AwaitingClientFirst,
     AwaitingClientFinal {
+        binding: &'static str,
         client_first_bare: String,
         server_first: String,
         nonce: String,
@@ -155,9 +156,10 @@ impl ScramSha1Exchange {
         }
         self.state = State::Done;
         let text = std::str::from_utf8(message).map_err(|_| malformed("the SCRAM message is not UTF-8"))?;
-        let client_first_bare = text
+        let (binding, client_first_bare) = text
             .strip_prefix("n,,")
-            .or_else(|| text.strip_prefix("y,,"))
+            .map(|bare| ("biws", bare))
+            .or_else(|| text.strip_prefix("y,,").map(|bare| ("eSws", bare)))
             .ok_or_else(|| {
                 if text.starts_with("p=") {
                     ScramFailure::Unsupported("channel binding is not supported with SCRAM-SHA-1".into())
@@ -184,6 +186,7 @@ impl ScramSha1Exchange {
             self.verifier.iterations
         );
         self.state = State::AwaitingClientFinal {
+            binding,
             client_first_bare: client_first_bare.to_owned(),
             server_first: server_first.clone(),
             nonce,
@@ -195,6 +198,7 @@ impl ScramSha1Exchange {
     /// server-final-message.
     pub fn client_final(&mut self, message: &[u8]) -> Result<String, ScramFailure> {
         let State::AwaitingClientFinal {
+            binding: expected_binding,
             client_first_bare,
             server_first,
             nonce,
@@ -211,7 +215,7 @@ impl ScramSha1Exchange {
             .next()
             .and_then(|binding| binding.strip_prefix("c="))
             .ok_or_else(|| malformed("the client-final-message has no channel binding"))?;
-        if binding != "biws" && binding != "eSws" {
+        if binding != expected_binding {
             return Err(malformed("the channel binding does not match the client-first-message"));
         }
         let final_nonce = attributes
@@ -264,6 +268,18 @@ mod tests {
             let salted = pbkdf2_hmac_sha1(digest.as_bytes(), salt, 4096);
             let message = format!("{without_proof},p={}", client_proof(&salted, &auth_message));
             assert_eq!(exchange.client_final(message.as_bytes()).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn the_channel_binding_must_repeat_the_gs2_header_the_client_sent() {
+        let verifier = ScramSha1Verifier::derive(b"pencil", b"0123456789abcdef", 4096);
+        for (header, binding) in [("y,,", "biws"), ("n,,", "eSws")] {
+            let mut exchange = ScramSha1Exchange::new(verifier.clone(), b"server-nonce");
+            let first = exchange.client_first(format!("{header}n=user,r=abc").as_bytes()).unwrap();
+            let nonce = first.strip_prefix("r=").unwrap().split(',').next().unwrap().to_owned();
+            let refused = exchange.client_final(format!("c={binding},r={nonce},p=AAAAAAAAAAAAAAAAAAAAAAAAAAA=").as_bytes());
+            assert!(matches!(refused, Err(ScramFailure::Malformed(_))), "{header} then c={binding}");
         }
     }
 }

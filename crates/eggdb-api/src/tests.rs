@@ -1030,3 +1030,65 @@ fn atlas_search_finds_a_table_and_its_entity_lists_columns() {
     assert!(text(&entity).contains("\"name\":\"total\",\"data_type\":\"numeric\""), "{}", text(&entity));
     assert_eq!(call(&endpoint, "GET", "/atlas/api/atlas/v2/entity/guid/nothing", "", None).status, 404);
 }
+
+fn base64url(bytes: &[u8]) -> String {
+    eggdb_crypto::base64_encode(bytes)
+        .trim_end_matches('=')
+        .replace('+', "-")
+        .replace('/', "_")
+}
+
+fn issuer_key(byte: u8) -> (eggdb_crypto::P256PrivateKey, String) {
+    let key = eggdb_crypto::P256PrivateKey::from_bytes(&[byte; 32]).unwrap();
+    let point = key.public_key().to_sec1_uncompressed();
+    let jwks = format!(
+        "{{\"keys\":[{{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"{}\",\"y\":\"{}\"}}]}}",
+        base64url(&point[1..33]),
+        base64url(&point[33..65])
+    );
+    (key, jwks)
+}
+
+fn signed_token(key: &eggdb_crypto::P256PrivateKey, issuer: &str, user: &str) -> String {
+    let claims = format!("{{\"iss\":\"{issuer}\",\"aud\":\"eggdb\",\"sub\":\"{user}\",\"exp\":4000000000}}");
+    let signed = format!("{}.{}", base64url(b"{\"alg\":\"ES256\"}"), base64url(claims.as_bytes()));
+    let signature =
+        eggdb_crypto::ecdsa_p256_sign::<eggdb_crypto::Sha256>(key, &eggdb_crypto::sha256(signed.as_bytes()));
+    let mut raw = signature.r.to_vec();
+    raw.extend_from_slice(&signature.s);
+    format!("{signed}.{}", base64url(&raw))
+}
+
+#[test]
+fn a_bearer_token_signs_in_only_the_roles_of_its_own_issuer() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    session.execute("CREATE ROLE alice LOGIN", &mut |_| {}).unwrap();
+    session.execute("CREATE ROLE bob LOGIN", &mut |_| {}).unwrap();
+    let (key_a, jwks_a) = issuer_key(0x2a);
+    let (key_b, jwks_b) = issuer_key(0x3b);
+    let rules = eggdb_auth::AuthRules::parse(
+        "alice jwt jwks=a.json issuer=https://a.example audience=eggdb\nbob jwt jwks=b.json issuer=https://b.example audience=eggdb\n",
+        &|path: &std::path::Path| {
+            Ok(if path.ends_with("a.json") { jwks_a.clone() } else { jwks_b.clone() })
+        },
+    )
+    .unwrap();
+    let endpoint = Endpoint::new(&store, "eggdb", eggdb_crypto::sha256(b"secret"), "eggdb", "public")
+        .with_auth_rules(Arc::new(rules));
+    let bearer = |token: String| Request {
+        method: "GET".to_owned(),
+        path: "/".to_owned(),
+        query: None,
+        headers: vec![("authorization".to_owned(), format!("Bearer {token}"))],
+        body: Vec::new(),
+    };
+    let role = |caller: crate::Caller| match caller {
+        crate::Caller::Role(role, _) => Some(role),
+        _ => None,
+    };
+    assert_eq!(role(endpoint.caller(&bearer(signed_token(&key_a, "https://a.example", "alice")))), Some("alice".to_owned()));
+    assert_eq!(role(endpoint.caller(&bearer(signed_token(&key_b, "https://b.example", "bob")))), Some("bob".to_owned()));
+    assert_eq!(role(endpoint.caller(&bearer(signed_token(&key_a, "https://a.example", "bob")))), None);
+    assert_eq!(role(endpoint.caller(&bearer(signed_token(&key_b, "https://b.example", "alice")))), None);
+}

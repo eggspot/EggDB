@@ -599,7 +599,7 @@ fn serve_connection(
             out.shrink_to(UNCOUNTED_BUFFER_BYTES);
             held.hold_if_large(out.len());
         }
-        let quitting = name == "quit" || clients.is_killed(id);
+        let quitting = name == "quit" || clients.is_killed(id) || client.failed_logins >= crate::commands::MOST_FAILED_LOGINS;
         if quitting || !reader.has_buffered() {
             if connection.send(&out).is_err() {
                 break;

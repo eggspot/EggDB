@@ -218,6 +218,7 @@ pub(crate) enum Login {
     Waiting,
     Handshaken,
     Done,
+    Failed,
 }
 
 fn sasl_handshake(request: &mut Reader<'_>, login: &mut Login, body: &mut Writer) -> Parsed<()> {
@@ -261,6 +262,7 @@ fn sasl_authenticate(
             *login = Login::Done;
             (error::NONE, "")
         } else {
+            *login = Login::Failed;
             (
                 SASL_AUTHENTICATION_FAILED,
                 "Authentication failed: Invalid username or password",
@@ -779,6 +781,9 @@ pub(crate) fn serve_stream(
         writer.write_all(&response)?;
         drop(response);
         held.resize(0);
+        if login == Login::Failed {
+            return Ok(());
+        }
     }
 }
 

@@ -279,11 +279,12 @@ impl<'s, S: KeyValueStore> Endpoint<'s, S> {
         for (keys, policy) in rules.bearer_methods() {
             match eggdb_auth::jwt::verify(token.trim(), keys, policy, now) {
                 Ok(role) => {
-                    if !matches!(
-                        rules.method_for(&role),
-                        AuthMethod::Jwt { .. } | AuthMethod::OAuthBearer { .. }
-                    ) {
-                        return Caller::Refused(format!("{role} does not sign in with a token"));
+                    let signs_in_this_role = match rules.method_for(&role) {
+                        AuthMethod::Jwt { policy: own, .. } | AuthMethod::OAuthBearer { policy: own, .. } => own == policy,
+                        _ => return Caller::Refused(format!("{role} does not sign in with a token")),
+                    };
+                    if !signs_in_this_role {
+                        return Caller::Refused(format!("{role} signs in with tokens from another issuer"));
                     }
                     let may_log_in = self
                         .store

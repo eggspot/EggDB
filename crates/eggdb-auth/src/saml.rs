@@ -603,6 +603,7 @@ pub struct SamlConfig {
     /// The attribute naming the role; the subject's `NameID` when `None`.
     pub name_attribute: Option<String>,
     tickets: Arc<Mutex<HashMap<[u8; 32], (String, i64)>>>,
+    assertions: Arc<Mutex<HashMap<String, i64>>>,
 }
 
 /// A signed-in SAML user: the role name the assertion gives.
@@ -623,6 +624,7 @@ impl SamlConfig {
             acs_url,
             name_attribute,
             tickets: Arc::new(Mutex::new(HashMap::new())),
+            assertions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -729,6 +731,16 @@ impl SamlConfig {
         if all.iter().any(|element| document.elements[*element].local == "EncryptedID" || document.elements[*element].local == "EncryptedAttribute") {
             return Err(failed("encrypted assertions are not accepted"));
         }
+        let assertion_id = document.attribute(assertion, "ID").filter(|id| !id.is_empty()).ok_or_else(|| failed("the assertion has no ID"))?;
+        let mut seen = self.assertions.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.retain(|_, expires| *expires > now);
+        if seen.contains_key(assertion_id) {
+            return Err(failed("the assertion was already used to sign in"));
+        }
+        if seen.len() >= MOST_TICKETS {
+            return Err(failed("too many sign-ins at once; try again shortly"));
+        }
+        seen.insert(assertion_id.to_owned(), instant(until)? + CLOCK_SKEW_SECONDS);
         Ok(SamlLogin { name })
     }
 
@@ -969,8 +981,7 @@ mod tests {
     fn signature_wrapping_and_comment_tricks_are_refused() {
         let now = 1_900_000_000;
         let (signed_posted, certificate) = signed_response("erin", now, false);
-        let config = configured(certificate);
-        assert!(config.accept_response(&signed_posted, now).is_ok());
+        assert!(configured(certificate.clone()).accept_response(&signed_posted, now).is_ok());
         let response = decoded(&signed_posted);
         let (before, signed, after) = parts(&response);
         let evil = unsigned_copy(&signed, "_evil", "root");
@@ -992,8 +1003,17 @@ mod tests {
             format!("{before}{}{after}", signed.replace("<saml:Audience>eggdb</saml:Audience>", "<saml:Audience>other</saml:Audience>")),
         ];
         for (index, attack) in attacks.iter().enumerate() {
-            let outcome = config.accept_response(&posted(attack), now);
+            let outcome = configured(certificate.clone()).accept_response(&posted(attack), now);
             assert!(outcome.is_err(), "attack {index} signed {outcome:?} in");
         }
+    }
+
+    #[test]
+    fn a_signed_response_signs_in_once() {
+        let now = 1_900_000_000;
+        let (posted, certificate) = signed_response("erin", now, false);
+        let config = configured(certificate);
+        assert!(config.accept_response(&posted, now).is_ok());
+        assert!(config.accept_response(&posted, now + 1).unwrap_err().0.contains("already used"));
     }
 }

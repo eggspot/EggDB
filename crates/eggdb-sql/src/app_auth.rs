@@ -139,18 +139,18 @@ END
 $$;
 CREATE FUNCTION eggdb_app_auth.sign_in_with_magic_link(secret text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
-    link record;
+    linked_email text;
     account bigint;
 BEGIN
-    SELECT m.token_hash, m.email INTO link FROM eggdb_app_auth.magic_links m
-        WHERE m.token_hash = encode(sha256(secret), 'hex') AND m.used_at IS NULL AND m.expires_at > now();
+    UPDATE eggdb_app_auth.magic_links m SET used_at = now()
+        WHERE m.token_hash = encode(sha256(secret), 'hex') AND m.used_at IS NULL AND m.expires_at > now()
+        RETURNING m.email INTO linked_email;
     IF NOT FOUND THEN
         RETURN NULL;
     END IF;
-    UPDATE eggdb_app_auth.magic_links SET used_at = now() WHERE token_hash = link.token_hash;
-    SELECT u.user_id INTO account FROM eggdb_app_auth.users u WHERE u.email = link.email;
+    SELECT u.user_id INTO account FROM eggdb_app_auth.users u WHERE u.email = linked_email;
     IF account IS NULL THEN
-        INSERT INTO eggdb_app_auth.users (email, email_confirmed_at) VALUES (link.email, now()) RETURNING users.user_id INTO account;
+        INSERT INTO eggdb_app_auth.users (email, email_confirmed_at) VALUES (linked_email, now()) RETURNING users.user_id INTO account;
     ELSE
         UPDATE eggdb_app_auth.users SET email_confirmed_at = coalesce(email_confirmed_at, now()) WHERE user_id = account;
     END IF;
@@ -199,14 +199,15 @@ END
 $$;
 CREATE FUNCTION eggdb_app_auth.used_challenge(given bytea, purpose text) RETURNS bigint LANGUAGE plpgsql AS $$
 DECLARE
-    found record;
+    owner bigint;
 BEGIN
-    SELECT c.user_id, c.used_at, c.expires_at INTO found FROM eggdb_app_auth.passkey_challenges c WHERE c.challenge = given AND c.purpose = used_challenge.purpose;
-    IF NOT FOUND OR found.used_at IS NOT NULL OR found.expires_at <= now() THEN
+    UPDATE eggdb_app_auth.passkey_challenges c SET used_at = now()
+        WHERE c.challenge = given AND c.purpose = used_challenge.purpose AND c.used_at IS NULL AND c.expires_at > now()
+        RETURNING c.user_id INTO owner;
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'the passkey challenge is unknown, used or expired' USING ERRCODE = '28000';
     END IF;
-    UPDATE eggdb_app_auth.passkey_challenges SET used_at = now() WHERE challenge = given;
-    RETURN found.user_id;
+    RETURN owner;
 END
 $$;
 CREATE FUNCTION eggdb_app_auth.register_passkey(challenge bytea, attestation_object bytea, client_data_json bytea) RETURNS text LANGUAGE plpgsql AS $$

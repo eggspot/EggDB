@@ -624,3 +624,31 @@ fn a_consumer_joining_with_the_new_protocol_gets_its_partitions_from_the_coordin
     assert_eq!(reader.i16().unwrap(), 25);
 }
 
+
+#[test]
+fn a_failed_sasl_plain_login_ends_the_connection() {
+    let keyspace = MemoryKeyspace::default();
+    let mut secured = config();
+    secured.credentials = Some(("eggdb".to_owned(), eggdb_crypto::sha256(b"secret")));
+    let handshake = request(17, 1, |writer| {
+        writer.string(Some("PLAIN"));
+    });
+    let wrong = request(36, 0, |writer| {
+        writer.bytes(b"\0eggdb\0wrong");
+    });
+    let after = request(36, 0, |writer| {
+        writer.bytes(b"\0eggdb\0secret");
+    });
+    let mut stream = framed(&handshake);
+    stream.extend(framed(&wrong));
+    stream.extend(framed(&after));
+    let mut answered = Vec::new();
+    serve_stream(&keyspace, &secured, &crate::groups::Coordinator::default(), &stream[..], &mut answered).unwrap();
+    let mut frames = 0;
+    let mut at = 0;
+    while at + 4 <= answered.len() {
+        at += 4 + i32::from_be_bytes(answered[at..at + 4].try_into().unwrap()) as usize;
+        frames += 1;
+    }
+    assert_eq!(frames, 2, "the guess after a failed login must get no answer");
+}

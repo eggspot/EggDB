@@ -31,7 +31,13 @@ pub struct Client {
     /// Whether it logged in as a user that may only read, so every write it tries fails
     /// (D1364).
     pub read_only: bool,
+    /// The wrong passwords given on this connection; at [`MOST_FAILED_LOGINS`] the server
+    /// answers and closes it.
+    pub failed_logins: u32,
 }
+
+/// How many wrong passwords one connection may give before the server closes it.
+pub const MOST_FAILED_LOGINS: u32 = 10;
 
 /// What a login reaches (D1364).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +378,7 @@ fn connection_command(
                 client.authenticated = true;
                 Reply::ok()
             } else {
+                client.failed_logins = client.failed_logins.saturating_add(1);
                 Reply::Error(
                     "WRONGPASS invalid username-password pair or user is disabled.".to_owned(),
                 )
@@ -398,6 +405,7 @@ fn connection_command(
                 {
                     "auth" if tail.len() >= 2 => {
                         if !check_password(context, &tail[1]) {
+                            client.failed_logins = client.failed_logins.saturating_add(1);
                             return Some(Reply::Error(
                                 "WRONGPASS invalid username-password pair or user is disabled."
                                     .to_owned(),

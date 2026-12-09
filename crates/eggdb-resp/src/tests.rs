@@ -522,6 +522,8 @@ fn a_user_the_logins_know_logs_in_and_a_reader_cannot_write() {
             session(b"AUTH default-secret\r\nSET k bye\r\nGET k\r\nQUIT\r\n"),
             "+OK\r\n+OK\r\n$3\r\nbye\r\n+OK\r\n"
         );
+        let guesses = session(&b"AUTH reader wrong\r\n".repeat(12));
+        assert_eq!(guesses.matches("-WRONGPASS").count(), 10, "the connection closes after ten wrong passwords: {guesses}");
         stopped.store(true, std::sync::atomic::Ordering::Release);
     });
 }
