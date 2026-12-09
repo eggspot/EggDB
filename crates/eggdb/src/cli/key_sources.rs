@@ -124,6 +124,18 @@ pub(crate) fn json_string(text: &str, name: &str) -> Option<String> {
     None
 }
 
+fn protected(target: &eggdb_http::HttpTarget, kind: &str) -> Result<(), String> {
+    let host = target.host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|address| address.is_loopback());
+    if target.tls || loopback {
+        Ok(())
+    } else {
+        Err(format!(
+            "--key-source {kind}: use an https:// URL: over http:// the credentials and the key would cross the network in clear (http:// is allowed only to this machine)"
+        ))
+    }
+}
+
 fn vault_headers() -> Result<Vec<(String, String)>, String> {
     let token = std::env::var(VAULT_TOKEN)
         .map_err(|_| format!("--key-source vault: set {VAULT_TOKEN} to a token that may read the key"))?;
@@ -139,6 +151,7 @@ fn from_vault(rest: &str) -> Result<[u8; KEY_BYTES], String> {
         .rsplit_once('#')
         .ok_or("--key-source vault: give the secret's URL and its field, as vault:https://vault:8200/v1/secret/data/eggdb#key")?;
     let target = parse_http_url(url).map_err(|error| format!("--key-source vault: {error}"))?;
+    protected(&target, "vault")?;
     let response = request(
         &target,
         "GET",
@@ -173,6 +186,7 @@ fn from_vault_transit(rest: &str) -> Result<[u8; KEY_BYTES], String> {
         return Err("--key-source vault-transit: the ciphertext file holds quotes".to_owned());
     }
     let target = parse_http_url(url).map_err(|error| format!("--key-source vault-transit: {error}"))?;
+    protected(&target, "vault-transit")?;
     let mut headers = vault_headers()?;
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
     let body = format!("{{\"ciphertext\":\"{ciphertext}\"}}");
@@ -222,6 +236,7 @@ fn from_kms(rest: &str) -> Result<[u8; KEY_BYTES], String> {
         .map_err(|_| "--key-source aws-kms: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".to_owned())?;
     let url = std::env::var(KMS_ENDPOINT).unwrap_or_else(|_| format!("https://kms.{region}.amazonaws.com/"));
     let target = parse_http_url(&url).map_err(|error| format!("--key-source aws-kms: {error}"))?;
+    protected(&target, "aws-kms")?;
     let body = format!("{{\"CiphertextBlob\":\"{blob}\"}}");
     let mut headers = vec![
         ("host".to_owned(), host_header(&target)),
@@ -398,5 +413,21 @@ mod tests {
             let key = read_key(&format!("command:printf {}", "ab".repeat(32))).unwrap();
             assert_eq!(key, [0xab; 32]);
         }
+    }
+
+    #[test]
+    fn key_services_are_reached_over_https_unless_on_this_machine() {
+        for (url, allowed) in [
+            ("https://vault.example:8200/v1/secret/data/eggdb", true),
+            ("http://vault.example:8200/v1/secret/data/eggdb", false),
+            ("http://10.0.0.5:8200/v1/transit/decrypt/eggdb", false),
+            ("http://127.0.0.1:8200/v1/secret/data/eggdb", true),
+            ("http://localhost:8200/v1/secret/data/eggdb", true),
+            ("http://[::1]:8200/v1/secret/data/eggdb", true),
+        ] {
+            let target = parse_http_url(url).unwrap();
+            assert_eq!(protected(&target, "vault").is_ok(), allowed, "{url}");
+        }
+        assert!(from_vault("http://vault.example:8200/v1/secret/data/eggdb#key").unwrap_err().contains("https://"));
     }
 }

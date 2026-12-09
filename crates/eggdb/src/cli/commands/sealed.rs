@@ -75,8 +75,17 @@ pub(super) fn seal_file(source: &Path, target: &Path, key: &[u8; 32]) -> Result<
 }
 
 /// Decrypts a file [`seal_file`] wrote into the new file `target`, failing on a wrong key or
-/// any change to the sealed file.
+/// any change to the sealed file; on failure no part of `target` is left behind.
 pub(super) fn open_file(source: &Path, target: &Path, key: &[u8; 32]) -> Result<(), String> {
+    let mut created = false;
+    let opened = open_into(source, target, key, &mut created);
+    if opened.is_err() && created {
+        let _ = std::fs::remove_file(target);
+    }
+    opened
+}
+
+fn open_into(source: &Path, target: &Path, key: &[u8; 32], created: &mut bool) -> Result<(), String> {
     let mut input = File::open(source).map_err(|error| format!("cannot read {}: {error}", source.display()))?;
     let read_failed = |error: std::io::Error| format!("cannot read {}: {error}", source.display());
     let mut magic = [0u8; 8];
@@ -95,6 +104,7 @@ pub(super) fn open_file(source: &Path, target: &Path, key: &[u8; 32]) -> Result<
         .write(true)
         .open(target)
         .map_err(|error| format!("cannot create {}: {error}", target.display()))?;
+    *created = true;
     let sealed_bytes = CHUNK_BYTES + AEAD_TAG_BYTES;
     let mut current = vec![0u8; sealed_bytes];
     let mut next = vec![0u8; sealed_bytes];
@@ -143,6 +153,8 @@ mod tests {
         sealed.truncate(sealed.len() - AEAD_TAG_BYTES - 1);
         std::fs::write(directory.join("cut"), &sealed).unwrap();
         assert!(open_file(&directory.join("cut"), &directory.join("cut-opened"), &key).is_err());
+        assert!(!directory.join("cut-opened").exists());
+        assert!(!directory.join("wrong").exists());
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

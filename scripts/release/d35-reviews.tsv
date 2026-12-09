@@ -35,23 +35,23 @@ D867	cryptography	audit chains signed with Ed25519	Wycheproof Ed25519, ed25519.r
 D978	authentication	eggdb serve --tls-client-ca	CI tls-clients	pending
 D979	authorization	roles with BYPASSRLS	-	pending
 D986	authorization	search that respects each user's permissions	-	pending
-D1020	cryptography	encrypted backups	-	pending
-D1108	cryptography	end-to-end sealing of synced data	-	pending
-D1155	cryptography	TLS on every listener	CI tls-clients	pending
-D1159	cryptography	TLS 1.3 session resumption tickets	CI tls-clients	pending
-D1161	cryptography	QUIC's TLS 1.3 handshake	-	pending
+D1020	cryptography	encrypted backups	sealed.rs sealed-file test	passed 2026-12-09
+D1108	cryptography	end-to-end sealing of synced data	eggdb-sync seal.rs tests	passed 2026-12-09
+D1155	cryptography	TLS on every listener	CI tls-clients, findings: #355	findings: #355
+D1159	cryptography	TLS 1.3 session resumption tickets	tls tests/all/handshake.rs resumption tests, CI tls-clients	passed 2026-12-09
+D1161	cryptography	QUIC's TLS 1.3 handshake	quic.rs handshake tests	passed 2026-12-09
 D1184	authentication	Kerberos logins through GSSAPI	fuzz kerberos keytab, CI kerberos (MIT KDC)	pending
 D1185	authentication	client certificates over TLS 1.2	CI tls-clients	pending
 D1187	authentication	multi-factor sign-in with one-time codes	fuzz totp	pending
 D1188	authentication	SAML sign-in with one-time tickets	fuzz saml, CI keycloak	pending
 D1189	authorization	WITH GRANT OPTION on table privileges	-	pending
 D1194	authorization	FORCE ROW LEVEL SECURITY	-	pending
-D1196	cryptography	key sources: environment, programs, Vault, AWS KMS	-	pending
-D1197	cryptography	key sources on Azure and Google Cloud	-	pending
+D1196	cryptography	key sources: environment, programs, Vault, AWS KMS	key_sources.rs tests	passed 2026-12-09
+D1197	cryptography	key sources on Azure and Google Cloud	key_sources.rs tests	passed 2026-12-09
 D1198	authentication	SCIM 2.0 provisioning of roles	-	pending
 D1359	authorization	key grants per agent on the MCP endpoint	-	pending
 D1362	authorization	dynamic data masking	-	pending
 D1364	authentication	stored roles log in to the RESP listener	-	pending
-D1365	cryptography	encrypting a file and rotating its key by compaction	-	pending
-D1366	cryptography	a key per tenant database, and crypto-shredding	-	pending
+D1365	cryptography	encrypting a file and rotating its key by compaction	eggdb-storage encryption_tests.rs	passed 2026-12-09
+D1366	cryptography	a key per tenant database, and crypto-shredding	serve_tenant_keys.rs keyring test	passed 2026-12-09
 D1374	authentication	stored roles log in to the Elasticsearch-compatible listener	-	pending

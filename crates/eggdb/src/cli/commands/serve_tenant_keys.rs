@@ -1,16 +1,18 @@
-use eggdb_crypto::{AEAD_NONCE_BYTES, AEAD_TAG_BYTES, AesGcm};
+use eggdb_crypto::{AEAD_NONCE_BYTES, AEAD_TAG_BYTES, AesGcm, Sha256, hkdf_expand, hkdf_extract};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 const KEYRING_FILE: &str = "tenant-keys.eggkeys";
-const MAGIC: &[u8; 8] = b"EGGTKEY1";
+const MAGIC: &[u8; 8] = b"EGGTKEY2";
+const SEALING_KEY_INFO: &[u8] = b"eggdb tenant keyring sealing key";
 const TENANT_KEY_BYTES: usize = 32;
 const MOST_NAME_BYTES: usize = u16::MAX as usize;
 
 /// Each tenant database's own key (D1366), kept in one file beside the tenant files, sealed
-/// with AES-256-GCM under the server's key: dropping a tenant forgets its key, so its file and
-/// every copy of it can no longer be read (crypto-shredding).
+/// with AES-256-GCM under a key derived from the server's key (HKDF-SHA256, so the keyring and
+/// the pages the server key encrypts never share an AES key): dropping a tenant forgets its key,
+/// so its file and every copy of it can no longer be read (crypto-shredding).
 pub(super) struct TenantKeyring {
     path: PathBuf,
     sealing: AesGcm,
@@ -21,7 +23,7 @@ impl TenantKeyring {
     /// The keyring under `root`, sealed with `server_key`, read when it exists.
     pub(super) fn open(root: &Path, server_key: &[u8; 32]) -> Result<Self, String> {
         let path = root.join(KEYRING_FILE);
-        let sealing = AesGcm::new(server_key).map_err(|_| "the server key is not 32 bytes".to_owned())?;
+        let sealing = sealing_cipher(server_key)?;
         let keys = match std::fs::read(&path) {
             Ok(bytes) => unseal(&sealing, &bytes).ok_or_else(|| {
                 format!("{} cannot be read with the server's key: a wrong key, or the file was changed", path.display())
@@ -88,8 +90,22 @@ impl TenantKeyring {
             file.sync_all()
         });
         written.map_err(|error| format!("cannot write {}: {error}", staging.display()))?;
-        std::fs::rename(&staging, &self.path).map_err(|error| format!("cannot replace {}: {error}", self.path.display()))
+        std::fs::rename(&staging, &self.path).map_err(|error| format!("cannot replace {}: {error}", self.path.display()))?;
+        if let Some(parent) = self.path.parent()
+            && let Ok(folder) = std::fs::File::open(parent)
+        {
+            let _ = folder.sync_all();
+        }
+        Ok(())
     }
+}
+
+fn sealing_cipher(server_key: &[u8; 32]) -> Result<AesGcm, String> {
+    let pseudorandom = hkdf_extract::<Sha256>(MAGIC, server_key);
+    let mut derived = [0u8; 32];
+    hkdf_expand::<Sha256>(pseudorandom.as_ref(), SEALING_KEY_INFO, &mut derived)
+        .map_err(|_| "cannot derive the keyring's sealing key".to_owned())?;
+    AesGcm::new(&derived).map_err(|_| "cannot use the keyring's sealing key".to_owned())
 }
 
 fn unseal(sealing: &AesGcm, bytes: &[u8]) -> Option<BTreeMap<String, [u8; TENANT_KEY_BYTES]>> {

@@ -2,8 +2,9 @@
 //! when it comes back, with a secret only the user's devices hold, so the server stores and
 //! relays changes it cannot read. A sealed change's key is an HMAC-SHA-256 of the key, so the
 //! server still keeps one row per key and the newest change still wins; its value is the
-//! original key and value under AES-256-GCM, with a nonce derived from the change's unique
-//! stamp and key, and the stamp is left as it is for the server to order changes by.
+//! original key and value under AES-256-GCM, with a nonce derived from the change's stamp, key
+//! and value, so two different changes never share a nonce even when a restored device repeats
+//! a stamp, and the stamp is left as it is for the server to order changes by.
 
 use crate::{Change, SyncError};
 use eggdb_crypto::{AEAD_NONCE_BYTES, AEAD_TAG_BYTES, AesGcm, hmac_sha256};
@@ -40,9 +41,9 @@ impl Sealer {
         })
     }
 
-    fn nonce(&self, change: &Change) -> [u8; AEAD_NONCE_BYTES] {
+    fn nonce(&self, change: &Change, plain: &[u8]) -> [u8; AEAD_NONCE_BYTES] {
         let mut input = stamp_bytes(change);
-        input.extend_from_slice(&change.key);
+        input.extend_from_slice(plain);
         let digest = hmac_sha256(&self.nonce_mac, &input);
         let mut nonce = [0u8; AEAD_NONCE_BYTES];
         nonce.copy_from_slice(&digest[..AEAD_NONCE_BYTES]);
@@ -56,7 +57,6 @@ impl Sealer {
 
     /// `change` as the server stores it: the key hidden, the key and value encrypted.
     pub fn seal(&self, change: &Change) -> Change {
-        let nonce = self.nonce(change);
         let mut plain = Vec::with_capacity(change.key.len() + 5 + change.value.as_ref().map_or(0, Vec::len));
         plain.extend_from_slice(&u32::try_from(change.key.len()).unwrap_or(u32::MAX).to_be_bytes());
         plain.extend_from_slice(&change.key);
@@ -67,6 +67,7 @@ impl Sealer {
             }
             None => plain.push(0),
         }
+        let nonce = self.nonce(change, &plain);
         let tag = self.cipher.seal_in_place(&nonce, &stamp_bytes(change), &mut plain);
         let mut sealed = nonce.to_vec();
         sealed.extend_from_slice(&tag);
@@ -135,5 +136,15 @@ mod tests {
             assert!(sealer.open(&moved).is_err());
         }
         assert_eq!(sealer.sealed_key(b"k"), sealer.sealed_key(b"k"));
+    }
+
+    #[test]
+    fn two_values_under_the_same_stamp_and_key_never_share_a_nonce() {
+        let sealer = Sealer::new(&[7u8; 32]).unwrap();
+        let first = sealer.seal(&change(Some(b"before the restore")));
+        let second = sealer.seal(&change(Some(b"after the restore")));
+        let nonce = |sealed: &Change| sealed.value.as_deref().unwrap()[..AEAD_NONCE_BYTES].to_vec();
+        assert_ne!(nonce(&first), nonce(&second));
+        assert_eq!(nonce(&first), nonce(&sealer.seal(&change(Some(b"before the restore")))));
     }
 }

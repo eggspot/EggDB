@@ -84,6 +84,7 @@ enum Stage {
         server_name: Option<String>,
     },
     Complete,
+    Failed,
 }
 
 /// The server side of a QUIC connection's TLS 1.3 handshake.
@@ -329,7 +330,7 @@ impl<'c> QuicServerHandshake<'c> {
             application_protocol,
             peer_transport_parameters,
             server_name,
-        } = std::mem::replace(&mut self.stage, Stage::Complete)
+        } = std::mem::replace(&mut self.stage, Stage::Failed)
         else {
             return Err(TlsError::protocol(AlertDescription::UnexpectedMessage, "no Finished was expected"));
         };
@@ -345,6 +346,7 @@ impl<'c> QuicServerHandshake<'c> {
                 "the client's Finished does not verify",
             ));
         }
+        self.stage = Stage::Complete;
         Ok(QuicHandshakeEvent::Complete {
             application_protocol,
             peer_transport_parameters,
