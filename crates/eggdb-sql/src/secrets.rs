@@ -11,21 +11,22 @@ DECLARE
 BEGIN
     SELECT coalesce(max(s.version), 0) + 1 INTO next_version FROM eggdb_secrets.secrets s WHERE s.path = secret_path;
     INSERT INTO eggdb_secrets.secrets (path, version, sealed, expires_at)
-        VALUES (secret_path, next_version, eggdb_seal(convert_to(secret_value, 'UTF8'), sealing_key), CASE WHEN ttl IS NULL THEN NULL ELSE now() + ttl END);
+        VALUES (secret_path, next_version, eggdb_seal(convert_to(secret_value, 'UTF8'), sealing_key, convert_to(secret_path || '#' || next_version::text, 'UTF8')), CASE WHEN ttl IS NULL THEN NULL ELSE now() + ttl END);
     RETURN next_version;
 END
 $$;
 CREATE FUNCTION eggdb_secrets.get(secret_path text, sealing_key bytea, wanted_version integer DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE
     stored bytea;
+    stored_version integer;
 BEGIN
-    SELECT s.sealed INTO stored FROM eggdb_secrets.secrets s
+    SELECT s.sealed, s.version INTO stored, stored_version FROM eggdb_secrets.secrets s
         WHERE s.path = secret_path AND (wanted_version IS NULL OR s.version = wanted_version) AND (s.expires_at IS NULL OR s.expires_at > now())
         ORDER BY s.version DESC LIMIT 1;
     IF stored IS NULL THEN
         RETURN NULL;
     END IF;
-    RETURN convert_from(eggdb_unseal(stored, sealing_key), 'UTF8');
+    RETURN convert_from(eggdb_unseal(stored, sealing_key, convert_to(secret_path || '#' || stored_version::text, 'UTF8')), 'UTF8');
 END
 $$;
 CREATE FUNCTION eggdb_secrets.destroy(secret_path text) RETURNS bigint LANGUAGE plpgsql AS $$
@@ -43,7 +44,9 @@ DECLARE
     rotated bigint := 0;
 BEGIN
     FOR found IN SELECT s.path, s.version, s.sealed FROM eggdb_secrets.secrets s ORDER BY s.path, s.version LOOP
-        UPDATE eggdb_secrets.secrets SET sealed = eggdb_seal(eggdb_unseal(found.sealed, old_key), new_key) WHERE path = found.path AND version = found.version;
+        UPDATE eggdb_secrets.secrets
+            SET sealed = eggdb_seal(eggdb_unseal(found.sealed, old_key, convert_to(found.path || '#' || found.version::text, 'UTF8')), new_key, convert_to(found.path || '#' || found.version::text, 'UTF8'))
+            WHERE path = found.path AND version = found.version;
         rotated := rotated + 1;
     END LOOP;
     RETURN rotated;

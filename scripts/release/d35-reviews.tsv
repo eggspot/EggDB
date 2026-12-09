@@ -5,16 +5,16 @@ D476	authentication	NATS token authentication	-	pending
 D484	authorization	column grants follow MySQL's CHANGE COLUMN	-	pending
 D493	authentication	Kafka SASL/PLAIN	-	pending
 D586	authorization	SQL Server's GRANT and REVOKE	-	pending
-D617	cryptography	Ed25519 and NATS NKey authentication	Wycheproof Ed25519, RFC 8032	pending
-D660	cryptography	DBMS_CRYPTO hashes and MACs	FIPS 180-4, RFC 4231	pending
-D661	cryptography	AES decryption, DBMS_CRYPTO.ENCRYPT and DECRYPT	Wycheproof AES-CBC-PKCS5, SP 800-38A	pending
+D617	cryptography	Ed25519 and NATS NKey authentication	nkeys.rs signed-nonce test, Wycheproof Ed25519	passed 2026-12-09
+D660	cryptography	DBMS_CRYPTO hashes and MACs	oracle_more_packages.rs published digests test	passed 2026-12-09
+D661	cryptography	AES decryption, DBMS_CRYPTO.ENCRYPT and DECRYPT	Wycheproof AES-CBC-PKCS5, SP 800-38A	passed 2026-12-09
 D737	authentication	MongoDB users and SCRAM sign-in	-	pending
-D751	cryptography	sealed secrets (AES-GCM) and dynamic credentials	Wycheproof AES-GCM	pending
-D752	cryptography	HMAC blind indexes	RFC 4231	pending
-D759	cryptography	clean rooms and private set intersection	RFC 3526 prime, Python reference	pending
+D751	cryptography	sealed secrets (AES-GCM) and dynamic credentials	privacy.rs seal context test, Wycheproof AES-GCM	passed 2026-12-09
+D752	cryptography	HMAC blind indexes	privacy.rs NULL blind index test, RFC 4231	passed 2026-12-09
+D759	cryptography	clean rooms and private set intersection	RFC 3526 prime, Python reference	findings: #354
 D771	authentication	end-user sign-in with JWT sessions	fuzz jwt	pending
 D772	authentication	WebAuthn passkeys	-	pending
-D773	cryptography	crypto-shredding with per-subject keys	-	pending
+D773	cryptography	crypto-shredding with per-subject keys	shredding.rs shredded-subject test	passed 2026-12-09
 D801	authentication	PostgreSQL 18's OAUTHBEARER	fuzz oauthbearer, CI oauth	pending
 D802	authentication	LDAP search-and-bind, StartTLS and LDAPS	fuzz ldap, CI ldap (OpenLDAP)	pending
 D803	authentication	TLS 1.3 client certificates and cert logins	CI tls-clients	pending

@@ -524,6 +524,9 @@ fn blind_index(values: &[Value]) -> SqlResult<Value> {
         [value, key] | [value, key, _] => (value, key),
         _ => return Err(SqlError::new(SqlState::UNDEFINED_FUNCTION, "eggdb_blind_index takes a value, a key and optionally a bit count")),
     };
+    if matches!(value, Value::Null) {
+        return Ok(Value::Null);
+    }
     let bits = match values.get(2) {
         Some(bits) => bits.as_integer().filter(|bits| (8..=256).contains(bits) && bits % 8 == 0).ok_or_else(|| {
             SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "eggdb_blind_index keeps 8 to 256 bits, a multiple of 8")
@@ -567,9 +570,18 @@ fn intersection_blinding(name: &str, values: &[Value]) -> SqlResult<Value> {
 }
 
 fn sealed(name: &str, values: &[Value]) -> SqlResult<Value> {
-    let [data, key] = values else {
-        return Err(SqlError::new(SqlState::UNDEFINED_FUNCTION, format!("{name} takes data and a key")));
+    let (data, key, context) = match values {
+        [data, key] => (data, key, None),
+        [data, key, context] => (data, key, Some(context)),
+        _ => return Err(SqlError::new(SqlState::UNDEFINED_FUNCTION, format!("{name} takes data, a key and optionally a context"))),
     };
+    if matches!(data, Value::Null) {
+        return Ok(Value::Null);
+    }
+    let mut associated = vec![SEAL_VERSION];
+    if let Some(context) = context {
+        associated.extend_from_slice(&bytes_of(context));
+    }
     let cipher = eggdb_crypto::AesGcm::new(&bytes_of(key)).map_err(|_| {
         SqlError::new(SqlState::INVALID_PARAMETER_VALUE, format!("{name}: the key must be 16, 24 or 32 bytes"))
     })?;
@@ -578,7 +590,7 @@ fn sealed(name: &str, values: &[Value]) -> SqlResult<Value> {
         let mut nonce = [0u8; eggdb_crypto::AEAD_NONCE_BYTES];
         crate::random::fill(&mut nonce)?;
         let mut buffer = data;
-        let tag = cipher.seal_in_place(&nonce, &[SEAL_VERSION], &mut buffer);
+        let tag = cipher.seal_in_place(&nonce, &associated, &mut buffer);
         let mut out = Vec::with_capacity(1 + nonce.len() + buffer.len() + tag.len());
         out.push(SEAL_VERSION);
         out.extend_from_slice(&nonce);
@@ -586,7 +598,7 @@ fn sealed(name: &str, values: &[Value]) -> SqlResult<Value> {
         out.extend_from_slice(&tag);
         return Ok(Value::Bytea(out));
     }
-    let damaged = || SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "eggdb_unseal: the data was not sealed with this key, or was changed");
+    let damaged = || SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "eggdb_unseal: the data was not sealed with this key and context, or was changed");
     let header = 1 + eggdb_crypto::AEAD_NONCE_BYTES;
     if data.len() < header + eggdb_crypto::AEAD_TAG_BYTES || data[0] != SEAL_VERSION {
         return Err(damaged());
@@ -595,7 +607,7 @@ fn sealed(name: &str, values: &[Value]) -> SqlResult<Value> {
     let tag_at = data.len() - eggdb_crypto::AEAD_TAG_BYTES;
     let tag: [u8; eggdb_crypto::AEAD_TAG_BYTES] = data[tag_at..].try_into().map_err(|_| damaged())?;
     let mut buffer = data[header..tag_at].to_vec();
-    cipher.open_in_place(&nonce, &[SEAL_VERSION], &mut buffer, &tag).map_err(|_| damaged())?;
+    cipher.open_in_place(&nonce, &associated, &mut buffer, &tag).map_err(|_| damaged())?;
     Ok(Value::Bytea(buffer))
 }
 
@@ -721,5 +733,32 @@ mod tests {
             "bounded|snapped\nt|t\nSELECT 1"
         );
         assert!(run(&mut session, "SELECT snapping_mechanism(10, 1, 0.5, 1)").is_err());
+    }
+
+    #[test]
+    fn a_sealed_value_opens_only_with_its_key_and_context() {
+        use crate::types::Value;
+        crate::memory_store::use_seeded_random_bytes();
+        let key = Value::Bytea(vec![7; 32]);
+        let context = Value::Bytea(b"payments/api-key#1".to_vec());
+        let other_context = Value::Bytea(b"payments/api-key#2".to_vec());
+        let secret = Value::Bytea(b"sk_live_secret".to_vec());
+        let sealed = super::sealed("eggdb_seal", &[secret.clone(), key.clone(), context.clone()]).unwrap();
+        assert_eq!(super::sealed("eggdb_unseal", &[sealed.clone(), key.clone(), context]).unwrap(), secret);
+        assert!(super::sealed("eggdb_unseal", &[sealed.clone(), key.clone(), other_context]).is_err());
+        assert!(super::sealed("eggdb_unseal", &[sealed.clone(), key.clone()]).is_err());
+        assert!(super::sealed("eggdb_unseal", &[sealed, Value::Bytea(vec![8; 32])]).is_err());
+        let plain = super::sealed("eggdb_seal", &[secret.clone(), key.clone()]).unwrap();
+        assert_eq!(super::sealed("eggdb_unseal", &[plain, key.clone()]).unwrap(), secret);
+        assert_eq!(super::sealed("eggdb_seal", &[Value::Null, key.clone()]).unwrap(), Value::Null);
+        assert_eq!(super::sealed("eggdb_unseal", &[Value::Null, key]).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn a_null_has_no_blind_index_and_an_empty_text_has_one() {
+        use crate::types::Value;
+        let key = Value::Bytea(vec![9; 16]);
+        assert_eq!(super::blind_index(&[Value::Null, key.clone()]).unwrap(), Value::Null);
+        assert!(matches!(super::blind_index(&[Value::Text(String::new()), key]).unwrap(), Value::Text(_)));
     }
 }

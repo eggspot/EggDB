@@ -27,13 +27,13 @@ BEGIN
         IF stored.shredded_at IS NOT NULL THEN
             RETURN NULL;
         END IF;
-        RETURN eggdb_unseal(stored.wrapped_key, eggdb_shredding.wrapping_key());
+        RETURN eggdb_unseal(stored.wrapped_key, eggdb_shredding.wrapping_key(), convert_to('subject key of ' || wanted, 'UTF8'));
     END IF;
     IF NOT create_missing THEN
         RETURN NULL;
     END IF;
     fresh := gen_random_bytes(32);
-    INSERT INTO eggdb_shredding.subject_keys (subject, wrapped_key) VALUES (wanted, eggdb_seal(fresh, eggdb_shredding.wrapping_key()));
+    INSERT INTO eggdb_shredding.subject_keys (subject, wrapped_key) VALUES (wanted, eggdb_seal(fresh, eggdb_shredding.wrapping_key(), convert_to('subject key of ' || wanted, 'UTF8')));
     RETURN fresh;
 END
 $$;

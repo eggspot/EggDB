@@ -230,14 +230,16 @@ struct Session<'b> {
 }
 
 fn fresh_nonce(id: u64) -> String {
-    use std::hash::{BuildHasher, RandomState};
-    let state = RandomState::new();
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
-    let mut bytes = Vec::with_capacity(16);
-    bytes.extend_from_slice(&state.hash_one((id, time, 0u8)).to_le_bytes());
-    bytes.extend_from_slice(&state.hash_one((id, time, 1u8)).to_le_bytes());
+    let mut bytes = [0u8; 16];
+    if eggdb_platform::secure_random::fill(&mut bytes).is_err() {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        bytes[..8].copy_from_slice(&state.hash_one((id, time, 0u8)).to_le_bytes());
+        bytes[8..].copy_from_slice(&state.hash_one((id, time, 1u8)).to_le_bytes());
+    }
     eggdb_crypto::base64_encode(&bytes)
         .trim_end_matches('=')
         .replace('+', "-")

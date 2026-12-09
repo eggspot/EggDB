@@ -111,4 +111,34 @@ mod tests {
         assert!(!signed_nonce(&nkey, "nonce", "AAAA"));
         assert_eq!(crc16(b"123456789"), 0x31c3);
     }
+
+    fn user_nkey(seed: &[u8; 32]) -> String {
+        let mut raw = vec![USER_PREFIX];
+        raw.extend_from_slice(&eggdb_crypto::ed25519_public_key(seed));
+        let checksum = crc16(&raw).to_le_bytes();
+        raw.extend_from_slice(&checksum);
+        base32_encode(&raw)
+    }
+
+    fn base64url(bytes: &[u8]) -> String {
+        eggdb_crypto::base64_encode(bytes)
+            .trim_end_matches('=')
+            .replace('+', "-")
+            .replace('/', "_")
+    }
+
+    #[test]
+    fn a_signed_nonce_signs_in_only_for_its_own_nonce_and_key() {
+        let seed = [11u8; 32];
+        let nkey = user_nkey(&seed);
+        let signature = base64url(&eggdb_crypto::ed25519_sign(&seed, b"nonce-of-this-connection"));
+        assert!(signed_nonce(&nkey, "nonce-of-this-connection", &signature));
+        assert!(signed_nonce(&nkey, "nonce-of-this-connection", &format!("{signature}==")));
+        assert!(!signed_nonce(&nkey, "nonce-of-another-connection", &signature));
+        assert!(!signed_nonce(&user_nkey(&[12u8; 32]), "nonce-of-this-connection", &signature));
+        let mut bent = eggdb_crypto::ed25519_sign(&seed, b"nonce-of-this-connection");
+        bent[40] ^= 1;
+        assert!(!signed_nonce(&nkey, "nonce-of-this-connection", &base64url(&bent)));
+        assert!(!signed_nonce(&nkey, "nonce-of-this-connection", &base64url(&bent[..63])));
+    }
 }

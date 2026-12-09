@@ -3915,9 +3915,12 @@ SELECT * FROM eggdb_secrets.issue_credentials('reporting', interval '1 hour');  
 SELECT cron.schedule('expire-credentials', '* * * * *', 'SELECT eggdb_secrets.expire_credentials()');
 ```
 
-Secrets are versioned and sealed with `eggdb_seal(data, key)` (AES-GCM with a random nonce; `eggdb_unseal` opens
-and checks it) under a 16, 24 or 32-byte key the application holds, so a copy of the database alone does not reveal
-them; `rotate_key` reseals every version under a new key. `issue_credentials(role, ttl)` creates a login role with a
+Secrets are versioned and sealed with `eggdb_seal(data, key [, context])` (AES-GCM with a random nonce; `eggdb_unseal`
+opens and checks it, given the same key and context) under a 16, 24 or 32-byte key the application holds, so a copy of
+the database alone does not reveal them. Each secret is sealed with its path and version as the context, so a sealed
+value copied into another secret's row does not open there. A NULL is sealed and opened as NULL. Pass the key as a
+bound parameter rather than in the statement's text, so it does not reach statement logs. `rotate_key` reseals every
+version under a new key. `issue_credentials(role, ttl)` creates a login role with a
 random password, a member of the given role and valid until the lease ends; `renew_credentials`,
 `revoke_credentials` and `expire_credentials` (for a pg_cron job) manage the leases. `gen_random_bytes(n)` gives
 random bytes from the secure source.
@@ -3997,6 +4000,9 @@ SELECT * FROM eggdb_cleanroom.run('retail', 'spend by country');
   `double_set(room, other_member, key)` on the other's set; `intersection(room, other_member)` returns the caller's
   tags (the first column) whose values both hold, if there are at least `minimum_group` of them. Keys are never
   stored.
+- The room's functions run as their caller for now, so members need rights on the `eggdb_cleanroom` tables and a
+  member who uses those tables directly can get around the approvals and the minimum group size. Until definer
+  rights are enforced (#354), give clean-room members only to parties trusted to go through the functions.
 
 ## Metering, chargeback and showback (eggdb_metering)
 
