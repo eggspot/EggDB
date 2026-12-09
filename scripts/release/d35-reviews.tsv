@@ -2,9 +2,9 @@ decision	area	subject	checked_by	reviews
 D458	authentication	bearer tokens on the REST API, run as the token's role	eggdb-api tests.rs bearer-token issuer test	passed 2026-12-09
 D475	authentication	SCRAM-SHA-1 for MongoDB drivers	scram_sha1.rs exchange and channel-binding tests, fuzz scram	passed 2026-12-09
 D476	authentication	NATS token authentication	nkeys.rs tests (shared CONNECT path)	passed 2026-12-09
-D484	authorization	column grants follow MySQL's CHANGE COLUMN	-	pending
+D484	authorization	column grants follow MySQL's CHANGE COLUMN	roles/tests.rs column grant tests	passed 2026-12-09
 D493	authentication	Kafka SASL/PLAIN	eggdb-kafka tests.rs failed SASL/PLAIN test	passed 2026-12-09
-D586	authorization	SQL Server's GRANT and REVOKE	-	pending
+D586	authorization	SQL Server's GRANT and REVOKE	roles/tests.rs and SQL Server dialect tests	passed 2026-12-09
 D617	cryptography	Ed25519 and NATS NKey authentication	nkeys.rs signed-nonce test, Wycheproof Ed25519	passed 2026-12-09
 D660	cryptography	DBMS_CRYPTO hashes and MACs	oracle_more_packages.rs published digests test	passed 2026-12-09
 D661	cryptography	AES decryption, DBMS_CRYPTO.ENCRYPT and DECRYPT	Wycheproof AES-CBC-PKCS5, SP 800-38A	passed 2026-12-09
@@ -23,18 +23,18 @@ D805	cryptography	X25519MLKEM768 in TLS 1.3	hybrid_kem.rs composed vector, CI tl
 D812	cryptography	FIPS-only mode in TLS	tls tests/all/handshake.rs fips-only test	passed 2026-12-09
 D820	authentication	API keys for roles	check_api_key through CI pg-apps	passed 2026-12-09
 D821	authentication	authentication rules by database and address	rules.rs address tests	passed 2026-12-09
-D822	authorization	SQL Server security policies	-	pending
+D822	authorization	SQL Server security policies	row_security/tests.rs security policy tests	passed 2026-12-09
 D823	authentication	MySQL logins for stored roles	fuzz mysql-login, mysqlwire tests/all/protocol.rs	passed 2026-12-09
 D824	authentication	TDS logins for stored roles	fuzz tds-login, tdswire tests	passed 2026-12-09
 D825	authentication	the rule file on the MySQL listener	fuzz mysql-login, mysqlwire tests/all/protocol.rs	passed 2026-12-09
 D826	authentication	the rule file on the TDS listener	fuzz tds-login, tdswire tests	passed 2026-12-09
-D827	authorization	SET ROLE and RESET ROLE	-	pending
+D827	authorization	SET ROLE and RESET ROLE	roles/tests.rs SET ROLE tests	passed 2026-12-09
 D841	authentication	OAuth access tokens for MCP over HTTP	fuzz jwt, serve_mcp OAuth path through identify_role	passed 2026-12-09
 D855	cryptography	FIPS mode for MySQL logins and serve --fips	mysqlwire tests/all/protocol.rs fips_mode test	passed 2026-12-09
 D867	cryptography	audit chains signed with Ed25519	Wycheproof Ed25519, ed25519.rs constant-time multiplication test	passed 2026-12-09
 D978	authentication	eggdb serve --tls-client-ca	CI tls-clients client certificates	passed 2026-12-09
-D979	authorization	roles with BYPASSRLS	-	pending
-D986	authorization	search that respects each user's permissions	-	pending
+D979	authorization	roles with BYPASSRLS	row_security/tests.rs BYPASSRLS tests	passed 2026-12-09
+D986	authorization	search that respects each user's permissions	eggdb-esrest tests.rs document permissions	passed 2026-12-09
 D1020	cryptography	encrypted backups	sealed.rs sealed-file test	passed 2026-12-09
 D1108	cryptography	end-to-end sealing of synced data	eggdb-sync seal.rs tests	passed 2026-12-09
 D1155	cryptography	TLS on every listener	CI tls-clients, findings: #355	findings: #355
@@ -44,13 +44,13 @@ D1184	authentication	Kerberos logins through GSSAPI	fuzz kerberos keytab, kerber
 D1185	authentication	client certificates over TLS 1.2	CI tls-clients psql over TLS 1.2 with a client certificate	passed 2026-12-09
 D1187	authentication	multi-factor sign-in with one-time codes	fuzz totp, totp.rs tests	passed 2026-12-09
 D1188	authentication	SAML sign-in with one-time tickets	fuzz saml, saml.rs wrapping and replay tests, CI keycloak	passed 2026-12-09
-D1189	authorization	WITH GRANT OPTION on table privileges	-	pending
-D1194	authorization	FORCE ROW LEVEL SECURITY	-	pending
+D1189	authorization	WITH GRANT OPTION on table privileges	roles/tests.rs grant option test, now with a refused REVOKE	passed 2026-12-09
+D1194	authorization	FORCE ROW LEVEL SECURITY	row_security/tests.rs FORCE tests	passed 2026-12-09
 D1196	cryptography	key sources: environment, programs, Vault, AWS KMS	key_sources.rs tests	passed 2026-12-09
 D1197	cryptography	key sources on Azure and Google Cloud	key_sources.rs tests	passed 2026-12-09
 D1198	authentication	SCIM 2.0 provisioning of roles	eggdb-api tests.rs SCIM test	passed 2026-12-09
-D1359	authorization	key grants per agent on the MCP endpoint	-	pending
-D1362	authorization	dynamic data masking	-	pending
+D1359	authorization	key grants per agent on the MCP endpoint	serve_mcp key grant tests	passed 2026-12-09
+D1362	authorization	dynamic data masking	masking_tests.rs	passed 2026-12-09
 D1364	authentication	stored roles log in to the RESP listener	eggdb-resp tests.rs role logins and failed-login limit	passed 2026-12-09
 D1365	cryptography	encrypting a file and rotating its key by compaction	eggdb-storage encryption_tests.rs	passed 2026-12-09
 D1366	cryptography	a key per tenant database, and crypto-shredding	serve_tenant_keys.rs keyring test	passed 2026-12-09

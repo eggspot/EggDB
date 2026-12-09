@@ -212,6 +212,8 @@ fn a_grant_option_lets_a_role_grant_on_and_revoking_it_takes_only_that() {
     run(&mut clerk, "GRANT SELECT ON audit TO auditor").unwrap();
     let error = run(&mut clerk, "GRANT DELETE ON audit TO auditor").expect_err("delete");
     assert_eq!(error.state(), SqlState::INSUFFICIENT_PRIVILEGE);
+    let error = run(&mut clerk, "REVOKE SELECT ON audit FROM auditor").expect_err("revoke");
+    assert_eq!(error.state(), SqlState::INSUFFICIENT_PRIVILEGE);
     assert_eq!(
         run(
             &mut clerk,

@@ -652,11 +652,15 @@ pub(crate) fn may_grant_on(
     role: &str,
     privileges: &[Privilege],
     tables: &[Name],
+    granting: bool,
 ) -> SqlResult<bool> {
     let held = role_closure(reader, role)?;
     for table in tables {
         if owned_by(reader, &held, &table.text)? {
             continue;
+        }
+        if !granting {
+            return Ok(false);
         }
         for privilege in privileges {
             if denied(reader, &held, &table.text, *privilege)? {
@@ -686,6 +690,7 @@ pub(crate) fn run(
     let granted_on = match (statement, settings.checked_role.as_deref()) {
         (
             RoleStatement::Privileges {
+                granting,
                 privileges,
                 columns,
                 tables,
@@ -693,7 +698,7 @@ pub(crate) fn run(
             },
             Some(role),
         ) if columns.is_empty() && !privileges.is_empty() => {
-            may_grant_on(writer, role, privileges, tables)?
+            may_grant_on(writer, role, privileges, tables, *granting)?
         }
         _ => false,
     };
