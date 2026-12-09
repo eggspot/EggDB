@@ -105,6 +105,31 @@ impl Point {
         result
     }
 
+    fn selected(mask: u64, chosen: &Self, otherwise: &Self) -> Self {
+        let pick = |chosen: &Element, otherwise: &Element| -> Element {
+            std::array::from_fn(|at| (chosen[at] & mask) | (otherwise[at] & !mask))
+        };
+        Self {
+            x: pick(&chosen.x, &otherwise.x),
+            y: pick(&chosen.y, &otherwise.y),
+            z: pick(&chosen.z, &otherwise.z),
+            t: pick(&chosen.t, &otherwise.t),
+        }
+    }
+
+    fn times_secret(&self, scalar: &[u8; 32], curve: &Curve) -> Self {
+        let mut result = Self::IDENTITY;
+        for byte in scalar.iter().rev() {
+            for bit in (0..8).rev() {
+                result = result.plus(&result, curve);
+                let added = result.plus(self, curve);
+                let mask = 0u64.wrapping_sub(std::hint::black_box(u64::from((byte >> bit) & 1)));
+                result = Self::selected(mask, &added, &result);
+            }
+        }
+        result
+    }
+
     fn negated(&self) -> Self {
         Self {
             x: negate(&self.x),
@@ -178,13 +203,18 @@ fn at_least_order(value: &[u64; 4]) -> bool {
     true
 }
 
-fn minus_order(value: &mut [u64; 4]) {
+fn reduce_once(value: &mut [u64; 4]) {
+    let mut lowered = *value;
     let mut borrow = 0u64;
-    for (limb, order) in value.iter_mut().zip(ORDER) {
+    for (limb, order) in lowered.iter_mut().zip(ORDER) {
         let (step, first) = limb.overflowing_sub(order);
         let (step, second) = step.overflowing_sub(borrow);
         *limb = step;
-        borrow = u64::from(first || second);
+        borrow = u64::from(first | second);
+    }
+    let keep = 0u64.wrapping_sub(std::hint::black_box(borrow));
+    for (limb, lowered) in value.iter_mut().zip(lowered) {
+        *limb = (*limb & keep) | (lowered & !keep);
     }
 }
 
@@ -198,9 +228,7 @@ fn reduced(bytes: &[u8]) -> [u8; 32] {
                 *limb = (*limb << 1) | carry;
                 carry = next;
             }
-            if at_least_order(&remainder) {
-                minus_order(&mut remainder);
-            }
+            reduce_once(&mut remainder);
         }
     }
     let mut out = [0u8; 32];
@@ -259,7 +287,7 @@ fn expanded(seed: &[u8; ED25519_SEED_BYTES], curve: &Curve) -> Option<ExpandedKe
     let mut prefix = [0u8; 32];
     prefix.copy_from_slice(&digest[32..64]);
     let base = Point::decode(&BASE_POINT, curve)?;
-    let public = base.times(&scalar, curve).encode();
+    let public = base.times_secret(&scalar, curve).encode();
     Some(ExpandedKey { scalar, prefix, public })
 }
 
@@ -269,10 +297,8 @@ pub fn ed25519_public_key(seed: &[u8; ED25519_SEED_BYTES]) -> [u8; ED25519_PUBLI
     expanded(seed, &curve).map_or([0u8; ED25519_PUBLIC_KEY_BYTES], |key| key.public)
 }
 
-/// The Ed25519 signature (RFC 8032, deterministic) of `message` by the private key `seed`.
-/// It runs on the same variable-time arithmetic as [`ed25519_verify`], so it suits signing
-/// where an attacker cannot time many signatures, such as EggDB's own audit digests, and not
-/// signing on request.
+/// The Ed25519 signature (RFC 8032, deterministic) of `message` by the private key `seed`, in
+/// time that depends on neither the key nor the nonce.
 pub fn ed25519_sign(seed: &[u8; ED25519_SEED_BYTES], message: &[u8]) -> [u8; ED25519_SIGNATURE_BYTES] {
     let curve = Curve::new();
     let mut signature = [0u8; ED25519_SIGNATURE_BYTES];
@@ -283,7 +309,7 @@ pub fn ed25519_sign(seed: &[u8; ED25519_SEED_BYTES], message: &[u8]) -> [u8; ED2
     nonce.update(&key.prefix);
     nonce.update(message);
     let r = reduced(&nonce.finish());
-    let encoded_r = base.times(&r, &curve).encode();
+    let encoded_r = base.times_secret(&r, &curve).encode();
     let mut challenge = crate::sha512::Sha512::new();
     challenge.update(&encoded_r);
     challenge.update(&key.public);
@@ -382,6 +408,17 @@ mod tests {
         );
         let long: Vec<u8> = (0..1000u32).map(|value| value as u8).collect();
         assert!(ed25519_verify(&second_key, &long, &ed25519_sign(&second_seed, &long)));
+    }
+
+    #[test]
+    fn the_constant_time_multiplication_agrees_with_the_public_one() {
+        let curve = Curve::new();
+        let base = Point::decode(&BASE_POINT, &curve).unwrap();
+        for seed in [0u8, 1, 7, 0x80, 0xff] {
+            let scalar: [u8; 32] = std::array::from_fn(|at| seed.wrapping_mul(at as u8).wrapping_add(seed));
+            assert_eq!(base.times_secret(&scalar, &curve).encode(), base.times(&scalar, &curve).encode());
+        }
+        assert_eq!(base.times_secret(&[0; 32], &curve).encode(), Point::IDENTITY.encode());
     }
 
     #[test]

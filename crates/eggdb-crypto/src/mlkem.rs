@@ -77,8 +77,13 @@ const GAMMAS: [u16; 128] = {
     gammas
 };
 
+const BARRETT_SHIFT: u32 = 40;
+const BARRETT_Q: u64 = 330_282_857;
+const BARRETT_TWO_Q: u64 = 165_141_429;
+
 fn reduce(value: u32) -> u16 {
-    (value % Q) as u16
+    let quotient = (u64::from(value) * BARRETT_Q) >> BARRETT_SHIFT;
+    (u64::from(value) - quotient * u64::from(Q)) as u16
 }
 
 fn add(left: u16, right: u16) -> u16 {
@@ -183,7 +188,7 @@ fn byte_decode(bytes: &[u8], bits: u32) -> Polynomial {
 
 fn compress(value: u16, bits: u32) -> u16 {
     let scaled = (u64::from(value) << (bits + 1)) + u64::from(Q);
-    ((scaled / (2 * u64::from(Q))) & ((1 << bits) - 1)) as u16
+    (((scaled * BARRETT_TWO_Q) >> BARRETT_SHIFT) & ((1 << bits) - 1)) as u16
 }
 
 fn decompress(value: u16, bits: u32) -> u16 {
@@ -401,8 +406,10 @@ pub fn mlkem768_decapsulate(
     randomness.copy_from_slice(&expanded[32..]);
     let rejection = shake256(&[z, ciphertext], 32);
     let reencrypted = pke_encrypt(encapsulation, &message, &randomness);
-    if !constant_time_eq(&reencrypted, ciphertext) {
-        shared.copy_from_slice(&rejection);
+    let rejected = std::hint::black_box(!constant_time_eq(&reencrypted, ciphertext));
+    let mask = 0u8.wrapping_sub(u8::from(rejected));
+    for (byte, rejection_byte) in shared.iter_mut().zip(&rejection) {
+        *byte = (*byte & !mask) | (rejection_byte & mask);
     }
     Ok(shared)
 }
@@ -410,6 +417,20 @@ pub fn mlkem768_decapsulate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduction_and_compression_multiply_exactly_where_division_would() {
+        for value in 0..(1u32 << 24) {
+            assert_eq!(u32::from(reduce(value)), value % Q, "reduce({value})");
+        }
+        for bits in 1..=11 {
+            for value in 0..Q as u16 {
+                let scaled = (u64::from(value) << (bits + 1)) + u64::from(Q);
+                let divided = ((scaled / (2 * u64::from(Q))) & ((1 << bits) - 1)) as u16;
+                assert_eq!(compress(value, bits), divided, "compress({value}, {bits})");
+            }
+        }
+    }
 
     #[test]
     fn the_number_theoretic_transform_round_trips() {

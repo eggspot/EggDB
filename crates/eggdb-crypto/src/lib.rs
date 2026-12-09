@@ -17,7 +17,7 @@
 //! - [`x25519`], [`x25519_public_key`] and [`x25519_shared_secret`]: the X25519 key exchange
 //!   (RFC 7748), by a constant-time Montgomery ladder;
 //! - [`ed25519_verify`], [`ed25519_sign`] and [`ed25519_public_key`]: Ed25519 (RFC 8032) on the same
-//!   field arithmetic, variable-time, so signing suits EggDB's own audit digests rather than signing on request;
+//!   field arithmetic, signing in constant time and verifying, which handles only public data, in variable time;
 //! - [`P256PrivateKey`], [`P256PublicKey`], [`p256_shared_secret`], [`ecdsa_p256_sign`] and
 //!   [`ecdsa_p256_verify`]: ECDH and ECDSA over the NIST P-256 curve (SEC 1, FIPS 186-5), with
 //!   complete addition formulas, a constant-time fixed-window scalar multiplication and
