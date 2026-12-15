@@ -1764,3 +1764,27 @@ fn a_delete_removes_whole_rows_of_a_table_listed_with_columns_and_a_rollback_bri
     assert!(changed.starts_with("cannot delete rows of \"staff\""), "{changed}");
     session.close().unwrap();
 }
+
+#[test]
+fn a_narrowed_row_cannot_change_while_its_table_changes_in_steps() {
+    let store = staff();
+    {
+        let mut writer = store.begin_write().unwrap();
+        let mut tables = crate::execute::TableCache::default();
+        let name = crate::ast::Name {
+            text: "staff".to_owned(),
+            position: 0,
+        };
+        let table = (*tables.require(&writer, &name).unwrap()).clone();
+        let mut new = table.clone();
+        new.columns[6].sql_type = crate::types::SqlType::BigInt;
+        crate::online_rebuild::begin(&mut writer, &table, new).unwrap();
+        writer.commit().unwrap();
+    }
+    let limited = staff_limited(&store);
+    let mut session = Session::new(&limited);
+    let update = fails(&mut session, "UPDATE staff SET name = 'Grace' WHERE id = 1");
+    assert_eq!(update.state().code(), "55006", "{update}");
+    let insert = fails(&mut session, "INSERT INTO staff (id, name) VALUES (2, 'Linus')");
+    assert_eq!(insert.state().code(), "55006", "{insert}");
+}

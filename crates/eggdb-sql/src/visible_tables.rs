@@ -2367,7 +2367,23 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
         Ok(())
     }
 
+    fn refuse_while_rebuilding(&self, id: u32) -> SqlResult<()> {
+        let Some(name) = self
+            .confined
+            .as_ref()
+            .and_then(|confined| confined.shown.narrowed.get(&id))
+            .map(|narrowed| narrowed.full.name.clone())
+        else {
+            return Ok(());
+        };
+        if let Some(bytes) = self.inner.get(&table_key(&name))? {
+            crate::online_rebuild::refuse_while_rebuilding(&TableDefinition::decode(&name, &bytes)?)?;
+        }
+        Ok(())
+    }
+
     fn delete_whole_narrowed_row(&mut self, id: u32, key: &[u8]) -> SqlResult<bool> {
+        self.refuse_while_rebuilding(id)?;
         let Some(stored) = self.inner.get(key)? else {
             return Ok(false);
         };
@@ -2400,6 +2416,7 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
     }
 
     fn delete_narrowed_row(&mut self, id: u32, key: &[u8]) -> SqlResult<bool> {
+        self.refuse_while_rebuilding(id)?;
         let Some(stored) = self.inner.get(key)? else {
             return Ok(false);
         };
@@ -2508,6 +2525,7 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
     fn put_checked(&mut self, key: &[u8], value: &[u8], replaces: bool) -> SqlResult<bool> {
         let narrowed = match self.narrowed_id(key) {
             Some(id) => {
+                self.refuse_while_rebuilding(id)?;
                 if !replaces && self.inner.get(key)?.is_some() {
                     return Ok(false);
                 }
