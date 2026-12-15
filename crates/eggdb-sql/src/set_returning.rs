@@ -1627,6 +1627,38 @@ impl BoundFunction {
         )
     }
 
+    /// Generates the rows from the `skip`-th on, at most `take` of them, as one window of a
+    /// query run over its function's rows in windows; answers whether the function has no
+    /// rows after the window.
+    pub(crate) fn generate_window(
+        &self,
+        skip: u64,
+        take: u64,
+        store: &mut dyn FnMut(Vec<Value>) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
+        let mut seen: u64 = 0;
+        let mut past_window = false;
+        let generated = self.generate(&mut |row| {
+            seen += 1;
+            if seen <= skip {
+                return Ok(());
+            }
+            if seen > skip.saturating_add(take) {
+                past_window = true;
+                return Err(SqlError::new(
+                    SqlState::QUERY_CANCELED,
+                    "the window has all its rows",
+                ));
+            }
+            store(row)
+        });
+        match generated {
+            Err(_) if past_window => Ok(false),
+            Err(error) => Err(error),
+            Ok(()) => Ok(true),
+        }
+    }
+
     pub(crate) fn generate_at_most(
         &self,
         most_rows: Option<u64>,

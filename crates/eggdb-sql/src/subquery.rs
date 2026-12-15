@@ -17,9 +17,18 @@ use crate::set_operations::{self, Branch};
 use crate::store::KeyValueRead;
 use crate::temp_tables::{Intermediate, Overlay, TempTableNames, TempTables};
 use crate::types::{SqlType, Value, equality_key};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+
+const FIRST_WINDOW_ROWS: u64 = 1024;
+const MOST_WINDOW_ROWS: u64 = 1 << 20;
+const WINDOWED_FUNCTIONS: [&str; 3] = ["generate_series", "generate_subscripts", "unnest"];
+
+thread_local! {
+    static GENERATION_WINDOW: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    static WINDOW_WAS_LAST: Cell<bool> = const { Cell::new(true) };
+}
 
 const HASHED_FROM: usize = 8;
 const MEMO_BYTES: usize = 32 << 20;
@@ -1574,6 +1583,118 @@ fn run_query(
     query: &Query,
     ctes: Option<&CteScope<'_>>,
 ) -> SqlResult<QueryResult> {
+    match (ctes, windowed_limit(query)) {
+        (None, Some((limit, offset))) => run_in_generated_windows(env, tables, query, limit, offset),
+        _ => run_query_once(env, tables, query, ctes),
+    }
+}
+
+fn names_no_column(expr: &Expr) -> bool {
+    !matches!(expr.kind, ExprKind::Column { .. } | ExprKind::Subquery(_))
+        && children(expr).into_iter().all(names_no_column)
+}
+
+/// The `LIMIT` and `OFFSET` of a query that can run over its first table's rows in windows
+/// (#156): a `SELECT` reading first an immutable built-in set-returning function of constants,
+/// joined (inner, cross or left) with other tables or filtered, that keeps its rows as they
+/// come (no sorting, grouping, `DISTINCT`, aggregates or window functions) and asks for a
+/// fixed number of them. Each output row then comes from one row of the function, so the
+/// query's output over consecutive windows of the function's rows is its output, and the
+/// function stops being read once the windows have given enough rows.
+fn windowed_limit(query: &Query) -> Option<(u64, u64)> {
+    if !query.with.is_empty() || !query.order_by.is_empty() || query.limit.is_some() || query.offset.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = &query.body else {
+        return None;
+    };
+    let from = select.from.as_ref()?;
+    let Some(GeneratedTable::Function(function)) = from.first.generated.as_deref() else {
+        return None;
+    };
+    let windowed = WINDOWED_FUNCTIONS.contains(&function.name.to_ascii_lowercase().as_str())
+        && function.arguments.iter().all(names_no_column)
+        && from.first.derived.is_none()
+        && from.joins.iter().all(|join| {
+            matches!(
+                join.kind,
+                crate::ast::JoinKind::Inner | crate::ast::JoinKind::Cross | crate::ast::JoinKind::Comma | crate::ast::JoinKind::Left
+            )
+        })
+        && (select.filter.is_some() || !from.joins.is_empty())
+        && !select.removes_duplicates()
+        && select.order_by.is_empty()
+        && select.locking.is_none()
+        && select.source_row_limit.is_none()
+        && !crate::aggregate::is_aggregate_query(select)
+        && !crate::set_returning::select_mentions_window(select)
+        && !crate::set_returning::select_needs_expansion(select);
+    if !windowed {
+        return None;
+    }
+    let limit = literal_row_count(select.limit.as_ref()?)?;
+    let offset = match &select.offset {
+        None => 0,
+        Some(offset) => literal_row_count(offset)?,
+    };
+    Some((limit, offset))
+}
+
+/// Runs a query [`windowed_limit`] accepts over windows of its first function's rows, each
+/// twice the last, until the rows found reach its `OFFSET` and `LIMIT` or the function has no
+/// more, then applies them.
+fn run_in_generated_windows(
+    env: &Env<'_>,
+    tables: &mut TableCache,
+    query: &Query,
+    limit: u64,
+    offset: u64,
+) -> SqlResult<QueryResult> {
+    let wanted = limit.saturating_add(offset);
+    let mut unlimited = query.clone();
+    if let SetExpr::Select(select) = &mut unlimited.body {
+        select.limit = None;
+        select.offset = None;
+    }
+    let mut found: Vec<Vec<Value>> = Vec::new();
+    let mut first: Option<QueryResult> = None;
+    let mut skip = 0u64;
+    let mut take = FIRST_WINDOW_ROWS;
+    loop {
+        GENERATION_WINDOW.with(|window| window.set(Some((skip, take))));
+        WINDOW_WAS_LAST.with(|last| last.set(true));
+        let ran = run_query_once(env, tables, &unlimited, None);
+        GENERATION_WINDOW.with(|window| window.set(None));
+        let mut result = ran?;
+        let was_last = WINDOW_WAS_LAST.with(Cell::get);
+        found.append(&mut result.rows);
+        if first.is_none() {
+            first = Some(result);
+        }
+        if found.len() as u64 >= wanted || was_last {
+            break;
+        }
+        crate::cancel::check()?;
+        skip = skip.saturating_add(take);
+        take = take.saturating_mul(2).min(MOST_WINDOW_ROWS);
+    }
+    let mut result = first.ok_or_else(|| SqlError::new(SqlState::INTERNAL_ERROR, "no window ran"))?;
+    let kept: Vec<Vec<Value>> = found
+        .into_iter()
+        .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+        .take(usize::try_from(limit).unwrap_or(usize::MAX))
+        .collect();
+    result.tag = format!("SELECT {}", kept.len());
+    result.rows = kept;
+    Ok(result)
+}
+
+fn run_query_once(
+    env: &Env<'_>,
+    tables: &mut TableCache,
+    query: &Query,
+    ctes: Option<&CteScope<'_>>,
+) -> SqlResult<QueryResult> {
     let mut prepared = Prepared::new();
     let (query, _) = prepare_query(env, tables, query, None, ctes, &mut prepared)?;
     let overlay = Overlay::new(env.reader, &prepared.temp);
@@ -2023,6 +2144,7 @@ fn prepare_select(
     prepared: &mut Prepared,
 ) -> SqlResult<bool> {
     let mut correlated_from = false;
+    let generation_window = GENERATION_WINDOW.with(Cell::take);
     if crate::set_returning::select_needs_expansion(select) {
         crate::set_returning::check_placement(select)?;
         crate::set_returning::expand_select_list(select)?;
@@ -2074,6 +2196,7 @@ fn prepare_select(
                 ctes,
                 siblings: &siblings,
                 most_generated_rows,
+                generation_window: if index == 0 { generation_window } else { None },
             };
             correlated_from |= prepare_reference(env, tables, reference, prepared, surroundings)?;
         }
@@ -2208,6 +2331,7 @@ struct Surroundings<'s> {
     ctes: Option<&'s CteScope<'s>>,
     siblings: &'s [Sibling],
     most_generated_rows: Option<u64>,
+    generation_window: Option<(u64, u64)>,
 }
 
 fn rows_a_lone_function_needs(select: &Select) -> Option<u64> {
@@ -2926,6 +3050,7 @@ fn prepare_generated(
         ctes,
         siblings,
         most_generated_rows,
+        generation_window,
     } = surroundings;
     let alias_given = reference.alias.is_some();
     let label = reference
@@ -3062,8 +3187,13 @@ fn prepare_generated(
         position,
     };
     let temp = match streamed {
-        Some(function) => prepared.temp.add_streamed(env.names, shape, |store| {
-            function.generate_at_most(most_generated_rows, store)
+        Some(function) => prepared.temp.add_streamed(env.names, shape, |store| match generation_window {
+            Some((skip, take)) => {
+                let was_last = function.generate_window(skip, take, store)?;
+                WINDOW_WAS_LAST.with(|last| last.set(was_last));
+                Ok(())
+            }
+            None => function.generate_at_most(most_generated_rows, store),
         })?,
         None => prepared.temp.add(env.names, shape, rows)?,
     };

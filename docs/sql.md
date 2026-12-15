@@ -1799,7 +1799,12 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   lock-step (D131), each input row giving as many rows as the longest one; one inside an
   expression and one in `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` or an aggregate answer `0A000`,
   and the `ORDER BY` of such a select takes output columns. The rows a function or `VALUES` list
-  makes count against the statement's 1 GiB, so `generate_series(1, 10^12)` ends with `53200`.
+  makes count against the statement's 1 GiB, so `generate_series(1, 10^12)` ends with `53200`,
+  unless a fixed `LIMIT` stops it first: `generate_series`, `generate_subscripts` or `unnest` of
+  constants read first in `FROM`, alone, filtered or joined (inner, cross or left) with other
+  tables, and no sorting, grouping, `DISTINCT`, aggregate or window function after it, is read
+  in windows of 1,024 rows, each twice the last, until the query has `OFFSET` plus `LIMIT` rows,
+  so `SELECT g FROM generate_series(1, 10^12) g WHERE g % 1000 = 0 LIMIT 3` reads 3,072 rows.
 - **`LATERAL`** (D151): `FROM a, LATERAL (SELECT ... a.x ...) s`, `a [LEFT] JOIN LATERAL (...) s
   ON cond`, `a CROSS JOIN LATERAL f(a.x)` and a function or `VALUES` list that names an earlier
   item without the word. The lateral item runs once for each distinct set of the earlier items'

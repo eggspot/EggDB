@@ -1705,3 +1705,27 @@ fn inner_joins_ahead_of_an_outer_join_are_ordered_by_cost_and_the_outer_join_kee
     assert!(customers_at < orders_at, "{plan}");
     assert!(orders_at < notes_at || plan.find("Left").is_some(), "{plan}");
 }
+
+#[test]
+fn a_filtered_or_joined_series_stops_once_the_limit_has_its_rows() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    assert_eq!(
+        last(&mut session, "SELECT g FROM generate_series(1, 2000000000) AS g WHERE g % 1000 = 0 LIMIT 3"),
+        "g\n1000\n2000\n3000\nSELECT 3"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT g FROM generate_series(1, 2000000000) AS g WHERE g % 2 = 0 LIMIT 2 OFFSET 3"),
+        "g\n8\n10\nSELECT 2"
+    );
+    last(&mut session, "CREATE TABLE marks (n integer PRIMARY KEY, label text)");
+    last(&mut session, "INSERT INTO marks VALUES (10, 'ten'), (20, 'twenty'), (30, 'thirty')");
+    assert_eq!(
+        last(&mut session, "SELECT g, m.label FROM generate_series(1, 2000000000) AS g JOIN marks m ON m.n = g LIMIT 2"),
+        "g|label\n10|ten\n20|twenty\nSELECT 2"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT g FROM generate_series(1, 5) AS g WHERE g > 3 LIMIT 10"),
+        "g\n4\n5\nSELECT 2"
+    );
+}
