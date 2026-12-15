@@ -11,7 +11,7 @@ publish = false
 [workspace]
 
 [dependencies]
-eggdb = { path = "../eggdb" }
+eggdb = { path = "../eggdb", default-features = false, features = ["egg-allocator"] }
 eggdb-sql = { path = "../eggdb-sql" }
 eggdb-sqlite-format = { path = "../eggdb-sqlite-format" }
 rusqlite = { version = "=0.41.0", default-features = false, features = ["bundled"] }

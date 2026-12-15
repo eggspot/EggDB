@@ -61,7 +61,9 @@ block a pull request (D354). The weekly pass checks them against their targets (
 
 ## How EggDB is compared with SQLite
 
-Both run in one process, on files in the same temporary directory, holding the same 16-byte keys
+EggDB is built as its `embedded` profile, the library without the `server` feature and its
+protocol servers, the way an application embeds it in place of SQLite. Both run in one process,
+on files in the same temporary directory, holding the same 16-byte keys
 and values: 100,000 rows loaded before measuring (1,000 for the durable commit). Each workload
 alternates fifteen samples of EggDB with fifteen of SQLite, each sample at least 20 ms long, and
 takes the medians. The compared number is `ratio_to_sqlite`, EggDB's time over SQLite's: below 1,
