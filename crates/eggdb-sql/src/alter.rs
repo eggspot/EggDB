@@ -178,6 +178,11 @@ fn apply(
             crate::roles::move_column(writer, name, &from.text, &to.text)?;
             Ok(None)
         }
+        AlterAction::TableSettings(changes) => {
+            let table = current(writer, tables, name)?;
+            crate::table_settings::change(writer, &table.name, changes)?;
+            Ok(None)
+        }
         AlterAction::RenameTable(to) => {
             let target = Name {
                 text: crate::schemas::qualified(crate::schemas::schema_of(name), &to.text),
@@ -187,7 +192,10 @@ fn apply(
             if dialect == Dialect::PostgreSql {
                 refuse_with_dependent_views(writer, name)?;
             }
+            let old_name = current(writer, tables, name)?.name;
             rename_table(writer, tables, name, &target, dialect)?;
+            let new_name = current(writer, tables, &target.text)?.name;
+            crate::table_settings::rename(writer, &old_name, &new_name)?;
             *name = target.text;
             Ok(None)
         }

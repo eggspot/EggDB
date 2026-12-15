@@ -1033,9 +1033,17 @@ impl<'s> Session<'s> {
     /// Names the user this session runs as and the database it reaches, which
     /// `current_user`, `current_database()` and `session_authorization` report.
     pub fn identify(&mut self, user: &str, database: &str) {
+        let database_settings = self
+            .read(|reader, _| crate::roles::database_settings(reader, database))
+            .unwrap_or_default();
         let settings = Arc::make_mut(&mut self.settings);
         settings.set_session_user(user);
         settings.database = database.to_owned();
+        for (name, value) in database_settings {
+            if !is_dialect_setting(&name) {
+                let _ = settings.set(&name, Some(&value));
+            }
+        }
         if self.dialect == Dialect::Oracle {
             let _ = self.refresh_oracle_user_schema();
         }
@@ -3592,6 +3600,9 @@ impl<'s> Session<'s> {
         if self.oracle() {
             self.show_plan_displays(statement)?;
         }
+        if !matches!(self.block, Block::Writing(_)) {
+            self.tables.concurrent_block = None;
+        }
         let result = match statement {
             Statement::Select(select) if format_only => self.read(|reader, tables| {
                 binding.select(reader, tables, select)?;
@@ -4539,11 +4550,13 @@ impl<'s> Session<'s> {
         }
     }
 
-    pub(super) fn begin_block_writer(&self) -> SqlResult<Box<dyn crate::store::BoxedWrite + 's>> {
+    pub(super) fn begin_block_writer(&mut self) -> SqlResult<Box<dyn crate::store::BoxedWrite + 's>> {
         let store = self.store;
+        self.tables.concurrent_block = None;
         if let Some(isolation) = self.concurrent_isolation()
             && let Some(writer) = store.begin_boxed_concurrent_write(isolation)?
         {
+            self.tables.concurrent_block = Some(isolation);
             return Ok(writer);
         }
         store.begin_boxed_write()
@@ -5012,7 +5025,8 @@ impl<'s> Session<'s> {
                 self.block = if read_only {
                     Block::Reading(self.store.begin_boxed_read()?)
                 } else {
-                    Block::Writing(self.begin_block_writer()?)
+                    let writer = self.begin_block_writer()?;
+                    Block::Writing(writer)
                 };
                 Ok(QueryResult::command("BEGIN"))
             }

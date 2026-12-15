@@ -136,6 +136,14 @@ pub(crate) fn login_settings(reader: &dyn KeyValueRead, role: &str, database: &s
     Ok(applied)
 }
 
+/// The settings every session on `database` starts with before its role's own: every role
+/// everywhere, then every role on the database (`ALTER DATABASE ... SET`).
+pub(crate) fn database_settings(reader: &dyn KeyValueRead, database: &str) -> SqlResult<Vec<(String, String)>> {
+    let mut applied = settings_of(reader, None, None)?;
+    applied.extend(settings_of(reader, None, Some(database))?);
+    Ok(applied)
+}
+
 /// Forgets every setting of `role`, when it is dropped.
 pub(crate) fn forget_role(writer: &mut dyn KeyValueWrite, role: &str) -> SqlResult<()> {
     for (stored_role, database, settings) in every_setting(writer)? {

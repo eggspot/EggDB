@@ -139,6 +139,10 @@ pub(crate) enum Relation {
 
 #[derive(Default)]
 pub(crate) struct TableCache {
+    /// The isolation of the transaction block this cache serves, while it runs beside other
+    /// writers: every table it reads or writes is checked against the level the table asks for
+    /// (#143).
+    pub(crate) concurrent_block: Option<crate::store::ConcurrentIsolation>,
     entries: HashMap<String, CachedTable>,
     row_counts: RowCountHints,
     pub(crate) triggers: crate::triggers::TriggerCache,
@@ -221,7 +225,12 @@ impl TableCache {
         name: &str,
     ) -> SqlResult<Option<Arc<TableDefinition>>> {
         match self.relation(reader, name)? {
-            Some(Relation::Table(table)) => Ok(Some(table)),
+            Some(Relation::Table(table)) => {
+                if let Some(isolation) = self.concurrent_block {
+                    crate::table_settings::check_isolation(reader, &table.name, isolation)?;
+                }
+                Ok(Some(table))
+            }
             Some(Relation::View(_)) => Err(crate::views::not_a_table(name)),
             None => Ok(None),
         }
@@ -237,7 +246,12 @@ impl TableCache {
             .relation(reader, &name.text)
             .map_err(|error| error.at_if_unplaced(name.position))?
         {
-            Some(Relation::Table(table)) => Ok(table),
+            Some(Relation::Table(table)) => {
+                if let Some(isolation) = self.concurrent_block {
+                    crate::table_settings::check_isolation(reader, &table.name, isolation)?;
+                }
+                Ok(table)
+            }
             Some(Relation::View(_)) => {
                 Err(crate::views::not_updatable(&name.text, verb).at(name.position))
             }
@@ -792,6 +806,7 @@ pub(crate) fn drop_tables(
         crate::statistics::forget(writer, &table.name)?;
         crate::sqlite_schema_text::forget(writer, &table.name)?;
         crate::roles::forget_relation_access(writer, &table.name)?;
+        crate::table_settings::forget(writer, &table.name)?;
         writer.delete(&table_key(&table.name))?;
     }
     Ok(result)

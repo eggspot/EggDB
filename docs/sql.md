@@ -2475,7 +2475,16 @@ block that created a table leaves no table.
   clauses need nothing more; they will take part when SQL sessions run on concurrent
   transactions (D172).
 - **Isolation levels.** `SET TRANSACTION`, `BEGIN ISOLATION LEVEL` and each dialect's forms are
-  accepted. Every block runs serializably today, which meets every level's guarantees.
+  accepted. A block runs strict serializable on the one writer by default, which meets every
+  level's guarantees; `REPEATABLE READ` (or `SNAPSHOT`) and `SERIALIZABLE` run it beside other
+  writers, checked at commit, where the store allows it (D1125). Where no level is named, the
+  setting `eggdb.isolation` (`strict serializable`, `serializable` or `snapshot`) chooses, per
+  session (`SET`), per role (`ALTER ROLE ... SET`) or per database (`ALTER DATABASE db SET
+  eggdb.isolation = 'snapshot'`), for stored roles and the server's own user alike. A table can ask
+  for a level too: `ALTER TABLE t SET (eggdb.isolation = 'strict serializable')`, then a block
+  running at a weaker level that reads or writes `t` answers `25001` and names the level to
+  begin with; `RESET (eggdb.isolation)` drops it. PostgreSQL's storage parameters (`fillfactor`
+  and the like) are accepted in the same list and change nothing.
 
 ## Full-text search
 

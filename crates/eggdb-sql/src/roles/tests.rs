@@ -555,3 +555,53 @@ fn alter_database_set_reaches_every_role_and_pg_db_role_setting_lists_the_settin
         "n\n1\nSELECT 1"
     );
 }
+
+#[test]
+fn a_database_and_a_table_choose_their_isolation() {
+    let store = MemoryStore::default();
+    setup(&store);
+    let mut admin = Session::new(&store);
+    run(&mut admin, "ALTER DATABASE eggdb SET eggdb.isolation = 'snapshot'").unwrap();
+    let mut server_user = Session::new(&store);
+    server_user.identify("eggdb", "eggdb");
+    assert_eq!(
+        run(&mut server_user, "SELECT current_setting('eggdb.isolation') AS i").unwrap(),
+        "i\nsnapshot\nSELECT 1"
+    );
+    run(&mut admin, "CREATE TABLE ledger (id integer PRIMARY KEY, amount integer)").unwrap();
+    assert_eq!(
+        run(&mut admin, "ALTER TABLE ledger SET (eggdb.isolation = 'strict serializable', fillfactor = 70)").unwrap(),
+        "ALTER TABLE"
+    );
+    let bad = run(&mut admin, "ALTER TABLE ledger SET (eggdb.isolation = 'sometimes')").unwrap_err();
+    assert_eq!(bad.state().code(), "22023");
+    let unknown = run(&mut admin, "ALTER TABLE ledger SET (eggdb.colour = 'blue')").unwrap_err();
+    assert_eq!(unknown.state().code(), "22023");
+    let name = crate::ast::Name {
+        text: "ledger".to_owned(),
+        position: 0,
+    };
+    let refused = admin
+        .read(|reader, tables| {
+            tables.concurrent_block = Some(crate::store::ConcurrentIsolation::Snapshot);
+            let found = tables.require(reader, &name).map(|_| ());
+            tables.concurrent_block = None;
+            found
+        })
+        .unwrap_err();
+    assert_eq!(refused.state().code(), "25001", "{refused}");
+    run(&mut admin, "ALTER TABLE ledger RENAME TO accounts_ledger").unwrap();
+    run(&mut admin, "ALTER TABLE accounts_ledger RESET (eggdb.isolation)").unwrap();
+    let renamed = crate::ast::Name {
+        text: "accounts_ledger".to_owned(),
+        position: 0,
+    };
+    admin
+        .read(|reader, tables| {
+            tables.concurrent_block = Some(crate::store::ConcurrentIsolation::Snapshot);
+            let found = tables.require(reader, &renamed).map(|_| ());
+            tables.concurrent_block = None;
+            found
+        })
+        .unwrap();
+}

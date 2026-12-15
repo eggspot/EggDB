@@ -843,6 +843,44 @@ impl Parser<'_> {
             actions.push(AlterAction::ValidateConstraint(self.name()?));
             return Ok(());
         }
+        if self.postgresql()
+            && (self.is_word("set") || self.is_word("reset"))
+            && self.peek_kind_at(1) == &TokenKind::LeftParen
+        {
+            let setting = self.take_word("set");
+            if !setting {
+                self.expect_word("reset")?;
+            }
+            self.expect(&TokenKind::LeftParen)?;
+            let mut changes = Vec::new();
+            loop {
+                let mut name = self.label()?.to_ascii_lowercase();
+                if self.take(&TokenKind::Dot) {
+                    name = format!("{name}.{}", self.label()?.to_ascii_lowercase());
+                }
+                let value = if setting {
+                    if !self.take_operator("=") {
+                        return Err(self.unexpected());
+                    }
+                    let value = match self.peek_kind() {
+                        TokenKind::String(text) | TokenKind::Word(text) => text.to_string(),
+                        TokenKind::Integer(digits) => (*digits).to_owned(),
+                        _ => return Err(self.unexpected()),
+                    };
+                    self.at += 1;
+                    Some(value)
+                } else {
+                    None
+                };
+                changes.push((name, value));
+                if !self.take(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RightParen)?;
+            actions.push(AlterAction::TableSettings(changes));
+            return Ok(());
+        }
         if self.postgresql() && self.is_word("set") && self.is_word_at(1, "schema") {
             self.at += 2;
             let schema = self.name()?;

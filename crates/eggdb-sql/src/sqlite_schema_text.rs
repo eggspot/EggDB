@@ -328,6 +328,7 @@ impl AlteredTexts {
             match action {
                 AlterAction::Accepted
                 | AlterAction::OwnerTo(_)
+                | AlterAction::TableSettings(_)
                 | AlterAction::SystemVersioning(_)
                 | AlterAction::SystemPeriod { .. }
                 | AlterAction::SystemVersioningOn { .. } => {}

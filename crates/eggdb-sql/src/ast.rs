@@ -1116,6 +1116,9 @@ pub(crate) enum AlterAction {
     },
     Accepted,
     OwnerTo(String),
+    /// `SET (name = value, ...)` (a value) or `RESET (name, ...)` (none) of the table's own
+    /// settings (#143).
+    TableSettings(Vec<(String, Option<String>)>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

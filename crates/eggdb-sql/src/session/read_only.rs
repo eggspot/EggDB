@@ -570,7 +570,8 @@ impl<'s> Session<'s> {
         if let Block::Writing(previous) = std::mem::replace(&mut self.block, Block::None) {
             previous.rollback()?;
         }
-        self.block = Block::Writing(self.begin_block_writer()?);
+        let writer = self.begin_block_writer()?;
+        self.block = Block::Writing(writer);
         Ok(())
     }
 

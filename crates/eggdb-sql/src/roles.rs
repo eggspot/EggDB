@@ -1509,8 +1509,8 @@ mod role_settings;
 
 pub(crate) use access_records::AccessRecords;
 pub(crate) use role_settings::{
-    ROLE_SETTING_SPACE, RoleSettingStatement, SettingChange, every_setting as every_role_setting,
-    login_settings,
+    ROLE_SETTING_SPACE, RoleSettingStatement, SettingChange, database_settings,
+    every_setting as every_role_setting, login_settings,
 };
 pub(crate) use object_grants::{
     OBJECT_GRANT_SPACE, ObjectChange, ObjectKind, ObjectPrivilege, forget as forget_object_grants,

@@ -94,6 +94,7 @@ mod hyperloglog;
 mod hypothetical_set;
 mod indexes;
 mod online_rebuild;
+mod table_settings;
 #[cfg(test)]
 mod index_methods_tests;
 mod information_schema;
