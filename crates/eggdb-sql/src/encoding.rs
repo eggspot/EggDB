@@ -2401,7 +2401,8 @@ pub(crate) fn decode_row_into(
     }
     for (index, column) in columns[..count].iter().enumerate() {
         let tag = reader.byte()?;
-        if tag != 0 && !column_holds_tag(column.sql_type, tag) {
+        let widening = tag != 0 && !column_holds_tag(column.sql_type, tag) && widens_from_tag(column.sql_type, tag);
+        if tag != 0 && !column_holds_tag(column.sql_type, tag) && !widening {
             return Err(reader.damaged());
         }
         let wanted = needed.is_none_or(|needed| needed.get(index).copied().unwrap_or(true));
@@ -2579,12 +2580,52 @@ pub(crate) fn decode_row_into(
             }
             _ => return Err(reader.damaged()),
         });
+        if widening && let Some(value) = out.pop() {
+            out.push(widened(value, column.sql_type));
+        }
     }
     reader.finish()?;
     for _ in count..columns.len() {
         out.push(Value::Null);
     }
     Ok(())
+}
+
+/// Whether a value stored under `tag` may be read as a column of `sql_type` that was widened
+/// from the tag's type in place (#356): `smallint` to `integer` or `bigint`, `integer` to
+/// `bigint`, `real` to `double precision`. Rows written before an `ALTER COLUMN ... TYPE` that
+/// widens keep their narrower values until the change rewrites them, and read as the wider type.
+pub(crate) fn widens_from_tag(sql_type: SqlType, tag: u8) -> bool {
+    matches!(
+        (sql_type, tag),
+        (SqlType::Integer, 1) | (SqlType::BigInt, 1 | 2) | (SqlType::Double, 4)
+    )
+}
+
+fn widened(value: Value, sql_type: SqlType) -> Value {
+    match (value, sql_type) {
+        (Value::SmallInt(number), SqlType::Integer) => Value::Integer(i32::from(number)),
+        (Value::SmallInt(number), SqlType::BigInt) => Value::BigInt(i64::from(number)),
+        (Value::Integer(number), SqlType::BigInt) => Value::BigInt(i64::from(number)),
+        (Value::Real(number), SqlType::Double) => Value::Double(f64::from(number)),
+        (value, _) => value,
+    }
+}
+
+/// Whether changing a column from `from` to `to` keeps every stored value readable as it is:
+/// a widening [`widens_from_tag`] reads, or a change between text types whose stored form is the
+/// same and whose new length limit is no shorter (`varchar(10)` to `varchar(20)` or `text`).
+pub(crate) fn reads_in_place(from: SqlType, to: SqlType) -> bool {
+    let tag = value_tag(from);
+    if widens_from_tag(to, tag) {
+        return true;
+    }
+    match (from, to) {
+        (SqlType::Varchar(_), SqlType::Text) => value_tag(SqlType::Text) == tag,
+        (SqlType::Varchar(Some(old)), SqlType::Varchar(new)) => new.is_none_or(|new| new >= old),
+        (SqlType::Varchar(None), SqlType::Varchar(None)) => true,
+        _ => false,
+    }
 }
 
 fn stored_text_value(tag: u8, text: String) -> Option<Value> {

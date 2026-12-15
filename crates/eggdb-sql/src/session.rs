@@ -3792,6 +3792,7 @@ impl<'s> Session<'s> {
                 sequences::drop_sequences(writer, tables, names, *if_exists, *cascade, dialect)
             }),
             Statement::AlterTable(alter) => {
+                let mut widened = false;
                 let altered = self.write("ALTER TABLE", |writer, tables| {
                     if let Some(mut renamed_view) = view_renamed_by(writer, tables, alter, dialect)? {
                         binding.names(writer, tables, std::slice::from_mut(&mut renamed_view.name))?;
@@ -3799,8 +3800,15 @@ impl<'s> Session<'s> {
                             .map(|_| QueryResult::command("ALTER TABLE"));
                     }
                     binding.alter_table(writer, tables, alter)?;
+                    widened = crate::alter::widening_in_place(writer, tables, alter)?;
                     crate::alter::alter_table(writer, tables, alter, dialect)
                 });
+                let altered = match altered {
+                    Ok(answer) if widened && matches!(self.block, Block::None) => {
+                        self.rewrite_widened_rows(&alter.name.text).map(|()| answer)
+                    }
+                    other => other,
+                };
                 match altered {
                     Ok(answer)
                         if alter
@@ -4536,6 +4544,21 @@ impl<'s> Session<'s> {
             return Ok(writer);
         }
         store.begin_boxed_write()
+    }
+
+    fn rewrite_widened_rows(&mut self, table: &str) -> SqlResult<()> {
+        let mut from: Option<Vec<u8>> = None;
+        loop {
+            let mut next = None;
+            self.write("ALTER TABLE", |writer, tables| {
+                next = crate::alter::rewrite_widened_rows(writer, tables, table, from.as_deref())?;
+                Ok(QueryResult::command("ALTER TABLE"))
+            })?;
+            match next {
+                Some(position) => from = Some(position),
+                None => return Ok(()),
+            }
+        }
     }
 
     fn build_index_online(&mut self, mut build: crate::indexes::OnlineBuild) -> SqlResult<()> {

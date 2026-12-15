@@ -1926,6 +1926,12 @@ fn set_type(
         crate::eval::reject_aggregates(expr, "transform expressions")?;
         crate::eval::check_columns(expr, crate::partitions::table_scope(&table))?;
     }
+    if using.is_none() && widens_in_place(writer, tables, &table, index, sql_type, domain)? {
+        let mut new = table.clone();
+        new.columns[index].sql_type = sql_type;
+        new.set_domain(index, domain);
+        return save(writer, &new);
+    }
     let old_table = table.clone();
     if table.columns[index].auto_increment
         && !matches!(
@@ -1991,6 +1997,107 @@ fn set_type(
     check_key_types(writer, tables, &new, index, dialect)?;
     rebuild(writer, &table, new, &mut map, None)?;
     revalidate_keys(writer, tables, name, &column.text)
+}
+
+/// The most rows one step of rewriting a widened column's table writes back (#356).
+pub(crate) const WIDENED_REWRITE_ROWS: usize = 4096;
+
+/// Whether `ALTER COLUMN ... TYPE sql_type` on column `index` can change only the table's
+/// definition (#356): every stored value reads as the new type as it is
+/// ([`crate::encoding::reads_in_place`]), and nothing keys, references, generates or numbers the
+/// column, since keys and index entries are encoded by width. Other changes rewrite every row in
+/// the statement's commit.
+fn widens_in_place(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    table: &TableDefinition,
+    index: usize,
+    sql_type: SqlType,
+    domain: Option<u32>,
+) -> SqlResult<bool> {
+    let column = &table.columns[index];
+    if domain.is_some()
+        || table.domain_of(index).is_some()
+        || column.auto_increment
+        || !crate::encoding::reads_in_place(column.sql_type, sql_type)
+        || table.primary_key.contains(&index)
+        || table.indexes.iter().any(|definition| definition.columns.contains(&index))
+        || table.foreign_keys.iter().any(|key| key.columns.contains(&index))
+        || table.identities.iter().any(|identity| identity.column == index)
+        || !table.generated.is_empty()
+        || crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some()
+    {
+        return Ok(false);
+    }
+    let referenced = indexes::every_table(writer)?.iter().any(|other| {
+        other.foreign_keys.iter().any(|key| {
+            key.parent == table.name && key.parent_columns.iter().any(|name| *name == column.name)
+        })
+    });
+    Ok(!referenced)
+}
+
+/// Whether `alter` is one `ALTER COLUMN ... TYPE` that [`widens_in_place`] would change in the
+/// definition only, so the session rewrites the table's rows afterwards in steps.
+pub(crate) fn widening_in_place(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    alter: &AlterTable,
+) -> SqlResult<bool> {
+    let [AlterAction::SetType { column, sql_type, using: None }] = alter.actions.as_slice() else {
+        return Ok(false);
+    };
+    let Some(table) = tables.table(writer, &alter.name.text)? else {
+        return Ok(false);
+    };
+    let Some(index) = table.column_index(&column.text) else {
+        return Ok(false);
+    };
+    let Ok((sql_type, domain)) = execute::column_storage(*sql_type, column.position) else {
+        return Ok(false);
+    };
+    widens_in_place(writer, tables, &table, index, sql_type, domain)
+}
+
+/// One step of bringing a table's stored rows up to its widened columns (#356): up to
+/// [`WIDENED_REWRITE_ROWS`] rows from `from` (the start of the table when `None`) are read, which
+/// widens their values, and written back in the new form when that changes their bytes. Returns
+/// where the next step starts, or `None` when every row is done. Index entries are untouched:
+/// a widened column is in no index.
+pub(crate) fn rewrite_widened_rows(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    name: &str,
+    from: Option<&[u8]>,
+) -> SqlResult<Option<Vec<u8>>> {
+    let table = current(writer, tables, name)?;
+    let prefix = rows_prefix(table.id);
+    let start = from.map_or_else(|| prefix.clone(), <[u8]>::to_vec);
+    let end = prefix_end(&prefix);
+    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    writer.scan(&start, &end, ScanDirection::Forward, &mut |key, bytes| {
+        let rewritten = encode_row(&decode_row(bytes, &table.columns)?);
+        if rewritten != bytes {
+            batch.push((key.to_vec(), rewritten));
+        } else {
+            batch.push((key.to_vec(), Vec::new()));
+        }
+        Ok(batch.len() < WIDENED_REWRITE_ROWS)
+    })?;
+    let done = batch.len() < WIDENED_REWRITE_ROWS;
+    for (key, rewritten) in &batch {
+        if !rewritten.is_empty() {
+            writer.put(key, rewritten)?;
+        }
+    }
+    Ok(match (done, batch.last()) {
+        (false, Some((last, _))) => {
+            let mut next = last.clone();
+            next.push(0);
+            Some(next)
+        }
+        _ => None,
+    })
 }
 
 fn check_key_types(

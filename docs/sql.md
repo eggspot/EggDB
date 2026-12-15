@@ -3068,6 +3068,11 @@ and `CHECK constraint failed: name` (an unnamed check is named by its text); MyS
   assignment would (`42804 column "c" cannot be cast automatically to type t` otherwise), or
   with `USING expr` sets each row's value to the expression over the row's old values (a
   subquery or aggregate in it is refused) (D388).
+  A change that only widens, `smallint` to `integer` or `bigint`, `integer` to `bigint`, `real`
+  to `double precision`, or `varchar(n)` to a longer `varchar` or to `text`, on a column outside
+  the primary key, indexes and foreign keys, changes only the table's definition: rows already
+  stored read as the new type at once. Outside a transaction block the rows are then rewritten in
+  their new form in commits of 4,096 rows, while other sessions keep reading and writing.
 - `ADD [CONSTRAINT name] PRIMARY KEY (columns) | UNIQUE (columns) | CHECK (expr) | FOREIGN KEY
   ...`: existing rows are checked first (`could not create unique index "t_pkey"`, `check
   constraint "c" of relation "t" is violated by some row`). `DROP CONSTRAINT [IF EXISTS] name

@@ -1320,6 +1320,66 @@ fn other_dialects_ask_for_an_online_index_build_in_their_own_words() {
 }
 
 #[test]
+fn a_widening_type_change_reads_old_rows_at_once_and_rewrites_them_in_steps() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE wide (id integer PRIMARY KEY, n smallint, f real, label varchar(5), tag integer)");
+    last(&mut session, "CREATE INDEX wide_tag ON wide (tag)");
+    last(
+        &mut session,
+        "INSERT INTO wide SELECT g, (g % 30000)::smallint, g / 4.0, 'r' || (g % 1000), g FROM generate_series(1, 9000) AS g",
+    );
+    last(&mut session, "ALTER TABLE wide ALTER COLUMN n TYPE bigint");
+    last(&mut session, "ALTER TABLE wide ALTER COLUMN f TYPE double precision");
+    last(&mut session, "ALTER TABLE wide ALTER COLUMN label TYPE varchar(20)");
+    last(&mut session, "ALTER TABLE wide ALTER COLUMN tag TYPE bigint");
+    assert_eq!(
+        last(&mut session, "SELECT n, f, label FROM wide WHERE id = 8999"),
+        "n|f|label\n8999|2249.75|r999\nSELECT 1"
+    );
+    last(&mut session, "INSERT INTO wide VALUES (9001, 5000000000, 0.5, 'longer label', 5000000000)");
+    assert_eq!(
+        last(&mut session, "SELECT sum(n) > 5000000000, count(*) FROM wide WHERE tag > 8990"),
+        "?column?|count\nt|11\nSELECT 1"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'wide'::regclass AND attname IN ('n', 'f', 'label', 'tag') ORDER BY attnum"),
+        "format_type\nbigint\ndouble precision\ncharacter varying(20)\nbigint\nSELECT 4"
+    );
+    last(&mut session, "BEGIN");
+    last(&mut session, "CREATE TABLE narrow (id integer PRIMARY KEY, n integer)");
+    last(&mut session, "INSERT INTO narrow VALUES (1, 7)");
+    last(&mut session, "ALTER TABLE narrow ALTER COLUMN n TYPE bigint");
+    assert_eq!(last(&mut session, "SELECT n + 1 FROM narrow"), "?column?\n8\nSELECT 1");
+    last(&mut session, "COMMIT");
+}
+
+#[test]
+fn rows_stored_narrow_read_as_the_widened_type_and_nothing_else_does() {
+    use crate::encoding::{Column, decode_row, encode_row, reads_in_place};
+    use crate::types::{SqlType, Value};
+    let column = |sql_type| Column {
+        name: "v".to_owned(),
+        sql_type,
+        not_null: false,
+        default: None,
+        auto_increment: false,
+    };
+    let stored = encode_row(&[Value::SmallInt(-7), Value::Integer(70_000), Value::Real(0.5)]);
+    assert_eq!(
+        decode_row(&stored, &[column(SqlType::BigInt), column(SqlType::BigInt), column(SqlType::Double)]),
+        Ok(vec![Value::BigInt(-7), Value::BigInt(70_000), Value::Double(0.5)])
+    );
+    assert!(decode_row(&stored, &[column(SqlType::SmallInt), column(SqlType::SmallInt), column(SqlType::Real)]).is_err());
+    assert!(decode_row(&encode_row(&[Value::BigInt(1)]), &[column(SqlType::Integer)]).is_err());
+    assert!(reads_in_place(SqlType::Integer, SqlType::BigInt));
+    assert!(reads_in_place(SqlType::Varchar(Some(5)), SqlType::Text));
+    assert!(!reads_in_place(SqlType::Varchar(Some(20)), SqlType::Varchar(Some(5))));
+    assert!(!reads_in_place(SqlType::BigInt, SqlType::Integer));
+    assert!(!reads_in_place(SqlType::Integer, SqlType::Text));
+}
+
+#[test]
 fn for_update_skip_locked_hands_each_session_its_own_queue_rows() {
     let store = MemoryStore::new();
     let mut setup = Session::with_dialect(&store, Dialect::PostgreSql);
