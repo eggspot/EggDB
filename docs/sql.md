@@ -2568,8 +2568,14 @@ from EggDB's own cost model over the row counts `ANALYZE TABLE` recorded (a tabl
 is counted up to 10,000 rows), stated in D345, and differ from the numbers MySQL prints.
 `ANALYZE` also samples up to 30,000 rows of each table and keeps per-column statistics in
 PostgreSQL's form, shown by the `pg_stats` view (`null_frac`, `avg_width`, `n_distinct`,
-`most_common_vals`, `most_common_freqs`, `histogram_bounds`, `correlation`); an equality on a
-key column is estimated as one row in `n_distinct` instead of the fixed tenth (D786).
+`most_common_vals`, `most_common_freqs`, `histogram_bounds`, `correlation`, and for an array
+column `most_common_elems`, `most_common_elem_freqs` and `elem_count_histogram`); an equality on a
+key column is estimated as one row in `n_distinct` instead of the fixed tenth (D786). `CREATE
+STATISTICS [IF NOT EXISTS] name [(ndistinct, dependencies, mcv)] ON a, b FROM t` (all three kinds
+when none is named) has `ANALYZE` also record the columns' distinct combinations, their
+functional dependencies and their most common combinations, which estimate equalities on
+several of the columns together: a match in the common combinations gives its share, the
+dependencies otherwise; `pg_statistic_ext` lists the objects, `DROP STATISTICS` removes them.
 `EXPLAIN FORMAT=JSON` answers MySQL 8's `query_block` document (`cost_info`,
 `ordering_operation`, `grouping_operation`, `table` or `nested_loop`, each table's
 `access_type`, `key`, `rows_examined_per_scan`, `rows_produced_per_join`, `filtered`,
@@ -4786,7 +4792,8 @@ relation X (`pg_catalog` is searched first unless `search_path` lists it after a
 `pg_sequence`, `pg_depend`, `pg_tablespace`, `pg_settings` (the session's settings, one row
 each), `pg_timezone_names` (every region of the time zone database, D153) and `pg_trigger`
 (every trigger, of any dialect, with `tgtype`, `tgenabled`, `tgattr` and `tgargs`), `pg_policy`
-and the view `pg_policies` (every row security policy, D326), and the empty `pg_inherits`, `pg_statistic_ext`, `pg_publication`,
+and the view `pg_policies` (every row security policy, D326), `pg_statistic_ext` (every `CREATE
+STATISTICS` object, with `stxkeys` and `stxkind`), and the empty `pg_inherits`, `pg_publication`,
 `pg_publication_rel`, `pg_publication_namespace`, `pg_rewrite`,
 `pg_auth_members`, `pg_opclass`, `pg_enum` and `pg_range`, `pg_proc` with the array
 functions `array_in`, `array_out`, `array_recv` and `array_send` (D135) and every user function

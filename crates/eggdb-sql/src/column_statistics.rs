@@ -1,6 +1,6 @@
 use crate::encoding::Column;
 use crate::error::SqlResult;
-use crate::types::{SqlType, Value, compare_values};
+use crate::types::{SqlType, Value, compare_values, equality_key};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -18,6 +18,19 @@ pub(crate) struct ColumnStatistics {
     pub(crate) most_common_frequencies: Vec<f32>,
     pub(crate) histogram_bounds: Vec<String>,
     pub(crate) correlation: Option<f32>,
+    pub(crate) elements: ElementStatistics,
+}
+
+/// What `ANALYZE` finds about the elements of an array column, as `pg_stats` shows it:
+/// `common` the most common non-null elements in element order, `frequencies` the share of
+/// non-null rows holding each, then the least and the greatest of those shares and the share
+/// of rows holding a null element, and `count_histogram` the bounds of the numbers of distinct
+/// non-null elements per row, then their average. All empty for a column that is not an array.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct ElementStatistics {
+    pub(crate) common: Vec<String>,
+    pub(crate) frequencies: Vec<f32>,
+    pub(crate) count_histogram: Vec<f32>,
 }
 
 pub(crate) struct RowSample {
@@ -112,6 +125,7 @@ impl RowSample {
         let (most_common, rest) = most_common_values(&groups, sampled, present.len());
         let histogram_bounds = histogram(&rest);
         let correlation = correlation(&present);
+        let elements = element_statistics(&present);
         ColumnStatistics {
             column: column.name.clone(),
             null_fraction: null_fraction as f32,
@@ -127,7 +141,65 @@ impl RowSample {
                 .collect(),
             histogram_bounds,
             correlation,
+            elements,
         }
+    }
+}
+
+fn element_statistics(present: &[(u64, &Value)]) -> ElementStatistics {
+    let arrays: Vec<&crate::arrays::ArrayValue> = present
+        .iter()
+        .filter_map(|(_, value)| match value {
+            Value::Array(array) => Some(&**array),
+            _ => None,
+        })
+        .collect();
+    if arrays.is_empty() {
+        return ElementStatistics::default();
+    }
+    let rows = arrays.len() as f64;
+    let mut containing: HashMap<Vec<u8>, (&Value, usize)> = HashMap::new();
+    let mut rows_with_null = 0usize;
+    let mut distinct_counts: Vec<usize> = Vec::with_capacity(arrays.len());
+    for array in &arrays {
+        let mut seen = std::collections::HashSet::new();
+        let mut holds_null = false;
+        for item in &array.items {
+            if matches!(item, Value::Null) {
+                holds_null = true;
+                continue;
+            }
+            let mut key = Vec::new();
+            equality_key(&mut key, item);
+            if seen.insert(key.clone()) {
+                containing.entry(key).or_insert((item, 0)).1 += 1;
+            }
+        }
+        rows_with_null += usize::from(holds_null);
+        distinct_counts.push(seen.len());
+    }
+    let mut common: Vec<(&Value, usize)> = containing.into_values().filter(|(_, count)| *count > 1).collect();
+    common.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| compare_values(left.0, right.0)));
+    common.truncate(STATISTICS_TARGET);
+    common.sort_by(|left, right| compare_values(left.0, right.0));
+    let mut frequencies: Vec<f32> = common.iter().map(|(_, count)| (*count as f64 / rows) as f32).collect();
+    if !frequencies.is_empty() {
+        let least = frequencies.iter().copied().fold(f32::INFINITY, f32::min);
+        let greatest = frequencies.iter().copied().fold(0.0, f32::max);
+        frequencies.extend([least, greatest, (rows_with_null as f64 / rows) as f32]);
+    }
+    distinct_counts.sort_unstable();
+    let last = distinct_counts.len() - 1;
+    let steps = STATISTICS_TARGET.min(last).max(1);
+    let mut count_histogram: Vec<f32> = (0..=steps)
+        .filter_map(|step| distinct_counts.get(step * last / steps).map(|&count| count as f32))
+        .collect();
+    let average = distinct_counts.iter().sum::<usize>() as f64 / rows;
+    count_histogram.push(average as f32);
+    ElementStatistics {
+        common: common.iter().map(|(value, _)| text_of(value)).collect(),
+        frequencies,
+        count_histogram,
     }
 }
 
@@ -312,6 +384,16 @@ pub(crate) fn encode_into(out: &mut Vec<u8>, statistics: &[ColumnStatistics]) {
         for bound in &column.histogram_bounds {
             push_text(out, bound);
         }
+        push_u32(out, column.elements.common.len());
+        for element in &column.elements.common {
+            push_text(out, element);
+        }
+        for shares in [&column.elements.frequencies, &column.elements.count_histogram] {
+            push_u32(out, shares.len());
+            for share in shares {
+                out.extend_from_slice(&share.to_le_bytes());
+            }
+        }
     }
 }
 
@@ -363,7 +445,26 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The column statistics [`encode_into`] wrote.
 pub(crate) fn decode(bytes: &[u8]) -> SqlResult<Vec<ColumnStatistics>> {
+    decode_records(bytes, true)
+}
+
+/// Column statistics stored before array element statistics were kept.
+pub(crate) fn decode_without_elements(bytes: &[u8]) -> SqlResult<Vec<ColumnStatistics>> {
+    decode_records(bytes, false)
+}
+
+fn decode_shares(reader: &mut Reader<'_>) -> SqlResult<Vec<f32>> {
+    let count = reader.count()?;
+    let mut shares = Vec::with_capacity(count);
+    for _ in 0..count {
+        shares.push(reader.real()?);
+    }
+    Ok(shares)
+}
+
+fn decode_records(bytes: &[u8], with_elements: bool) -> SqlResult<Vec<ColumnStatistics>> {
     let mut reader = Reader { bytes };
     let columns = reader.count()?;
     let mut decoded = Vec::with_capacity(columns);
@@ -389,6 +490,15 @@ pub(crate) fn decode(bytes: &[u8]) -> SqlResult<Vec<ColumnStatistics>> {
         for _ in 0..bounds {
             histogram_bounds.push(reader.text()?);
         }
+        let mut elements = ElementStatistics::default();
+        if with_elements {
+            let common = reader.count()?;
+            for _ in 0..common {
+                elements.common.push(reader.text()?);
+            }
+            elements.frequencies = decode_shares(&mut reader)?;
+            elements.count_histogram = decode_shares(&mut reader)?;
+        }
         decoded.push(ColumnStatistics {
             column,
             null_fraction,
@@ -398,6 +508,7 @@ pub(crate) fn decode(bytes: &[u8]) -> SqlResult<Vec<ColumnStatistics>> {
             most_common_frequencies,
             histogram_bounds,
             correlation,
+            elements,
         });
     }
     if !reader.bytes.is_empty() {

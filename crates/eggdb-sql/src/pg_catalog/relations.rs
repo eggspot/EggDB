@@ -204,8 +204,8 @@ pub(crate) fn build(
         CatalogRelation::Policy => super::policies::policy_rows(snapshot)?,
         CatalogRelation::Publication => publication_rows(snapshot),
         CatalogRelation::PublicationRel => publication_rel_rows(snapshot),
-        CatalogRelation::StatisticExt
-        | CatalogRelation::PublicationNamespace
+        CatalogRelation::StatisticExt => statistic_ext_rows(snapshot),
+        CatalogRelation::PublicationNamespace
         | CatalogRelation::Rewrite
         | CatalogRelation::AuthMembers
         | CatalogRelation::Opclass => Vec::new(),
@@ -1797,6 +1797,63 @@ fn database_row(name: &str, database: u32) -> Vec<Value> {
         .set("datcollate", text("C"))
         .set("datctype", text("C"))
         .done()
+}
+
+const STATISTIC_EXT_OIDS: u32 = 0x5500_0000;
+
+fn statistic_ext_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    let mut described: Vec<(&String, &Vec<crate::extended_statistics::ExtendedObject>)> =
+        snapshot.extended_statistics.iter().collect();
+    described.sort_by(|left, right| left.0.cmp(right.0));
+    let mut rows = Vec::new();
+    for (table, objects) in described {
+        let Some(entry) = snapshot.table_named(table).and_then(|at| snapshot.relations.get(at)) else {
+            continue;
+        };
+        let Some(definition) = entry.table() else {
+            continue;
+        };
+        for object in objects {
+            let keys = object
+                .columns
+                .iter()
+                .filter_map(|column| definition.column_index(column))
+                .map(|at| small(at as i64 + 1))
+                .collect();
+            let kinds = [
+                (crate::extended_statistics::KIND_NDISTINCT, "d"),
+                (crate::extended_statistics::KIND_DEPENDENCIES, "f"),
+                (crate::extended_statistics::KIND_MCV, "m"),
+            ]
+            .iter()
+            .filter(|(kind, _)| object.kinds & kind != 0)
+            .map(|(_, letter)| text(letter))
+            .collect();
+            rows.push(
+                Row::new(CatalogRelation::StatisticExt)
+                    .set("oid", oid(hashed_oid(STATISTIC_EXT_OIDS, &object.name)))
+                    .set("stxrelid", oid(entry.oid))
+                    .set("stxname", text(crate::schemas::base_name(&object.name)))
+                    .set("stxnamespace", oid(entry.namespace))
+                    .set("stxowner", oid(relation_owner(snapshot, &entry.internal)))
+                    .set("stxkeys", vector(ArrayElement::Int2Vector, keys))
+                    .set("stxkind", list(ArrayElement::InternalChar, kinds))
+                    .done(),
+            );
+        }
+    }
+    rows
+}
+
+/// The columns of the `CREATE STATISTICS` object whose OID is `object`, as
+/// `pg_get_statisticsobjdef_columns` shows them: `a, b`.
+pub(super) fn statistics_object_columns(snapshot: &CatalogSnapshot, object: u32) -> Option<String> {
+    snapshot
+        .extended_statistics
+        .values()
+        .flatten()
+        .find(|found| hashed_oid(STATISTIC_EXT_OIDS, &found.name) == object)
+        .map(|found| found.columns.join(", "))
 }
 
 const PUBLICATION_OIDS: u32 = 0x5300_0000;

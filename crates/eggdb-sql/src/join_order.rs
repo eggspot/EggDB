@@ -106,12 +106,25 @@ fn equality_column(condition: &Expr) -> Option<&str> {
     }
 }
 
+fn equality_value(condition: &Expr) -> Option<(&str, String)> {
+    let ExprKind::Binary(BinaryOperator::Equal, left, right) = &condition.kind else {
+        return None;
+    };
+    match (column_of(left), literal_text(right)) {
+        (Some((_, name)), Some(value)) => Some((name, value)),
+        _ => match (column_of(right), literal_text(left)) {
+            (Some((_, name)), Some(value)) => Some((name, value)),
+            _ => None,
+        },
+    }
+}
+
 fn literal_text(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Literal(Literal::Integer(number)) => Some(number.to_string()),
         ExprKind::Literal(Literal::Decimal(text) | Literal::String(text)) => Some(text.clone()),
         ExprKind::Literal(Literal::Boolean(flag)) => Some(if *flag { "t" } else { "f" }.to_owned()),
-        ExprKind::Constant { value, .. } => Some(value.to_text()),
+        ExprKind::Constant { value, .. } => value.to_text(),
         ExprKind::Cast { expr, .. } => literal_text(expr),
         _ => None,
     }
@@ -323,17 +336,26 @@ pub(crate) fn order_inner_joins(reader: &dyn KeyValueRead, select: &mut Select) 
             let total = counts.get(&reference.name.text).copied().unwrap_or(0) as f64;
             let statistics = columns.get(&reference.name.text);
             let mut equalities: Vec<(String, f64)> = Vec::new();
+            let mut values: Vec<(String, String)> = Vec::new();
             let mut others = 1.0;
             for condition in conditions.iter().filter(|condition| only_on(condition, &label)) {
                 let share = selectivity(condition, statistics, total);
                 match equality_column(condition) {
-                    Some(column) => equalities.push((column.to_owned(), share)),
+                    Some(column) => {
+                        equalities.push((column.to_owned(), share));
+                        if let Some((column, value)) = equality_value(condition) {
+                            values.push((column.to_owned(), value));
+                        }
+                    }
                     None => others *= share,
                 }
             }
             let share = match extended.get(&reference.name.text) {
                 Some(objects) if equalities.len() > 1 => {
-                    crate::extended_statistics::combined_selectivity(objects, &equalities)
+                    let common = (values.len() == equalities.len())
+                        .then(|| crate::extended_statistics::mcv_selectivity(objects, &values))
+                        .flatten();
+                    common.unwrap_or_else(|| crate::extended_statistics::combined_selectivity(objects, &equalities))
                 }
                 _ => equalities.iter().map(|(_, share)| share).product(),
             } * others;
@@ -384,6 +406,7 @@ mod tests {
             most_common_frequencies: vec![0.5],
             histogram_bounds: vec!["0".into(), "10".into(), "20".into(), "30".into(), "40".into()],
             correlation: None,
+            elements: Default::default(),
         }
     }
 

@@ -9,9 +9,13 @@ use std::collections::HashMap;
 
 const EXTENDED_STATISTICS_SPACE: u8 = 0x1A;
 const RECORD_VERSION: u8 = 1;
+const RECORD_WITH_MCV: u8 = 2;
 pub(crate) const KIND_NDISTINCT: u8 = 1;
 pub(crate) const KIND_DEPENDENCIES: u8 = 2;
+pub(crate) const KIND_MCV: u8 = 4;
+pub(crate) const EVERY_KIND: u8 = KIND_NDISTINCT | KIND_DEPENDENCIES | KIND_MCV;
 const MOST_COLUMNS: usize = 8;
+const MOST_MCV_ITEMS: usize = 100;
 
 /// One `CREATE STATISTICS` object (D1137): its table, columns and kinds, and what the last
 /// `ANALYZE` of the table found.
@@ -23,6 +27,9 @@ pub(crate) struct ExtendedObject {
     pub(crate) kinds: u8,
     pub(crate) distinct: Option<f64>,
     pub(crate) dependencies: Vec<(usize, usize, f64)>,
+    /// The most common combinations of the columns' values, as text in column order, each with
+    /// the share of rows holding it, most common first (the `mcv` kind).
+    pub(crate) mcv: Vec<(Vec<String>, f64)>,
 }
 
 fn key(name: &str) -> Vec<u8> {
@@ -38,7 +45,7 @@ fn push_text(out: &mut Vec<u8>, text: &str) {
 }
 
 fn encode(object: &ExtendedObject) -> Vec<u8> {
-    let mut out = vec![RECORD_VERSION, object.kinds];
+    let mut out = vec![RECORD_WITH_MCV, object.kinds];
     push_text(&mut out, &object.table);
     out.push(u8::try_from(object.columns.len()).unwrap_or(u8::MAX));
     for column in &object.columns {
@@ -50,6 +57,13 @@ fn encode(object: &ExtendedObject) -> Vec<u8> {
         out.push(u8::try_from(*from).unwrap_or(u8::MAX));
         out.push(u8::try_from(*to).unwrap_or(u8::MAX));
         out.extend_from_slice(&degree.to_le_bytes());
+    }
+    out.push(u8::try_from(object.mcv.len()).unwrap_or(u8::MAX));
+    for (values, frequency) in object.mcv.iter().take(usize::from(u8::MAX)) {
+        for value in values.iter().take(object.columns.len()) {
+            push_text(&mut out, value);
+        }
+        out.extend_from_slice(&frequency.to_le_bytes());
     }
     out
 }
@@ -88,7 +102,8 @@ impl<'b> Reader<'b> {
 
 fn decode(name: &str, bytes: &[u8]) -> SqlResult<ExtendedObject> {
     let mut reader = Reader { bytes };
-    if reader.byte()? != RECORD_VERSION {
+    let version = reader.byte()?;
+    if version != RECORD_VERSION && version != RECORD_WITH_MCV {
         return Err(crate::encoding::corrupt("extended statistics"));
     }
     let kinds = reader.byte()?;
@@ -106,6 +121,20 @@ fn decode(name: &str, bytes: &[u8]) -> SqlResult<ExtendedObject> {
         let to = usize::from(reader.byte()?);
         dependencies.push((from, to, reader.number()?));
     }
+    let mut mcv = Vec::new();
+    if version == RECORD_WITH_MCV {
+        let items = usize::from(reader.byte()?);
+        for _ in 0..items {
+            let mut values = Vec::with_capacity(columns.len());
+            for _ in 0..columns.len() {
+                values.push(reader.text()?);
+            }
+            mcv.push((values, reader.number()?));
+        }
+    }
+    if !reader.bytes.is_empty() {
+        return Err(crate::encoding::corrupt("extended statistics"));
+    }
     Ok(ExtendedObject {
         name: name.to_owned(),
         table,
@@ -113,6 +142,7 @@ fn decode(name: &str, bytes: &[u8]) -> SqlResult<ExtendedObject> {
         kinds,
         distinct,
         dependencies,
+        mcv,
     })
 }
 
@@ -199,9 +229,10 @@ pub(crate) fn run(
                 name: name.text.clone(),
                 table: definition.name.clone(),
                 columns: columns.iter().map(|column| column.text.clone()).collect(),
-                kinds: if *kinds == 0 { KIND_NDISTINCT | KIND_DEPENDENCIES } else { *kinds },
+                kinds: if *kinds == 0 { EVERY_KIND } else { *kinds },
                 distinct: None,
                 dependencies: Vec::new(),
+                mcv: Vec::new(),
             };
             writer.put(&key(&name.text), &encode(&object))?;
             Ok(QueryResult::command("CREATE STATISTICS"))
@@ -297,9 +328,75 @@ pub(crate) fn analyze_table(
                 }
             }
         }
+        object.mcv = if object.kinds & KIND_MCV != 0 {
+            most_common_combinations(rows, &positions)
+        } else {
+            Vec::new()
+        };
         writer.put(&key(&object.name), &encode(&object))?;
     }
     Ok(())
+}
+
+/// The most common combinations of the values at `positions` in `rows`, as text, with the share
+/// of rows holding each, most common first; combinations seen once are left out, as PostgreSQL
+/// leaves them out of an `mcv` list built from a sample.
+fn most_common_combinations(rows: &[&[Value]], positions: &[usize]) -> Vec<(Vec<String>, f64)> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut counted: HashMap<Vec<u8>, (Vec<String>, usize)> = HashMap::new();
+    for row in rows {
+        let entry = counted.entry(tuple_key(row, positions)).or_insert_with(|| {
+            let texts = positions
+                .iter()
+                .map(|&at| row.get(at).and_then(Value::to_text).unwrap_or_default())
+                .collect();
+            (texts, 0)
+        });
+        entry.1 += 1;
+    }
+    let mut common: Vec<(Vec<String>, usize)> = counted.into_values().filter(|(_, count)| *count > 1).collect();
+    common.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+    common.truncate(MOST_MCV_ITEMS);
+    let total = rows.len() as f64;
+    common
+        .into_iter()
+        .map(|(values, count)| (values, count as f64 / total))
+        .collect()
+}
+
+/// The share of rows matching equalities `column = value` on columns of one table, from the
+/// `mcv` list of an object that covers every one of the columns: the shares of the common
+/// combinations that hold all the values. `None` when no object covers them, or when none of
+/// its common combinations matches, which leaves the estimate to the other statistics.
+pub(crate) fn mcv_selectivity(objects: &[ExtendedObject], values: &[(String, String)]) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for object in objects.iter().filter(|object| !object.mcv.is_empty()) {
+        let slots: Option<Vec<(usize, &str)>> = values
+            .iter()
+            .map(|(column, value)| {
+                object
+                    .columns
+                    .iter()
+                    .position(|name| name == column)
+                    .map(|slot| (slot, value.as_str()))
+            })
+            .collect();
+        let Some(slots) = slots else {
+            continue;
+        };
+        let share: f64 = object
+            .mcv
+            .iter()
+            .filter(|(texts, _)| slots.iter().all(|&(slot, value)| texts.get(slot).is_some_and(|text| text == value)))
+            .map(|(_, frequency)| frequency)
+            .sum();
+        if share > 0.0 {
+            best = Some(best.map_or(share, |known| known.min(share)));
+        }
+    }
+    best
 }
 
 /// Forgets the extended statistics of a dropped table.
@@ -342,7 +439,7 @@ pub(crate) fn combined_selectivity(objects: &[ExtendedObject], equalities: &[(St
 
 #[cfg(test)]
 mod tests {
-    use super::{ExtendedObject, combined_selectivity, decode, dependency_degree, encode};
+    use super::{ExtendedObject, combined_selectivity, decode, dependency_degree, encode, mcv_selectivity, most_common_combinations};
     use crate::types::Value;
 
     #[test]
@@ -367,6 +464,7 @@ mod tests {
             kinds: 3,
             distinct: Some(3.0),
             dependencies: vec![(0, 1, 1.0), (1, 0, 0.25)],
+            mcv: vec![(vec!["paris".into(), "fr".into()], 0.5)],
         };
         let combined = combined_selectivity(
             std::slice::from_ref(&object),
@@ -374,5 +472,38 @@ mod tests {
         );
         assert!((combined - 0.01).abs() < 1e-12);
         assert_eq!(decode("s", &encode(&object)).unwrap(), object);
+    }
+
+    #[test]
+    fn common_combinations_answer_equalities_on_the_columns_they_cover() {
+        let rows: Vec<Vec<Value>> = vec![
+            vec![Value::Text("paris".into()), Value::Text("fr".into())],
+            vec![Value::Text("paris".into()), Value::Text("fr".into())],
+            vec![Value::Text("paris".into()), Value::Text("fr".into())],
+            vec![Value::Text("rome".into()), Value::Text("it".into())],
+            vec![Value::Text("rome".into()), Value::Text("it".into())],
+            vec![Value::Text("oslo".into()), Value::Text("no".into())],
+        ];
+        let rows: Vec<&[Value]> = rows.iter().map(Vec::as_slice).collect();
+        let mcv = most_common_combinations(&rows, &[0, 1]);
+        assert_eq!(mcv.len(), 2);
+        assert_eq!(mcv[0].0, vec!["paris".to_owned(), "fr".to_owned()]);
+        assert!((mcv[0].1 - 0.5).abs() < 1e-12);
+        let object = ExtendedObject {
+            name: "s".into(),
+            table: "t".into(),
+            columns: vec!["city".into(), "country".into()],
+            kinds: 4,
+            distinct: None,
+            dependencies: Vec::new(),
+            mcv,
+        };
+        let both = [("city".to_owned(), "rome".to_owned()), ("country".to_owned(), "it".to_owned())];
+        let share = mcv_selectivity(std::slice::from_ref(&object), &both).unwrap();
+        assert!((share - 2.0 / 6.0).abs() < 1e-12);
+        let unmatched = [("city".to_owned(), "rome".to_owned()), ("country".to_owned(), "fr".to_owned())];
+        assert_eq!(mcv_selectivity(std::slice::from_ref(&object), &unmatched), None);
+        let uncovered = [("city".to_owned(), "rome".to_owned()), ("zip".to_owned(), "1".to_owned())];
+        assert_eq!(mcv_selectivity(std::slice::from_ref(&object), &uncovered), None);
     }
 }

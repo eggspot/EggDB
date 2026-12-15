@@ -322,6 +322,11 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
             Value::Text(text) => Value::Text(text.clone()),
             _ => Value::Null,
         }),
+        ("pg_get_statisticsobjdef_columns", [_]) => Ok(first
+            .and_then(|object| {
+                snapshot::current().and_then(|snapshot| super::relations::statistics_object_columns(&snapshot, object))
+            })
+            .map_or(Value::Null, Value::Text)),
         ("pg_get_ruledef" | "pg_get_statisticsobjdef_columns", _) => Ok(Value::Null),
         ("pg_opclass_is_visible" | "pg_opfamily_is_visible", _) => Ok(Value::Null),
         ("shobj_description", _) => Ok(Value::Null),

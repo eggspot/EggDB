@@ -11,6 +11,7 @@ use std::collections::HashMap;
 pub(crate) const STATISTICS_SPACE: u8 = 0x10;
 const RECORD_VERSION: u8 = 1;
 const RECORD_WITH_COLUMNS: u8 = 2;
+const RECORD_WITH_ELEMENTS: u8 = 3;
 
 fn statistics_key(table: &str) -> Vec<u8> {
     let mut key = NAMESPACE.to_vec();
@@ -20,15 +21,17 @@ fn statistics_key(table: &str) -> Vec<u8> {
 }
 
 fn encode(rows: u64, columns: &[ColumnStatistics]) -> Vec<u8> {
-    let mut out = vec![RECORD_WITH_COLUMNS];
+    let mut out = vec![RECORD_WITH_ELEMENTS];
     out.extend_from_slice(&rows.to_le_bytes());
     crate::column_statistics::encode_into(&mut out, columns);
     out
 }
 
-fn split(bytes: &[u8]) -> SqlResult<(u64, &[u8])> {
+fn split(bytes: &[u8]) -> SqlResult<(u8, u64, &[u8])> {
     let (version, rest) = match bytes {
-        [version @ (RECORD_VERSION | RECORD_WITH_COLUMNS), rest @ ..] if rest.len() >= 8 => {
+        [version @ (RECORD_VERSION | RECORD_WITH_COLUMNS | RECORD_WITH_ELEMENTS), rest @ ..]
+            if rest.len() >= 8 =>
+        {
             (*version, rest)
         }
         _ => return Err(crate::encoding::corrupt("table statistics")),
@@ -39,17 +42,20 @@ fn split(bytes: &[u8]) -> SqlResult<(u64, &[u8])> {
     }
     let mut word = [0u8; 8];
     word.copy_from_slice(count);
-    Ok((u64::from_le_bytes(word), columns))
+    Ok((version, u64::from_le_bytes(word), columns))
 }
 
 fn decode(bytes: &[u8]) -> SqlResult<u64> {
-    split(bytes).map(|(rows, _)| rows)
+    split(bytes).map(|(_, rows, _)| rows)
 }
 
 fn decode_columns(bytes: &[u8]) -> SqlResult<Vec<ColumnStatistics>> {
-    let (_, columns) = split(bytes)?;
+    let (version, _, columns) = split(bytes)?;
     if columns.is_empty() {
         return Ok(Vec::new());
+    }
+    if version == RECORD_WITH_COLUMNS {
+        return crate::column_statistics::decode_without_elements(columns);
     }
     crate::column_statistics::decode(columns)
 }

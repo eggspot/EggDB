@@ -1649,3 +1649,33 @@ fn sqlite_query_plans_list_subqueries_under_their_own_rows() {
         "id|parent|notused|detail\n2|0|0|SCAN t\n3|0|0|CORRELATED SCALAR SUBQUERY 1\n4|3|0|SCAN u\nSELECT 3"
     );
 }
+
+#[test]
+fn analyze_keeps_common_combinations_array_elements_and_lists_statistics_objects() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE places (id integer PRIMARY KEY, city text, country text, tags text[])");
+    last(
+        &mut session,
+        "INSERT INTO places SELECT g, CASE WHEN g % 3 = 0 THEN 'rome' ELSE 'paris' END, CASE WHEN g % 3 = 0 THEN 'it' ELSE 'fr' END, ARRAY['a', CASE WHEN g % 2 = 0 THEN 'b' ELSE 'c' END] FROM generate_series(1, 300) AS g",
+    );
+    last(&mut session, "CREATE STATISTICS places_city (mcv, dependencies) ON city, country FROM places");
+    last(&mut session, "ANALYZE places");
+    assert_eq!(
+        last(&mut session, "SELECT stxname, stxkind, pg_get_statisticsobjdef_columns(oid) FROM pg_statistic_ext WHERE stxrelid = 'places'::regclass"),
+        "stxname|stxkind|pg_get_statisticsobjdef_columns\nplaces_city|{f,m}|city, country\nSELECT 1"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT most_common_elems FROM pg_stats WHERE tablename = 'places' AND attname = 'tags'"),
+        "most_common_elems\n{a,b,c}\nSELECT 1"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT most_common_elem_freqs[1] FROM pg_stats WHERE tablename = 'places' AND attname = 'tags'"),
+        "most_common_elem_freqs\n1\nSELECT 1"
+    );
+    last(&mut session, "DROP STATISTICS places_city");
+    assert_eq!(
+        last(&mut session, "SELECT count(*) FROM pg_statistic_ext"),
+        "count\n0\nSELECT 1"
+    );
+}

@@ -1273,6 +1273,15 @@ fn statistics_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             items.iter().cloned().map(Value::Text).collect(),
         )))
     };
+    let reals = |items: &[f32]| {
+        if items.is_empty() {
+            return Value::Null;
+        }
+        Value::Array(Box::new(crate::arrays::ArrayValue::new(
+            ArrayElement::Real,
+            items.iter().map(|item| Value::Real(*item)).collect(),
+        )))
+    };
     let mut rows = Vec::new();
     for entry in &snapshot.relations {
         let Some(table) = entry.table() else {
@@ -1313,6 +1322,9 @@ fn statistics_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         "correlation",
                         statistics.correlation.map_or(Value::Null, Value::Real),
                     )
+                    .set("most_common_elems", texts(&statistics.elements.common))
+                    .set("most_common_elem_freqs", reals(&statistics.elements.frequencies))
+                    .set("elem_count_histogram", reals(&statistics.elements.count_histogram))
                     .done(),
             );
         }

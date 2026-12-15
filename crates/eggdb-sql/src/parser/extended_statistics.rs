@@ -1,7 +1,7 @@
 use super::Parser;
 use crate::ast::{ExtendedStatistics, Statement};
 use crate::error::SqlResult;
-use crate::extended_statistics::{KIND_DEPENDENCIES, KIND_NDISTINCT};
+use crate::extended_statistics::{KIND_DEPENDENCIES, KIND_MCV, KIND_NDISTINCT};
 use crate::lexer::TokenKind;
 
 impl Parser<'_> {
@@ -22,7 +22,7 @@ impl Parser<'_> {
                 kinds |= match kind.text.as_str() {
                     "ndistinct" => KIND_NDISTINCT,
                     "dependencies" => KIND_DEPENDENCIES,
-                    "mcv" => 0,
+                    "mcv" => KIND_MCV,
                     _ => {
                         return Err(crate::error::SqlError::new(
                             crate::error::SqlState::INVALID_PARAMETER_VALUE,
