@@ -15,6 +15,10 @@ struct Relation {
     reference: TableReference,
     label: String,
     rows: f64,
+    total: f64,
+    key_columns: Vec<String>,
+    index_leads: Vec<String>,
+    key_pinned: bool,
 }
 
 fn label_of(reference: &TableReference) -> String {
@@ -24,21 +28,31 @@ fn label_of(reference: &TableReference) -> String {
         .unwrap_or_else(|| crate::schemas::base_name(&reference.name.text).to_owned())
 }
 
-fn reorderable(from: &FromClause) -> bool {
-    let plain = |reference: &TableReference| {
-        reference.derived.is_none()
-            && reference.generated.is_none()
-            && reference.partition_selection.is_none()
-            && reference.system_time.is_none()
-    };
-    !from.joins.is_empty()
-        && from.joins.len() < MOST_REORDERED
-        && plain(&from.first)
-        && from.joins.iter().all(|join| {
+fn plain(reference: &TableReference) -> bool {
+    reference.derived.is_none()
+        && reference.generated.is_none()
+        && reference.partition_selection.is_none()
+        && reference.system_time.is_none()
+}
+
+/// How many tables lead the `FROM` list joined only by inner and cross joins of plain tables:
+/// the part that can be reordered, ahead of the first outer join, which keeps its place, its
+/// `ON` and every join after it. `None` when fewer than two do.
+fn reorderable_prefix(from: &FromClause) -> Option<usize> {
+    if !plain(&from.first) {
+        return None;
+    }
+    let inner = from
+        .joins
+        .iter()
+        .take_while(|join| {
             matches!(join.kind, JoinKind::Inner | JoinKind::Cross | JoinKind::Comma)
                 && matches!(join.condition, JoinCondition::Always | JoinCondition::On(_))
                 && plain(&join.table)
         })
+        .count();
+    let tables = inner + 1;
+    (inner > 0 && tables <= MOST_REORDERED).then_some(tables)
 }
 
 fn conjuncts(expr: Expr, into: &mut Vec<Expr>) {
@@ -243,71 +257,152 @@ fn selectivity(condition: &Expr, statistics: Option<&Vec<ColumnStatistics>>, row
     }
 }
 
-fn joins(condition: &Expr, first: &str, second: &str) -> bool {
-    let ExprKind::Binary(BinaryOperator::Equal, left, right) = &condition.kind else {
-        return false;
-    };
-    match (column_of(left), column_of(right)) {
-        (Some((a, _)), Some((b, _))) => {
-            (a.eq_ignore_ascii_case(first) && b.eq_ignore_ascii_case(second))
-                || (a.eq_ignore_ascii_case(second) && b.eq_ignore_ascii_case(first))
+/// The cost of joining the tables in one order, as the join step runs them: a table joined by an
+/// equality on its whole primary key is looked up once per row joined so far, one joined by an
+/// equality on the first column of an index is looked up through it, one joined by any other
+/// equality is read once into a hash table and probed, and one joined by none is paired with
+/// every row (D178).
+struct JoinCosts<'a> {
+    relations: &'a [Relation],
+    conditions: &'a [Expr],
+    columns: &'a EveryColumnStatistics,
+}
+
+impl JoinCosts<'_> {
+    fn lookup_cost(relation: &Relation) -> f64 {
+        relation.total.max(2.0).log2() + 1.0
+    }
+
+    fn distinct(&self, relation: &Relation, column: &str) -> f64 {
+        if relation.key_columns.len() == 1 && relation.key_columns[0] == column {
+            return relation.total.max(1.0);
         }
-        _ => false,
+        self.columns
+            .get(&relation.reference.name.text)
+            .and_then(|statistics| statistics.iter().find(|found| found.column == column))
+            .map_or((relation.total * UNKNOWN_EQUALITY).max(1.0), |found| distinct_values(found, relation.total))
     }
-}
 
-fn greedy_order(relations: &[Relation], conditions: &[Expr]) -> Vec<usize> {
-    let mut chosen: Vec<usize> = Vec::with_capacity(relations.len());
-    let mut left: Vec<usize> = (0..relations.len()).collect();
-    while !left.is_empty() {
-        let connected: Vec<usize> = left
-            .iter()
-            .copied()
-            .filter(|&candidate| {
-                chosen.iter().any(|&earlier| {
-                    conditions
-                        .iter()
-                        .any(|condition| joins(condition, &relations[earlier].label, &relations[candidate].label))
-                })
-            })
-            .collect();
-        let pool = if chosen.is_empty() || connected.is_empty() { &left } else { &connected };
-        let Some(&next) = pool.iter().min_by(|a, b| {
-            relations[**a]
-                .rows
-                .partial_cmp(&relations[**b].rows)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.cmp(b))
-        }) else {
-            break;
+    fn equated(&self, placed: usize, candidate: usize) -> Vec<(String, usize, String)> {
+        let label = &self.relations[candidate].label;
+        let mut found = Vec::new();
+        for condition in self.conditions {
+            let ExprKind::Binary(BinaryOperator::Equal, left, right) = &condition.kind else {
+                continue;
+            };
+            let (Some(one), Some(other)) = (column_of(left), column_of(right)) else {
+                continue;
+            };
+            for ((own_label, own_column), (far_label, far_column)) in [(one, other), (other, one)] {
+                if !own_label.eq_ignore_ascii_case(label) {
+                    continue;
+                }
+                let earlier = (0..self.relations.len()).find(|&at| {
+                    placed & (1 << at) != 0 && self.relations[at].label.eq_ignore_ascii_case(far_label)
+                });
+                if let Some(earlier) = earlier {
+                    found.push((own_column.to_owned(), earlier, far_column.to_owned()));
+                }
+            }
+        }
+        found
+    }
+
+    fn first(&self, at: usize) -> f64 {
+        let relation = &self.relations[at];
+        if relation.key_pinned {
+            Self::lookup_cost(relation)
+        } else {
+            relation.total
+        }
+    }
+
+    fn step(&self, placed: usize, joined_rows: f64, candidate: usize) -> (f64, f64) {
+        let relation = &self.relations[candidate];
+        let pairs = self.equated(placed, candidate);
+        let on = |column: &String| pairs.iter().any(|(own, _, _)| own == column);
+        let cost = if pairs.is_empty() {
+            relation.total + joined_rows * relation.rows
+        } else if !relation.key_columns.is_empty() && relation.key_columns.iter().all(on) {
+            joined_rows * Self::lookup_cost(relation)
+        } else if relation.index_leads.iter().any(on) {
+            joined_rows * Self::lookup_cost(relation) * 2.0
+        } else {
+            relation.total + joined_rows
         };
-        chosen.push(next);
-        left.retain(|&index| index != next);
+        let selectivity: f64 = pairs
+            .iter()
+            .map(|(own, earlier, far)| {
+                let widest = self
+                    .distinct(relation, own)
+                    .max(self.distinct(&self.relations[*earlier], far));
+                1.0 / widest.max(1.0)
+            })
+            .product();
+        (cost, (joined_rows * relation.rows * selectivity).max(1.0))
     }
-    chosen
+
+    /// The cheapest left-deep order of every table, by dynamic programming over the sets of
+    /// tables joined so far; ties go to the order written first.
+    fn cheapest_order(&self) -> Vec<usize> {
+        let count = self.relations.len();
+        let every = (1usize << count) - 1;
+        let mut best: Vec<Option<(f64, f64, Vec<usize>)>> = vec![None; every + 1];
+        for at in 0..count {
+            best[1 << at] = Some((self.first(at), self.relations[at].rows, vec![at]));
+        }
+        for placed in 1..=every {
+            let Some((cost, rows, order)) = best[placed].clone() else {
+                continue;
+            };
+            for candidate in (0..count).filter(|&candidate| placed & (1 << candidate) == 0) {
+                let (step_cost, step_rows) = self.step(placed, rows, candidate);
+                let grown = placed | (1 << candidate);
+                let total = cost + step_cost;
+                let better = match &best[grown] {
+                    None => true,
+                    Some((known, _, known_order)) => {
+                        total < *known || (total == *known && order.len() < known_order.len())
+                    }
+                };
+                if better {
+                    let mut longer = order.clone();
+                    longer.push(candidate);
+                    best[grown] = Some((total, step_rows, longer));
+                }
+            }
+        }
+        best[every]
+            .take()
+            .map_or_else(|| (0..count).collect(), |(_, _, order)| order)
+    }
 }
 
-/// Orders the tables of a `SELECT` whose `FROM` holds only inner and cross joins of plain tables
-/// by estimated size (D1136): each table's rows from `ANALYZE` times the selectivity of its own
-/// filters, from most common values and histograms; then, starting from the smallest, the
-/// smallest table joined by an equality to one already placed. The `ON` conditions move to
+/// Orders the tables a `SELECT`'s `FROM` list leads with, joined only by inner and cross joins of
+/// plain tables, by cost (D1136, #152): each table's rows from `ANALYZE` times the selectivity of
+/// its own filters, from most common values, histograms and extended statistics, then the order
+/// whose joins cost least as the join step runs them ([`JoinCosts`]). Outer joins keep their
+/// place after the reordered tables, with their `ON`; the inner joins' `ON` conditions move to
 /// `WHERE`, where the join step still finds its key equalities. A query whose output order
 /// depends on the `FROM` order (`*`), or with a table never analyzed, is left as written.
 pub(crate) fn order_inner_joins(reader: &dyn KeyValueRead, select: &mut Select) -> SqlResult<bool> {
     let Some(from) = &select.from else {
         return Ok(false);
     };
-    if !reorderable(from)
-        || select
-            .items
-            .iter()
-            .any(|item| matches!(item, SelectItem::Wildcard { qualifier: None, .. }))
+    let Some(prefix) = reorderable_prefix(from) else {
+        return Ok(false);
+    };
+    if select
+        .items
+        .iter()
+        .any(|item| matches!(item, SelectItem::Wildcard { qualifier: None, .. }))
     {
         return Ok(false);
     }
     let counts: HashMap<String, u64> = crate::statistics::every_row_count(reader)?;
     let references: Vec<&TableReference> = std::iter::once(&from.first)
         .chain(from.joins.iter().map(|join| &join.table))
+        .take(prefix)
         .collect();
     if references.iter().any(|reference| !counts.contains_key(&reference.name.text)) {
         return Ok(false);
@@ -322,23 +417,31 @@ pub(crate) fn order_inner_joins(reader: &dyn KeyValueRead, select: &mut Select) 
         conjuncts(filter, &mut conditions);
     }
     let FromClause { first, joins: written } = from;
+    let mut written = written.into_iter();
     let mut relations = vec![first];
-    for Join { table, condition, .. } in written {
+    for Join { table, condition, .. } in written.by_ref().take(prefix - 1) {
         if let JoinCondition::On(on) = condition {
             conjuncts(on, &mut conditions);
         }
         relations.push(table);
     }
+    let kept: Vec<Join> = written.collect();
+    let mut definitions = crate::execute::TableCache::default();
     let relations: Vec<Relation> = relations
         .into_iter()
         .map(|reference| {
+            let definition = definitions.table(reader, &reference.name.text)?;
             let label = label_of(&reference);
             let total = counts.get(&reference.name.text).copied().unwrap_or(0) as f64;
             let statistics = columns.get(&reference.name.text);
             let mut equalities: Vec<(String, f64)> = Vec::new();
             let mut values: Vec<(String, String)> = Vec::new();
             let mut others = 1.0;
+            let mut pinned: Vec<String> = Vec::new();
             for condition in conditions.iter().filter(|condition| only_on(condition, &label)) {
+                if let Some((column, _)) = equality_value(condition) {
+                    pinned.push(column.to_owned());
+                }
                 let share = selectivity(condition, statistics, total);
                 match equality_column(condition) {
                     Some(column) => {
@@ -359,14 +462,46 @@ pub(crate) fn order_inner_joins(reader: &dyn KeyValueRead, select: &mut Select) 
                 }
                 _ => equalities.iter().map(|(_, share)| share).product(),
             } * others;
-            Relation {
+            let key_columns: Vec<String> = definition
+                .as_ref()
+                .map(|table| {
+                    table
+                        .primary_key
+                        .iter()
+                        .filter_map(|&at| table.columns.get(at).map(|column| column.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let index_leads: Vec<String> = definition
+                .as_ref()
+                .map(|table| {
+                    table
+                        .indexes
+                        .iter()
+                        .filter(|index| !index.building)
+                        .filter_map(|index| index.columns.first())
+                        .filter_map(|&at| table.columns.get(at).map(|column| column.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let key_pinned = !key_columns.is_empty() && key_columns.iter().all(|column| pinned.contains(column));
+            Ok(Relation {
                 reference,
                 label,
                 rows: (total * share).max(1.0),
-            }
+                total,
+                key_columns,
+                index_leads,
+                key_pinned,
+            })
         })
-        .collect();
-    let order = greedy_order(&relations, &conditions);
+        .collect::<SqlResult<_>>()?;
+    let order = JoinCosts {
+        relations: &relations,
+        conditions: &conditions,
+        columns: &columns,
+    }
+    .cheapest_order();
     let mut slots: Vec<Option<Relation>> = relations.into_iter().map(Some).collect();
     let mut ordered = order.iter().filter_map(|&index| slots[index].take().map(|relation| relation.reference));
     let Some(first) = ordered.next() else {
@@ -378,6 +513,7 @@ pub(crate) fn order_inner_joins(reader: &dyn KeyValueRead, select: &mut Select) 
             table,
             condition: JoinCondition::Always,
         })
+        .chain(kept)
         .collect();
     select.from = Some(FromClause { first, joins });
     select.filter = match conditions.len() {

@@ -1679,3 +1679,29 @@ fn analyze_keeps_common_combinations_array_elements_and_lists_statistics_objects
         "count\n0\nSELECT 1"
     );
 }
+
+#[test]
+fn inner_joins_ahead_of_an_outer_join_are_ordered_by_cost_and_the_outer_join_keeps_its_place() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE customers (id integer PRIMARY KEY, region text)");
+    last(&mut session, "CREATE TABLE orders (id integer PRIMARY KEY, customer integer, total integer)");
+    last(&mut session, "CREATE TABLE notes (order_id integer, body text)");
+    last(&mut session, "INSERT INTO customers SELECT g, CASE WHEN g % 50 = 0 THEN 'north' ELSE 'south' END FROM generate_series(1, 500) AS g");
+    last(&mut session, "INSERT INTO orders SELECT g, g % 500 + 1, g % 7 FROM generate_series(1, 5000) AS g");
+    last(&mut session, "INSERT INTO notes SELECT g, 'note' FROM generate_series(1, 5000, 10) AS g");
+    last(&mut session, "ANALYZE");
+    let query = "SELECT count(*), count(n.body) FROM orders o JOIN customers c ON o.customer = c.id LEFT JOIN notes n ON n.order_id = o.id WHERE c.region = 'north'";
+    let ordered = last(&mut session, query);
+    let written = last(
+        &mut session,
+        "SELECT count(*), count(n.body) FROM (SELECT o.id FROM orders o, customers c WHERE o.customer = c.id AND c.region || '' = 'north') AS o LEFT JOIN notes n ON n.order_id = o.id",
+    );
+    assert_eq!(ordered, written);
+    let plan = last(&mut session, &format!("EXPLAIN {query}"));
+    let customers_at = plan.find("customers").unwrap_or(usize::MAX);
+    let orders_at = plan.find("orders").unwrap_or(0);
+    let notes_at = plan.find("notes").unwrap_or(0);
+    assert!(customers_at < orders_at, "{plan}");
+    assert!(orders_at < notes_at || plan.find("Left").is_some(), "{plan}");
+}

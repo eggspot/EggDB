@@ -2797,7 +2797,13 @@ user must exist as a role with `LOGIN`.
 - `approx_count_distinct(expr)`, in every dialect, estimates the number of distinct non-NULL
   values with a HyperLogLog sketch of 4,096 registers: within a few percent, in 4 KiB per group,
   however many rows there are.
-- Next: column statistics (`pg_stats`), joins ordered by cost from them, and `TABLESAMPLE`.
+- Joins are ordered by cost from those statistics: the tables a `FROM` list leads with, joined by
+  inner and cross joins, take the order whose joins cost least as EggDB runs them (a lookup per
+  row for a table joined on its whole primary key, an index lookup when the equality is on an
+  index's first column, a hash table built once for any other equality, every pair otherwise),
+  each table's rows estimated from its own filters; an outer join keeps its place after them. A
+  query selecting `*`, or reading a table never analyzed, keeps the written order.
+- Next: `TABLESAMPLE`.
 
 ## Partitioned tables
 A table can be split into partitions by range, list or hash, as PostgreSQL does:
