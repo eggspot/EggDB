@@ -3699,12 +3699,14 @@ impl<'s> Session<'s> {
             Statement::Select(select) if self.statement_uses_sequences => {
                 self.write("nextval()", |writer, tables| {
                     binding.select(writer, tables, select)?;
+                    crate::row_locks::lock_selected_rows(&*writer, tables, select)?;
                     execute::select(writer, tables, select, false)
                 })
             }
             Statement::Query(query) if self.statement_uses_sequences => {
                 self.write("nextval()", |writer, tables| {
                     binding.query(writer, tables, query)?;
+                    crate::row_locks::lock_query_rows(&*writer, tables, query)?;
                     execute::query(writer, tables, query, false)
                 })
             }
@@ -3719,6 +3721,7 @@ impl<'s> Session<'s> {
             {
                 self.write("SELECT", |writer, tables| {
                     binding.select(&*writer, tables, select)?;
+                    crate::row_locks::lock_selected_rows(&*writer, tables, select)?;
                     crate::routines::prepare_select(
                         writer,
                         tables,
@@ -3755,6 +3758,7 @@ impl<'s> Session<'s> {
             }),
             Statement::Query(query) => self.read(|reader, tables| {
                 binding.query(reader, tables, query)?;
+                crate::row_locks::lock_query_rows(reader, tables, query)?;
                 if matches!(dialect, Dialect::PostgreSql | Dialect::MySql)
                     || (dialect == Dialect::SqlServer
                         && crate::routines::query_calls_marked_routine(query))

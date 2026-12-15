@@ -2172,11 +2172,12 @@ pub(crate) enum ExtendedStatistics {
 }
 
 /// A query's `FOR UPDATE` or `FOR SHARE` clause (D1126): the rows it returns are locked until
-/// the transaction ends.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// the transaction ends. `of` names the `FROM` items whose rows are locked, every one when empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowLocking {
     pub(crate) exclusive: bool,
     pub(crate) wait: RowLockWait,
+    pub(crate) of: Vec<String>,
 }
 
 /// What a row locking clause does with a row another transaction holds.

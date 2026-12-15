@@ -728,9 +728,11 @@ impl Parser<'_> {
                 self.at += 2;
                 self.expect_word("share")?;
                 self.expect_word("mode")?;
+                let held = locking.take();
                 locking = Some(crate::ast::RowLocking {
-                    exclusive: locking.is_some_and(|held| held.exclusive),
+                    exclusive: held.as_ref().is_some_and(|held| held.exclusive),
                     wait: crate::ast::RowLockWait::Wait,
+                    of: held.map(|held| held.of).unwrap_or_default(),
                 });
             } else if self.sqlserver() && self.is_word("for") && self.is_word_at(1, "read") {
                 break;
@@ -1010,6 +1012,7 @@ impl Parser<'_> {
         let mut locking = earlier.unwrap_or(crate::ast::RowLocking {
             exclusive: false,
             wait: crate::ast::RowLockWait::Wait,
+            of: Vec::new(),
         });
         while self.take_word("for") {
             if self.take_word("update") {
@@ -1026,9 +1029,12 @@ impl Parser<'_> {
             }
             if self.take_word("of") {
                 loop {
-                    self.name()?;
+                    let mut name = self.name()?;
                     while self.take(&TokenKind::Dot) {
-                        self.name()?;
+                        name = self.name()?;
+                    }
+                    if !locking.of.contains(&name.text) {
+                        locking.of.push(name.text);
                     }
                     if !self.take(&TokenKind::Comma) {
                         break;

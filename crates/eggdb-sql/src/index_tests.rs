@@ -1455,10 +1455,126 @@ fn for_update_skip_locked_hands_each_session_its_own_queue_rows() {
     );
     let error = fails(&mut second, "SELECT id FROM jobs WHERE id = 1 FOR SHARE NOWAIT");
     assert_eq!(error.state().code(), "55P03");
+    last(&mut second, "ROLLBACK");
     last(&mut first, "COMMIT");
     assert_eq!(
         last(&mut second, "SELECT id FROM jobs WHERE id = 1 FOR SHARE NOWAIT"),
         "id\n1\nSELECT 1"
+    );
+}
+
+#[test]
+fn for_update_over_a_join_locks_the_rows_of_every_table_or_only_those_named_by_of() {
+    let store = MemoryStore::new();
+    let mut setup = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut setup, "CREATE TABLE customers (id integer PRIMARY KEY, name text)");
+    last(&mut setup, "CREATE TABLE orders (id integer PRIMARY KEY, customer integer, total integer)");
+    last(&mut setup, "INSERT INTO customers VALUES (1, 'ann'), (2, 'bob')");
+    last(&mut setup, "INSERT INTO orders VALUES (10, 1, 5), (11, 2, 7)");
+    let mut first = Session::with_dialect(&store, Dialect::PostgreSql);
+    let mut probe = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut first, "BEGIN");
+    assert_eq!(
+        last(&mut first, "SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id WHERE c.id = 1 FOR UPDATE"),
+        "id|name\n10|ann\nSELECT 1"
+    );
+    assert_eq!(fails(&mut probe, "SELECT id FROM customers WHERE id = 1 FOR UPDATE NOWAIT").state().code(), "55P03");
+    assert_eq!(fails(&mut probe, "SELECT id FROM orders WHERE id = 10 FOR UPDATE NOWAIT").state().code(), "55P03");
+    assert_eq!(last(&mut probe, "SELECT id FROM orders WHERE id = 11 FOR UPDATE NOWAIT"), "id\n11\nSELECT 1");
+    last(&mut first, "COMMIT");
+    last(&mut first, "BEGIN");
+    assert_eq!(
+        last(&mut first, "SELECT o.id FROM orders o, customers c WHERE o.customer = c.id AND c.id = 2 FOR UPDATE OF o"),
+        "id\n11\nSELECT 1"
+    );
+    assert_eq!(last(&mut probe, "SELECT id FROM customers WHERE id = 2 FOR UPDATE NOWAIT"), "id\n2\nSELECT 1");
+    assert_eq!(fails(&mut probe, "SELECT id FROM orders WHERE id = 11 FOR SHARE NOWAIT").state().code(), "55P03");
+    let missing = fails(&mut probe, "SELECT o.id FROM orders o FOR UPDATE OF nowhere");
+    assert_eq!(missing.state().code(), "42P01", "{missing}");
+}
+
+#[test]
+fn for_update_refuses_the_nullable_side_of_an_outer_join_and_locks_the_other_side_by_name() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE parents (id integer PRIMARY KEY)");
+    last(&mut session, "CREATE TABLE children (id integer PRIMARY KEY, parent integer)");
+    last(&mut session, "INSERT INTO parents VALUES (1), (2)");
+    last(&mut session, "INSERT INTO children VALUES (5, 1)");
+    let refused = fails(&mut session, "SELECT p.id FROM parents p LEFT JOIN children c ON c.parent = p.id FOR UPDATE");
+    assert_eq!(refused.state().code(), "0A000", "{refused}");
+    assert!(refused.to_string().contains("nullable side of an outer join"), "{refused}");
+    assert_eq!(
+        last(&mut session, "SELECT p.id FROM parents p LEFT JOIN children c ON c.parent = p.id ORDER BY p.id FOR UPDATE OF p"),
+        "id\n1\n2\nSELECT 2"
+    );
+    let aggregate = fails(&mut session, "SELECT count(*) FROM parents FOR UPDATE");
+    assert_eq!(aggregate.state().code(), "0A000", "{aggregate}");
+}
+
+#[test]
+fn for_update_skip_locked_through_a_view_hands_each_session_its_own_rows_and_hides_the_lock_columns() {
+    let store = MemoryStore::new();
+    let mut setup = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut setup, "CREATE TABLE tasks (id integer PRIMARY KEY, title text, state text)");
+    last(&mut setup, "INSERT INTO tasks VALUES (1, 'a', 'open'), (2, 'b', 'open'), (3, 'c', 'done')");
+    last(&mut setup, "CREATE VIEW open_tasks AS SELECT id, title FROM tasks WHERE state = 'open'");
+    let mut first = Session::with_dialect(&store, Dialect::PostgreSql);
+    let mut second = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut first, "BEGIN");
+    assert_eq!(
+        last(&mut first, "SELECT * FROM open_tasks ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"),
+        "id|title\n1|a\nSELECT 1"
+    );
+    last(&mut second, "BEGIN");
+    assert_eq!(
+        last(&mut second, "SELECT * FROM open_tasks ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED"),
+        "id|title\n2|b\nSELECT 1"
+    );
+    let mut probe = Session::with_dialect(&store, Dialect::PostgreSql);
+    assert_eq!(fails(&mut probe, "SELECT id FROM tasks WHERE id = 1 FOR UPDATE NOWAIT").state().code(), "55P03");
+    assert_eq!(
+        last(&mut second, "SELECT t.title FROM (SELECT id, title FROM tasks) AS t WHERE t.id = 3 FOR SHARE NOWAIT"),
+        "title\nc\nSELECT 1"
+    );
+    assert_eq!(fails(&mut probe, "SELECT id FROM tasks WHERE id = 3 FOR UPDATE NOWAIT").state().code(), "55P03");
+}
+
+#[test]
+fn for_update_locks_rows_of_a_table_without_a_primary_key_by_their_row_addresses() {
+    let store = MemoryStore::new();
+    let mut setup = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut setup, "CREATE TABLE inbox (message text, seen integer)");
+    last(&mut setup, "INSERT INTO inbox VALUES ('a', 0), ('b', 0), ('c', 0)");
+    let mut first = Session::with_dialect(&store, Dialect::PostgreSql);
+    let mut second = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut first, "BEGIN");
+    assert_eq!(
+        last(&mut first, "SELECT * FROM inbox WHERE seen = 0 ORDER BY message LIMIT 1 FOR UPDATE SKIP LOCKED"),
+        "message|seen\na|0\nSELECT 1"
+    );
+    last(&mut second, "BEGIN");
+    assert_eq!(
+        last(&mut second, "SELECT message FROM inbox WHERE seen = 0 ORDER BY message LIMIT 1 FOR UPDATE SKIP LOCKED"),
+        "message\nb\nSELECT 1"
+    );
+    let mut probe = Session::with_dialect(&store, Dialect::PostgreSql);
+    assert_eq!(
+        fails(&mut probe, "SELECT message FROM inbox WHERE message = 'a' FOR SHARE NOWAIT").state().code(),
+        "55P03"
+    );
+    assert_eq!(
+        last(&mut second, "WITH wanted AS (SELECT 'c' AS message) SELECT i.message FROM inbox i JOIN wanted w ON w.message = i.message FOR UPDATE NOWAIT"),
+        "message\nc\nSELECT 1"
+    );
+    assert_eq!(
+        fails(&mut probe, "SELECT message FROM inbox WHERE message = 'c' FOR SHARE NOWAIT").state().code(),
+        "55P03"
+    );
+    last(&mut first, "ROLLBACK");
+    assert_eq!(
+        last(&mut probe, "SELECT message FROM inbox WHERE message = 'a' FOR SHARE NOWAIT"),
+        "message\na\nSELECT 1"
     );
 }
 

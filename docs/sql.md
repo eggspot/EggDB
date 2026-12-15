@@ -2470,10 +2470,15 @@ block that created a table leaves no table.
 - **Row locks.** `SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE` with
   `OF`, `NOWAIT`, `SKIP LOCKED` (and Oracle's `WAIT n`, MySQL's `LOCK IN SHARE MODE`) and
   `LOCK TABLE ... IN ... MODE [NOWAIT]` are accepted (in a read-only transaction the `SELECT`
-  forms are `25006` in PostgreSQL's and Oracle's dialects, D338). A transaction block holds the database's
-  one writer from `BEGIN` on, so no other session changes the rows it read, and the lock
-  clauses need nothing more; they will take part when SQL sessions run on concurrent
-  transactions (D172).
+  forms are `25006` in PostgreSQL's and Oracle's dialects, D338). The rows a `SELECT` returns are
+  locked until its transaction ends, so another session's `FOR UPDATE` of them waits, fails with
+  `55P03` (`NOWAIT`) or passes them by (`SKIP LOCKED`). That covers every table the query reads:
+  each table of a join (only those `OF` names, when it names some), the tables inside views and
+  subqueries, and tables without a primary key, whose rows are named by their row addresses. A
+  table on the nullable side of an outer join is `0A000`, unless `OF` leaves it out; so are
+  `GROUP BY`, `DISTINCT`, `HAVING`, aggregates (MySQL's dialect locks the rows an aggregate reads)
+  and set operations inside a view. `WITH` queries, functions and temporary tables lock nothing,
+  and an `OF` name that is not in the `FROM` list is `42P01`.
 - **Isolation levels.** `SET TRANSACTION`, `BEGIN ISOLATION LEVEL` and each dialect's forms are
   accepted. A block runs strict serializable on the one writer by default, which meets every
   level's guarantees; `REPEATABLE READ` (or `SNAPSHOT`) and `SERIALIZABLE` run it beside other

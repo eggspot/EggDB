@@ -16,12 +16,17 @@ const CID: SqlType = SqlType::Catalog(CatalogType::Cid);
 
 const COLUMNS: [(&str, &str, SqlType); 6] = [
     ("tableoid", crate::temp_tables::TABLE_OID_COLUMN, OID),
-    ("ctid", "\u{2}ctid", TID),
+    ("ctid", ROW_ADDRESS_COLUMN, TID),
     ("xmin", "\u{2}xmin", XID),
     ("cmin", "\u{2}cmin", CID),
     ("xmax", "\u{2}xmax", XID),
     ("cmax", "\u{2}cmax", CID),
 ];
+
+/// The hidden column a table's system-column relation shows each row's address in, `ctid`.
+pub(crate) const ROW_ADDRESS_COLUMN: &str = "\u{2}ctid";
+/// The type of [`ROW_ADDRESS_COLUMN`].
+pub(crate) const ROW_ADDRESS_TYPE: SqlType = TID;
 
 const ORACLE_ROWID: (&str, &str) = ("rowid", "\u{2}rowid");
 const ROWID_DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -176,6 +181,21 @@ fn keyed_place(suffix: &[u8]) -> (u64, u64) {
 
 fn place_of(number: u64) -> (u64, u64) {
     (number / MAX_HEAP_TUPLES_PER_PAGE, number % MAX_HEAP_TUPLES_PER_PAGE + 1)
+}
+
+/// The stored key of the row of `table`, a table without a primary key, whose address
+/// [`ROW_ADDRESS_COLUMN`] shows as `address`; `None` for an address no row of it can have.
+pub(crate) fn row_key_at_address(table: &TableDefinition, address: &str) -> Option<Vec<u8>> {
+    let (block, offset) = address.trim().strip_prefix('(')?.strip_suffix(')')?.split_once(',')?;
+    let block: u64 = block.trim().parse().ok()?;
+    let offset: u64 = offset.trim().parse().ok()?;
+    if !(1..=MAX_HEAP_TUPLES_PER_PAGE).contains(&offset) || !table.primary_key.is_empty() {
+        return None;
+    }
+    let row_id = block.checked_mul(MAX_HEAP_TUPLES_PER_PAGE)?.checked_add(offset)?;
+    let mut key = rows_prefix(table.id);
+    key.extend_from_slice(&row_id.to_be_bytes());
+    Some(key)
 }
 
 /// The Oracle `ROWID` of the row whose primary key holds `values[1..]` in the table whose OID
