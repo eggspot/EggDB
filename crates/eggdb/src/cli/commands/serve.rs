@@ -1026,6 +1026,9 @@ impl Session<'_> {
             auth_rules: config.auth_rules.clone(),
             fips_only: fips_requested(&options),
         });
+        let tds_coordinator = tds_credentials
+            .as_ref()
+            .and_then(|_| ms_dtc_coordinator(&self.request.file));
         let tds_config = tds_credentials.map(|credentials| eggdb_tdswire::ServerConfig {
             user: config.user.clone(),
             credentials,
@@ -1037,6 +1040,7 @@ impl Session<'_> {
             log_batches: options.log_batches,
             tls: tls.as_ref().map(|setup| Arc::clone(&setup.tds)),
             auth_rules: config.auth_rules.clone(),
+            coordinator: tds_coordinator,
         });
         let sockets = Sockets {
             postgresql: socket_path.clone(),
@@ -3056,5 +3060,23 @@ fn exit_when_idle(db: &eggdb::Database, idle: std::time::Duration, archive_to: O
         }
         stop_signals::request();
         return;
+    }
+}
+
+fn ms_dtc_coordinator(
+    file: &std::path::Path,
+) -> Option<Arc<dyn eggdb_tdswire::distributed::TransactionCoordinator>> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let place = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let digest = eggdb_crypto::sha256(place.to_string_lossy().as_bytes());
+    let id = digest.first_chunk::<16>().copied().unwrap_or_default();
+    match eggdb_tdswire::distributed::MsDtc::connect("EggDB", id) {
+        Ok(coordinator) => Some(Arc::new(coordinator)),
+        Err(error) => {
+            eprintln!("eggdb serve: distributed transactions over TDS are off: {error}");
+            None
+        }
     }
 }

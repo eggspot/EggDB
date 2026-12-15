@@ -205,6 +205,7 @@ impl DatabaseDirectory for MemoryDirectory {
 pub struct Limits {
     pub idle_timeout: Option<Duration>,
     pub memory_budget: Arc<eggdb_platform::connection_limits::MemoryBudget>,
+    pub coordinator: Option<Arc<dyn eggdb_tdswire::distributed::TransactionCoordinator>>,
 }
 
 pub struct TestServer {
@@ -258,6 +259,7 @@ impl TestServer {
             log_batches: true,
             tls,
             auth_rules: None,
+            coordinator: limits.coordinator,
         };
         let thread_stop = Arc::clone(&stop);
         let thread_logged = Arc::clone(&logged);
@@ -292,6 +294,7 @@ impl TestServer {
             log_batches: true,
             tls: None,
             auth_rules: None,
+            coordinator: None,
         };
         let thread_stop = Arc::clone(&stop);
         let thread_logged = Arc::clone(&logged);
@@ -746,6 +749,13 @@ pub fn parse_tokens(body: &[u8]) -> Vec<Token> {
                 let length = usize::from(u16_at(body, at));
                 let end = at + 2 + length;
                 let kind = body[at + 2];
+                if kind == 15 {
+                    let size = u32::from_le_bytes(body[at + 3..at + 7].try_into().unwrap()) as usize;
+                    let token = body[at + 7..at + 7 + size].to_vec();
+                    tokens.push(Token::EnvChange { kind, new: token, old: Vec::new() });
+                    at += 7 + size + 1;
+                    continue;
+                }
                 let mut cursor = at + 3;
                 let mut value = || {
                     let count = usize::from(body[cursor]);

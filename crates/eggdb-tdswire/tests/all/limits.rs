@@ -35,6 +35,7 @@ fn an_idle_connection_is_closed_after_the_idle_timeout() {
         Limits {
             idle_timeout: Some(IDLE_TIMEOUT),
             memory_budget: Arc::default(),
+            coordinator: None,
         },
     );
     let mut busy = Client::login(server.address);
@@ -61,6 +62,7 @@ fn a_message_past_the_memory_budget_closes_its_connection_with_error_701() {
         Limits {
             idle_timeout: None,
             memory_budget: Arc::clone(&budget),
+            coordinator: None,
         },
     );
     let mut client = Client::login(server.address);

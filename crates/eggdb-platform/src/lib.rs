@@ -29,6 +29,8 @@
 //!   gracefully;
 //! - [`connection_limits`]: the login slots, timeouts and memory budget every protocol server
 //!   shares, so no client can lock others out or exhaust the server;
+//! - [`dtc`]: the machine's distributed transaction coordinator, MS DTC on Windows, which a
+//!   server joins as a resource manager for SQL Server's distributed transactions;
 //! - [`window`]: native windows for the GUI: open one, present RGBA frames, read its keyboard,
 //!   resize, scale and close events.
 //!
@@ -47,6 +49,7 @@ pub mod connection_limits;
 mod cpus;
 mod database_file;
 pub mod dbus;
+pub mod dtc;
 mod error;
 pub mod fonts;
 mod file_clone;

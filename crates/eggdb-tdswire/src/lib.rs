@@ -29,6 +29,9 @@
 //!   and mssql-jdbc run parameterized statements; transaction manager requests begin, commit
 //!   and roll back transactions, and the connection-reset flag of pooled connections resets
 //!   the session.
+//! - [`distributed`] joins MS DTC's distributed transactions: the coordinator's address,
+//!   enlisting in a transaction a client exported, and promoting a local transaction, with
+//!   two-phase commit through prepared transactions that outlive the connection and a restart.
 //! - Bulk loads run as SQL Server runs them for `bcp in` and `SqlBulkCopy`: an `INSERT BULK`
 //!   statement, then a bulk load message whose rows [`bulk`] reads as they arrive and
 //!   [`eggdb_sql::Session::execute_bulk_load`] loads in one statement; `SET FMTONLY ON` and
@@ -42,6 +45,7 @@ mod auth;
 pub mod bulk;
 pub mod client;
 mod connection;
+pub mod distributed;
 pub mod messages;
 mod procedures;
 pub mod rpc;

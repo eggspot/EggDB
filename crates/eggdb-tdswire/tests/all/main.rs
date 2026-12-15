@@ -4,6 +4,7 @@ mod batch_logic;
 mod bulk_load;
 mod common;
 mod databases;
+mod distributed;
 mod documented_examples;
 mod hostile_packets;
 mod limits;

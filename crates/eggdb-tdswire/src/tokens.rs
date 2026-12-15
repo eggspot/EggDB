@@ -31,6 +31,10 @@ const ENV_COLLATION: u8 = 7;
 const ENV_BEGIN_TRANSACTION: u8 = 8;
 pub(crate) const ENV_COMMIT_TRANSACTION: u8 = 9;
 pub(crate) const ENV_ROLLBACK_TRANSACTION: u8 = 10;
+const ENV_ENLIST_DTC_TRANSACTION: u8 = 11;
+pub(crate) const ENV_DEFECT_TRANSACTION: u8 = 12;
+const ENV_PROMOTE_TRANSACTION: u8 = 15;
+pub(crate) const ENV_TRANSACTION_ENDED: u8 = 17;
 const ENV_RESET_CONNECTION: u8 = 18;
 const OUTPUT_PARAMETER: u8 = 0x01;
 const NULLABLE: u16 = 0x0001;
@@ -95,6 +99,22 @@ pub(crate) fn env_change_begin(descriptor: u64) -> Vec<u8> {
     body.extend_from_slice(&descriptor.to_le_bytes());
     body.push(0);
     with_length(ENVCHANGE, body)
+}
+
+pub(crate) fn env_change_enlisted(descriptor: u64) -> Vec<u8> {
+    let mut body = vec![ENV_ENLIST_DTC_TRANSACTION, 8];
+    body.extend_from_slice(&descriptor.to_le_bytes());
+    body.push(0);
+    with_length(ENVCHANGE, body)
+}
+
+pub(crate) fn env_change_promoted(token: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(token.len()).unwrap_or(u32::MAX);
+    let mut out = vec![ENVCHANGE, 1, 0, ENV_PROMOTE_TRANSACTION];
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(token.get(..length as usize).unwrap_or(token));
+    out.push(0);
+    out
 }
 
 pub(crate) fn env_change_end(kind: u8, descriptor: u64) -> Vec<u8> {

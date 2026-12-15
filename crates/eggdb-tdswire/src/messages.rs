@@ -505,9 +505,16 @@ pub enum TransactionRequest {
         /// The save point's name.
         name: String,
     },
-    /// A request for a distributed transaction (get the DTC address, propagate or promote a
-    /// transaction), named by its request type.
-    Distributed(u16),
+    /// Ask for the address of the distributed transaction coordinator (`TM_GET_DTC_ADDRESS`).
+    CoordinatorAddress,
+    /// Enlist in the distributed transaction the cookie names, or leave the current one when
+    /// the cookie is empty (`TM_PROPAGATE_XACT`).
+    Propagate {
+        /// The transaction cookie the client's coordinator exported.
+        cookie: Vec<u8>,
+    },
+    /// Turn the local transaction into a distributed one (`TM_PROMOTE_XACT`).
+    Promote,
 }
 
 /// A transaction manager request: what it asks for and the transaction descriptor of its
@@ -542,6 +549,19 @@ fn isolation_level(body: &[u8], at: &mut usize) -> Result<u8, MalformedMessage> 
     }
     *at += 1;
     Ok(level)
+}
+
+fn us_varbyte(body: &[u8], at: &mut usize) -> Result<Vec<u8>, MalformedMessage> {
+    if *at == body.len() {
+        return Ok(Vec::new());
+    }
+    let length = usize::from(u16_le(body, *at)?);
+    let start = *at + 2;
+    let bytes = body
+        .get(start..start + length)
+        .ok_or(malformed("the message ends early"))?;
+    *at = start + length;
+    Ok(bytes.to_vec())
 }
 
 fn optional_name(body: &[u8], at: &mut usize) -> Result<String, MalformedMessage> {
@@ -597,10 +617,14 @@ pub fn parse_transaction_manager_request(
         TM_SAVE_XACT => TransactionRequest::Save {
             name: optional_name(body, &mut at)?,
         },
-        TM_GET_DTC_ADDRESS | TM_PROPAGATE_XACT | TM_PROMOTE_XACT => {
-            at = body.len();
-            TransactionRequest::Distributed(kind)
+        TM_GET_DTC_ADDRESS => {
+            us_varbyte(body, &mut at)?;
+            TransactionRequest::CoordinatorAddress
         }
+        TM_PROPAGATE_XACT => TransactionRequest::Propagate {
+            cookie: us_varbyte(body, &mut at)?,
+        },
+        TM_PROMOTE_XACT => TransactionRequest::Promote,
         _ => return Err(malformed("an unknown transaction manager request")),
     };
     if at != body.len() {
@@ -897,12 +921,28 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_transaction_manager_request(&transaction_request(1, &[9, 9, 9]))
+            parse_transaction_manager_request(&transaction_request(1, &[3, 0, 9, 8, 7]))
                 .unwrap()
                 .request,
-            TransactionRequest::Distributed(1)
+            TransactionRequest::Propagate {
+                cookie: vec![9, 8, 7]
+            }
+        );
+        assert_eq!(
+            parse_transaction_manager_request(&transaction_request(0, &[0, 0]))
+                .unwrap()
+                .request,
+            TransactionRequest::CoordinatorAddress
+        );
+        assert_eq!(
+            parse_transaction_manager_request(&transaction_request(6, &[]))
+                .unwrap()
+                .request,
+            TransactionRequest::Promote
         );
         for bad in [
+            transaction_request(1, &[9, 9, 9]),
+            transaction_request(6, &[1]),
             transaction_request(5, &[6]),
             transaction_request(5, &[2, 3, b'a', 0]),
             transaction_request(7, &[0, 0, 0]),

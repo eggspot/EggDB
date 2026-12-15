@@ -4,6 +4,8 @@ use eggdb_platform::local_socket::LocalStream;
 use eggdb_tls::{SessionInfo, TlsStream};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -86,6 +88,7 @@ impl Write for TdsStream {
 pub(crate) enum WireError {
     Closed,
     Stopping,
+    Interrupted,
     TimedOut,
     TooLarge,
     OverBudget,
@@ -121,6 +124,7 @@ pub(crate) struct Wire<'a> {
     read_timeout: Duration,
     pub(crate) packet_size: usize,
     pub(crate) spid: u16,
+    pub(crate) interrupt: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> Wire<'a> {
@@ -166,6 +170,7 @@ impl<'a> Wire<'a> {
             read_timeout: POLL_INTERVAL,
             packet_size: DEFAULT_PACKET_SIZE,
             spid: 0,
+            interrupt: None,
         }
     }
 
@@ -192,9 +197,18 @@ impl<'a> Wire<'a> {
         }
     }
 
-    fn read_exact(&mut self, buffer: &mut [u8]) -> Result<(), WireError> {
+    fn interrupted(&self) -> bool {
+        self.interrupt
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn read_exact(&mut self, buffer: &mut [u8], between_messages: bool) -> Result<(), WireError> {
         let mut filled = 0;
         while filled < buffer.len() {
+            if between_messages && filled == 0 && self.interrupted() {
+                return Err(WireError::Interrupted);
+            }
             let wait = self.next_wait()?;
             if wait != self.read_timeout {
                 self.stream
@@ -277,11 +291,11 @@ impl<'a> Wire<'a> {
         first: bool,
     ) -> Result<Packet, WireError> {
         let mut header = [0u8; HEADER_BYTES];
-        self.read_exact(&mut header[..1])?;
+        self.read_exact(&mut header[..1], first)?;
         if first && header[0] == TLS_HANDSHAKE {
             return Err(WireError::Tls);
         }
-        self.read_exact(&mut header[1..])?;
+        self.read_exact(&mut header[1..], false)?;
         let length = usize::from(u16::from_be_bytes([header[2], header[3]]));
         if length < HEADER_BYTES {
             return Err(WireError::Malformed("a packet is shorter than its header"));
@@ -299,7 +313,7 @@ impl<'a> Wire<'a> {
             let chunk = (payload - read).min(READ_CHUNK_BYTES);
             let start = body.len();
             body.resize(start + chunk, 0);
-            self.read_exact(&mut body[start..])?;
+            self.read_exact(&mut body[start..], false)?;
             read += chunk;
         }
         Ok(Packet {

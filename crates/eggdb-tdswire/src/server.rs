@@ -1,6 +1,7 @@
 use crate::auth::TdsCredentials;
 use crate::connection::{refuse_too_many, serve_connection};
-use crate::wire::Wire;
+use crate::distributed::{Answer, Resolution, Resolutions, TransactionCoordinator, recovery_of};
+use crate::wire::{POLL_INTERVAL, Wire};
 use eggdb_platform::connection_limits::{
     LoginSlots, LoginTicket, MAX_LOGINS_IN_PROGRESS, MemoryBudget,
 };
@@ -8,7 +9,7 @@ use eggdb_platform::local_socket::{LocalListener, LocalStream};
 use eggdb_sql::{CancelSignal, DatabaseDirectory, FixedDatabases, KeyValueStore};
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 pub use eggdb_listener::{ListenError, listen, listen_on_loopback};
@@ -63,6 +64,10 @@ pub struct ServerConfig {
     /// The rule file that picks how stored roles log in (`--auth-rules`), as on the PostgreSQL
     /// listener; `oauth` is refused, TDS clients having no `OAUTHBEARER`.
     pub auth_rules: Option<std::sync::Arc<eggdb_auth::AuthRules>>,
+    /// The distributed transaction coordinator connections enlist through (#145), MS DTC on
+    /// Windows ([`crate::distributed::MsDtc`]); without one, the distributed transaction
+    /// requests are refused with error 8501.
+    pub coordinator: Option<Arc<dyn TransactionCoordinator>>,
 }
 
 pub(crate) struct Shared<'a> {
@@ -75,6 +80,7 @@ pub(crate) struct Shared<'a> {
     pub(crate) connections: AtomicUsize,
     pub(crate) ended_by_stop: AtomicUsize,
     pub(crate) running: Mutex<Vec<(u32, CancelSignal)>>,
+    pub(crate) resolutions: Arc<Resolutions>,
 }
 
 impl Shared<'_> {
@@ -174,10 +180,20 @@ pub fn serve_directory_with_local<D: DatabaseDirectory + Sync>(
         connections: AtomicUsize::new(0),
         ended_by_stop: AtomicUsize::new(0),
         running: Mutex::new(Vec::new()),
+        resolutions: Arc::default(),
     };
     let refusing = AtomicUsize::new(0);
     let next_connection_id = AtomicU32::new(51);
     std::thread::scope(|scope| {
+        if let Some(coordinator) = config.coordinator.as_deref() {
+            let shared = &shared;
+            let started = std::thread::Builder::new()
+                .name("eggdb-tds-dtc".into())
+                .spawn_scoped(scope, move || resolve_distributed(shared, directory, coordinator));
+            if let Err(error) = started {
+                log(&format!("starting the distributed transaction thread failed: {error}"));
+            }
+        }
         while !stop() {
             let Some(stream) = accept_next(listener, local, log) else {
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -235,6 +251,112 @@ pub fn serve_directory_with_local<D: DatabaseDirectory + Sync>(
         shared.cancel_running();
     });
     Ok(shared.ended_by_stop.load(Ordering::Acquire))
+}
+
+const IN_DOUBT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+struct InDoubt {
+    database: String,
+    gid: String,
+    recovery: Vec<u8>,
+}
+
+fn settle<D: DatabaseDirectory>(directory: &D, database: &str, gid: &str, commit: bool) -> Result<(), String> {
+    let store = directory
+        .attach(database)
+        .ok_or_else(|| format!("database \"{database}\" is no longer served"))?;
+    let settled = if commit {
+        store.commit_prepared(gid)
+    } else {
+        store.rollback_prepared(gid)
+    };
+    settled.map(drop).map_err(|error| error.message().to_owned())
+}
+
+fn ask_after_restart<D: DatabaseDirectory>(
+    shared: &Shared<'_>,
+    directory: &D,
+    coordinator: &dyn TransactionCoordinator,
+    in_doubt: Vec<InDoubt>,
+) -> Vec<InDoubt> {
+    let mut still = Vec::new();
+    for transaction in in_doubt {
+        let settled = match coordinator.outcome_after_restart(&transaction.recovery) {
+            Ok(Some(commit)) => settle(directory, &transaction.database, &transaction.gid, commit),
+            Ok(None) => {
+                still.push(transaction);
+                continue;
+            }
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = settled {
+            (shared.log)(&format!(
+                "distributed transaction {} in database \"{}\" stays prepared: {reason}",
+                transaction.gid, transaction.database
+            ));
+            still.push(transaction);
+        }
+    }
+    still
+}
+
+fn prepared_distributed<D: DatabaseDirectory>(shared: &Shared<'_>, directory: &D) -> Vec<InDoubt> {
+    let mut found = Vec::new();
+    for database in directory.names() {
+        let Some(store) = directory.attach(&database) else {
+            continue;
+        };
+        match store.prepared_transactions() {
+            Ok(prepared) => found.extend(prepared.into_iter().filter_map(|transaction| {
+                recovery_of(&transaction.gid).map(|recovery| InDoubt {
+                    database: database.clone(),
+                    gid: transaction.gid,
+                    recovery,
+                })
+            })),
+            Err(error) => (shared.log)(&format!(
+                "listing the prepared transactions of database \"{database}\" failed: {}",
+                error.message()
+            )),
+        }
+    }
+    found
+}
+
+fn apply_resolution<D: DatabaseDirectory>(shared: &Shared<'_>, directory: &D, resolution: Resolution) {
+    let answer = match settle(directory, &resolution.database, &resolution.gid, resolution.commit) {
+        Ok(()) if resolution.commit => Answer::Committed,
+        Ok(()) => Answer::Aborted,
+        Err(reason) => {
+            (shared.log)(&format!(
+                "applying the outcome of distributed transaction {} failed: {reason}",
+                resolution.gid
+            ));
+            Answer::Failed
+        }
+    };
+    (resolution.reply)(answer);
+}
+
+fn resolve_distributed<D: DatabaseDirectory>(
+    shared: &Shared<'_>,
+    directory: &D,
+    coordinator: &dyn TransactionCoordinator,
+) {
+    let found = prepared_distributed(shared, directory);
+    let mut in_doubt = ask_after_restart(shared, directory, coordinator, found);
+    coordinator.recovery_finished();
+    let mut asked_at = Instant::now();
+    while !(shared.stop)() {
+        if let Some(resolution) = shared.resolutions.next(POLL_INTERVAL) {
+            apply_resolution(shared, directory, resolution);
+        }
+        if !in_doubt.is_empty() && asked_at.elapsed() >= IN_DOUBT_RETRY_INTERVAL {
+            in_doubt = ask_after_restart(shared, directory, coordinator, in_doubt);
+            asked_at = Instant::now();
+        }
+    }
+    shared.resolutions.fail_all();
 }
 
 enum Accepted {

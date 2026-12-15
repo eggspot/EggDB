@@ -1042,9 +1042,21 @@ What the server does:
   `ROLLBACK` do (a commit or rollback that begins the next transaction too included) and report
   the transaction descriptor the driver sends back. A save point (`SqlTransaction.Save`, `SAVE
   TRANSACTION name`) is recorded, and rolling back to it is error 40517 with the transaction kept
-  (D138); distributed transactions are error 40517. mssql-jdbc's `setAutoCommit(false)`, `commit()` and
-  `rollback()` send `SET IMPLICIT_TRANSACTIONS ON` and `IF @@TRANCOUNT > 0 COMMIT TRAN` batches,
-  which run as above.
+  (D138). The isolation level `BeginTransaction(IsolationLevel)` asks for is set first.
+  mssql-jdbc's `setAutoCommit(false)`, `commit()` and `rollback()` send `SET IMPLICIT_TRANSACTIONS
+  ON` and `IF @@TRANCOUNT > 0 COMMIT TRAN` batches, which run as above.
+- **Distributed transactions** (`TransactionScope`, `EnlistTransaction`, COM+) go through MS DTC
+  on Windows, which `eggdb serve` joins as a resource manager when the MS DTC service runs: the
+  driver gets the coordinator's address, enlists the connection in the transaction its
+  coordinator exported, or promotes a local transaction when a second resource joins it. The
+  session's work runs in one transaction block (at serializable isolation, beside other writers,
+  unless the transaction asks for another level); when MS DTC asks, it is prepared as `PREPARE
+  TRANSACTION 'msdtc:...'` does, so it outlives the connection and a restart, and the commit or
+  abort MS DTC decides is applied whether or not the connection is still open. A server that
+  restarts with such prepared transactions asks MS DTC how each ended, and `SELECT * FROM
+  pg_prepared_xacts` (or `XA RECOVER`) lists any still in doubt. Without MS DTC (on other systems,
+  or when its service is stopped) the requests are error 8501; a block that already ran on the one
+  writer, or a store that runs no writers beside it, can only end in one phase.
 - **Pooled connections**: when SqlClient hands out a pooled connection again it asks for a reset
   with its next request; the server rolls back the open transaction (unless asked to keep it),
   puts every `SET` option back as after login and acknowledges the reset first. Prepared handles

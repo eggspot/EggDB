@@ -1,4 +1,5 @@
 mod classifier_catalog;
+mod coordinated;
 mod cursors;
 pub(crate) mod database_switch;
 mod event_triggers;

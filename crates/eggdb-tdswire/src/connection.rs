@@ -1,4 +1,7 @@
+mod distributed_requests;
+
 use crate::attention::AttentionWatch;
+use distributed_requests::DistributedPart;
 use crate::bulk::{BulkInput, BulkLoadError, BulkReader};
 use crate::messages::{
     ATTENTION, BULK_LOAD, ENCRYPT_CLIENT_CERT, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON,
@@ -53,6 +56,17 @@ const TOO_MANY_RESULT_COLUMNS: u32 = 1056;
 const BULK_DATA_INCORRECT: u16 = 4804;
 const BULK_COLUMN_LENGTH: u16 = 4815;
 const BULK_COLUMN_TYPE: u16 = 4816;
+
+fn isolation_name(level: u8) -> Option<&'static str> {
+    match level {
+        1 => Some("READ UNCOMMITTED"),
+        2 => Some("READ COMMITTED"),
+        3 => Some("REPEATABLE READ"),
+        4 => Some("SERIALIZABLE"),
+        5 => Some("SNAPSHOT"),
+        _ => None,
+    }
+}
 
 fn bracketed(name: &str) -> String {
     format!("[{}]", name.replace(']', "]]"))
@@ -191,7 +205,7 @@ pub(crate) fn report_wire_error(shared: &Shared<'_>, wire: &mut Wire<'_>, error:
                 )],
             );
         }
-        WireError::Closed | WireError::Stopping | WireError::Io => {}
+        WireError::Closed | WireError::Stopping | WireError::Interrupted | WireError::Io => {}
     }
 }
 
@@ -754,6 +768,8 @@ fn serve_databases<'a, 'd, D: DatabaseDirectory>(
                 shared,
                 next_transaction: 1,
                 transaction: None,
+                distributed: None,
+                ended_distributed: None,
                 prepared: PreparedBatches::default(),
                 acknowledge_reset: false,
                 attention,
@@ -802,10 +818,18 @@ pub(crate) struct Connection<'a> {
     pub(crate) shared: &'a Shared<'a>,
     next_transaction: u64,
     transaction: Option<u64>,
+    distributed: Option<DistributedPart>,
+    ended_distributed: Option<u64>,
     pub(crate) prepared: PreparedBatches,
     acknowledge_reset: bool,
     attention: AttentionWatch,
     attention_acknowledged: bool,
+}
+
+impl Drop for Connection<'_> {
+    fn drop(&mut self) {
+        self.abandon_distributed();
+    }
 }
 
 pub(crate) struct PendingDone {
@@ -833,6 +857,10 @@ impl Connection<'_> {
             self.wire.deadline = None;
             let message = match next {
                 Ok(Incoming::Message(message)) => message,
+                Err(WireError::Interrupted) => {
+                    self.answer_coordinator(session);
+                    continue;
+                }
                 Err(WireError::TimedOut) => {
                     (self.shared.log)(&format!(
                         "{}  closed after the idle timeout",
@@ -992,6 +1020,9 @@ impl Connection<'_> {
 
     fn reset(&mut self, session: &mut Session<'_>, keep_transaction: bool) {
         let keep_transaction = keep_transaction && self.transaction.is_some();
+        if !keep_transaction {
+            self.abandon_distributed();
+        }
         if let Err(error) = session.reset_connection(keep_transaction) {
             (self.shared.log)(&format!(
                 "{}  the connection reset could not roll back: {}",
@@ -1007,13 +1038,21 @@ impl Connection<'_> {
 
     pub(crate) fn begin_response(&mut self) -> bool {
         self.wire.begin_message(TABULAR_RESULT);
-        if std::mem::take(&mut self.acknowledge_reset) {
-            return self
+        if std::mem::take(&mut self.acknowledge_reset)
+            && self
                 .wire
                 .write(&tokens::env_change_reset_acknowledged())
-                .is_ok();
+                .is_err()
+        {
+            return false;
         }
-        true
+        match self.ended_distributed.take() {
+            Some(descriptor) => self
+                .wire
+                .write(&tokens::env_change_end(tokens::ENV_TRANSACTION_ENDED, descriptor))
+                .is_ok(),
+            None => true,
+        }
     }
 
     fn send_response(&mut self, body: &[u8]) -> bool {
@@ -1036,11 +1075,6 @@ impl Connection<'_> {
         self.send_response(&body)
     }
 
-    fn send_not_supported(&mut self, what: &str) -> bool {
-        let text = format!("{what} are not supported in this version of EggDB.");
-        self.send_error(NOT_SUPPORTED, 16, &text)
-    }
-
     fn transaction_request(&mut self, session: &mut Session<'_>, body: &[u8]) -> bool {
         let request = match parse_transaction_manager_request(body) {
             Ok(request) => request,
@@ -1053,8 +1087,16 @@ impl Connection<'_> {
                 return false;
             }
         };
+        if let Some(handled) = self.end_distributed(session, &request.request) {
+            return handled;
+        }
         let text = match &request.request {
-            TransactionRequest::Begin { .. } => "BEGIN TRANSACTION".to_owned(),
+            TransactionRequest::Begin {
+                isolation_level, ..
+            } => match isolation_name(*isolation_level) {
+                Some(level) => format!("SET TRANSACTION ISOLATION LEVEL {level}; BEGIN TRANSACTION"),
+                None => "BEGIN TRANSACTION".to_owned(),
+            },
             TransactionRequest::Commit {
                 begin_next: None, ..
             } => "COMMIT TRANSACTION".to_owned(),
@@ -1076,9 +1118,13 @@ impl Connection<'_> {
             TransactionRequest::Save { name } => {
                 format!("SAVE TRANSACTION {}", bracketed(name))
             }
-            TransactionRequest::Distributed(_) => {
-                return self.send_not_supported("Distributed transactions");
+            TransactionRequest::CoordinatorAddress => {
+                return self.send_coordinator_address(session);
             }
+            TransactionRequest::Propagate { cookie } => {
+                return self.propagate(session, cookie);
+            }
+            TransactionRequest::Promote => return self.promote(session),
         };
         if self.shared.config.log_batches {
             (self.shared.log)(&format!(
