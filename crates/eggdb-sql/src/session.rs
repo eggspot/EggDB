@@ -3574,9 +3574,9 @@ impl<'s> Session<'s> {
         let dialect = self.dialect;
         let refuses_writes = self.transaction_is_read_only();
         if refuses_writes
-            && let Some(command) = self.statement_row_locking
+            && self.statement_row_locking.is_some()
             && matches!(dialect, Dialect::PostgreSql | Dialect::Oracle)
-            && self.locks_permanent_rows(binding, statement)
+            && let Some(command) = self.permanent_row_locking(binding, statement)
         {
             let refused = Err(read_only::refused_in_read_only_transaction(command));
             return self.failing_block_on_error(refused);

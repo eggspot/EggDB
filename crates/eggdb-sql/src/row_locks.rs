@@ -486,9 +486,10 @@ fn lock_rows(
     let Some(locking) = select.locking.take() else {
         return Ok(());
     };
+    let exclusive = locking.exclusive();
     let mut finder = TargetFinder {
         reader,
-        clause: if locking.exclusive { "FOR UPDATE" } else { "FOR SHARE" },
+        clause: if exclusive { "FOR UPDATE" } else { "FOR SHARE" },
         named: locking.of,
         found_named: Vec::new(),
         hidden_columns: 0,
@@ -534,7 +535,7 @@ fn lock_rows(
             };
             rest = after;
             let locked_now = match target.row_key(part) {
-                Some(key) => lock_row(&key, locking.exclusive, wait)?,
+                Some(key) => lock_row(&key, exclusive, wait)?,
                 None => false,
             };
             if !locked_now {

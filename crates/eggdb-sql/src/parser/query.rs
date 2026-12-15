@@ -729,8 +729,13 @@ impl Parser<'_> {
                 self.expect_word("share")?;
                 self.expect_word("mode")?;
                 let held = locking.take();
+                let strength = held
+                    .as_ref()
+                    .map_or(crate::ast::RowLockStrength::Share, |held| {
+                        held.strength.max(crate::ast::RowLockStrength::Share)
+                    });
                 locking = Some(crate::ast::RowLocking {
-                    exclusive: held.as_ref().is_some_and(|held| held.exclusive),
+                    strength,
                     wait: crate::ast::RowLockWait::Wait,
                     of: held.map(|held| held.of).unwrap_or_default(),
                 });
@@ -1009,24 +1014,27 @@ impl Parser<'_> {
         &mut self,
         earlier: Option<crate::ast::RowLocking>,
     ) -> SqlResult<crate::ast::RowLocking> {
+        use crate::ast::RowLockStrength;
         let mut locking = earlier.unwrap_or(crate::ast::RowLocking {
-            exclusive: false,
+            strength: RowLockStrength::KeyShare,
             wait: crate::ast::RowLockWait::Wait,
             of: Vec::new(),
         });
         while self.take_word("for") {
-            if self.take_word("update") {
-                locking.exclusive = true;
-            } else if !self.take_word("share") {
-                if self.take_word("no") {
-                    self.expect_word("key")?;
-                    self.expect_word("update")?;
-                    locking.exclusive = true;
-                } else {
-                    self.expect_word("key")?;
-                    self.expect_word("share")?;
-                }
-            }
+            let strength = if self.take_word("update") {
+                RowLockStrength::Update
+            } else if self.take_word("share") {
+                RowLockStrength::Share
+            } else if self.take_word("no") {
+                self.expect_word("key")?;
+                self.expect_word("update")?;
+                RowLockStrength::NoKeyUpdate
+            } else {
+                self.expect_word("key")?;
+                self.expect_word("share")?;
+                RowLockStrength::KeyShare
+            };
+            locking.strength = locking.strength.max(strength);
             if self.take_word("of") {
                 loop {
                     let mut name = self.name()?;

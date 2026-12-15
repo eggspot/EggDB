@@ -1,6 +1,6 @@
 use super::{Block, Session};
 use crate::ast::{
-    CharacteristicsTarget, Query, Select, SetExpr, Statement, TableReference,
+    CharacteristicsTarget, GeneratedTable, Query, Select, SetExpr, Statement, TableReference,
     TransactionCharacteristics,
 };
 use crate::dialect::Dialect;
@@ -139,86 +139,99 @@ fn is_word(token: &Token<'_>, word: &str) -> bool {
     matches!(&token.kind, TokenKind::Word(found) if found.eq_ignore_ascii_case(word))
 }
 
-struct CommonTableInScope<'q> {
-    name: &'q str,
-    query: &'q Query,
-    entered: bool,
+fn is_permanent_table(name: &str) -> bool {
+    !crate::temporary::is_temporary_name(name) && !crate::temp_tables::is_temp_table(name)
 }
 
-fn locks_permanent_rows(statement: &Statement) -> bool {
-    let mut scope = Vec::new();
-    match statement {
-        Statement::Select(select) => select_locks_permanent_rows(select, &mut scope),
-        Statement::Query(query) => query_locks_permanent_rows(query, &mut scope),
-        _ => false,
-    }
+fn label_of(reference: &TableReference) -> &str {
+    reference
+        .alias
+        .as_deref()
+        .unwrap_or_else(|| crate::schemas::base_name(&reference.name.text))
 }
 
-fn query_locks_permanent_rows<'q>(
-    query: &'q Query,
-    scope: &mut Vec<CommonTableInScope<'q>>,
-) -> bool {
-    let outer = scope.len();
-    scope.extend(query.with.iter().map(|table| CommonTableInScope {
-        name: table.name.text.as_str(),
-        query: &table.query,
-        entered: false,
-    }));
-    let locks = set_locks_permanent_rows(&query.body, scope);
-    scope.truncate(outer);
-    locks
-}
-
-fn set_locks_permanent_rows<'q>(
-    body: &'q SetExpr,
-    scope: &mut Vec<CommonTableInScope<'q>>,
-) -> bool {
-    match body {
-        SetExpr::Select(select) => select_locks_permanent_rows(select, scope),
-        SetExpr::Query(inner) => query_locks_permanent_rows(inner, scope),
-        SetExpr::Operation(operation) => {
-            set_locks_permanent_rows(&operation.left, scope)
-                || set_locks_permanent_rows(&operation.right, scope)
-        }
-    }
-}
-
-fn select_locks_permanent_rows<'q>(
-    select: &'q Select,
-    scope: &mut Vec<CommonTableInScope<'q>>,
-) -> bool {
-    select.from.as_ref().is_some_and(|from| {
-        std::iter::once(&from.first)
-            .chain(from.joins.iter().map(|join| &join.table))
-            .any(|table| reference_locks_permanent_rows(table, scope))
+fn references_of(select: &Select) -> impl Iterator<Item = &TableReference> {
+    select.from.iter().flat_map(|from| {
+        std::iter::once(&from.first).chain(from.joins.iter().map(|join| &join.table))
     })
 }
 
-fn reference_locks_permanent_rows<'q>(
-    table: &'q TableReference,
-    scope: &mut Vec<CommonTableInScope<'q>>,
-) -> bool {
-    if let Some(derived) = &table.derived {
-        return query_locks_permanent_rows(&derived.query, scope);
+fn with_names<'q>(query: &'q Query, outer: &[&'q str]) -> Vec<&'q str> {
+    let mut names = outer.to_vec();
+    names.extend(query.with.iter().map(|table| table.name.text.as_str()));
+    names
+}
+
+fn reads_permanent_table(reference: &TableReference, ctes: &[&str]) -> bool {
+    if let Some(derived) = &reference.derived {
+        return query_reads_permanent_table(&derived.query, ctes);
     }
-    if table.generated.is_some() {
-        return false;
+    match reference.generated.as_deref() {
+        Some(GeneratedTable::SystemColumns(name)) => is_permanent_table(name),
+        Some(_) => false,
+        None => !ctes.contains(&reference.name.text.as_str()) && is_permanent_table(&reference.name.text),
     }
-    if let Some(at) = scope
-        .iter()
-        .rposition(|common| common.name == table.name.text)
-    {
-        if scope[at].entered {
-            return false;
+}
+
+fn query_reads_permanent_table(query: &Query, outer: &[&str]) -> bool {
+    let ctes = with_names(query, outer);
+    body_reads_permanent_table(&query.body, &ctes)
+}
+
+fn body_reads_permanent_table(body: &SetExpr, ctes: &[&str]) -> bool {
+    match body {
+        SetExpr::Select(select) => references_of(select).any(|reference| reads_permanent_table(reference, ctes)),
+        SetExpr::Query(inner) => query_reads_permanent_table(inner, ctes),
+        SetExpr::Operation(operation) => {
+            body_reads_permanent_table(&operation.left, ctes)
+                || body_reads_permanent_table(&operation.right, ctes)
         }
-        scope[at].entered = true;
-        let query = scope[at].query;
-        let locks = query_locks_permanent_rows(query, scope);
-        scope[at].entered = false;
-        return locks;
     }
-    !crate::temporary::is_temporary_name(&table.name.text)
-        && !crate::temp_tables::is_temp_table(&table.name.text)
+}
+
+fn select_row_locking(select: &Select, ctes: &[&str]) -> Option<&'static str> {
+    if let Some(locking) = &select.locking {
+        let locks_permanent = references_of(select)
+            .filter(|reference| locking.of.is_empty() || locking.of.iter().any(|name| name == label_of(reference)))
+            .any(|reference| reads_permanent_table(reference, ctes));
+        if locks_permanent {
+            return Some(locking.strength.command());
+        }
+    }
+    references_of(select)
+        .filter_map(|reference| reference.derived.as_deref())
+        .find_map(|derived| query_row_locking(&derived.query, ctes))
+}
+
+fn query_row_locking(query: &Query, outer: &[&str]) -> Option<&'static str> {
+    let ctes = with_names(query, outer);
+    query
+        .with
+        .iter()
+        .find_map(|table| query_row_locking(&table.query, &ctes))
+        .or_else(|| body_row_locking(&query.body, &ctes))
+}
+
+fn body_row_locking(body: &SetExpr, ctes: &[&str]) -> Option<&'static str> {
+    match body {
+        SetExpr::Select(select) => select_row_locking(select, ctes),
+        SetExpr::Query(inner) => query_row_locking(inner, ctes),
+        SetExpr::Operation(operation) => {
+            body_row_locking(&operation.left, ctes).or_else(|| body_row_locking(&operation.right, ctes))
+        }
+    }
+}
+
+/// The command a read-only transaction refuses `statement` as, when a locking clause of it
+/// locks rows of a permanent table (D338, #146): the tables of its `FROM` list, or those its
+/// `OF` list names, and every table of the views and subqueries among them, but not the `WITH`
+/// queries the clause's query reads, which PostgreSQL does not lock, nor temporary tables.
+fn permanent_row_locking(statement: &Statement) -> Option<&'static str> {
+    match statement {
+        Statement::Select(select) => select_row_locking(select, &[]),
+        Statement::Query(query) => query_row_locking(query, &[]),
+        _ => None,
+    }
 }
 
 fn before_any_query(what: &str) -> SqlError {
@@ -311,13 +324,13 @@ fn mysql_isolation(level: &str) -> String {
 }
 
 impl<'s> Session<'s> {
-    pub(super) fn locks_permanent_rows(
+    pub(super) fn permanent_row_locking(
         &mut self,
         binding: &crate::name_resolution::Binding<'_>,
         statement: &Statement,
-    ) -> bool {
+    ) -> Option<&'static str> {
         if !matches!(statement, Statement::Select(_) | Statement::Query(_)) {
-            return false;
+            return None;
         }
         let mut bound = statement.clone();
         self.read(|reader, tables| {
@@ -326,9 +339,10 @@ impl<'s> Session<'s> {
                 Statement::Query(query) => binding.query(reader, tables, query)?,
                 _ => {}
             }
-            Ok(locks_permanent_rows(&bound))
+            Ok(permanent_row_locking(&bound))
         })
-        .unwrap_or(false)
+        .ok()
+        .flatten()
     }
 
     pub(super) fn transaction_is_read_only(&self) -> bool {

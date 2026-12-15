@@ -835,3 +835,40 @@ fn show_transaction_isolation_gives_the_level_the_transaction_asked_for() {
         "22023"
     );
 }
+
+#[test]
+fn the_read_only_check_follows_the_parsed_locking_clause() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_session(&store);
+    answer(&mut session, "CREATE TABLE stakes (title text, share integer)");
+    answer(&mut session, "INSERT INTO stakes VALUES ('Bananas', 3)");
+    answer(&mut session, "CREATE TEMP TABLE picks (code integer)");
+    answer(&mut session, "INSERT INTO picks VALUES (1)");
+    answer(&mut session, "CREATE VIEW titles AS SELECT code, title FROM films");
+    answer(&mut session, "BEGIN READ ONLY");
+    assert_eq!(
+        answer(&mut session, "SELECT substring(title FROM 1 FOR share) AS part FROM stakes"),
+        "part\nBan\nSELECT 1"
+    );
+    assert_eq!(
+        answer(&mut session, "SELECT p.code FROM films f JOIN picks p ON p.code = f.code FOR UPDATE OF p"),
+        "code\n1\nSELECT 1"
+    );
+    assert_eq!(
+        answer(&mut session, "WITH chosen AS (SELECT code FROM films) SELECT code FROM chosen FOR UPDATE"),
+        "code\n1\nSELECT 1"
+    );
+    answer(&mut session, "COMMIT");
+    for (statement, command) in [
+        ("SELECT p.code FROM films f JOIN picks p ON p.code = f.code FOR SHARE OF f", "SELECT FOR SHARE"),
+        ("SELECT title FROM titles FOR NO KEY UPDATE", "SELECT FOR NO KEY UPDATE"),
+        ("SELECT t.code FROM (SELECT code FROM films FOR KEY SHARE) AS t", "SELECT FOR KEY SHARE"),
+        ("WITH chosen AS (SELECT code FROM films FOR UPDATE) SELECT code FROM chosen", "SELECT FOR UPDATE"),
+    ] {
+        answer(&mut session, "BEGIN READ ONLY");
+        let error = refusal(&mut session, statement);
+        assert_eq!(error.state().code(), "25006", "{statement}");
+        assert_eq!(error.message(), format!("cannot execute {command} in a read-only transaction"));
+        answer(&mut session, "ROLLBACK");
+    }
+}

@@ -2175,9 +2175,38 @@ pub(crate) enum ExtendedStatistics {
 /// the transaction ends. `of` names the `FROM` items whose rows are locked, every one when empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RowLocking {
-    pub(crate) exclusive: bool,
+    pub(crate) strength: RowLockStrength,
     pub(crate) wait: RowLockWait,
     pub(crate) of: Vec<String>,
+}
+
+impl RowLocking {
+    /// Whether the rows are locked against every other locker, as `FOR UPDATE` and
+    /// `FOR NO KEY UPDATE` lock them.
+    pub(crate) fn exclusive(&self) -> bool {
+        self.strength >= RowLockStrength::NoKeyUpdate
+    }
+}
+
+/// How strong a row locking clause is, weakest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum RowLockStrength {
+    KeyShare,
+    Share,
+    NoKeyUpdate,
+    Update,
+}
+
+impl RowLockStrength {
+    /// The command a read-only transaction refuses it as.
+    pub(crate) fn command(self) -> &'static str {
+        match self {
+            Self::KeyShare => "SELECT FOR KEY SHARE",
+            Self::Share => "SELECT FOR SHARE",
+            Self::NoKeyUpdate => "SELECT FOR NO KEY UPDATE",
+            Self::Update => "SELECT FOR UPDATE",
+        }
+    }
 }
 
 /// What a row locking clause does with a row another transaction holds.
