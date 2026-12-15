@@ -1,3 +1,4 @@
+mod block_writes;
 mod classifier_catalog;
 mod coordinated;
 mod cursors;

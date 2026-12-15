@@ -28,6 +28,7 @@ mod protocol;
 mod pubsub;
 mod scripting;
 mod server;
+mod sql_bridge;
 mod stream_groups;
 mod streams;
 mod transactions;
@@ -41,7 +42,8 @@ pub use eviction::{EvictingKeyspace, EvictionPolicy};
 pub use keyspace::{EntryVisitor, KeysRead, KeysWrite, Keyspace, MemoryKeyspace};
 pub use protocol::{ProtocolError, Reply, RequestReader, format_double};
 pub use scripting::Scripts;
-pub use server::{ServerConfig, serve, serve_with_logins};
+pub use server::{ServerConfig, serve, serve_with_logins, serve_with_sql};
+pub use sql_bridge::{SqlAnswer, SqlSession, SqlSessions};
 pub use transactions::execute_with_transactions;
 pub use value::{Data, Entry, SortedSet};
 

@@ -34,6 +34,9 @@ pub struct Client {
     /// The wrong passwords given on this connection; at [`MOST_FAILED_LOGINS`] the server
     /// answers and closes it.
     pub failed_logins: u32,
+    /// The stored role it logged in as with `AUTH <user> <password>`, or `None` for the
+    /// server's own user; `EGGDB.SQL` runs as it (#147).
+    pub user: Option<String>,
 }
 
 /// How many wrong passwords one connection may give before the server closes it.

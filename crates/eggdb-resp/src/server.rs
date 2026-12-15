@@ -308,13 +308,15 @@ struct Shared<'s> {
     notifications: &'s Notifications,
     scripts: &'s Scripts,
     logins: Option<&'s (dyn crate::commands::Logins + Sync)>,
+    sql: Option<&'s dyn crate::sql_bridge::SqlSessions>,
 }
 
 const READ_ONLY_WRITE: &str = "NOPERM this user may only read: it has no permission to run commands that write";
 
-fn logged_in(client: &mut Client, access: crate::commands::LoginAccess) {
+fn logged_in(client: &mut Client, access: crate::commands::LoginAccess, user: &[u8]) {
     client.authenticated = true;
     client.read_only = access == crate::commands::LoginAccess::Read;
+    client.user = String::from_utf8(user.to_vec()).ok();
 }
 
 /// Answers `AUTH <user> <password>` for a user `logins` knows; `None` to leave the command to
@@ -333,7 +335,7 @@ fn role_auth(
         return None;
     }
     let access = logins.check(user, password)?;
-    logged_in(client, access);
+    logged_in(client, access, user);
     Some(Reply::ok())
 }
 
@@ -363,7 +365,8 @@ fn role_hello(
     let Some(access) = logins.check(user, password) else {
         return arguments;
     };
-    logged_in(client, access);
+    let user = user.clone();
+    logged_in(client, access, &user);
     let mut kept = arguments;
     kept.drain(at..at + 3);
     kept
@@ -428,6 +431,7 @@ fn serve_connection(
         notifications,
         scripts,
         logins,
+        sql,
     } = *shared;
     if stream.set_read_timeout(Some(READ_POLL)).is_err() || stream.set_nodelay(true).is_err() {
         return;
@@ -463,6 +467,7 @@ fn serve_connection(
     };
     let mut out = Vec::new();
     let mut held = config.memory_budget.empty_reservation();
+    let mut sql_session: Option<Box<dyn crate::sql_bridge::SqlSession + '_>> = None;
     loop {
         let read = reader
             .next_request_within(&mut |declared| held.hold_if_large(declared.saturating_mul(2)));
@@ -484,9 +489,10 @@ fn serve_connection(
             .first()
             .map(|first| String::from_utf8_lossy(first).to_ascii_lowercase())
             .unwrap_or_default();
+        let user_before = client.user.clone();
         let arguments = role_hello(logins, &name, arguments, &mut client);
         let subscribed = hub.held(id) > 0;
-        let keyspace_for_client: &dyn Keyspace = if client.read_only { &guarded } else { &notifying };
+        let in_sql_block = sql_session.as_ref().is_some_and(|session| session.in_block());
         let replies = if let Some(reply) = role_auth(logins, &name, &arguments, &mut client) {
             vec![reply]
         } else if !client.authenticated
@@ -504,7 +510,23 @@ fn serve_connection(
             vec![Reply::Error(format!(
                 "ERR Can't execute '{name}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
             ))]
+        } else if name == "eggdb.sql" && client.queued.is_none() {
+            vec![crate::sql_bridge::sql_command(
+                &mut sql_session,
+                sql,
+                &client,
+                arguments.get(1..).unwrap_or_default(),
+            )]
         } else {
+            let block_keyspace;
+            let keyspace_for_client: &dyn Keyspace = match sql_session.as_deref_mut() {
+                Some(session) if in_sql_block => {
+                    block_keyspace = crate::sql_bridge::BlockKeyspace::new(session);
+                    &block_keyspace
+                }
+                _ if client.read_only => &guarded,
+                _ => &notifying,
+            };
             let context = Context {
                 keyspace: keyspace_for_client,
                 password_sha256: config.password_sha256.as_ref(),
@@ -513,7 +535,7 @@ fn serve_connection(
                 blocked_clients: waiters.blocked_clients(),
                 scripts: Some(scripts),
             };
-            let blocking = if client.queued.is_none() {
+            let blocking = if client.queued.is_none() && !in_sql_block {
                 BlockingCommand::parse(&name, arguments.get(1..).unwrap_or_default())
             } else {
                 None
@@ -581,6 +603,9 @@ fn serve_connection(
                 }
             }
         };
+        if client.user != user_before {
+            sql_session = None;
+        }
         let written = notifying.take_written();
         let deleted = notifying.take_deleted();
         waiters.notify_written(&written);
@@ -628,6 +653,21 @@ pub fn serve(
     serve_with_logins(keyspace, listener, config, None, stop, log)
 }
 
+/// Serves as [`serve_with_logins`] does, also answering `EGGDB.SQL` with SQL sessions `sql`
+/// opens, one per connection that uses it, whose open transaction blocks the connection's
+/// key-value commands join (#147).
+pub fn serve_with_sql(
+    keyspace: &(dyn Keyspace + Sync),
+    listener: &TcpListener,
+    config: &ServerConfig,
+    logins: Option<&(dyn crate::commands::Logins + Sync)>,
+    sql: Option<&dyn crate::sql_bridge::SqlSessions>,
+    stop: &(dyn Fn() -> bool + Sync),
+    log: &(dyn Fn(&str) + Sync),
+) -> io::Result<usize> {
+    serve_connections(keyspace, listener, config, logins, sql, stop, log)
+}
+
 /// Serves as [`serve`] does, also letting clients log in as the users `logins` knows with
 /// `AUTH <user> <password>` (D1364); a user that may only read gets `NOPERM` for every write.
 pub fn serve_with_logins(
@@ -635,6 +675,18 @@ pub fn serve_with_logins(
     listener: &TcpListener,
     config: &ServerConfig,
     logins: Option<&(dyn crate::commands::Logins + Sync)>,
+    stop: &(dyn Fn() -> bool + Sync),
+    log: &(dyn Fn(&str) + Sync),
+) -> io::Result<usize> {
+    serve_connections(keyspace, listener, config, logins, None, stop, log)
+}
+
+fn serve_connections(
+    keyspace: &(dyn Keyspace + Sync),
+    listener: &TcpListener,
+    config: &ServerConfig,
+    logins: Option<&(dyn crate::commands::Logins + Sync)>,
+    sql: Option<&dyn crate::sql_bridge::SqlSessions>,
     stop: &(dyn Fn() -> bool + Sync),
     log: &(dyn Fn(&str) + Sync),
 ) -> io::Result<usize> {
@@ -655,6 +707,7 @@ pub fn serve_with_logins(
         notifications: &notifications,
         scripts: &scripts,
         logins,
+        sql,
     };
     let next_id = AtomicU64::new(1);
     std::thread::scope(|scope| {

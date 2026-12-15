@@ -472,6 +472,10 @@ impl KeyValueWrite for SqlWriter<'_> {
         delete_from_collection(&mut self.0, name, key)
     }
 
+    fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
+        self.0.create_collection(name).map_err(store_error)
+    }
+
     fn increment(
         &mut self,
         collection: Option<&str>,
@@ -677,6 +681,16 @@ impl KeyValueWrite for SqlConcurrentWriter<'_> {
             return Ok(None);
         }
         transaction.collection_delete(name, key).map(Some).map_err(store_error)
+    }
+
+    fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
+        if self.0.get_mut().has_collection(name).map_err(store_error)? {
+            return Ok(false);
+        }
+        Err(SqlError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "creating a collection in a transaction that runs beside other writers; write to it once outside the transaction first",
+        ))
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> SqlResult<()> {
@@ -1187,6 +1201,10 @@ impl KeyValueWrite for SharedWriter<'_, '_> {
 
     fn collection_delete(&mut self, name: &str, key: &[u8]) -> SqlResult<Option<bool>> {
         self.writing(|transaction| delete_from_collection(transaction, name, key))
+    }
+
+    fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
+        self.writing(|transaction| transaction.create_collection(name).map_err(store_error))
     }
 
     fn increment(

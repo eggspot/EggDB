@@ -527,3 +527,175 @@ fn a_user_the_logins_know_logs_in_and_a_reader_cannot_write() {
         stopped.store(true, std::sync::atomic::Ordering::Release);
     });
 }
+
+struct StagedSql<'k> {
+    shared: &'k MemoryKeyspace,
+    staged: Option<MemoryKeyspace>,
+}
+
+struct StagedSessions<'k> {
+    shared: &'k MemoryKeyspace,
+}
+
+impl SqlSessions for StagedSessions<'_> {
+    fn open(&self, _user: Option<&str>) -> Result<Box<dyn SqlSession + '_>, String> {
+        Ok(Box::new(StagedSql {
+            shared: self.shared,
+            staged: None,
+        }))
+    }
+}
+
+impl SqlSession for StagedSql<'_> {
+    fn run(&mut self, text: &str) -> Result<Vec<SqlAnswer>, String> {
+        let tag = match text {
+            "BEGIN" => {
+                self.staged = Some(MemoryKeyspace::default());
+                "BEGIN"
+            }
+            "COMMIT" => {
+                if let Some(staged) = self.staged.take() {
+                    let mut entries = Vec::new();
+                    staged.read(0, &mut |keys| {
+                        entries = keys.scan(b"")?;
+                        Ok(())
+                    })?;
+                    self.shared.write(0, &mut |keys| {
+                        for (key, value) in &entries {
+                            keys.put(key, value)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                "COMMIT"
+            }
+            "ROLLBACK" => {
+                self.staged = None;
+                "ROLLBACK"
+            }
+            "SELECT 1" => {
+                return Ok(vec![SqlAnswer {
+                    tag: "SELECT 1".to_owned(),
+                    columns: vec!["one".to_owned()],
+                    rows: vec![vec![Some("1".to_owned())]],
+                }]);
+            }
+            other => return Err(format!("syntax error at \"{other}\"")),
+        };
+        Ok(vec![SqlAnswer {
+            tag: tag.to_owned(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+        }])
+    }
+
+    fn in_block(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    fn in_block_keys(
+        &mut self,
+        db: u32,
+        body: &mut dyn FnMut(&mut dyn KeysWrite) -> Result<(), String>,
+    ) -> Result<(), String> {
+        match &self.staged {
+            Some(staged) => staged.write(db, body),
+            None => Err("no block".to_owned()),
+        }
+    }
+}
+
+fn resp_command(words: &[&str]) -> Vec<u8> {
+    let mut out = format!("*{}\r\n", words.len()).into_bytes();
+    for word in words {
+        out.extend_from_slice(format!("${}\r\n{word}\r\n", word.len()).as_bytes());
+    }
+    out
+}
+
+fn ask_server(client: &mut std::net::TcpStream, words: &[&str]) -> String {
+    use std::io::{Read, Write};
+    client.write_all(&resp_command(words)).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut buffer = [0u8; 512];
+    let read = client.read(&mut buffer).unwrap();
+    String::from_utf8_lossy(&buffer[..read]).replace("\r\n", "|")
+}
+
+#[test]
+fn key_value_commands_join_the_connection_sql_block_until_it_ends() {
+    let keyspace = MemoryKeyspace::default();
+    let sessions = StagedSessions { shared: &keyspace };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let config = ServerConfig {
+        password_sha256: None,
+        max_connections: 8,
+        memory_budget: std::sync::Arc::default(),
+        cluster: false,
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            serve_with_sql(
+                &keyspace,
+                &listener,
+                &config,
+                None,
+                Some(&sessions),
+                &|| stopped.load(std::sync::atomic::Ordering::Acquire),
+                &|_| {},
+            )
+            .unwrap();
+        });
+        let mut first = std::net::TcpStream::connect(address).unwrap();
+        let mut second = std::net::TcpStream::connect(address).unwrap();
+        assert_eq!(ask_server(&mut first, &["EGGDB.SQL", "SELECT 1"]), "*2|*1|$3|one|*1|$1|1|");
+        assert_eq!(ask_server(&mut first, &["EGGDB.SQL", "BEGIN"]), "+BEGIN|");
+        assert_eq!(ask_server(&mut first, &["SET", "pending", "yes"]), "+OK|");
+        assert_eq!(ask_server(&mut first, &["GET", "pending"]), "$3|yes|");
+        assert_eq!(ask_server(&mut second, &["GET", "pending"]), "$-1|");
+        assert_eq!(ask_server(&mut first, &["EGGDB.SQL", "ROLLBACK"]), "+ROLLBACK|");
+        assert_eq!(ask_server(&mut first, &["GET", "pending"]), "$-1|");
+        assert_eq!(ask_server(&mut first, &["EGGDB.SQL", "BEGIN"]), "+BEGIN|");
+        assert_eq!(ask_server(&mut first, &["SET", "kept", "1"]), "+OK|");
+        assert_eq!(ask_server(&mut first, &["EGGDB.SQL", "COMMIT"]), "+COMMIT|");
+        assert_eq!(ask_server(&mut second, &["GET", "kept"]), "$1|1|");
+        assert!(ask_server(&mut first, &["EGGDB.SQL", "nonsense"]).starts_with("-ERR syntax error"));
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+    });
+}
+
+#[test]
+fn eggdb_sql_is_refused_where_the_server_has_no_sql_sessions() {
+    let keyspace = MemoryKeyspace::default();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let config = ServerConfig {
+        password_sha256: None,
+        max_connections: 8,
+        memory_budget: std::sync::Arc::default(),
+        cluster: false,
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            serve(
+                &keyspace,
+                &listener,
+                &config,
+                &|| stopped.load(std::sync::atomic::Ordering::Acquire),
+                &|_| {},
+            )
+            .unwrap();
+        });
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        assert_eq!(
+            ask_server(&mut client, &["EGGDB.SQL", "BEGIN"]),
+            "-ERR EGGDB.SQL is not available on this server|"
+        );
+        stopped.store(true, std::sync::atomic::Ordering::Release);
+    });
+}

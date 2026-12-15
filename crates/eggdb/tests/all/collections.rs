@@ -765,3 +765,38 @@ fn sql_tables_are_read_through_the_sql_collection_and_written_only_by_sql() {
     assert_eq!(tx.create_collection("sql").unwrap_err().kind(), eggdb::ErrorKind::ReservedKey);
     tx.rollback().unwrap();
 }
+
+#[test]
+fn key_value_writes_in_a_sql_block_follow_its_savepoints_and_rollback() {
+    let file = TempPath::new("block-keys");
+    let db = Database::open(file.path()).unwrap();
+    let store = db.sql_store();
+    let mut session = store.session(eggdb::sql::Dialect::PostgreSql);
+    session.execute("BEGIN", &mut |_| {}).unwrap();
+    session
+        .write_in_block("RESP", |writer| {
+            writer.create_collection("resp0")?;
+            writer.collection_put("resp0", b"kept", b"1", None)
+        })
+        .unwrap();
+    session.execute("SAVEPOINT before_undone", &mut |_| {}).unwrap();
+    session
+        .write_in_block("RESP", |writer| writer.collection_put("resp0", b"undone", b"2", None))
+        .unwrap();
+    session
+        .execute("ROLLBACK TO SAVEPOINT before_undone", &mut |_| {})
+        .unwrap();
+    session.execute("COMMIT", &mut |_| {}).unwrap();
+    session.execute("BEGIN", &mut |_| {}).unwrap();
+    session
+        .write_in_block("RESP", |writer| writer.collection_put("resp0", b"dropped", b"3", None))
+        .unwrap();
+    session.execute("ROLLBACK", &mut |_| {}).unwrap();
+    assert!(session.write_in_block("RESP", |_| Ok(())).is_err());
+    drop(session);
+    let read = db.begin_read().unwrap();
+    let collection = read.collection("resp0").unwrap();
+    assert_eq!(collection.get("kept").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(collection.get("undone").unwrap(), None);
+    assert_eq!(collection.get("dropped").unwrap(), None);
+}

@@ -1500,6 +1500,11 @@ impl Session<'_> {
             None => &resp_database,
         };
         let resp_logins = super::serve_resp::RoleLogins { db: &db };
+        let resp_sql = super::serve_resp::RespSqlSessions {
+            store: eggdb::sql::Store(&db),
+            user: config.user.clone(),
+            database: config.database.clone(),
+        };
         let resp_config = eggdb_resp::ServerConfig {
             password_sha256: resp_password,
             max_connections: config.max_connections,
@@ -2206,11 +2211,12 @@ impl Session<'_> {
                 tls_relays.run(scope, &tls.relayed, &stop_signals::requested);
             }
             let resp_server = scope.spawn(|| match &resp_listener {
-                Some(listener) => eggdb_resp::serve_with_logins(
+                Some(listener) => eggdb_resp::serve_with_sql(
                     resp_keyspace,
                     listener,
                     &resp_config,
                     Some(&resp_logins),
+                    Some(&resp_sql),
                     &stop_signals::requested,
                     &|_| {},
                 )

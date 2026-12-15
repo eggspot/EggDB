@@ -195,6 +195,13 @@ pub trait KeyValueWrite: KeyValueRead {
         Err(no_key_value_writes())
     }
 
+    /// Creates an empty collection named `name` in this transaction, for the key-value tools
+    /// (D139, #147); `false` when it already exists. A store without collections, the default,
+    /// refuses with `0A000`.
+    fn create_collection(&mut self, _name: &str) -> SqlResult<bool> {
+        Err(no_key_value_writes())
+    }
+
     /// Adds `by` to the counter under `key`, in the collection named `collection` when there is
     /// one, and returns the new count; a negative `by` subtracts. A counter is a decimal integer
     /// stored as text, from `i64::MIN` to `i64::MAX`, an absent key counts as 0, and the key
@@ -681,6 +688,10 @@ impl KeyValueWrite for Box<dyn BoxedWrite + '_> {
         (**self).collection_delete(name, key)
     }
 
+    fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
+        (**self).create_collection(name)
+    }
+
     fn increment(
         &mut self,
         collection: Option<&str>,
@@ -866,6 +877,10 @@ impl KeyValueWrite for ConcurrentBoxed<'_> {
 
     fn collection_delete(&mut self, name: &str, key: &[u8]) -> SqlResult<Option<bool>> {
         self.0.collection_delete(name, key)
+    }
+
+    fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
+        self.0.create_collection(name)
     }
 
     fn put(&mut self, key: &[u8], value: &[u8]) -> SqlResult<()> {

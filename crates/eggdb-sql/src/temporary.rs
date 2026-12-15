@@ -452,6 +452,10 @@ impl KeyValueWrite for TemporaryWrite<'_> {
         self.inner.collection_delete(name, key)
     }
 
+    fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
+        self.inner.create_collection(name)
+    }
+
     fn increment(&mut self, collection: Option<&str>, key: &[u8], by: i64) -> SqlResult<Option<i64>> {
         self.inner.increment(collection, key, by)
     }

@@ -307,6 +307,10 @@ impl KeyValueWrite for UndoWrite<'_> {
         self.journaled(|inner| inner.collection_delete(name, key))
     }
 
+    fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
+        self.journaled(|inner| inner.create_collection(name))
+    }
+
     fn increment(&mut self, collection: Option<&str>, key: &[u8], by: i64) -> SqlResult<Option<i64>> {
         self.journaled(|inner| inner.increment(collection, key, by))
     }
