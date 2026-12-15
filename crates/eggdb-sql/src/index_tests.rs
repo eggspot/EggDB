@@ -1729,3 +1729,25 @@ fn a_filtered_or_joined_series_stops_once_the_limit_has_its_rows() {
         "g\n4\n5\nSELECT 2"
     );
 }
+
+#[test]
+fn an_index_orders_the_leading_columns_when_a_later_order_by_column_holds_nulls() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE events (id integer PRIMARY KEY, day integer, rank integer)");
+    last(&mut session, "CREATE INDEX events_day_rank ON events (day, rank)");
+    last(
+        &mut session,
+        "INSERT INTO events SELECT g, CASE WHEN g % 10 = 0 THEN NULL ELSE g % 4 END, CASE WHEN g % 3 = 0 THEN NULL ELSE g % 5 END FROM generate_series(1, 400) AS g",
+    );
+    for query in [
+        "SELECT day, rank, id FROM events ORDER BY day, rank, id LIMIT 7",
+        "SELECT day, rank, id FROM events ORDER BY day DESC, rank DESC, id LIMIT 7",
+        "SELECT day, rank, id FROM events ORDER BY day NULLS FIRST, rank, id LIMIT 9 OFFSET 2",
+        "SELECT day, rank, id FROM events WHERE day = 2 ORDER BY rank, id LIMIT 5",
+    ] {
+        let through_index = last(&mut session, query);
+        let sorted = last(&mut session, &query.replace("FROM events", "FROM (SELECT * FROM events) AS e"));
+        assert_eq!(through_index, sorted, "{query}");
+    }
+}

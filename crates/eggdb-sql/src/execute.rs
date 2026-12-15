@@ -4169,6 +4169,7 @@ fn select_or_explain(
         _ => None,
     };
     let mut ordered = false;
+    let mut ordered_prefix: Vec<usize> = Vec::new();
     let rows = match (&joined, first.as_deref()) {
         (Some(joined), _) => {
             let first = joined.sources.list[0];
@@ -4195,6 +4196,13 @@ fn select_or_explain(
             };
             let access = planned_access(table, scope, select.filter.as_ref(), order.as_ref());
             ordered = access.ordered && order.is_some();
+            if !ordered && access.ordered_prefix > 0 {
+                ordered_prefix = order
+                    .as_ref()
+                    .and_then(|order| order.columns.get(..access.ordered_prefix))
+                    .map(|leading| leading.iter().map(|(column, _)| *column).collect())
+                    .unwrap_or_default();
+            }
             RowSource::Table(table, access)
         }
         (None, None) => RowSource::Nothing,
@@ -4236,6 +4244,28 @@ fn select_or_explain(
             reader,
             rows: RowSource::Rows(groups),
             scope: post_scope,
+            filter: None,
+            late: None,
+            correlation,
+            meter: None,
+        };
+    }
+    if let Some(count) = limit.count.filter(|_| {
+        !ordered_prefix.is_empty()
+            && !limit.with_ties
+            && limit.percent.is_none()
+            && grouping.is_none()
+            && distinct_on.is_empty()
+            && !select.distinct
+    }) {
+        let wanted = window
+            .skip
+            .saturating_add(usize::try_from(count).unwrap_or(usize::MAX));
+        let kept = rows_through_last_group(|visit| source.for_each(visit), &ordered_prefix, wanted, &mut memory)?;
+        source = SourceRows {
+            reader,
+            rows: RowSource::Rows(kept),
+            scope,
             filter: None,
             late: None,
             correlation,
@@ -4300,6 +4330,36 @@ fn order_request(
         limited: select.limit.is_some(),
         nulls_at_other_end,
     })
+}
+
+/// The rows read in the order of their `columns`, through the run of equal `columns` values
+/// that holds the `wanted`-th row: every row that can be among the first `wanted` once the
+/// rest of the `ORDER BY` sorts them (#157).
+fn rows_through_last_group(
+    for_each: impl FnOnce(&mut dyn FnMut(Vec<Value>) -> SqlResult<bool>) -> SqlResult<()>,
+    columns: &[usize],
+    wanted: usize,
+    memory: &mut WorkMemory,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let mut kept: Vec<Vec<Value>> = Vec::new();
+    let mut last_group: Option<Vec<u8>> = None;
+    for_each(&mut |row| {
+        let mut group = Vec::new();
+        for &column in columns {
+            if let Some(value) = row.get(column) {
+                crate::types::equality_key(&mut group, value);
+            }
+            group.push(0xFF);
+        }
+        if kept.len() >= wanted && last_group.as_ref() != Some(&group) {
+            return Ok(false);
+        }
+        memory.charge_row(&row)?;
+        last_group = Some(group);
+        kept.push(row);
+        Ok(true)
+    })?;
+    Ok(kept)
 }
 
 pub(crate) fn first_rows(

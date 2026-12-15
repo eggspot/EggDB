@@ -43,6 +43,9 @@ pub(crate) enum Use {
 pub(crate) struct Access {
     pub(crate) path: Path,
     pub(crate) ordered: bool,
+    /// How many leading `ORDER BY` items the read delivers in order when it does not deliver
+    /// them all (`ordered` false): the rest are sorted within each run of equal leading values.
+    pub(crate) ordered_prefix: usize,
     pub(crate) used: Use,
     pub(crate) conditions: Vec<(usize, &'static str)>,
 }
@@ -52,6 +55,7 @@ impl Access {
         Self {
             path: Path::Scan,
             ordered: false,
+            ordered_prefix: 0,
             used: Use::Scan,
             conditions: Vec::new(),
         }
@@ -61,6 +65,7 @@ impl Access {
         Self {
             path: Path::Point(key),
             ordered: true,
+            ordered_prefix: 0,
             used: Use::Point,
             conditions: Vec::new(),
         }
@@ -599,6 +604,48 @@ fn reads_nulls_apart(
         .then_some(true)
 }
 
+/// How a read of a key whose columns are `columns`, the first `equal` fixed by `=`, delivers
+/// `order`: whether backward, whether its first moved column's NULLs are read apart, and how
+/// many leading `ORDER BY` items it delivers in order. All of them when it can (#157); with a
+/// `LIMIT`, the longest leading part it can, the rest sorted within each run of equal leading
+/// values, so a later column whose NULLs must move, or that may hold NULLs, no longer gives up
+/// the key's order.
+fn delivered_order(
+    table: &TableDefinition,
+    columns: &[usize],
+    equal: usize,
+    single: bool,
+    ranged: bool,
+    order: &OrderRequest,
+) -> Option<(bool, bool, usize)> {
+    let whole = order.columns.len();
+    let partial: Vec<usize> = if order.limited { (1..whole).rev().collect() } else { Vec::new() };
+    for length in std::iter::once(whole).chain(partial) {
+        let leading = order.columns.get(..length).unwrap_or_default();
+        let part = OrderRequest {
+            columns: leading.to_vec(),
+            limited: order.limited,
+            nulls_at_other_end: order
+                .nulls_at_other_end
+                .iter()
+                .copied()
+                .filter(|moved| leading.iter().any(|(column, _)| column == moved))
+                .collect(),
+        };
+        let Some(backward) = order_direction(columns, equal, single, &part) else {
+            continue;
+        };
+        let Some(apart) = reads_nulls_apart(table, columns, equal, &part) else {
+            continue;
+        };
+        if apart && ranged {
+            continue;
+        }
+        return Some((backward, apart, length));
+    }
+    None
+}
+
 fn nulls_first_ranges(ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut split = Vec::with_capacity(ranges.len() * 2);
     for (start, _) in ranges {
@@ -656,14 +703,10 @@ pub(crate) fn plan(
         .iter()
         .filter_map(|(key, columns, unique)| candidate(table, *key, columns, *unique, &bounds))
         .max_by(|left, right| left.score().cmp(&right.score()));
+    let whole = order.map_or(0, |order| order.columns.len());
     if let Some(best) = best {
         let direction = order.and_then(|order| {
-            let direction = order_direction(&best.order_columns, best.equal, best.single, order)?;
-            let apart = reads_nulls_apart(table, &best.order_columns, best.equal, order)?;
-            if apart && best.ranged {
-                return None;
-            }
-            Some((direction, apart))
+            delivered_order(table, &best.order_columns, best.equal, best.single, best.ranged, order)
         });
         let used = if best.point {
             Use::Point
@@ -673,10 +716,11 @@ pub(crate) fn plan(
             Use::Equal
         };
         let mut ranges = best.ranges;
-        if let Some((_, true)) = direction {
+        if let Some((_, true, _)) = direction {
             ranges = nulls_first_ranges(ranges);
         }
-        let backward = matches!(direction, Some((true, _)));
+        let backward = matches!(direction, Some((true, _, _)));
+        let delivered = direction.map_or(0, |(_, _, length)| length);
         if backward {
             ranges.reverse();
         }
@@ -686,7 +730,8 @@ pub(crate) fn plan(
                 ranges,
                 backward,
             },
-            ordered: direction.is_some(),
+            ordered: direction.is_some() && delivered == whole,
+            ordered_prefix: if delivered == whole { 0 } else { delivered },
             used,
             conditions: best.conditions,
         };
@@ -696,10 +741,7 @@ pub(crate) fn plan(
     };
     for (key, _, _) in &keys {
         let columns = key_columns(table, *key);
-        let Some(backward) = order_direction(&columns, 0, true, order) else {
-            continue;
-        };
-        let Some(apart) = reads_nulls_apart(table, &columns, 0, order) else {
+        let Some((backward, apart, delivered)) = delivered_order(table, &columns, 0, true, false, order) else {
             continue;
         };
         if *key != KeyChoice::Primary && !order.limited {
@@ -720,7 +762,8 @@ pub(crate) fn plan(
                 ranges,
                 backward,
             },
-            ordered: true,
+            ordered: delivered == whole,
+            ordered_prefix: if delivered == whole { 0 } else { delivered },
             used: Use::Order,
             conditions: Vec::new(),
         };
