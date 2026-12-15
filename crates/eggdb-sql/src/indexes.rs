@@ -533,6 +533,7 @@ pub(crate) fn begin_online_index(
     dialect: Dialect,
 ) -> SqlResult<(QueryResult, Option<OnlineBuild>)> {
     let table = tables.require(writer, &create.table)?;
+    crate::online_rebuild::refuse_while_rebuilding(&table)?;
     let partitioned = crate::partitions::catalog(writer, tables)?
         .key_of(&table.name)
         .is_some();
@@ -766,6 +767,7 @@ pub(crate) fn begin_index_rebuild(
     target: &ReindexTargetIndex,
 ) -> SqlResult<Option<OnlineRebuild>> {
     let table = tables.require(writer, &target.table)?;
+    crate::online_rebuild::refuse_while_rebuilding(&table)?;
     let Some(index) = table.indexes.iter().find(|index| index.name == target.index && !index.building).cloned() else {
         return Ok(None);
     };
@@ -835,6 +837,7 @@ pub(crate) fn create_index_as(
     constraint: bool,
 ) -> SqlResult<QueryResult> {
     let table = tables.require(writer, &create.table)?;
+    crate::online_rebuild::refuse_while_rebuilding(&table)?;
     if create.if_not_exists
         && let Some(name) = &create.index.name
         && name_taken(&other_tables(writer, &table)?, &table, &name.text, dialect)
@@ -1072,6 +1075,7 @@ pub(crate) fn drop_index(
             }
             return Err(index_missing(name, dialect));
         };
+        crate::online_rebuild::refuse_while_rebuilding(&definition)?;
         let index_name = crate::schemas::base_name(&name.text);
         let Some(position) = definition
             .indexes

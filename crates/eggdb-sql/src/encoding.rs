@@ -52,7 +52,8 @@ const AFFINITY_FORMAT_VERSION: u8 = 13;
 const GENERATED_COLUMNS_FORMAT_VERSION: u8 = 14;
 const IDENTITY_ANYWHERE_FORMAT_VERSION: u8 = 15;
 const ON_UPDATE_FORMAT_VERSION: u8 = 16;
-const NEWEST_TABLE_FORMAT_VERSION: u8 = ON_UPDATE_FORMAT_VERSION;
+const REBUILD_FORMAT_VERSION: u8 = 17;
+const NEWEST_TABLE_FORMAT_VERSION: u8 = REBUILD_FORMAT_VERSION;
 pub(crate) const BASE_TYPES_VIEW_FORMAT_VERSION: u8 = 12;
 const _: () = assert!(
     NEWEST_TABLE_FORMAT_VERSION != VIEW_FORMAT_VERSION
@@ -671,9 +672,9 @@ impl ConstraintStatus {
     }
 }
 
-fn decode_on_update(reader: &mut Reader<'_>, columns: &[Column]) -> SqlResult<Vec<usize>> {
+fn decode_on_update(reader: &mut Reader<'_>, columns: &[Column], may_be_empty: bool) -> SqlResult<Vec<usize>> {
     let count = reader.count()?;
-    if count == 0 || count > columns.len() {
+    if (count == 0 && !may_be_empty) || count > columns.len() {
         return Err(reader.damaged());
     }
     let mut stamped: Vec<usize> = Vec::with_capacity(count);
@@ -710,6 +711,10 @@ pub(crate) struct TableDefinition {
     pub(crate) constraint_statuses: Vec<ConstraintStatus>,
     pub(crate) generated: Vec<GeneratedColumn>,
     pub(crate) on_update_current_timestamp: Vec<usize>,
+    /// The table as an `ALTER TABLE` running in steps (#357) is making it: its rows are written
+    /// under its own table id as every write to this table is mirrored into it, and it replaces
+    /// this definition when every row is copied.
+    pub(crate) rebuild: Option<Box<TableDefinition>>,
 }
 
 fn dialect_code(dialect: crate::Dialect) -> u8 {
@@ -1097,7 +1102,9 @@ impl TableDefinition {
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         let stamped = self.stamped_columns();
-        let version = if !stamped.is_empty() {
+        let version = if self.rebuild.is_some() {
+            REBUILD_FORMAT_VERSION
+        } else if !stamped.is_empty() {
             ON_UPDATE_FORMAT_VERSION
         } else if self.identity_after_first_key_column() {
             IDENTITY_ANYWHERE_FORMAT_VERSION
@@ -1197,6 +1204,9 @@ impl TableDefinition {
                 put_varint(&mut out, column as u64);
             }
         }
+        if let Some(rebuild) = &self.rebuild {
+            put_bytes(&mut out, &rebuild.encode());
+        }
         out
     }
 
@@ -1247,7 +1257,8 @@ impl TableDefinition {
             | AFFINITY_FORMAT_VERSION
             | GENERATED_COLUMNS_FORMAT_VERSION
             | IDENTITY_ANYWHERE_FORMAT_VERSION
-            | ON_UPDATE_FORMAT_VERSION => true,
+            | ON_UPDATE_FORMAT_VERSION
+            | REBUILD_FORMAT_VERSION => true,
             _ => !qualified,
         };
         if !name_fits_version || !crate::schemas::is_well_formed(name) {
@@ -1388,9 +1399,20 @@ impl TableDefinition {
             Vec::new()
         };
         let on_update_current_timestamp = if version >= ON_UPDATE_FORMAT_VERSION {
-            decode_on_update(&mut reader, &columns)?
+            decode_on_update(&mut reader, &columns, version >= REBUILD_FORMAT_VERSION)?
         } else {
             Vec::new()
+        };
+        let rebuild = if version >= REBUILD_FORMAT_VERSION {
+            let length = reader.count()?;
+            let nested = reader.take(length)?;
+            let shadow = TableDefinition::decode(name, nested)?;
+            if shadow.rebuild.is_some() || shadow.columns.len() != columns.len() {
+                return Err(reader.damaged());
+            }
+            Some(Box::new(shadow))
+        } else {
+            None
         };
         reader.finish()?;
         let newest_type_needed = if more_types_allowed {
@@ -1460,6 +1482,7 @@ impl TableDefinition {
             constraint_statuses,
             generated,
             on_update_current_timestamp,
+            rebuild,
         };
         if version == CONSTRAINTS_FORMAT_VERSION && !table.has_constraints() {
             return Err(reader.damaged());

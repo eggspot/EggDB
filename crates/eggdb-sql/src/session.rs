@@ -3793,6 +3793,8 @@ impl<'s> Session<'s> {
             }),
             Statement::AlterTable(alter) => {
                 let mut widened = false;
+                let mut stepwise = None;
+                let outside_block = matches!(self.block, Block::None);
                 let altered = self.write("ALTER TABLE", |writer, tables| {
                     if let Some(mut renamed_view) = view_renamed_by(writer, tables, alter, dialect)? {
                         binding.names(writer, tables, std::slice::from_mut(&mut renamed_view.name))?;
@@ -3800,14 +3802,31 @@ impl<'s> Session<'s> {
                             .map(|_| QueryResult::command("ALTER TABLE"));
                     }
                     binding.alter_table(writer, tables, alter)?;
+                    if outside_block {
+                        match crate::alter::stepwise_change(writer, tables, alter)? {
+                            crate::alter::StepwiseChange::Start(table, new) => {
+                                stepwise = Some(crate::online_rebuild::begin(writer, &table, new)?);
+                                return Ok(QueryResult::command("ALTER TABLE"));
+                            }
+                            crate::alter::StepwiseChange::Resume(table) => {
+                                stepwise = Some(crate::online_rebuild::OnlineRebuild {
+                                    table: table.name.clone(),
+                                    next_row: crate::encoding::rows_prefix(table.id),
+                                });
+                                return Ok(QueryResult::command("ALTER TABLE"));
+                            }
+                            crate::alter::StepwiseChange::AtOnce => {}
+                        }
+                    }
                     widened = crate::alter::widening_in_place(writer, tables, alter)?;
                     crate::alter::alter_table(writer, tables, alter, dialect)
                 });
-                let altered = match altered {
-                    Ok(answer) if widened && matches!(self.block, Block::None) => {
+                let altered = match (altered, stepwise) {
+                    (Ok(answer), Some(rebuild)) => self.rebuild_in_steps(rebuild).map(|()| answer),
+                    (Ok(answer), None) if widened && outside_block => {
                         self.rewrite_widened_rows(&alter.name.text).map(|()| answer)
                     }
-                    other => other,
+                    (other, _) => other,
                 };
                 match altered {
                     Ok(answer)
@@ -4544,6 +4563,52 @@ impl<'s> Session<'s> {
             return Ok(writer);
         }
         store.begin_boxed_write()
+    }
+
+    fn rebuild_in_steps(&mut self, mut rebuild: crate::online_rebuild::OnlineRebuild) -> SqlResult<()> {
+        loop {
+            let mut done = false;
+            let step = self.write("ALTER TABLE", |writer, tables| {
+                done = crate::online_rebuild::copy_step(writer, tables, &mut rebuild)?;
+                Ok(QueryResult::command("ALTER TABLE"))
+            });
+            if let Err(error) = step {
+                let mut leftover = None;
+                let _ = self.write("ALTER TABLE", |writer, tables| {
+                    leftover = crate::online_rebuild::abandon(writer, tables, &rebuild.table)?;
+                    Ok(QueryResult::command("ALTER TABLE"))
+                });
+                if let Some(leftover) = leftover {
+                    let _ = self.erase_in_steps(leftover);
+                }
+                return Err(error);
+            }
+            if done {
+                break;
+            }
+        }
+        let mut leftover = None;
+        self.write("ALTER TABLE", |writer, tables| {
+            leftover = Some(crate::online_rebuild::finish(writer, tables, &rebuild)?);
+            Ok(QueryResult::command("ALTER TABLE"))
+        })?;
+        match leftover {
+            Some(leftover) => self.erase_in_steps(leftover),
+            None => Ok(()),
+        }
+    }
+
+    fn erase_in_steps(&mut self, mut leftover: crate::online_rebuild::LeftoverData) -> SqlResult<()> {
+        loop {
+            let mut done = false;
+            self.write("ALTER TABLE", |writer, _| {
+                done = crate::online_rebuild::erase_step(writer, &mut leftover)?;
+                Ok(QueryResult::command("ALTER TABLE"))
+            })?;
+            if done {
+                return Ok(());
+            }
+        }
     }
 
     fn rewrite_widened_rows(&mut self, table: &str) -> SqlResult<()> {

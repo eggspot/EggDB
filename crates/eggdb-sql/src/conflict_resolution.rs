@@ -167,9 +167,13 @@ pub(crate) fn write_updated_rows_resolving_conflicts(
         }
         if old_key != new_key {
             writer.delete(old_key)?;
+            if let Some(old_row) = old_row {
+                crate::online_rebuild::mirror_erase(writer, table, old_row, old_key)?;
+            }
         }
         writer.put(new_key, &encode_row(new_row))?;
         indexes::put_entries(writer, table, new_row, new_key)?;
+        crate::online_rebuild::mirror_write(writer, table, new_row, new_key)?;
         if let Some(slot) = written.get_mut(position) {
             *slot = true;
         }

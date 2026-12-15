@@ -3073,6 +3073,16 @@ and `CHECK constraint failed: name` (an unnamed check is named by its text); MyS
   the primary key, indexes and foreign keys, changes only the table's definition: rows already
   stored read as the new type at once. Outside a transaction block the rows are then rewritten in
   their new form in commits of 4,096 rows, while other sessions keep reading and writing.
+  Outside a transaction block, any other `TYPE` change without `USING`, including one on a
+  primary-key or indexed column, also runs in steps: the new table is built beside the old one
+  under its own id, in commits of 4,096 rows, while every write to the table is also written,
+  converted, into the new one (a write whose value does not convert to the new type is refused
+  meanwhile); then one short commit puts the new table in the old one's place, keeping its name,
+  comments, grants and indexes, and later commits erase the old rows. A value that does not convert
+  stops the change and leaves the table as it was. While such a change runs, other `ALTER TABLE`,
+  `CREATE INDEX` and `DROP INDEX` statements on the table answer `55006`; repeating the same `ALTER
+  TABLE` after a crash finishes it. Columns that a foreign key names, identity columns, tables with
+  generated columns and partitioned tables still change in one commit.
 - `ADD [CONSTRAINT name] PRIMARY KEY (columns) | UNIQUE (columns) | CHECK (expr) | FOREIGN KEY
   ...`: existing rows are checked first (`could not create unique index "t_pkey"`, `check
   constraint "c" of relation "t" is violated by some row`). `DROP CONSTRAINT [IF EXISTS] name

@@ -1380,6 +1380,62 @@ fn rows_stored_narrow_read_as_the_widened_type_and_nothing_else_does() {
 }
 
 #[test]
+fn a_type_change_that_rewrites_rows_runs_in_steps_and_keeps_keys_and_indexes() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE codes (id integer PRIMARY KEY, code text, note text)");
+    last(&mut session, "CREATE UNIQUE INDEX codes_code ON codes (code)");
+    last(&mut session, "COMMENT ON TABLE codes IS 'kept'");
+    last(
+        &mut session,
+        "INSERT INTO codes SELECT g, (g * 3)::text, 'n' || g FROM generate_series(1, 9000) AS g",
+    );
+    assert_eq!(last(&mut session, "ALTER TABLE codes ALTER COLUMN code TYPE integer"), "ALTER TABLE");
+    assert_eq!(
+        last(&mut session, "SELECT id, code + 1, note FROM codes WHERE code = 27000"),
+        "id|?column?|note\n9000|27001|n9000\nSELECT 1"
+    );
+    let duplicate = fails(&mut session, "INSERT INTO codes VALUES (9001, 3, 'again')");
+    assert_eq!(duplicate.state().code(), "23505");
+    assert_eq!(last(&mut session, "ALTER TABLE codes ALTER COLUMN id TYPE bigint"), "ALTER TABLE");
+    last(&mut session, "INSERT INTO codes VALUES (5000000000, 1, 'big')");
+    assert_eq!(
+        last(&mut session, "SELECT count(*), max(id) FROM codes"),
+        "count|max\n9001|5000000000\nSELECT 1"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT obj_description('codes'::regclass, 'pg_class')"),
+        "obj_description\nkept\nSELECT 1"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'codes'::regclass AND attnum > 0 ORDER BY attnum"),
+        "format_type\nbigint\ninteger\ntext\nSELECT 3"
+    );
+}
+
+#[test]
+fn a_value_that_does_not_convert_stops_the_steps_and_leaves_the_table_as_it_was() {
+    let store = MemoryStore::new();
+    let mut session = Session::with_dialect(&store, Dialect::PostgreSql);
+    last(&mut session, "CREATE TABLE mixed (id integer PRIMARY KEY, v text)");
+    last(&mut session, "INSERT INTO mixed SELECT g, g::text FROM generate_series(1, 6000) AS g");
+    last(&mut session, "UPDATE mixed SET v = 'not a number' WHERE id = 5000");
+    let refused = fails(&mut session, "ALTER TABLE mixed ALTER COLUMN v TYPE integer");
+    assert_eq!(refused.state().code(), "22P02", "{refused}");
+    assert_eq!(
+        last(&mut session, "SELECT count(*), max(v) FROM mixed"),
+        "count|max\n6000|not a number\nSELECT 1"
+    );
+    assert_eq!(
+        last(&mut session, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'mixed'::regclass AND attname = 'v'"),
+        "format_type\ntext\nSELECT 1"
+    );
+    last(&mut session, "UPDATE mixed SET v = '5000' WHERE id = 5000");
+    assert_eq!(last(&mut session, "ALTER TABLE mixed ALTER COLUMN v TYPE integer"), "ALTER TABLE");
+    assert_eq!(last(&mut session, "SELECT sum(v) FROM mixed"), "sum\n18003000\nSELECT 1");
+}
+
+#[test]
 fn for_update_skip_locked_hands_each_session_its_own_queue_rows() {
     let store = MemoryStore::new();
     let mut setup = Session::with_dialect(&store, Dialect::PostgreSql);

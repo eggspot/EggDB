@@ -93,6 +93,7 @@ mod hstore_functions;
 mod hyperloglog;
 mod hypothetical_set;
 mod indexes;
+mod online_rebuild;
 #[cfg(test)]
 mod index_methods_tests;
 mod information_schema;

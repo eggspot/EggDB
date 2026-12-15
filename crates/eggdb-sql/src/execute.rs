@@ -775,6 +775,13 @@ pub(crate) fn drop_tables(
             }
         }
         indexes::delete_every_index_entry(writer, &table)?;
+        if let Some(shadow) = &table.rebuild {
+            let mut leftover = crate::online_rebuild::LeftoverData {
+                definition: (**shadow).clone(),
+                next_index: 0,
+            };
+            while !crate::online_rebuild::erase_step(writer, &mut leftover)? {}
+        }
         constraints::unregister_references(writer, tables, &table)?;
         crate::sequences::drop_owned_by(writer, tables, &table.name, None)?;
         crate::sequences::forget_identity_mark(writer, table.id)?;
@@ -2181,6 +2188,7 @@ pub(crate) fn delete_row(
         indexes::delete_entries(writer, table, &row, row_key)?;
     }
     writer.delete(row_key)?;
+    crate::online_rebuild::mirror_erase(writer, table, &row, row_key)?;
     Ok(row)
 }
 
@@ -2198,7 +2206,8 @@ fn put_row_checked(
         ));
     }
     writer.put(row_key, &encode_row(row))?;
-    indexes::put_entries(writer, table, row, row_key)
+    indexes::put_entries(writer, table, row, row_key)?;
+    crate::online_rebuild::mirror_write(writer, table, row, row_key)
 }
 
 pub(crate) struct StoredRows<'a> {
@@ -2469,6 +2478,10 @@ impl<'a> StoredRows<'a> {
                     return Err(duplicate_key(table, &combined));
                 }
             }
+            crate::online_rebuild::mirror_write(writer, table, &combined, &new_key)?;
+        }
+        if new_key != existing_key {
+            crate::online_rebuild::mirror_erase(writer, table, &existing, existing_key)?;
         }
         if let Some((firing, tables)) = firing {
             firing.after_row(
@@ -2526,6 +2539,7 @@ impl<'a> StoredRows<'a> {
             }
             writer.put(&self.key, &self.encoded)?;
             indexes::put_entries(writer, table, row, &self.key)?;
+            crate::online_rebuild::mirror_write(writer, table, row, &self.key)?;
             self.last_rowid = i64::try_from(id).ok();
             return Ok(None);
         }
@@ -2543,6 +2557,9 @@ impl<'a> StoredRows<'a> {
             indexes::put_entries(writer, table, row, &self.key)?;
             true
         };
+        if inserted {
+            crate::online_rebuild::mirror_write(writer, table, row, &self.key)?;
+        }
         if !inserted {
             return Ok(Some(Conflict {
                 index: None,
@@ -3173,7 +3190,7 @@ pub(crate) fn delete_stored_row(
         indexes::delete_entries(writer, table, row, row_key)?;
     }
     writer.delete(row_key)?;
-    Ok(())
+    crate::online_rebuild::mirror_erase(writer, table, row, row_key)
 }
 
 pub(crate) fn replace_stored_row(
@@ -3197,8 +3214,12 @@ pub(crate) fn replace_stored_row(
             return Err(duplicate_key(table, new_row));
         }
     }
+    if new_key != old_key {
+        crate::online_rebuild::mirror_erase(writer, table, old_row, old_key)?;
+    }
     if table.indexes.is_empty() {
-        writer.put(&new_key, &encode_row(new_row))
+        writer.put(&new_key, &encode_row(new_row))?;
+        crate::online_rebuild::mirror_write(writer, table, new_row, &new_key)
     } else {
         put_row_checked(writer, table, new_row, &new_key)
     }
@@ -5152,6 +5173,9 @@ pub(crate) fn write_updated_rows(
         }
         if old_key != new_key {
             writer.delete(old_key)?;
+            if let Some(old_row) = old_rows.get(position) {
+                crate::online_rebuild::mirror_erase(writer, table, old_row, old_key)?;
+            }
         }
     }
     for (old_key, new_key, new_row) in changes {
@@ -5160,6 +5184,7 @@ pub(crate) fn write_updated_rows(
         }
         if table.indexes.is_empty() {
             writer.put(new_key, &encode_row(new_row))?;
+            crate::online_rebuild::mirror_write(writer, table, new_row, new_key)?;
         } else {
             put_row_checked(writer, table, new_row, new_key)?;
         }

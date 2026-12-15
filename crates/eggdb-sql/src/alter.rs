@@ -90,6 +90,9 @@ pub(crate) fn alter_table(
         );
     }
     let mut result = QueryResult::command("ALTER TABLE");
+    if let Some(table) = tables.table(writer, &alter.name.text)? {
+        crate::online_rebuild::refuse_while_rebuilding(&table)?;
+    }
     if tables.table(writer, &alter.name.text)?.is_none() {
         if alter.if_exists {
             return Ok(result.with_notice(format!(
@@ -483,7 +486,7 @@ fn apply(
     }
 }
 
-fn next_table_id(writer: &mut dyn KeyValueWrite) -> SqlResult<u32> {
+pub(crate) fn next_table_id(writer: &mut dyn KeyValueWrite) -> SqlResult<u32> {
     let next_id = match writer.get(&meta_key())? {
         Some(bytes) => decode_meta(&bytes)?,
         None => 1,
@@ -1997,6 +2000,77 @@ fn set_type(
     check_key_types(writer, tables, &new, index, dialect)?;
     rebuild(writer, &table, new, &mut map, None)?;
     revalidate_keys(writer, tables, name, &column.text)
+}
+
+/// How an `ALTER TABLE` statement runs (#357).
+#[derive(Debug)]
+pub(crate) enum StepwiseChange {
+    /// In steps: the table as it is, and the definition the change makes.
+    Start(TableDefinition, TableDefinition),
+    /// In steps that an earlier run of the same change began and did not finish.
+    Resume(TableDefinition),
+    /// In the statement's one commit.
+    AtOnce,
+}
+
+/// Whether `alter` runs in steps that block neither reads nor writes: one `ALTER COLUMN ... TYPE`
+/// without `USING` that rewrites the column's stored values, on a table that is not partitioned,
+/// temporary or generating columns, where the column is no identity and no foreign key on either
+/// side names it. A widening [`widens_in_place`] keeps is not rewritten at all, and every other
+/// change runs at once. The same change repeated while its rebuild is recorded resumes it.
+pub(crate) fn stepwise_change(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    alter: &AlterTable,
+) -> SqlResult<StepwiseChange> {
+    let [AlterAction::SetType { column, sql_type, using: None }] = alter.actions.as_slice() else {
+        return Ok(StepwiseChange::AtOnce);
+    };
+    let Some(table) = tables.table(writer, &alter.name.text)? else {
+        return Ok(StepwiseChange::AtOnce);
+    };
+    let table = (*table).clone();
+    let Some(index) = table.column_index(&column.text) else {
+        return Ok(StepwiseChange::AtOnce);
+    };
+    let (sql_type, domain) = execute::column_storage(*sql_type, column.position)?;
+    if let Some(shadow) = &table.rebuild {
+        return Ok(if shadow.columns[index].sql_type == sql_type {
+            StepwiseChange::Resume(table)
+        } else {
+            StepwiseChange::AtOnce
+        });
+    }
+    if domain.is_some()
+        || table.domain_of(index).is_some()
+        || table.columns[index].sql_type == sql_type
+        || table.columns[index].auto_increment
+        || table.identities.iter().any(|identity| identity.column == index)
+        || table.foreign_keys.iter().any(|key| key.columns.contains(&index))
+        || !table.generated.is_empty()
+        || crate::temporary::is_temporary_name(&table.name)
+        || crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some()
+        || widens_in_place(writer, tables, &table, index, sql_type, domain)?
+    {
+        return Ok(StepwiseChange::AtOnce);
+    }
+    let name = table.columns[index].name.clone();
+    let referenced = indexes::every_table(writer)?.iter().any(|other| {
+        other
+            .foreign_keys
+            .iter()
+            .any(|key| key.parent == table.name && key.parent_columns.iter().any(|parent| *parent == name))
+    });
+    if referenced {
+        return Ok(StepwiseChange::AtOnce);
+    }
+    if table.primary_key.contains(&index) || table.indexes.iter().any(|definition| definition.columns.contains(&index)) {
+        indexes::check_orderable(sql_type, column.position)?;
+    }
+    let mut new = table.clone();
+    new.columns[index].sql_type = sql_type;
+    new.rebuild = None;
+    Ok(StepwiseChange::Start(table, new))
 }
 
 /// The most rows one step of rewriting a widened column's table writes back (#356).
