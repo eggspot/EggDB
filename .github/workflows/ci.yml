@@ -1204,9 +1204,11 @@ jobs:
           restore-keys: cargo-v2-system-allocator-${{ runner.os }}-
       - name: Test the eggdb binary and its library built with the system allocator
         run: |
-          cargo test -p eggdb --no-default-features
-          cargo build -p eggdb --no-default-features
+          cargo test -p eggdb --no-default-features --features server
+          cargo build -p eggdb --no-default-features --features server
           scripts/smoke-test.sh target/debug/eggdb
+      - name: Build the embedded binary, without the server feature
+        run: cargo build -p eggdb --no-default-features --features egg-allocator
 
   cross:
     needs: changes

@@ -16,54 +16,55 @@ name = "eggdb"
 path = "src/main.rs"
 
 [features]
-default = ["egg-allocator"]
+default = ["egg-allocator", "server"]
 egg-allocator = []
+server = ["dep:eggdb-amqp", "dep:eggdb-bolt", "dep:eggdb-gremlin", "dep:eggdb-couch", "dep:eggdb-fleet", "dep:eggdb-memcached", "dep:eggdb-zookeeper", "dep:eggdb-etcd", "dep:eggdb-connect", "dep:eggdb-mqtt", "dep:eggdb-nats", "dep:eggdb-sqs", "dep:eggdb-stomp", "dep:eggdb-cql", "dep:eggdb-dynamodb", "dep:eggdb-observability", "dep:eggdb-api", "dep:eggdb-clickhouse", "dep:eggdb-trino", "dep:eggdb-flight", "dep:eggdb-mail", "dep:eggdb-dav", "dep:eggdb-quic"]
 cxl = []
 
 [dependencies]
-eggdb-amqp = { path = "../eggdb-amqp" }
+eggdb-amqp = { path = "../eggdb-amqp", optional = true }
 eggdb-auth = { path = "../eggdb-auth" }
-eggdb-bolt = { path = "../eggdb-bolt" }
-eggdb-gremlin = { path = "../eggdb-gremlin" }
+eggdb-bolt = { path = "../eggdb-bolt", optional = true }
+eggdb-gremlin = { path = "../eggdb-gremlin", optional = true }
 eggdb-cluster = { path = "../eggdb-cluster" }
 eggdb-commands = { path = "../eggdb-commands" }
 eggdb-consensus = { path = "../eggdb-consensus" }
-eggdb-couch = { path = "../eggdb-couch" }
-eggdb-fleet = { path = "../eggdb-fleet" }
+eggdb-couch = { path = "../eggdb-couch", optional = true }
+eggdb-fleet = { path = "../eggdb-fleet", optional = true }
 eggdb-crypto = { path = "../eggdb-crypto" }
 eggdb-http = { path = "../eggdb-http" }
 eggdb-mcp = { path = "../eggdb-mcp" }
-eggdb-memcached = { path = "../eggdb-memcached" }
-eggdb-zookeeper = { path = "../eggdb-zookeeper" }
-eggdb-etcd = { path = "../eggdb-etcd" }
+eggdb-memcached = { path = "../eggdb-memcached", optional = true }
+eggdb-zookeeper = { path = "../eggdb-zookeeper", optional = true }
+eggdb-etcd = { path = "../eggdb-etcd", optional = true }
 eggdb-iot = { path = "../eggdb-iot" }
 eggdb-opcua = { path = "../eggdb-opcua" }
-eggdb-connect = { path = "../eggdb-connect" }
+eggdb-connect = { path = "../eggdb-connect", optional = true }
 eggdb-esrest = { path = "../eggdb-esrest" }
 eggdb-kafka = { path = "../eggdb-kafka" }
 eggdb-bson = { path = "../eggdb-bson" }
 eggdb-documents = { path = "../eggdb-documents" }
 eggdb-mongowire = { path = "../eggdb-mongowire" }
-eggdb-mqtt = { path = "../eggdb-mqtt" }
-eggdb-nats = { path = "../eggdb-nats" }
-eggdb-sqs = { path = "../eggdb-sqs" }
-eggdb-stomp = { path = "../eggdb-stomp" }
-eggdb-cql = { path = "../eggdb-cql" }
+eggdb-mqtt = { path = "../eggdb-mqtt", optional = true }
+eggdb-nats = { path = "../eggdb-nats", optional = true }
+eggdb-sqs = { path = "../eggdb-sqs", optional = true }
+eggdb-stomp = { path = "../eggdb-stomp", optional = true }
+eggdb-cql = { path = "../eggdb-cql", optional = true }
 eggdb-s3 = { path = "../eggdb-s3" }
-eggdb-dynamodb = { path = "../eggdb-dynamodb" }
-eggdb-observability = { path = "../eggdb-observability" }
-eggdb-api = { path = "../eggdb-api" }
-eggdb-clickhouse = { path = "../eggdb-clickhouse" }
-eggdb-trino = { path = "../eggdb-trino" }
-eggdb-flight = { path = "../eggdb-flight" }
+eggdb-dynamodb = { path = "../eggdb-dynamodb", optional = true }
+eggdb-observability = { path = "../eggdb-observability", optional = true }
+eggdb-api = { path = "../eggdb-api", optional = true }
+eggdb-clickhouse = { path = "../eggdb-clickhouse", optional = true }
+eggdb-trino = { path = "../eggdb-trino", optional = true }
+eggdb-flight = { path = "../eggdb-flight", optional = true }
 eggdb-rdf = { path = "../eggdb-rdf" }
 eggdb-graph = { path = "../eggdb-graph" }
-eggdb-mail = { path = "../eggdb-mail" }
-eggdb-dav = { path = "../eggdb-dav" }
+eggdb-mail = { path = "../eggdb-mail", optional = true }
+eggdb-dav = { path = "../eggdb-dav", optional = true }
 eggdb-keyspace = { path = "../eggdb-keyspace" }
 eggdb-kql = { path = "../eggdb-kql" }
 eggdb-queues = { path = "../eggdb-queues" }
-eggdb-quic = { path = "../eggdb-quic" }
+eggdb-quic = { path = "../eggdb-quic", optional = true }
 eggdb-parquet = { path = "../eggdb-parquet" }
 eggdb-content = { path = "../eggdb-content" }
 eggdb-arrow = { path = "../eggdb-arrow" }

@@ -187,7 +187,8 @@ build profile and metric (D354):
 
 | Metric | Linux x86-64 | macOS arm64 |
 |--------|--------------|-------------|
-| `full` binary (`eggdb`), stripped | 64 MiB | 48 MiB |
+| `server` binary (`eggdb`, the default build), stripped | 64 MiB | 48 MiB |
+| `embedded` binary (`--no-default-features --features egg-allocator`, no `eggdb serve`), stripped | 32 MiB | 24 MiB |
 | `embedded` C API library, stripped | 16 MiB | 12 MiB |
 | `eggdb serve` idle, resident | 32 MiB | 32 MiB |
 | `eggdb --version`, peak resident | 8 MiB | 8 MiB |
@@ -200,8 +201,9 @@ from its documentation until the weekly pass measures it on CI's Linux runner.
 
 **The weekly performance pass (Saturdays) runs `scripts/footprint.sh` on Linux and macOS.** CI
 does not. The script:
-- builds the `embedded` artifacts (the C API library, and the WebAssembly module when it has been
-  built) and the `full` binary in release, and strips them;
+- builds the `embedded` artifacts (the C API library, the binary without the `server` feature,
+  and the WebAssembly module when it has been built) and the `server` binary in release, and
+  strips them;
 - measures `eggdb serve`'s idle resident memory 2 seconds after it starts;
 - runs `eggdb-bench --only footprint` for the start ratios and peak memory;
 - prints each value against its target with its share, and writes that table to the job summary

@@ -12,10 +12,13 @@ case "$(uname -s)" in
 esac
 
 cargo build --release -p eggdb -p eggdb-capi
+cargo build --release -p eggdb --no-default-features --features egg-allocator --target-dir target/embedded
 work="$(mktemp -d)"
 cp target/release/eggdb "$work/eggdb"
+cp target/embedded/release/eggdb "$work/eggdb-embedded"
 cp "target/release/$library" "$work/$library"
 strip "$work/eggdb" 2> /dev/null || true
+strip "$work/eggdb-embedded" 2> /dev/null || true
 strip -x "$work/$library" 2> /dev/null || true
 
 measure_bytes() {
@@ -117,14 +120,15 @@ bench_value() {
 
 lines=()
 lines+=("$system embedded c_api_library_bytes $(measure_bytes "$work/$library")")
-lines+=("$system full eggdb_binary_bytes $(measure_bytes "$work/eggdb")")
+lines+=("$system server eggdb_binary_bytes $(measure_bytes "$work/eggdb")")
+lines+=("$system embedded eggdb_binary_bytes $(measure_bytes "$work/eggdb-embedded")")
 if [ -f target/wasm32-wasip1/release/eggdb_wasm.wasm ]; then
   lines+=("any embedded wasm_module_bytes $(measure_bytes target/wasm32-wasip1/release/eggdb_wasm.wasm)")
 fi
-lines+=("$system full serve_idle_resident_bytes $(serve_idle_bytes)")
-lines+=("$system full serve_first_line_milliseconds $(serve_first_line_milliseconds)")
+lines+=("$system server serve_idle_resident_bytes $(serve_idle_bytes)")
+lines+=("$system server serve_first_line_milliseconds $(serve_first_line_milliseconds)")
 if [ -r /proc/self/status ]; then
-  lines+=("$system full serve_idle_wakeups_per_minute $(serve_idle_wakeups_per_minute)")
+  lines+=("$system server serve_idle_wakeups_per_minute $(serve_idle_wakeups_per_minute)")
 fi
 energy_workloads
 

@@ -48,27 +48,46 @@ mod restore_mongodump;
 mod restore_sqlite;
 mod resp;
 mod row;
+#[cfg(feature = "server")]
 mod serve;
+#[cfg(feature = "server")]
 mod serve_database_moves;
+#[cfg(feature = "server")]
 mod serve_databases;
+#[cfg(feature = "server")]
 mod serve_cluster;
+#[cfg(feature = "server")]
 mod serve_quorum;
+#[cfg(feature = "server")]
 mod serve_multi_primary;
+#[cfg(feature = "server")]
 mod serve_numa;
+#[cfg(feature = "server")]
 mod serve_tenant_keys;
+#[cfg(feature = "server")]
 mod serve_tenants;
+#[cfg(feature = "server")]
 mod serve_failover;
 mod report_delivery;
+#[cfg(feature = "server")]
 mod serve_jobs;
+#[cfg(feature = "server")]
 mod serve_mcp;
+#[cfg(feature = "server")]
 mod serve_metrics;
+#[cfg(feature = "server")]
 mod serve_otlp;
 mod serve_mongo;
+#[cfg(feature = "server")]
 mod serve_replication;
 mod serve_resp;
+#[cfg(feature = "server")]
 mod serve_standby;
+#[cfg(feature = "server")]
 mod serve_tls;
+#[cfg(feature = "server")]
 mod serve_tls_relay;
+#[cfg(feature = "server")]
 mod serve_transforms;
 mod shell;
 mod shell_block;
@@ -252,6 +271,16 @@ fn execute_on(
     let exit = result?;
     flushed?;
     Ok(exit)
+}
+
+#[cfg(not(feature = "server"))]
+impl Session<'_> {
+    fn serve(&mut self) -> Result<Exit, Failure> {
+        Err(Failure::usage(
+            "this eggdb is the embedded build, which serves no protocol; eggdb serve runs on the server build, the default one",
+            Some(CommandName::Serve),
+        ))
+    }
 }
 
 impl<'a> Session<'a> {
