@@ -390,6 +390,9 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     if let Some(sql_type) = crate::large_objects::result_type(name) {
         return Some(sql_type);
     }
+    if let Some(sql_type) = crate::diagnostics::result_type(name) {
+        return Some(sql_type);
+    }
     if let Some(sql_type) = crate::uuid_ossp::result_type(name) {
         return Some(sql_type);
     }

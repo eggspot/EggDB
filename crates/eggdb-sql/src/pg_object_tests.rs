@@ -152,3 +152,23 @@ fn user_operators_casts_collations_and_rules_take_effect() {
     assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM items"), "n\n0\nSELECT 1");
     assert_eq!(state(&mut session, "CREATE RULE peek AS ON SELECT TO items DO INSTEAD SELECT 1"), "0A000");
 }
+
+#[test]
+fn diagnostics_check_indexes_prewarm_tables_and_list_aggregates() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    for extension in ["amcheck", "pg_prewarm", "pg_buffercache"] {
+        answer(&mut session, &format!("CREATE EXTENSION IF NOT EXISTS {extension}"));
+    }
+    answer(&mut session, "CREATE TABLE checked (id int PRIMARY KEY, v text)");
+    answer(&mut session, "CREATE INDEX checked_v ON checked (v)");
+    answer(&mut session, "INSERT INTO checked VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    assert_eq!(answer(&mut session, "SELECT bt_index_check('checked_v'::regclass) AS c"), "c\n\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT pg_prewarm('checked'::regclass) AS n"), "n\n6\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM pg_buffercache"), "n\n0\nSELECT 1");
+    answer(&mut session, "CREATE AGGREGATE product_of(int) (SFUNC = int4mul, STYPE = int)");
+    assert_eq!(
+        answer(&mut session, "SELECT p.prokind, a.aggkind FROM pg_proc p JOIN pg_aggregate a ON a.aggfnoid = p.oid WHERE p.proname = 'product_of'"),
+        "prokind|aggkind\na|n\nSELECT 1"
+    );
+}

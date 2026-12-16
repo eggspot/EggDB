@@ -873,6 +873,23 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
             }));
             rows
         }
+        MonitoringRelation::Aggregate => snapshot
+            .user_aggregates
+            .iter()
+            .map(|definition| {
+                row()
+                    .set("aggfnoid", Value::Oid(super::relations::user_aggregate_oid(definition)))
+                    .set("aggkind", Value::Text(if definition.direct_arguments > 0 { "o" } else { "n" }.to_owned()))
+                    .set("aggnumdirectargs", Value::SmallInt(definition.direct_arguments as i16))
+                    .set("aggtransfn", Value::Oid(0))
+                    .set("aggfinalfn", Value::Oid(0))
+                    .set(
+                        "aggtranstype",
+                        Value::Oid(definition.option("stype").map_or(0, crate::pg_objects::type_oid_named)),
+                    )
+                    .done()
+            })
+            .collect(),
         MonitoringRelation::Operator => snapshot
             .user_operators
             .iter()

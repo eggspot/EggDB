@@ -517,6 +517,18 @@ impl KeyValueWrite for SqlWriter<'_> {
     }
 }
 
+fn cache_summary_of(database: &Database) -> Option<eggdb_sql::CacheSummary> {
+    let stats = database.store().cache_stats().ok()?;
+    Some(eggdb_sql::CacheSummary {
+        frames: stats.frames,
+        cached_pages: stats.cached_pages,
+        dirty_pages: stats.dirty_pages,
+        hits: stats.hits,
+        misses: stats.misses,
+        evictions: stats.evictions,
+    })
+}
+
 impl KeyValueStore for Store<'_> {
     type Read<'s>
         = SqlSnapshot<'s>
@@ -579,6 +591,10 @@ impl KeyValueStore for Store<'_> {
 
     fn page_lookups(&self) -> Option<eggdb_sql::PageLookups> {
         Some(this_threads_page_lookups())
+    }
+
+    fn cache_summary(&self) -> Option<eggdb_sql::CacheSummary> {
+        cache_summary_of(&self.0)
     }
 
     fn backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<eggdb_sql::StoreBackup>> {
@@ -813,6 +829,10 @@ impl KeyValueStore for OwnedStore {
 
     fn page_lookups(&self) -> Option<eggdb_sql::PageLookups> {
         Some(this_threads_page_lookups())
+    }
+
+    fn cache_summary(&self) -> Option<eggdb_sql::CacheSummary> {
+        cache_summary_of(&self.0)
     }
 }
 

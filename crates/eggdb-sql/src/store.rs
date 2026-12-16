@@ -448,6 +448,11 @@ pub trait KeyValueStore {
         None
     }
 
+    /// What the store's page cache holds, if it has one; `None`, the default, otherwise.
+    fn cache_summary(&self) -> Option<CacheSummary> {
+        None
+    }
+
     /// Writes a copy of the store's last commit to the new file `path` for SQL's `BACKUP`
     /// (D1023): a copy-on-write clone where the file system can when `clone`. `None` when the
     /// store keeps no file to copy, the default.
@@ -466,6 +471,23 @@ pub struct StoreBackup {
     pub entries: u64,
     /// Whether the copy is a copy-on-write clone.
     pub instant: bool,
+}
+
+/// What a store's page cache holds, for pg_buffercache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CacheSummary {
+    /// How many pages the cache can hold at once.
+    pub frames: usize,
+    /// How many pages it holds now.
+    pub cached_pages: usize,
+    /// How many of them hold changes not yet written.
+    pub dirty_pages: usize,
+    /// Page lookups answered from memory.
+    pub hits: u64,
+    /// Page lookups that read the page from the file.
+    pub misses: u64,
+    /// Pages dropped from memory to make room for others.
+    pub evictions: u64,
 }
 
 /// Page lookups a store's page cache answered from memory and from its file.
@@ -540,6 +562,10 @@ impl<S: KeyValueStore> KeyValueStore for &S {
         (**self).page_lookups()
     }
 
+    fn cache_summary(&self) -> Option<CacheSummary> {
+        (**self).cache_summary()
+    }
+
     fn backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>> {
         (**self).backup_to(path, clone)
     }
@@ -596,6 +622,10 @@ impl<S: KeyValueStore> KeyValueStore for std::sync::Arc<S> {
 
     fn page_lookups(&self) -> Option<PageLookups> {
         (**self).page_lookups()
+    }
+
+    fn cache_summary(&self) -> Option<CacheSummary> {
+        (**self).cache_summary()
     }
 
     fn backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>> {
@@ -928,6 +958,8 @@ pub(crate) trait ErasedStore {
 
     fn erased_page_lookups(&self) -> Option<PageLookups>;
 
+    fn erased_cache_summary(&self) -> Option<CacheSummary>;
+
     fn begin_boxed_read_from(
         &self,
         handle: &SnapshotHandle,
@@ -980,6 +1012,10 @@ impl<S: KeyValueStore> ErasedStore for S {
 
     fn erased_page_lookups(&self) -> Option<PageLookups> {
         self.page_lookups()
+    }
+
+    fn erased_cache_summary(&self) -> Option<CacheSummary> {
+        self.cache_summary()
     }
 
     fn begin_boxed_read_from(

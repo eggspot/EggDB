@@ -3484,8 +3484,8 @@ files on the server, which EggDB never does: they answer `42501`, and the client
 
 `CREATE EXTENSION` accepts PostgreSQL's contrib extensions `pgcrypto`, `"uuid-ossp"`,
 `unaccent`, `fuzzystrmatch`, `pg_trgm`, `tsm_system_rows`, `tsm_system_time`, `ltree`,
-`intarray`, `isn`, `cube` and `earthdistance`; their functions and types are built in and work
-with or without it.
+`intarray`, `isn`, `cube`, `earthdistance`, `amcheck`, `pg_prewarm` and `pg_buffercache`; their
+functions and types are built in and work with or without it.
 
 - **pgcrypto**: `digest(data, type)` and `hmac(data, key, type)` for `md5`, `sha1`, `sha224`,
   `sha256`, `sha384` and `sha512`; `crypt(password, salt)` with bcrypt (`$2a$`) and MD5-crypt
@@ -3529,6 +3529,15 @@ with or without it.
   `&&`, `@>`, `<@`, `->`, `~>`, `<->`, `<#>` and `<=>`; and `earth()`, `ll_to_earth`, `latitude`,
   `longitude`, `earth_distance`, `earth_box`, `sec_to_gc`, `gc_to_sec` and `point <@> point`
   (statute miles).
+- **amcheck**: `bt_index_check(index)` and `bt_index_parent_check(index)` verify every index
+  entry against its row and every unique index against duplicates, and fail with the damage
+  they find.
+- **pg_prewarm**: `pg_prewarm(table)` reads a table's rows and index entries into the page cache
+  and answers how many entries it read.
+- **pg_buffercache**: the `pg_buffercache` view has one row per page of the page cache, with
+  `isdirty` for pages holding unwritten changes, and `pg_buffercache_summary()` gives the used,
+  unused and dirty counts. EggDB's pages belong to one B-tree store, so the relation columns
+  are NULL; an embedded store without a page cache has no rows.
 - **tsm_system_rows** and **tsm_system_time**: `TABLESAMPLE system_rows(n)` reads at most `n`
   rows, picked at random, and `TABLESAMPLE system_time(milliseconds)` the rows read within
   that time (`REPEATABLE` is refused, `0A000`); a negative argument answers `2202H`.

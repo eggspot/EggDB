@@ -229,6 +229,7 @@ pub(crate) enum CatalogRelation {
     SecLabel,
     SecLabels,
     Rules,
+    BufferCache,
     Trigger,
     Rewrite,
     AuthMembers,
@@ -301,7 +302,7 @@ const INT2_VECTOR: SqlType = SqlType::Array(ArrayElement::Int2Vector);
 const OID_VECTOR: SqlType = SqlType::Array(ArrayElement::OidVector);
 
 impl CatalogRelation {
-    pub(crate) const IN_PG_CATALOG: [Self; 38] = [
+    pub(crate) const IN_PG_CATALOG: [Self; 39] = [
         Self::Class,
         Self::Attribute,
         Self::Type,
@@ -328,6 +329,7 @@ impl CatalogRelation {
         Self::SecLabel,
         Self::SecLabels,
         Self::Rules,
+        Self::BufferCache,
         Self::Trigger,
         Self::Rewrite,
         Self::AuthMembers,
@@ -370,6 +372,7 @@ impl CatalogRelation {
             Self::SecLabel => "pg_seclabel",
             Self::SecLabels => "pg_seclabels",
             Self::Rules => "pg_rules",
+            Self::BufferCache => "pg_buffercache",
             Self::Trigger => "pg_trigger",
             Self::Rewrite => "pg_rewrite",
             Self::AuthMembers => "pg_auth_members",
@@ -439,6 +442,7 @@ impl CatalogRelation {
             Self::SecLabel => 3596,
             Self::SecLabels => 12004,
             Self::Rules => 12005,
+            Self::BufferCache => 12006,
             Self::Trigger => 2620,
             Self::Rewrite => 2618,
             Self::AuthMembers => 1261,
@@ -523,6 +527,7 @@ impl CatalogRelation {
             Self::SecLabel => &SECLABEL_COLUMNS,
             Self::SecLabels => &SECLABELS_COLUMNS,
             Self::Rules => &RULES_COLUMNS,
+            Self::BufferCache => &BUFFER_CACHE_COLUMNS,
             Self::Roles => &ROLES_COLUMNS,
             Self::Settings => &SETTINGS_COLUMNS,
             Self::TimezoneNames => &TIMEZONE_NAMES_COLUMNS,
@@ -895,6 +900,18 @@ const LARGE_OBJECT_COLUMNS: [CatalogColumn; 3] = [
     column("loid", OID),
     column("pageno", SqlType::Integer),
     column("data", SqlType::Bytea),
+];
+
+const BUFFER_CACHE_COLUMNS: [CatalogColumn; 9] = [
+    column("bufferid", SqlType::Integer),
+    column("relfilenode", OID),
+    column("reltablespace", OID),
+    column("reldatabase", OID),
+    column("relforknumber", SqlType::SmallInt),
+    column("relblocknumber", SqlType::BigInt),
+    column("isdirty", SqlType::Boolean),
+    column("usagecount", SqlType::SmallInt),
+    column("pinning_backends", SqlType::Integer),
 ];
 
 const RULES_COLUMNS: [CatalogColumn; 4] = [

@@ -680,7 +680,9 @@ impl Preparing<'_> {
         self.user_operator_call(expr)?;
         self.user_cast_call(expr)?;
         let large_object_function = match &expr.kind {
-            ExprKind::Function { name, .. } => crate::large_objects::function_named(name),
+            ExprKind::Function { name, .. } => {
+                crate::large_objects::function_named(name).or_else(|| crate::diagnostics::function_named(name))
+            }
             _ => None,
         };
         if self.large_object_call(expr)? {
@@ -740,6 +742,19 @@ impl Preparing<'_> {
         let ExprKind::Function { name, arguments } = &expr.kind else {
             return Ok(false);
         };
+        if let Some(function) = crate::diagnostics::function_named(name) {
+            if !arguments.iter().all(is_row_independent) {
+                return Ok(false);
+            }
+            let evaluator = constant_evaluator();
+            let values = arguments
+                .iter()
+                .map(|argument| evaluator.eval(argument, None))
+                .collect::<SqlResult<Vec<Value>>>()?;
+            let value = crate::diagnostics::call(&*self.writer, function, &values)?;
+            *expr = constant(value, crate::diagnostics::result_type(function), expr.position);
+            return Ok(true);
+        }
         let Some(function) = crate::large_objects::function_named(name) else {
             return Ok(false);
         };

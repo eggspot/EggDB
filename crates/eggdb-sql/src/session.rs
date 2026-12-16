@@ -2463,6 +2463,19 @@ impl<'s> Session<'s> {
             };
             let _catalog = crate::pg_catalog::enter_statement(flags.wants_catalog, &settings);
             let _text_search = crate::text_search_catalog::enter_statement(flags.wants_text_search);
+            let names_word = |wanted: &str| {
+                statement_tokens.is_some_and(|tokens| {
+                    tokens
+                        .iter()
+                        .any(|token| matches!(&token.kind, TokenKind::Word(word) if word.as_ref() == wanted))
+                })
+            };
+            crate::large_objects::want_pages(names_word("pg_largeobject"));
+            crate::diagnostics::note_cache(
+                (names_word("pg_buffercache") || names_word("pg_buffercache_summary"))
+                    .then(|| self.store.erased_cache_summary())
+                    .flatten(),
+            );
             crate::mysql_errors::clear_evaluation_warnings();
             crate::table_sample::reset();
             crate::mysql_errors::set_strict_write(

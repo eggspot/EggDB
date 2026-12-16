@@ -75,6 +75,7 @@ mod collations;
 mod column_lineage;
 mod compiled_filter;
 mod fuzzy_functions;
+mod diagnostics;
 mod pg_objects;
 mod user_aggregates;
 mod large_objects;
@@ -541,7 +542,7 @@ pub use session::switchover::set_switchover_hook;
 pub use session::shard_move::{set_database_move_hook, set_shard_move_hook, set_tenant_move_hook};
 pub use attached::{AttachReader, set_attach_reader};
 pub use store::{
-    ConcurrentIsolation, ConcurrentWrite, PreparedTransactionInfo, EntryVisitor, KeyValueRead, KeyValueStore, KeyValueWrite, PageLookups, ScanDirection,
+    ConcurrentIsolation, ConcurrentWrite, PreparedTransactionInfo, EntryVisitor, KeyValueRead, KeyValueStore, KeyValueWrite, PageLookups, CacheSummary, ScanDirection,
     SnapshotHandle, StoreBackup, StoreFailure,
 };
 pub use time_zones::TimeZone;

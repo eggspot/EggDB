@@ -212,6 +212,7 @@ pub(crate) fn build(
         CatalogRelation::PublicationNamespace | CatalogRelation::Rewrite | CatalogRelation::AuthMembers => Vec::new(),
         CatalogRelation::Opclass => operator_class_rows(snapshot),
         CatalogRelation::Rules => rule_rows(snapshot),
+        CatalogRelation::BufferCache => buffer_cache_rows(),
         CatalogRelation::Enum => enum_rows(snapshot),
         CatalogRelation::Range => range_rows(snapshot),
         CatalogRelation::Proc => proc_rows(snapshot),
@@ -1088,8 +1089,53 @@ fn builtin_type_rows() -> Vec<Vec<Value>> {
         .collect()
 }
 
+pub(crate) fn user_aggregate_oid(definition: &crate::user_aggregates::AggregateDefinition) -> u32 {
+    hashed_oid(USER_AGGREGATE_OIDS, &format!("{}\0{}", definition.name, definition.argument_types.len()))
+}
+
+fn user_aggregate_proc_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    snapshot
+        .user_aggregates
+        .iter()
+        .map(|definition| {
+            let arguments: Vec<Value> = definition
+                .argument_types
+                .iter()
+                .map(|written| oid(crate::pg_objects::type_oid_named(written.rsplit(' ').next().unwrap_or(written))))
+                .collect();
+            let result = definition
+                .option("stype")
+                .map_or(0, crate::pg_objects::type_oid_named);
+            Row::new(CatalogRelation::Proc)
+                .set("oid", oid(user_aggregate_oid(definition)))
+                .set("proname", text(crate::schemas::base_name(&definition.name)))
+                .set("pronamespace", oid(oids::PUBLIC))
+                .set("proowner", oid(oids::SESSION_USER))
+                .set("prolang", oid(routines::INTERNAL_LANGUAGE))
+                .set("procost", Value::Real(1.0))
+                .set("prorows", Value::Real(0.0))
+                .set("provariadic", oid(0))
+                .set("prosupport", regproc_none())
+                .set("prokind", text("a"))
+                .set("prosecdef", flag(false))
+                .set("proleakproof", flag(false))
+                .set("proisstrict", flag(false))
+                .set("proretset", flag(false))
+                .set("provolatile", text("i"))
+                .set("proparallel", text("u"))
+                .set("pronargs", small(arguments.len() as i64))
+                .set("pronargdefaults", small(0))
+                .set("prorettype", oid(result))
+                .set("proargtypes", vector(ArrayElement::OidVector, arguments))
+                .set("prosrc", text("aggregate_dummy"))
+                .done()
+        })
+        .collect()
+}
+
 fn proc_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let mut rows = builtin_proc_rows();
+    rows.extend(user_aggregate_proc_rows(snapshot));
     rows.extend(
         snapshot
             .routines
@@ -1870,6 +1916,7 @@ const PUBLICATION_OIDS: u32 = 0x5300_0000;
 const PUBLICATION_REL_OIDS: u32 = 0x5400_0000;
 
 const TABLESPACE_OIDS: u32 = 0x3D00_0000;
+const USER_AGGREGATE_OIDS: u32 = 0x4300_0000;
 const COLLATION_OIDS: u32 = 0x4100_0000;
 const OPERATOR_CLASS_OIDS: u32 = 0x4200_0000;
 const ACCESS_METHOD_OIDS: u32 = 0x3E00_0000;
@@ -2237,6 +2284,22 @@ fn operator_class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("opcintype", oid(crate::pg_objects::type_oid_named(&class.type_name)))
                 .set("opcdefault", flag(class.default))
                 .set("opckeytype", oid(0))
+                .done()
+        })
+        .collect()
+}
+
+fn buffer_cache_rows() -> Vec<Vec<Value>> {
+    let Some(summary) = crate::diagnostics::cache() else {
+        return Vec::new();
+    };
+    (0..summary.frames)
+        .map(|frame| {
+            let used = frame < summary.cached_pages;
+            Row::new(CatalogRelation::BufferCache)
+                .set("bufferid", Value::Integer(i32::try_from(frame + 1).unwrap_or(i32::MAX)))
+                .set("isdirty", if used { flag(frame < summary.dirty_pages) } else { Value::Null })
+                .set("pinning_backends", Value::Integer(0))
                 .done()
         })
         .collect()
