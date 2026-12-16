@@ -825,6 +825,14 @@ impl Parser<'_> {
             actions.push(AlterAction::OwnerTo(owner));
             return Ok(());
         }
+        if self.postgresql() && self.is_word("set") && self.is_word_at(1, "tablespace") {
+            self.at += 2;
+            let space = self.name()?;
+            self.check_tablespace(&space)?;
+            self.take_word("nowait");
+            actions.push(AlterAction::Accepted);
+            return Ok(());
+        }
         if self.postgresql() && self.is_word("attach") && self.is_word_at(1, "partition") {
             self.at += 2;
             let partition = self.table_name()?;

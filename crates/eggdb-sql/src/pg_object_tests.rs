@@ -75,6 +75,9 @@ fn tablespaces_languages_access_methods_and_security_labels_are_kept() {
     let mut session = Session::new(&store);
     answer(&mut session, "CREATE TABLESPACE fast LOCATION '/data/fast'");
     answer(&mut session, "CREATE TABLE placed (a int) TABLESPACE fast");
+    answer(&mut session, "ALTER TABLE placed SET TABLESPACE pg_default");
+    answer(&mut session, "CREATE INDEX placed_a ON placed (a) TABLESPACE fast");
+    answer(&mut session, "ALTER INDEX placed_a SET TABLESPACE fast");
     assert_eq!(state(&mut session, "CREATE TABLE lost (a int) TABLESPACE nowhere"), "42704");
     assert_eq!(
         answer(&mut session, "SELECT spcname FROM pg_tablespace WHERE spcname = 'fast'"),

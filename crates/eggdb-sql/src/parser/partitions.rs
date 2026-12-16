@@ -746,6 +746,16 @@ impl Parser<'_> {
             self.at += 2;
         }
         let name = self.table_name()?;
+        if self.postgresql() && self.is_word("set") && self.is_word_at(1, "tablespace") {
+            self.at += 2;
+            let space = self.name()?;
+            self.check_tablespace(&space)?;
+            self.take_word("nowait");
+            return Ok(Statement::Ignored {
+                tag: "ALTER INDEX",
+                notice: None,
+            });
+        }
         if !(self.is_word("attach") && self.is_word_at(1, "partition")) {
             return Err(self.not_supported("ALTER INDEX other than ATTACH PARTITION"));
         }

@@ -3432,7 +3432,7 @@ they are told apart by their number of arguments, and the other options (`COMBIN
   show it.
 - `CREATE TABLESPACE name [OWNER role] LOCATION 'path'`, `ALTER TABLESPACE` (`RENAME TO`,
   `OWNER TO`, `SET`) and `DROP TABLESPACE` keep tablespaces in `pg_tablespace`, and `TABLESPACE
-  name` places tables and indexes in one. EggDB keeps every database in its one data directory,
+  name` and `ALTER TABLE | INDEX ... SET TABLESPACE` place tables and indexes in one. EggDB keeps every database in its one data directory,
   so the location is recorded and the data stays there.
 - `CREATE [OR REPLACE] LANGUAGE` accepts `plpgsql` and `sql`, the languages routines run in;
   other languages answer `0A000`. `CREATE TRANSFORM` and `DROP TRANSFORM` keep transforms for
