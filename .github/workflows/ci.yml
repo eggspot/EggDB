@@ -1954,6 +1954,39 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  wasm-spec:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Install wabt's wast2json (a test tool, never shipped)
+        run: sudo apt-get install -y --no-install-recommends wabt
+      - uses: ./.github/actions/cargo-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-v2-wasm-spec-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: cargo-v2-wasm-spec-${{ runner.os }}-
+      - name: Run the WebAssembly 1.0 spec test suite against eggdb-wasm-vm
+        run: scripts/wasm-spec/check.sh "$RUNNER_TEMP/wasm-spec"
+      - name: Keep the suite's report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-spec-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || 'push' }}-${{ github.event.pull_request.head.sha || github.sha }}
+          overwrite: true
+          path: ${{ runner.temp }}/wasm-spec/report.txt
+          retention-days: 7
+          if-no-files-found: ignore
+
   unix-vms:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
@@ -2569,7 +2602,7 @@ jobs:
         run: docker logs keycloak 2>&1 | tail -n 80
 
   check:
-    needs: [changes, lint-and-test, platforms, musl, kubernetes, resp-clients, redis-compare, broker-compare, cql-compare, tsdb-compare, cortex-m, opensearch-compare, mongo-compare, ldbc-compare, tpcc-compare, driver-bench, installers, system-allocator, release-compat, cross, bench, compare, pg-restore, pg-catalog, pg-functions, pg-apps, tds-apps, gui-tools, kerberos, ldap, oauth, keycloak, oracle-apps, metrics-senders, syslog-senders, tls-clients, pg-follow, ss-follow, sqlalchemy-suite, unix-vms, browser, mobile, android, apple-mobile, other-cpus, deploy-templates, reproducible, unicode, arrow, compatibility]
+    needs: [changes, lint-and-test, wasm-spec, platforms, musl, kubernetes, resp-clients, redis-compare, broker-compare, cql-compare, tsdb-compare, cortex-m, opensearch-compare, mongo-compare, ldbc-compare, tpcc-compare, driver-bench, installers, system-allocator, release-compat, cross, bench, compare, pg-restore, pg-catalog, pg-functions, pg-apps, tds-apps, gui-tools, kerberos, ldap, oauth, keycloak, oracle-apps, metrics-senders, syslog-senders, tls-clients, pg-follow, ss-follow, sqlalchemy-suite, unix-vms, browser, mobile, android, apple-mobile, other-cpus, deploy-templates, reproducible, unicode, arrow, compatibility]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

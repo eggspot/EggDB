@@ -1,12 +1,17 @@
 [package]
 name = "eggdb-wasm-vm"
-description = "EggDB's own WebAssembly interpreter for user functions: the binary format and the integer instruction set, run with fuel, memory and call-depth limits."
+description = "EggDB's own WebAssembly interpreter for user functions: the binary format and the WebAssembly 1.0 instruction set, run with fuel, memory and call-depth limits."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+autotests = false
 
 [lints]
 workspace = true
 
 [dependencies]
+
+[[test]]
+name = "all"
+path = "tests/all/main.rs"
