@@ -906,6 +906,7 @@ impl<'t> Parser<'t> {
         Ok(Some(IndexSpec {
             name,
             unique: false,
+            nulls_not_distinct: false,
             columns: columns.names,
             position,
             method: crate::encoding::IndexMethod::BTree,
@@ -1525,6 +1526,7 @@ impl MysqlColumnCheck {
             column: Some(column.clone()),
             using_index: None,
             not_valid: false,
+            nulls_not_distinct: false,
         }
     }
 }

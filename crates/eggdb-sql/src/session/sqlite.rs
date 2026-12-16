@@ -610,6 +610,7 @@ impl<'s> Session<'s> {
                     sequence_identity: None,
                     on_update_current_timestamp: false,
                     unique: None,
+                    unique_nulls_not_distinct: false,
                     constraints: Vec::new(),
                     comment: None,
                     generated: None,

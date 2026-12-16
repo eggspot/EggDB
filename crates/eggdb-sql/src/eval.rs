@@ -1566,6 +1566,9 @@ impl Evaluator<'_> {
             crate::table_sample::FUNCTION => {
                 return crate::table_sample::function(&self.arguments(arguments)?);
             }
+            crate::user_aggregates::FOLD_FUNCTION => {
+                return crate::user_aggregates::fold(self, &self.arguments(arguments)?);
+            }
             crate::table_sample::ORDER_FUNCTION => {
                 return crate::table_sample::order(&self.arguments(arguments)?);
             }

@@ -148,7 +148,7 @@ pub(crate) fn called_name(arguments: &[Expr]) -> String {
 }
 
 pub(crate) fn mentions_routine_call(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Function { name, .. } if name == ROUTINE_CALL)
+    matches!(&expr.kind, ExprKind::Function { name, .. } if name == ROUTINE_CALL || name == crate::user_aggregates::FOLD_FUNCTION)
         || children(expr).into_iter().any(mentions_routine_call)
 }
 
@@ -429,6 +429,9 @@ pub(crate) fn select_calls_volatile(
         names.push(&function.name);
     }
     for name in names {
+        if crate::large_objects::function_named(name).is_some() {
+            return Ok(true);
+        }
         if let Some(found) = resolve(reader, tables, name)?
             && found.routines.iter().any(|routine| {
                 routine.kind == RoutineKind::Function && routine.volatility == Volatility::Volatile
@@ -634,7 +637,7 @@ impl Preparing<'_> {
         for child in children_mut(expr) {
             self.expr(child)?;
         }
-        if self.large_object_call(expr)? {
+        if self.large_object_call(expr)? || self.user_aggregate_call(expr)? {
             return Ok(());
         }
         let Some(call) = self.user_call(expr)? else {
@@ -671,6 +674,16 @@ impl Preparing<'_> {
         if self.large_object_call(expr)? {
             if alias.is_none() {
                 *alias = large_object_function.map(str::to_owned);
+            }
+            return Ok(());
+        }
+        let called = match &expr.kind {
+            ExprKind::Function { name, .. } => Some(base_name(name).to_owned()),
+            _ => None,
+        };
+        if self.user_aggregate_call(expr)? {
+            if alias.is_none() {
+                *alias = called;
             }
             return Ok(());
         }
@@ -728,6 +741,47 @@ impl Preparing<'_> {
             .collect::<SqlResult<Vec<Value>>>()?;
         let value = crate::large_objects::call(&mut *self.writer, function, &values)?;
         *expr = constant(value, crate::large_objects::result_type(function), expr.position);
+        Ok(true)
+    }
+
+    fn user_aggregate_call(&mut self, expr: &mut Expr) -> SqlResult<bool> {
+        let ExprKind::Function { name, arguments } = &expr.kind else {
+            return Ok(false);
+        };
+        if !could_be_routine(name) {
+            return Ok(false);
+        }
+        let Some(definition) = crate::user_aggregates::find(&*self.writer, name, arguments.len())? else {
+            return Ok(false);
+        };
+        let state_function = definition.option("sfunc").unwrap_or_default().to_owned();
+        let state_routine = resolve(&*self.writer, self.tables, &state_function)?;
+        let strict = match &state_routine {
+            Some(found) => found
+                .routines
+                .iter()
+                .any(|routine| routine.kind == RoutineKind::Function && routine.strict),
+            None => !matches!(
+                base_name(&state_function),
+                "array_append" | "array_prepend" | "array_cat" | "concat" | "concat_ws" | "coalesce" | "greatest" | "least"
+            ),
+        };
+        let final_is_routine = match definition.option("finalfunc") {
+            Some(final_function) if !final_function.is_empty() => resolve(&*self.writer, self.tables, final_function)?.is_some(),
+            _ => false,
+        };
+        let position = expr.position;
+        let ExprKind::Function { arguments, .. } = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Null)) else {
+            return Ok(false);
+        };
+        *expr = crate::user_aggregates::rewritten_call(
+            &definition,
+            arguments,
+            state_routine.is_some(),
+            final_is_routine,
+            strict,
+            position,
+        )?;
         Ok(true)
     }
 

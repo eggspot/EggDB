@@ -1,0 +1,101 @@
+use crate::memory_store::MemoryStore;
+use crate::tests::render;
+use crate::{Session, SqlError};
+
+fn run(session: &mut Session<'_>, sql: &str) -> Result<String, SqlError> {
+    let mut outputs = Vec::new();
+    session.execute(sql, &mut |result| outputs.push(render(&result)))?;
+    Ok(outputs.pop().unwrap_or_default())
+}
+
+fn answer(session: &mut Session<'_>, sql: &str) -> String {
+    run(session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn state(session: &mut Session<'_>, sql: &str) -> String {
+    match run(session, sql) {
+        Ok(output) => panic!("{sql} succeeded: {output}"),
+        Err(error) => error.state().code().to_owned(),
+    }
+}
+
+#[test]
+fn unique_nulls_not_distinct_treats_nulls_as_equal() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE TABLE pairs (a int, b int, UNIQUE NULLS NOT DISTINCT (a, b))");
+    answer(&mut session, "INSERT INTO pairs VALUES (1, NULL)");
+    assert_eq!(state(&mut session, "INSERT INTO pairs VALUES (1, NULL)"), "23505");
+    answer(&mut session, "CREATE TABLE singles (a int UNIQUE NULLS NOT DISTINCT)");
+    answer(&mut session, "INSERT INTO singles VALUES (NULL)");
+    assert_eq!(state(&mut session, "INSERT INTO singles VALUES (NULL)"), "23505");
+    answer(&mut session, "CREATE TABLE indexed (a int)");
+    answer(&mut session, "CREATE UNIQUE INDEX indexed_a ON indexed (a) NULLS NOT DISTINCT");
+    answer(&mut session, "INSERT INTO indexed VALUES (NULL)");
+    assert_eq!(state(&mut session, "INSERT INTO indexed VALUES (NULL)"), "23505");
+    answer(&mut session, "CREATE TABLE plain (a int UNIQUE)");
+    answer(&mut session, "INSERT INTO plain VALUES (NULL), (NULL)");
+    assert_eq!(
+        answer(&mut session, "SELECT indnullsnotdistinct AS n FROM pg_index WHERE indexrelid = 'indexed_a'::regclass"),
+        "n\nt\nSELECT 1"
+    );
+    assert_eq!(
+        answer(&mut session, "SELECT pg_get_indexdef('indexed_a'::regclass) AS d"),
+        "d\nCREATE UNIQUE INDEX indexed_a ON public.indexed USING btree (a) NULLS NOT DISTINCT\nSELECT 1"
+    );
+}
+
+#[test]
+fn user_aggregates_fold_rows_through_state_and_final_functions() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE FUNCTION add_square(bigint, int) RETURNS bigint LANGUAGE sql AS 'SELECT $1 + $2 * $2'");
+    answer(&mut session, "CREATE FUNCTION halved(bigint) RETURNS numeric LANGUAGE sql AS 'SELECT $1 / 2.0'");
+    answer(&mut session, "CREATE AGGREGATE sum_squares(int) (SFUNC = add_square, STYPE = bigint, INITCOND = '0')");
+    answer(&mut session, "CREATE AGGREGATE half_squares(int) (SFUNC = add_square, STYPE = bigint, INITCOND = '0', FINALFUNC = halved)");
+    answer(&mut session, "CREATE AGGREGATE my_sum(int) (SFUNC = int4pl, STYPE = int)");
+    answer(&mut session, "CREATE AGGREGATE my_max(int) (SFUNC = int4larger, STYPE = int)");
+    answer(&mut session, "CREATE TABLE numbers (g int, x int)");
+    answer(&mut session, "INSERT INTO numbers VALUES (1, 1), (1, 2), (2, 3), (2, NULL)");
+    assert_eq!(
+        answer(&mut session, "SELECT g, sum_squares(x) AS s FROM numbers GROUP BY g ORDER BY g"),
+        "g|s\n1|5\n2|9\nSELECT 2"
+    );
+    assert_eq!(answer(&mut session, "SELECT half_squares(x) AS h FROM numbers WHERE g = 1"), "h\n2.5\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT my_sum(x) AS s, my_max(x) AS m FROM numbers"), "s|m\n6|3\nSELECT 1");
+    assert_eq!(state(&mut session, "CREATE AGGREGATE my_sum(int) (SFUNC = int4pl, STYPE = int)"), "42723");
+    answer(&mut session, "DROP AGGREGATE my_sum(int)");
+    assert_eq!(state(&mut session, "DROP AGGREGATE my_sum(int)"), "42883");
+    answer(&mut session, "DROP AGGREGATE IF EXISTS my_sum(int)");
+}
+
+#[test]
+fn tablespaces_languages_access_methods_and_security_labels_are_kept() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE TABLESPACE fast LOCATION '/data/fast'");
+    answer(&mut session, "CREATE TABLE placed (a int) TABLESPACE fast");
+    assert_eq!(state(&mut session, "CREATE TABLE lost (a int) TABLESPACE nowhere"), "42704");
+    assert_eq!(
+        answer(&mut session, "SELECT spcname FROM pg_tablespace WHERE spcname = 'fast'"),
+        "spcname\nfast\nSELECT 1"
+    );
+    assert_eq!(state(&mut session, "CREATE TABLESPACE pg_mine LOCATION '/x'"), "42939");
+    assert_eq!(state(&mut session, "CREATE TABLESPACE fast LOCATION '/y'"), "42710");
+    answer(&mut session, "ALTER TABLESPACE fast RENAME TO quick");
+    answer(&mut session, "DROP TABLESPACE quick");
+    answer(&mut session, "DROP TABLESPACE IF EXISTS quick");
+    answer(&mut session, "CREATE OR REPLACE PROCEDURAL LANGUAGE plpgsql");
+    assert_eq!(state(&mut session, "CREATE LANGUAGE plperl"), "0A000");
+    answer(&mut session, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
+    assert_eq!(answer(&mut session, "SELECT amtype FROM pg_am WHERE amname = 'heap2'"), "amtype\nt\nSELECT 1");
+    assert_eq!(state(&mut session, "CREATE ACCESS METHOD odd TYPE INDEX HANDLER my_handler"), "42883");
+    answer(&mut session, "SECURITY LABEL ON TABLE placed IS 'secret'");
+    assert_eq!(
+        answer(&mut session, "SELECT label, provider FROM pg_seclabels WHERE objname = 'public.placed'"),
+        "label|provider\nsecret|eggdb\nSELECT 1"
+    );
+    assert_eq!(state(&mut session, "SECURITY LABEL FOR selinux ON TABLE placed IS 'x'"), "22023");
+    answer(&mut session, "SECURITY LABEL ON TABLE placed IS NULL");
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM pg_seclabel"), "n\n0\nSELECT 1");
+}

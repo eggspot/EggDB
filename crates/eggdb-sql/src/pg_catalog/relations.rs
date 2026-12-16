@@ -194,11 +194,13 @@ pub(crate) fn build(
         CatalogRelation::Description => description_rows(snapshot),
         CatalogRelation::Database => database_rows(snapshot),
         CatalogRelation::Roles => role_rows(snapshot),
-        CatalogRelation::Am => am_rows(),
+        CatalogRelation::Am => am_rows(snapshot),
         CatalogRelation::Collation => collation_rows(),
         CatalogRelation::Sequence => sequence_rows(snapshot),
         CatalogRelation::Depend => depend_rows(snapshot),
-        CatalogRelation::Tablespace => tablespace_rows(),
+        CatalogRelation::Tablespace => tablespace_rows(snapshot),
+        CatalogRelation::SecLabel => seclabel_rows(snapshot, false),
+        CatalogRelation::SecLabels => seclabel_rows(snapshot, true),
         CatalogRelation::Trigger => trigger_rows(snapshot),
         CatalogRelation::Inherits => inherits_rows(snapshot),
         CatalogRelation::Policy => super::policies::policy_rows(snapshot)?,
@@ -248,6 +250,13 @@ pub(crate) fn index_columns(table: &TableDefinition, index: IndexSource) -> &[us
             .indexes
             .get(at)
             .map_or(&[][..], |found| found.columns.as_slice()),
+    }
+}
+
+pub(crate) fn index_nulls_not_distinct(table: &TableDefinition, index: IndexSource) -> bool {
+    match index {
+        IndexSource::Primary => false,
+        IndexSource::Secondary(at) => table.indexes.get(at).is_some_and(|found| found.nulls_not_distinct),
     }
 }
 
@@ -1412,7 +1421,7 @@ fn index_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("indnatts", small(count))
                 .set("indnkeyatts", small(count))
                 .set("indisunique", flag(index_is_unique(owner, *index)))
-                .set("indnullsnotdistinct", flag(false))
+                .set("indnullsnotdistinct", flag(index_nulls_not_distinct(owner, *index)))
                 .set("indisprimary", flag(*index == IndexSource::Primary))
                 .set("indisexclusion", flag(false))
                 .set("indimmediate", flag(true))
@@ -1861,6 +1870,13 @@ pub(super) fn statistics_object_columns(snapshot: &CatalogSnapshot, object: u32)
 const PUBLICATION_OIDS: u32 = 0x5300_0000;
 const PUBLICATION_REL_OIDS: u32 = 0x5400_0000;
 
+const TABLESPACE_OIDS: u32 = 0x3D00_0000;
+const ACCESS_METHOD_OIDS: u32 = 0x3E00_0000;
+const PG_CLASS_OID: u32 = 1259;
+const PG_NAMESPACE_OID: u32 = 2615;
+const PG_AUTHID_OID: u32 = 1260;
+const PG_PROC_OID: u32 = 1255;
+
 fn hashed_oid(base: u32, text: &str) -> u32 {
     let hash = text
         .bytes()
@@ -2020,7 +2036,12 @@ fn role_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     rows
 }
 
-fn am_rows() -> Vec<Vec<Value>> {
+fn am_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    let added: Vec<(u32, String, &str)> = snapshot
+        .access_methods
+        .iter()
+        .map(|method| (hashed_oid(ACCESS_METHOD_OIDS, &method.name), method.name.clone(), method.kind.code()))
+        .collect();
     [
         (oids::HEAP, "heap", "t"),
         (oids::BTREE, "btree", "i"),
@@ -2031,15 +2052,123 @@ fn am_rows() -> Vec<Vec<Value>> {
         (BRIN, "brin", "i"),
     ]
     .into_iter()
+    .map(|(id, name, kind)| (id, name.to_owned(), kind))
+    .chain(added)
     .map(|(id, name, kind)| {
         Row::new(CatalogRelation::Am)
             .set("oid", oid(id))
-            .set("amname", text(name))
+            .set("amname", text(&name))
             .set("amhandler", regproc_none())
             .set("amtype", text(kind))
             .done()
     })
     .collect()
+}
+
+fn unquoted_parts(written: &str) -> Vec<String> {
+    let base = written.split('(').next().unwrap_or_default();
+    base.split('.')
+        .map(|part| {
+            let part = part.trim();
+            match part.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+                Some(quoted) => quoted.replace("\"\"", "\""),
+                None => part.to_lowercase(),
+            }
+        })
+        .collect()
+}
+
+fn labeled_object(snapshot: &CatalogSnapshot, kind: &str, written: &str) -> (u32, u32, i32, u32, String) {
+    let parts = unquoted_parts(written);
+    let relation = |schema: Option<&str>, name: &str| {
+        snapshot
+            .find_relation(schema, name)
+            .and_then(|at| snapshot.relations.get(at))
+    };
+    match kind {
+        "table" | "view" | "materialized view" | "sequence" | "foreign table" => {
+            let found = match parts.as_slice() {
+                [schema, name] => relation(Some(schema), name),
+                [name] => relation(None, name),
+                _ => None,
+            };
+            found.map_or((0, PG_CLASS_OID, 0, 0, written.to_owned()), |entry| {
+                (entry.oid, PG_CLASS_OID, 0, entry.namespace, format!("{}.{}", entry.schema, entry.name))
+            })
+        }
+        "column" => {
+            let (table, column) = match parts.as_slice() {
+                [schema, table, column] => (relation(Some(schema), table), column.as_str()),
+                [table, column] => (relation(None, table), column.as_str()),
+                _ => (None, ""),
+            };
+            table
+                .and_then(|entry| {
+                    let position = entry.table()?.columns.iter().position(|found| found.name == column)?;
+                    Some((
+                        entry.oid,
+                        PG_CLASS_OID,
+                        position as i32 + 1,
+                        entry.namespace,
+                        format!("{}.{}.{column}", entry.schema, entry.name),
+                    ))
+                })
+                .unwrap_or((0, PG_CLASS_OID, 0, 0, written.to_owned()))
+        }
+        "schema" => snapshot
+            .schema_named(parts.first().map_or("", String::as_str))
+            .map_or((0, PG_NAMESPACE_OID, 0, 0, written.to_owned()), |schema| {
+                (schema.oid, PG_NAMESPACE_OID, 0, 0, schema.name.clone())
+            }),
+        "role" => {
+            let name = parts.first().cloned().unwrap_or_default();
+            (crate::roles::role_oid(&name), PG_AUTHID_OID, 0, 0, name)
+        }
+        "function" | "procedure" | "aggregate" | "routine" => {
+            let (schema, name) = match parts.as_slice() {
+                [schema, name] => (Some(schema.as_str()), name.as_str()),
+                [name] => (None, name.as_str()),
+                _ => (None, ""),
+            };
+            snapshot
+                .routines_named(schema, name)
+                .first()
+                .map_or((0, PG_PROC_OID, 0, 0, written.to_owned()), |routine| {
+                    (routine.oid, PG_PROC_OID, 0, routine.namespace, written.to_owned())
+                })
+        }
+        _ => (0, 0, 0, 0, written.to_owned()),
+    }
+}
+
+fn seclabel_rows(snapshot: &CatalogSnapshot, view: bool) -> Vec<Vec<Value>> {
+    snapshot
+        .security_labels
+        .iter()
+        .map(|label| {
+            let (object, class, sub, namespace, shown) = labeled_object(snapshot, &label.object_kind, &label.object_name);
+            if view {
+                Row::new(CatalogRelation::SecLabels)
+                    .set("objoid", oid(object))
+                    .set("classoid", oid(class))
+                    .set("objsubid", Value::Integer(sub))
+                    .set("objtype", text(&label.object_kind))
+                    .set("objnamespace", oid(namespace))
+                    .set("objname", text(&shown))
+                    .set("provider", text(crate::pg_objects::LABEL_PROVIDER))
+                    .set("label", text(&label.label))
+                    .done()
+            } else {
+                Row::new(CatalogRelation::SecLabel)
+                    .set("objoid", oid(object))
+                    .set("classoid", oid(class))
+                    .set("objsubid", Value::Integer(sub))
+                    .set("provider", text(crate::pg_objects::LABEL_PROVIDER))
+                    .set("label", text(&label.label))
+                    .done()
+            }
+        })
+        .collect()
 }
 
 fn collation_rows() -> Vec<Vec<Value>> {
@@ -2151,17 +2280,24 @@ fn db_role_setting_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn tablespace_rows() -> Vec<Vec<Value>> {
+fn tablespace_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     [
-        (oids::DEFAULT_TABLESPACE, "pg_default"),
-        (1664, "pg_global"),
+        (oids::DEFAULT_TABLESPACE, "pg_default".to_owned(), oids::SESSION_USER),
+        (1664, "pg_global".to_owned(), oids::SESSION_USER),
     ]
     .into_iter()
-    .map(|(id, name)| {
+    .chain(snapshot.tablespaces.iter().map(|tablespace| {
+        (
+            hashed_oid(TABLESPACE_OIDS, &tablespace.name),
+            tablespace.name.clone(),
+            super::policies::role_oid(snapshot, &tablespace.owner),
+        )
+    }))
+    .map(|(id, name, owner)| {
         Row::new(CatalogRelation::Tablespace)
             .set("oid", oid(id))
-            .set("spcname", text(name))
-            .set("spcowner", oid(oids::SESSION_USER))
+            .set("spcname", text(&name))
+            .set("spcowner", oid(owner))
             .done()
     })
     .collect()

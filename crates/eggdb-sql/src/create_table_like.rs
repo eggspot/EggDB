@@ -148,6 +148,7 @@ fn commented_column(
         sequence_identity: None,
         on_update_current_timestamp: false,
         unique: None,
+        unique_nulls_not_distinct: false,
         constraints: Vec::new(),
         comment: Some(comment),
         generated: None,

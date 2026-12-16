@@ -90,7 +90,7 @@ pub(crate) fn unique_conflict(
     row: &[Value],
     own_row_key: &[u8],
 ) -> SqlResult<Option<Vec<u8>>> {
-    if !index.unique || index.columns.iter().any(|&column| row[column].is_null()) {
+    if !index.unique || (!index.nulls_not_distinct && index.columns.iter().any(|&column| row[column].is_null())) {
         return Ok(None);
     }
     let mut start = index_prefix(table.id, index.id);
@@ -459,6 +459,7 @@ pub(crate) fn define_index(
         sort_options: spec.sort_options,
         backs_unique_constraint: spec.unique && (constraint || dialect == Dialect::MySql),
         building: false,
+        nulls_not_distinct: spec.unique && spec.nulls_not_distinct,
     });
     Ok(table.indexes.len() - 1)
 }
@@ -1175,7 +1176,7 @@ pub(crate) fn check_indexes(reader: &dyn KeyValueRead) -> SqlResult<IndexCheck> 
                     }
                     let encoded = &body[..used];
                     let duplicate = index.unique
-                        && values.iter().all(|value| !value.is_null())
+                        && (index.nulls_not_distinct || values.iter().all(|value| !value.is_null()))
                         && previous.as_deref() == Some(encoded);
                     if duplicate {
                         failure = Some(index_damaged(&table, index, "holds a value twice"));

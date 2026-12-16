@@ -155,6 +155,7 @@ pub(crate) fn dimensions_check(column: &crate::ast::Name, dimensions: u32) -> cr
         column: Some(column.clone()),
         using_index: None,
         not_valid: false,
+        nulls_not_distinct: false,
     }
 }
 

@@ -619,6 +619,7 @@ fn unique_columns(create: &CreateTable) -> impl Iterator<Item = crate::ast::Inde
         column.unique.as_ref().map(|name| crate::ast::IndexSpec {
             name: name.clone(),
             unique: true,
+            nulls_not_distinct: column.unique_nulls_not_distinct,
             columns: vec![column.name.clone()],
             position: column.name.position,
             method: crate::encoding::IndexMethod::BTree,

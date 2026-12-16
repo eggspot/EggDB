@@ -129,6 +129,7 @@ pub(crate) struct Registry {
     by_name: HashMap<String, usize>,
     by_oid: HashMap<u32, usize>,
     path: Vec<String>,
+    tablespaces: Vec<String>,
 }
 
 impl Registry {
@@ -166,8 +167,13 @@ impl Registry {
             return Err(error);
         }
         let path = crate::schemas::effective_path(reader)?;
+        let tablespaces = crate::pg_objects::every_tablespace(reader)?
+            .into_iter()
+            .map(|tablespace| tablespace.name)
+            .collect();
         let mut registry = Self {
             path,
+            tablespaces,
             ..Self::default()
         };
         for user_type in found {
@@ -363,6 +369,18 @@ pub(crate) fn ensure_loaded(reader: &dyn KeyValueRead) -> SqlResult<()> {
 
 pub(crate) fn load(reader: &dyn KeyValueRead) -> SqlResult<Arc<Registry>> {
     Registry::load(reader).map(Arc::new)
+}
+
+/// Whether the tablespace `name` exists, or `None` when the catalog is not loaded yet (the
+/// statement is then parsed again with it).
+pub(crate) fn tablespace_exists(name: &str) -> Option<bool> {
+    match current() {
+        Some(registry) => Some(registry.tablespaces.iter().any(|known| known == name)),
+        None => {
+            WANTED.with(|wanted| wanted.set(true));
+            None
+        }
+    }
 }
 
 pub(crate) fn take_wanted() -> bool {

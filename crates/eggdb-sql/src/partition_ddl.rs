@@ -64,6 +64,7 @@ fn copied_column(
         sequence_identity: None,
         on_update_current_timestamp: false,
         unique: None,
+        unique_nulls_not_distinct: false,
         constraints: Vec::new(),
         comment: None,
         generated: None,
@@ -103,6 +104,7 @@ pub(crate) fn copy_of(parent: &TableDefinition, name: Name) -> SqlResult<CreateT
             column: None,
             using_index: None,
             not_valid: false,
+            nulls_not_distinct: false,
         });
     }
     Ok(CreateTable {

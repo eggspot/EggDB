@@ -160,6 +160,7 @@ pub(crate) fn length_check(column: &crate::ast::Name, length: u32) -> crate::ast
         column: Some(column.clone()),
         using_index: None,
         not_valid: false,
+        nulls_not_distinct: false,
     }
 }
 

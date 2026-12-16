@@ -498,6 +498,9 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) publications: Vec<crate::publications::StoredPublication>,
     pub(crate) large_objects: Vec<crate::large_objects::StoredLargeObject>,
     pub(crate) large_object_pages: Vec<crate::large_objects::StoredPage>,
+    pub(crate) tablespaces: Vec<crate::pg_objects::StoredTablespace>,
+    pub(crate) access_methods: Vec<crate::pg_objects::StoredAccessMethod>,
+    pub(crate) security_labels: Vec<crate::pg_objects::StoredLabel>,
     pub(crate) grants: Vec<crate::roles::TableGrant>,
     pub(crate) column_grants: Vec<crate::roles::ColumnGrant>,
     pub(crate) access: crate::roles::AccessRecords,
@@ -888,6 +891,9 @@ impl CatalogSnapshot {
             } else {
                 Vec::new()
             },
+            tablespaces: crate::pg_objects::every_tablespace(reader)?,
+            access_methods: crate::pg_objects::every_access_method(reader)?,
+            security_labels: crate::pg_objects::every_label(reader)?,
             stored_roles: crate::roles::stored_roles(reader)?,
             synonyms: crate::synonyms::every_synonym(reader)?,
             grants: crate::roles::every_grant(reader)?,

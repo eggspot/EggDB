@@ -271,12 +271,17 @@ impl Parser<'_> {
             return Ok(());
         }
         let space = self.name()?;
+        self.check_tablespace(&space)
+    }
+
+    pub(super) fn check_tablespace(&self, space: &crate::ast::Name) -> SqlResult<()> {
         let error = match space.text.as_str() {
             "pg_default" => return Ok(()),
             "pg_global" => SqlError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 "only shared relations can be placed in pg_global tablespace",
             ),
+            other if crate::user_types::tablespace_exists(other) == Some(true) => return Ok(()),
             other => SqlError::new(
                 SqlState::UNDEFINED_OBJECT,
                 format!("tablespace \"{other}\" does not exist"),

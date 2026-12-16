@@ -150,6 +150,7 @@ pub(crate) fn statement_kind(statement: &crate::ast::Statement) -> Option<AuditK
         | Statement::Synonym(_)
         | Statement::OracleContext(_)
         | Statement::TextSearch(_)
+        | Statement::PgObject(_)
         | Statement::Publication(_)
         | Statement::OracleSystemTrigger(_)
         | Statement::ForeignData(_)

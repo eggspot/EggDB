@@ -4216,6 +4216,7 @@ impl<'s> Session<'s> {
             Statement::TextSearch(command) => self.write(command.tag(), |writer, _| {
                 crate::text_search_catalog::run(writer, &command)
             }),
+            Statement::PgObject(command) => self.write(command.tag(), |writer, _| crate::pg_objects::run(writer, &command)),
             Statement::Publication(command) => self.write(command.tag(), |writer, tables| {
                 crate::publications::run(writer, tables, &command)
             }),

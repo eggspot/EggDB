@@ -154,6 +154,7 @@ impl Parser<'_> {
                 column: None,
                 using_index: tail.using_index,
                 not_valid: tail.not_valid,
+                nulls_not_distinct: spec.nulls_not_distinct,
             });
         } else {
             return Err(self.unexpected());
@@ -168,6 +169,7 @@ impl Parser<'_> {
             column: None,
             using_index: tail.using_index,
             not_valid: tail.not_valid,
+            nulls_not_distinct: false,
         })
     }
 
@@ -356,6 +358,7 @@ impl Parser<'_> {
             column: Some(column.name.clone()),
             using_index: None,
             not_valid: tail.not_valid,
+            nulls_not_distinct: false,
         });
         Ok(true)
     }

@@ -3411,6 +3411,39 @@ parameters, D288) and its text and binary forms on the wire.
 `hstore_to_matrix(h)` and `%# h` give the pairs as a two-dimensional `text[]`,
 `{{key,value},...}`, and `{}` for an empty one.
 
+## User aggregates
+
+`CREATE [OR REPLACE] AGGREGATE name (argument types) (SFUNC = f, STYPE = type [, INITCOND = '...']
+[, FINALFUNC = g] [, FINALFUNC_EXTRA] ...)`, and the older `CREATE AGGREGATE name (BASETYPE =
+type, SFUNC = ..., STYPE = ...)`, make an aggregate from a state function and a state type, as
+in PostgreSQL. The state and final functions may be your own SQL or PL/pgSQL functions or
+built-in ones, PostgreSQL's internal names such as `int4pl`, `float8mul`, `int4larger` and
+`textcat` included. A strict state function skips rows with a NULL input and, with no initial
+condition, starts from the first value. Aggregates work with `GROUP BY` and in any expression;
+they are told apart by their number of arguments, and the other options (`COMBINEFUNC`,
+`MSFUNC`, `SORTOP`, `PARALLEL` and the rest) are kept with the definition. `DROP AGGREGATE
+[IF EXISTS] name (argument types)` removes one.
+
+## Other catalog objects
+
+- `UNIQUE NULLS NOT DISTINCT`, on a column, as a table constraint, in `ALTER TABLE ... ADD
+  CONSTRAINT` and in `CREATE UNIQUE INDEX ... NULLS NOT DISTINCT`, treats NULLs as equal, so a
+  second NULL is a duplicate (`23505`); `pg_index.indnullsnotdistinct` and `pg_get_indexdef`
+  show it.
+- `CREATE TABLESPACE name [OWNER role] LOCATION 'path'`, `ALTER TABLESPACE` (`RENAME TO`,
+  `OWNER TO`, `SET`) and `DROP TABLESPACE` keep tablespaces in `pg_tablespace`, and `TABLESPACE
+  name` places tables and indexes in one. EggDB keeps every database in its one data directory,
+  so the location is recorded and the data stays there.
+- `CREATE [OR REPLACE] LANGUAGE` accepts `plpgsql` and `sql`, the languages routines run in;
+  other languages answer `0A000`. `CREATE TRANSFORM` and `DROP TRANSFORM` keep transforms for
+  those languages.
+- `CREATE ACCESS METHOD name TYPE TABLE | INDEX HANDLER handler` adds a name for a built-in
+  method through its PostgreSQL handler (`heap_tableam_handler`, `bthandler`, `hashhandler`,
+  `gisthandler`, `ginhandler`, `spghandler`, `brinhandler`); `pg_am` lists it.
+- `SECURITY LABEL [FOR eggdb] ON object IS 'label' | NULL` keeps labels from EggDB's own
+  provider, `eggdb`; `pg_seclabel` and `pg_seclabels` list them. Another provider answers
+  `22023`.
+
 ## Large objects
 
 Large objects keep byte strings of up to 4 TB under an OID, in 2 KB pages, as PostgreSQL's do:

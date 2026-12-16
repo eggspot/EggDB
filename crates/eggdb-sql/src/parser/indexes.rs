@@ -124,6 +124,7 @@ impl Parser<'_> {
                 format!("access method \"{}\" does not support {refused}", method.name()),
             ));
         }
+        let nulls_not_distinct = self.nulls_distinctness()?;
         let tail_start = self.at;
         if self.sqlserver() {
             self.sqlserver_index_tail(unique, &columns.names)?;
@@ -142,6 +143,7 @@ impl Parser<'_> {
             index: IndexSpec {
                 name,
                 unique,
+                nulls_not_distinct,
                 columns: columns.names,
                 position,
                 method,
@@ -302,10 +304,8 @@ impl Parser<'_> {
                 self.expect(&TokenKind::RightParen)?;
             } else if self.postgresql() && self.is_word("tablespace") {
                 self.at += 1;
-                let tablespace = self.label()?.to_ascii_lowercase();
-                if tablespace != "pg_default" {
-                    return Err(self.not_supported("index tablespaces other than pg_default"));
-                }
+                let space = self.name()?;
+                self.check_tablespace(&space)?;
             } else if !self.mysql()
                 && !self.sqlite()
                 && !self.oracle()

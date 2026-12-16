@@ -1,4 +1,5 @@
 mod asof;
+mod pg_objects;
 mod two_phase;
 mod extended_statistics;
 mod match_recognize;
@@ -1056,6 +1057,10 @@ impl<'t> Parser<'t> {
             "create" if self.at_event_trigger() => self.create_event_trigger(),
             "drop" if self.at_event_trigger() => self.drop_event_trigger(),
             "alter" if self.at_event_trigger() => self.alter_event_trigger(),
+            "create" if self.at_pg_object() => self.create_pg_object(),
+            "drop" if self.at_pg_object() => self.drop_pg_object(),
+            "security" if self.postgresql() && self.is_word_at(1, "label") => self.security_label(),
+            "alter" if self.postgresql() && self.is_word_at(1, "tablespace") => self.alter_tablespace(),
             "create" => self.create(),
             "drop" => self.drop(),
             "merge" if self.postgresql() => self.postgresql_merge(),
@@ -2278,6 +2283,16 @@ impl<'t> Parser<'t> {
         )
     }
 
+    pub(super) fn nulls_distinctness(&mut self) -> SqlResult<bool> {
+        if !self.postgresql() || !self.is_word("nulls") || !(self.is_word_at(1, "not") || self.is_word_at(1, "distinct")) {
+            return Ok(false);
+        }
+        self.at += 1;
+        let not_distinct = self.take_word("not");
+        self.expect_word("distinct")?;
+        Ok(not_distinct)
+    }
+
     fn unique_constraint(
         &mut self,
         constraint: Option<Name>,
@@ -2295,9 +2310,7 @@ impl<'t> Parser<'t> {
                 self.label()?;
             }
         }
-        if self.is_word("nulls") {
-            return Err(self.not_supported("UNIQUE NULLS [NOT] DISTINCT"));
-        }
+        let nulls_not_distinct = self.nulls_distinctness()?;
         let (columns, sort_options) = if self.sqlserver() {
             (self.sqlserver_key_columns()?, SortOptions::default())
         } else {
@@ -2315,6 +2328,7 @@ impl<'t> Parser<'t> {
         Ok(IndexSpec {
             name,
             unique: true,
+            nulls_not_distinct,
             columns,
             position,
             method: IndexMethod::BTree,
@@ -2368,6 +2382,7 @@ impl<'t> Parser<'t> {
             sequence_identity: None,
             on_update_current_timestamp: false,
             unique: None,
+            unique_nulls_not_distinct: false,
             constraints: Vec::new(),
             comment: None,
             generated: None,
@@ -2417,9 +2432,7 @@ impl<'t> Parser<'t> {
             };
             if self.column_constraint(&mut column, constraint.clone())? {
             } else if self.take_word("unique") {
-                if self.is_word("nulls") {
-                    return Err(self.not_supported("UNIQUE NULLS [NOT] DISTINCT"));
-                }
+                column.unique_nulls_not_distinct = self.nulls_distinctness()?;
                 column.unique = Some(constraint);
                 if self.sqlserver() {
                     self.skip_clustering();

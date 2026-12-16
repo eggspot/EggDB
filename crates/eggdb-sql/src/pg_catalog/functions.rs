@@ -574,9 +574,11 @@ pub(crate) fn constraint_definition(
             format!("PRIMARY KEY ({})", column_list(table, &table.primary_key))
         }
         ConstraintSource::Unique(at) => {
+            let index = table.indexes.get(at)?;
             format!(
-                "UNIQUE ({})",
-                column_list(table, &table.indexes.get(at)?.columns)
+                "UNIQUE {}({})",
+                if index.nulls_not_distinct { "NULLS NOT DISTINCT " } else { "" },
+                column_list(table, &index.columns)
             )
         }
         ConstraintSource::Check(at) => format!(
@@ -663,7 +665,7 @@ pub(crate) fn index_definition(
         })
         .collect();
     Some(format!(
-        "CREATE {}INDEX {} ON {table_name} USING {} ({})",
+        "CREATE {}INDEX {} ON {table_name} USING {} ({}){}",
         if index_is_unique(owner, *index) {
             "UNIQUE "
         } else {
@@ -671,6 +673,7 @@ pub(crate) fn index_definition(
         },
         quote_ident(&entry.name),
         index_method(owner, *index).name(),
-        keys.join(", ")
+        keys.join(", "),
+        if super::relations::index_nulls_not_distinct(owner, *index) { " NULLS NOT DISTINCT" } else { "" }
     ))
 }

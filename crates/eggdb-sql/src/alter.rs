@@ -806,6 +806,7 @@ fn add_column(
                 column: Some(definition.name.clone()),
                 using_index: None,
                 not_valid: false,
+                nulls_not_distinct: false,
             },
             dialect,
         )?;
@@ -2349,6 +2350,7 @@ fn redefine(
                 column: Some(column.name.clone()),
                 using_index: None,
                 not_valid: false,
+                nulls_not_distinct: column.unique_nulls_not_distinct,
             },
             dialect,
         )?;
@@ -2365,6 +2367,7 @@ fn redefine(
                 column: Some(column.name.clone()),
                 using_index: None,
                 not_valid: false,
+                nulls_not_distinct: false,
             },
             dialect,
         )?;
@@ -2459,6 +2462,7 @@ fn add_constraint(
                 index: IndexSpec {
                     name: spec.name.clone(),
                     unique: true,
+                    nulls_not_distinct: spec.nulls_not_distinct,
                     columns: columns.clone(),
                     position: spec.position,
                     method: IndexMethod::BTree,

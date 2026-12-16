@@ -136,6 +136,7 @@ pub(crate) enum Statement {
     Synonym(SynonymCommand),
     OracleContext(OracleContextCommand),
     TextSearch(crate::text_search_catalog::TextSearchCommand),
+    PgObject(crate::pg_objects::ObjectCommand),
     Publication(crate::publications::PublicationCommand),
     OracleSystemTrigger(Box<crate::oracle_system_triggers::CreateSystemTrigger>),
     ForeignData(Box<crate::foreign_tables::ForeignDataCommand>),
@@ -959,6 +960,7 @@ pub(crate) struct ConstraintSpec {
     pub(crate) column: Option<Name>,
     pub(crate) using_index: Option<Name>,
     pub(crate) not_valid: bool,
+    pub(crate) nulls_not_distinct: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1137,6 +1139,7 @@ pub(crate) enum ColumnPlacement {
 pub(crate) struct IndexSpec {
     pub(crate) name: Option<Name>,
     pub(crate) unique: bool,
+    pub(crate) nulls_not_distinct: bool,
     pub(crate) columns: Vec<Name>,
     pub(crate) position: usize,
     pub(crate) method: crate::encoding::IndexMethod,
@@ -1555,6 +1558,7 @@ pub(crate) struct ColumnDefinition {
     pub(crate) sequence_identity: Option<SequenceOptions>,
     pub(crate) on_update_current_timestamp: bool,
     pub(crate) unique: Option<Option<Name>>,
+    pub(crate) unique_nulls_not_distinct: bool,
     pub(crate) constraints: Vec<ConstraintSpec>,
     pub(crate) comment: Option<String>,
     pub(crate) generated: Option<GenerationSpec>,

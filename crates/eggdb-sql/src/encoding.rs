@@ -65,6 +65,7 @@ const FIRST_USER_TYPE_OID: u32 = 16_384;
 const MAX_NESTING: usize = 32;
 const UNIQUE_INDEX_WITHOUT_CONSTRAINT: u8 = 1;
 const INDEX_BUILDING: u8 = 2;
+const INDEX_NULLS_NOT_DISTINCT: u8 = 4;
 const SEQUENCE_SPACE: u8 = 0x05;
 const REFERENCE_SPACE: u8 = 0x06;
 const NO_PRECISION: u8 = 0xFF;
@@ -427,6 +428,7 @@ pub(crate) struct IndexDefinition {
     pub(crate) sort_options: SortOptions,
     pub(crate) backs_unique_constraint: bool,
     pub(crate) building: bool,
+    pub(crate) nulls_not_distinct: bool,
 }
 
 impl IndexDefinition {
@@ -435,6 +437,7 @@ impl IndexDefinition {
             || !self.sort_options.is_default()
             || (self.unique && !self.backs_unique_constraint)
             || self.building
+            || self.nulls_not_distinct
     }
 }
 
@@ -1089,6 +1092,9 @@ impl TableDefinition {
             if index.building {
                 flags |= INDEX_BUILDING;
             }
+            if index.nulls_not_distinct {
+                flags |= INDEX_NULLS_NOT_DISTINCT;
+            }
             out.push(flags);
             out.extend_from_slice(&index.sort_options.descending.to_le_bytes());
             out.extend_from_slice(&index.sort_options.nulls_first.to_le_bytes());
@@ -1572,11 +1578,12 @@ fn decode_options(
     for index in indexes.iter_mut() {
         let method = IndexMethod::of_code(reader.byte()?).ok_or_else(|| reader.damaged())?;
         let flags = reader.byte()?;
-        if flags & !(UNIQUE_INDEX_WITHOUT_CONSTRAINT | INDEX_BUILDING) != 0 {
+        if flags & !(UNIQUE_INDEX_WITHOUT_CONSTRAINT | INDEX_BUILDING | INDEX_NULLS_NOT_DISTINCT) != 0 {
             return Err(reader.damaged());
         }
         let without_constraint = flags & UNIQUE_INDEX_WITHOUT_CONSTRAINT != 0;
         index.building = flags & INDEX_BUILDING != 0;
+        index.nulls_not_distinct = flags & INDEX_NULLS_NOT_DISTINCT != 0;
         let sort_options = SortOptions {
             descending: u32::from_le_bytes(reader.array()?),
             nulls_first: u32::from_le_bytes(reader.array()?),

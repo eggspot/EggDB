@@ -78,6 +78,7 @@ fn spec_for(parent: &TableDefinition, index: &IndexDefinition, dialect: Dialect)
             position: 0,
         }),
         unique: index.unique,
+        nulls_not_distinct: index.nulls_not_distinct,
         columns: column_names(parent, index)
             .into_iter()
             .map(|name| Name {

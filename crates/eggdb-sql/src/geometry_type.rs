@@ -146,6 +146,7 @@ pub(crate) fn typmod_check(
         column: Some(column.clone()),
         using_index: None,
         not_valid: false,
+        nulls_not_distinct: false,
     }))
 }
 
