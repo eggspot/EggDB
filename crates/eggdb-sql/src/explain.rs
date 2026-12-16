@@ -174,7 +174,7 @@ impl Planned {
         Ok(())
     }
 
-    fn cost_rows(&self) -> Option<&TableRows> {
+    pub(crate) fn cost_rows(&self) -> Option<&TableRows> {
         self.costs.then_some(&self.table_rows)
     }
 }
@@ -688,8 +688,13 @@ fn buffers_line(indent: &str, lookups: PageLookups) -> Option<String> {
 /// `(never executed)` for a step it never read), the rows the statement returned or changed on
 /// the top line, under `BUFFERS` the page lookups of the whole statement under the top node and
 /// those of planning under `Planning:`, and the planning and execution times.
-pub(crate) fn render_analyzed(query: &ExplainedQuery, modified: Option<&ModifiedNode>, analyzed: Analyzed) -> QueryResult {
-    let mut lines = analyzed_lines_under(query, modified, &analyzed);
+pub(crate) fn render_analyzed(
+    query: &ExplainedQuery,
+    modified: Option<&ModifiedNode>,
+    analyzed: Analyzed,
+    costs: Option<&TableRows>,
+) -> QueryResult {
+    let mut lines = analyzed_lines_under(query, modified, &analyzed, costs);
     if let Some(buffers) = &analyzed.buffers
         && let Some(line) = buffers_line("  ", buffers.planning)
     {
@@ -721,8 +726,9 @@ pub(crate) fn render_analyzed_formatted(
     modified: Option<&ModifiedNode>,
     analyzed: Analyzed,
     style: ExplainStyle,
+    costs: Option<&TableRows>,
 ) -> QueryResult {
-    let lines = analyzed_lines_under(query, modified, &analyzed);
+    let lines = analyzed_lines_under(query, modified, &analyzed, costs);
     let (planning, execution) = (milliseconds(analyzed.planning), milliseconds(analyzed.execution));
     let value = match style {
         ExplainStyle::PostgresYaml => Value::Text(postgres_formats::yaml_analyzed(&lines, planning, execution)),
@@ -736,8 +742,13 @@ pub(crate) fn render_analyzed_formatted(
     )
 }
 
-fn analyzed_lines_under(query: &ExplainedQuery, modified: Option<&ModifiedNode>, analyzed: &Analyzed) -> Vec<String> {
-    let lines = analyzed_plan_lines(query, analyzed);
+fn analyzed_lines_under(
+    query: &ExplainedQuery,
+    modified: Option<&ModifiedNode>,
+    analyzed: &Analyzed,
+    costs: Option<&TableRows>,
+) -> Vec<String> {
+    let lines = analyzed_plan_lines(query, analyzed, costs);
     let Some(node) = modified else {
         return lines;
     };
@@ -749,9 +760,9 @@ fn analyzed_lines_under(query: &ExplainedQuery, modified: Option<&ModifiedNode>,
     under_modified(Some(&measured), lines)
 }
 
-fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed) -> Vec<String> {
+fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed, costs: Option<&TableRows>) -> Vec<String> {
     let measured = measured_steps(query, analyzed);
-    let mut lines: Vec<String> = postgresql_step_lines(query, None, None)
+    let mut lines: Vec<String> = postgresql_step_lines(query, None, costs)
         .into_iter()
         .zip(measured)
         .map(|(mut line, measured)| {
@@ -761,7 +772,7 @@ fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed) -> Vec<Strin
             line
         })
         .collect();
-    add_subplans(query, None, &mut lines, Some(&analyzed.subplans), None);
+    add_subplans(query, None, &mut lines, Some(&analyzed.subplans), costs);
     if let Some(buffers) = &analyzed.buffers
         && let Some(line) = buffers_line("  ", buffers.execution)
     {
@@ -1482,7 +1493,7 @@ mod tests {
     }
 
     fn plan_lines(query: &ExplainedQuery, analyzed: Analyzed) -> Vec<String> {
-        render_analyzed(query, None, analyzed)
+        render_analyzed(query, None, analyzed, None)
             .rows
             .into_iter()
             .filter_map(|row| match row.into_iter().next() {

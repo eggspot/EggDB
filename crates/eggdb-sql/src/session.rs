@@ -3343,9 +3343,14 @@ impl<'s> Session<'s> {
         let before_planning = lookups();
         let mut planned = (*explain.statement).clone();
         let (style, dialect) = (explain.style, self.dialect);
+        let costs = explain.costs && dialect == Dialect::PostgreSql;
         let plan = self.read(|reader, tables| {
             binding.statement(reader, tables, &mut planned)?;
-            crate::explain::plan(reader, tables, &planned, style, dialect)
+            let mut plan = crate::explain::plan(reader, tables, &planned, style, dialect)?;
+            if costs {
+                plan.add_costs(reader)?;
+            }
+            Ok(plan)
         })?;
         let planning = planning.elapsed();
         let before_execution = lookups();
@@ -3385,9 +3390,9 @@ impl<'s> Session<'s> {
             style @ (crate::ast::ExplainStyle::PostgresJson
             | crate::ast::ExplainStyle::PostgresYaml
             | crate::ast::ExplainStyle::PostgresXml) => {
-                crate::explain::render_analyzed_formatted(&plan.query, plan.modified.as_ref(), analyzed, style)
+                crate::explain::render_analyzed_formatted(&plan.query, plan.modified.as_ref(), analyzed, style, plan.cost_rows())
             }
-            _ => crate::explain::render_analyzed(&plan.query, plan.modified.as_ref(), analyzed),
+            _ => crate::explain::render_analyzed(&plan.query, plan.modified.as_ref(), analyzed, plan.cost_rows()),
         })
     }
 
