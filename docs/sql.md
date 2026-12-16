@@ -2568,7 +2568,8 @@ nothing when the statement is not analyzed (D312); an `UPDATE` or `DELETE` under
 data. A subquery's `InitPlan` or `SubPlan` carries its runs on its top node: `loops` is how
 many times it ran (once for an `InitPlan`, once per row read for a correlated one, a run answered
 from the per-statement memo included), `rows` and the time are per run, and one that never ran
-says `(never executed)` (D327). In MySQL's dialect, `EXPLAIN FORMAT=TREE SELECT ...` and
+says `(never executed)` (D327); the scan, the `Sort` under a `LIMIT` and the joins inside a
+subplan carry theirs too, per run, with `loops` counting the runs. In MySQL's dialect, `EXPLAIN FORMAT=TREE SELECT ...` and
 `EXPLAIN ANALYZE [FORMAT=TREE] SELECT ...` answer MySQL 8's tree in one row of one `EXPLAIN`
 column: `-> ` iterators indented four spaces per level (`Table scan on t`, `Single-row index
 lookup on t using PRIMARY (id=2)`, `Index lookup`, `Index range scan`, `Index scan`, `Filter:

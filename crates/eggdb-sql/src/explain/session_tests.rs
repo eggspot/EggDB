@@ -878,3 +878,21 @@ fn explain_costs_prints_postgresqls_estimates_in_every_format() {
     let json = last(&mut session, "EXPLAIN (COSTS, FORMAT JSON) SELECT * FROM costed");
     assert!(json.contains("\"Total Cost\": 2.25") && json.contains("\"Plan Rows\": 20"), "{json}");
 }
+
+#[test]
+fn explain_analyze_times_the_sort_and_join_inside_a_subplan() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    let sorted = last(&mut session, "EXPLAIN ANALYZE SELECT (SELECT unique1 FROM tenk1 ORDER BY hundred DESC LIMIT 1) AS top");
+    let sort_line = sorted.lines().find(|line| line.trim_start().starts_with("->  Sort")).unwrap_or_default();
+    assert!(sort_line.contains("(actual time=") && sort_line.contains("rows=1 loops=1"), "{sorted}");
+    let joined = last(
+        &mut session,
+        "EXPLAIN ANALYZE SELECT (SELECT count(*) FROM tenk1 t JOIN onek o ON o.ten = t.ten) AS pairs",
+    );
+    let join_line = joined
+        .lines()
+        .find(|line| line.contains("Nested Loop") || line.contains("Hash Join"))
+        .unwrap_or_default();
+    assert!(join_line.contains("(actual time="), "{joined}");
+}

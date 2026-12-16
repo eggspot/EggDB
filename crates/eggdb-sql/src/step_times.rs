@@ -16,14 +16,48 @@ pub(crate) struct MeasuredSelect {
     pub(crate) skipped: u64,
 }
 
+/// Which node of a subplan a measurement belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubplanPart {
+    /// The subplan itself, on its top node.
+    Top,
+    /// The `Sort` between its top and its scan.
+    Sort,
+    /// The scan inside it (D1363).
+    Scan,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MeasuredSubplan {
     pub(crate) position: usize,
     pub(crate) loops: u64,
     pub(crate) rows: u64,
     pub(crate) total: Duration,
-    /// Whether this is the scan inside the subplan (D1363) rather than the subplan itself.
-    pub(crate) scan: bool,
+    pub(crate) part: SubplanPart,
+}
+
+/// The join levels inside a subplan, added up over its runs: each level's rows and the
+/// times of its first and last row from the start of each run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SubplanJoin {
+    pub(crate) position: usize,
+    pub(crate) runs: u64,
+    pub(crate) levels: Vec<MeasuredLevel>,
+}
+
+impl SubplanJoin {
+    /// One run's levels: the rows and times divided by the runs.
+    pub(crate) fn per_run(&self) -> Vec<MeasuredLevel> {
+        let runs = u32::try_from(self.runs).unwrap_or(u32::MAX).max(1);
+        self.levels
+            .iter()
+            .map(|level| MeasuredLevel {
+                rows: level.rows / u64::from(runs),
+                first_row: level.first_row.map(|first| first / runs),
+                last_row: level.last_row.map(|last| last / runs),
+            })
+            .collect()
+    }
 }
 
 /// What one level of a join saw (D1350): the rows that reached it, after the filters that
@@ -44,11 +78,21 @@ struct Recording {
     metering: bool,
     running_subplan: Option<usize>,
     subplan_scan_claimed: bool,
+    subplan_join_claimed: bool,
+    subplan_joins: Vec<SubplanJoin>,
 }
 
 thread_local! {
     static RECORDING: RefCell<Option<Recording>> = const { RefCell::new(None) };
     static FINISHED_JOINS: RefCell<Vec<Vec<MeasuredLevel>>> = const { RefCell::new(Vec::new()) };
+    static FINISHED_SUBPLAN_JOINS: RefCell<Vec<SubplanJoin>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The joins inside subplans the last recording measured.
+pub(crate) fn take_subplan_joins() -> Vec<SubplanJoin> {
+    FINISHED_SUBPLAN_JOINS
+        .try_with(|finished| finished.try_borrow_mut().map(|mut finished| std::mem::take(&mut *finished)).unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// The join levels the last recording measured, outermost join first.
@@ -62,16 +106,27 @@ pub(crate) fn take_joins() -> Vec<Vec<MeasuredLevel>> {
 pub(crate) struct JoinMeter {
     started: Instant,
     levels: RefCell<Vec<MeasuredLevel>>,
+    subplan: Option<usize>,
 }
 
 pub(crate) fn claim_join(levels: usize) -> Option<JoinMeter> {
     let mut claimed = None;
     with_recording(|recording| {
-        if !recording.join_claimed {
+        if let Some(position) = recording.running_subplan {
+            if !recording.subplan_join_claimed {
+                recording.subplan_join_claimed = true;
+                claimed = Some(JoinMeter {
+                    started: Instant::now(),
+                    levels: RefCell::new(vec![MeasuredLevel::default(); levels]),
+                    subplan: Some(position),
+                });
+            }
+        } else if !recording.join_claimed {
             recording.join_claimed = true;
             claimed = Some(JoinMeter {
                 started: recording.started,
                 levels: RefCell::new(vec![MeasuredLevel::default(); levels]),
+                subplan: None,
             });
         }
     });
@@ -94,7 +149,31 @@ impl JoinMeter {
 impl Drop for JoinMeter {
     fn drop(&mut self) {
         let levels = std::mem::take(self.levels.get_mut());
-        with_recording(|recording| recording.joins.push(levels));
+        let Some(position) = self.subplan else {
+            with_recording(|recording| recording.joins.push(levels));
+            return;
+        };
+        with_recording(|recording| match recording.subplan_joins.iter_mut().find(|found| found.position == position) {
+            Some(found) => {
+                found.runs = found.runs.saturating_add(1);
+                for (sum, level) in found.levels.iter_mut().zip(&levels) {
+                    sum.rows = sum.rows.saturating_add(level.rows);
+                    sum.first_row = match (sum.first_row, level.first_row) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (a, b) => a.or(b),
+                    };
+                    sum.last_row = match (sum.last_row, level.last_row) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
+            None => recording.subplan_joins.push(SubplanJoin {
+                position,
+                runs: 1,
+                levels,
+            }),
+        });
     }
 }
 
@@ -138,6 +217,8 @@ pub(crate) fn record_with_subplans<T>(
         metering: false,
         running_subplan: None,
         subplan_scan_claimed: false,
+        subplan_join_claimed: false,
+        subplan_joins: Vec::new(),
     }));
     let result = run();
     match replace_recording(outer) {
@@ -145,6 +226,11 @@ pub(crate) fn record_with_subplans<T>(
             let _ = FINISHED_JOINS.try_with(|finished| {
                 if let Ok(mut finished) = finished.try_borrow_mut() {
                     *finished = recorded.joins;
+                }
+            });
+            let _ = FINISHED_SUBPLAN_JOINS.try_with(|finished| {
+                if let Ok(mut finished) = finished.try_borrow_mut() {
+                    *finished = recorded.subplan_joins;
                 }
             });
             (result, recorded.selects, recorded.subplans)
@@ -160,12 +246,18 @@ pub(crate) fn measure_subplan<T, E>(
 ) -> Result<T, E> {
     let mut outer = None;
     with_recording(|recording| {
-        outer = Some((recording.metering, recording.running_subplan, recording.subplan_scan_claimed));
+        outer = Some((
+            recording.metering,
+            recording.running_subplan,
+            recording.subplan_scan_claimed,
+            recording.subplan_join_claimed,
+        ));
         recording.metering = true;
         recording.running_subplan = Some(position);
         recording.subplan_scan_claimed = false;
+        recording.subplan_join_claimed = false;
     });
-    let Some((outer_metering, outer_subplan, outer_claimed)) = outer else {
+    let Some((outer_metering, outer_subplan, outer_claimed, outer_join_claimed)) = outer else {
         return run();
     };
     let started = Instant::now();
@@ -176,10 +268,11 @@ pub(crate) fn measure_subplan<T, E>(
         recording.metering = outer_metering;
         recording.running_subplan = outer_subplan;
         recording.subplan_scan_claimed = outer_claimed;
+        recording.subplan_join_claimed = outer_join_claimed;
         match recording
             .subplans
             .iter_mut()
-            .find(|subplan| subplan.position == position && !subplan.scan)
+            .find(|subplan| subplan.position == position && subplan.part == SubplanPart::Top)
         {
             Some(found) => {
                 found.loops = found.loops.saturating_add(1);
@@ -191,7 +284,7 @@ pub(crate) fn measure_subplan<T, E>(
                 loops: 1,
                 rows,
                 total: elapsed,
-                scan: false,
+                part: SubplanPart::Top,
             }),
         }
     });
@@ -274,26 +367,29 @@ impl SelectMeter {
     pub(crate) fn finish(&self, output_rows: usize, skipped: usize) {
         let finished = self.since_start();
         if let Some(position) = self.subplan {
-            let rows = self.rows.get();
-            let total = self.last_row.get().unwrap_or(finished);
+            let scanned = self.rows.get();
+            let scan_total = self.last_row.get().unwrap_or(finished);
+            let sorted = row_count(output_rows).saturating_add(row_count(skipped)).min(scanned);
             with_recording(|recording| {
-                match recording
-                    .subplans
-                    .iter_mut()
-                    .find(|subplan| subplan.position == position && subplan.scan)
-                {
-                    Some(found) => {
-                        found.loops = found.loops.saturating_add(1);
-                        found.rows = found.rows.saturating_add(rows);
-                        found.total = found.total.saturating_add(total);
+                for (part, rows, total) in [(SubplanPart::Scan, scanned, scan_total), (SubplanPart::Sort, sorted, finished)] {
+                    match recording
+                        .subplans
+                        .iter_mut()
+                        .find(|subplan| subplan.position == position && subplan.part == part)
+                    {
+                        Some(found) => {
+                            found.loops = found.loops.saturating_add(1);
+                            found.rows = found.rows.saturating_add(rows);
+                            found.total = found.total.saturating_add(total);
+                        }
+                        None => recording.subplans.push(MeasuredSubplan {
+                            position,
+                            loops: 1,
+                            rows,
+                            total,
+                            part,
+                        }),
                     }
-                    None => recording.subplans.push(MeasuredSubplan {
-                        position,
-                        loops: 1,
-                        rows,
-                        total,
-                        scan: true,
-                    }),
                 }
             });
             return;
@@ -382,10 +478,12 @@ mod tests {
             outer.finish(1, 0);
         });
         assert_eq!(selects.len(), 1);
-        let subplan = subplans.iter().find(|subplan| !subplan.scan).expect("the subplan");
+        let subplan = subplans.iter().find(|subplan| subplan.part == SubplanPart::Top).expect("the subplan");
         assert_eq!((subplan.position, subplan.loops, subplan.rows), (7, 2, 5));
-        let scan = subplans.iter().find(|subplan| subplan.scan).expect("its scan");
+        let scan = subplans.iter().find(|subplan| subplan.part == SubplanPart::Scan).expect("its scan");
         assert_eq!((scan.position, scan.loops, scan.rows), (7, 2, 10));
+        let sort = subplans.iter().find(|subplan| subplan.part == SubplanPart::Sort).expect("its sort");
+        assert_eq!((sort.position, sort.loops, sort.rows), (7, 2, 5));
     }
 
     #[test]

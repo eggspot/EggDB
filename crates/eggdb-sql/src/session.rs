@@ -3384,6 +3384,7 @@ impl<'s> Session<'s> {
             selects,
             subplans,
             joins: crate::step_times::take_joins(),
+            subplan_joins: crate::step_times::take_subplan_joins(),
         };
         Ok(match explain.style {
             crate::ast::ExplainStyle::Tree => crate::explain::render_analyzed_tree(&plan, analyzed),

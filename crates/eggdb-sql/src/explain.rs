@@ -457,6 +457,14 @@ pub(crate) struct Analyzed {
     pub(crate) selects: Vec<MeasuredSelect>,
     pub(crate) subplans: Vec<MeasuredSubplan>,
     pub(crate) joins: Vec<Vec<crate::step_times::MeasuredLevel>>,
+    pub(crate) subplan_joins: Vec<crate::step_times::SubplanJoin>,
+}
+
+/// What the executor measured inside subplans: each subplan's nodes and its joins.
+#[derive(Clone, Copy)]
+struct SubplanMeasures<'a> {
+    subplans: &'a [MeasuredSubplan],
+    joins: &'a [crate::step_times::SubplanJoin],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -466,10 +474,10 @@ enum Measured {
     NeverExecuted,
 }
 
-fn subplan_measured(measured: &[MeasuredSubplan], position: usize, scan: bool) -> Measured {
+fn subplan_measured(measured: &[MeasuredSubplan], position: usize, part: crate::step_times::SubplanPart) -> Measured {
     match measured
         .iter()
-        .find(|subplan| subplan.position == position && subplan.scan == scan && subplan.loops > 0)
+        .find(|subplan| subplan.position == position && subplan.part == part && subplan.loops > 0)
     {
         None => Measured::NeverExecuted,
         Some(subplan) => {
@@ -772,7 +780,16 @@ fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed, costs: Optio
             line
         })
         .collect();
-    add_subplans(query, None, &mut lines, Some(&analyzed.subplans), costs);
+    add_subplans(
+        query,
+        None,
+        &mut lines,
+        Some(SubplanMeasures {
+            subplans: &analyzed.subplans,
+            joins: &analyzed.subplan_joins,
+        }),
+        costs,
+    );
     if let Some(buffers) = &analyzed.buffers
         && let Some(line) = buffers_line("  ", buffers.execution)
     {
@@ -1146,23 +1163,54 @@ fn step_costs(query: &ExplainedQuery, all: &[(usize, Step<'_>)], table_rows: &Ta
 fn subplan_lines(
     subplan: &Subplan,
     column: usize,
-    measured: Option<&[MeasuredSubplan]>,
+    measured: Option<SubplanMeasures<'_>>,
     costs: Option<&TableRows>,
 ) -> Vec<String> {
+    use crate::step_times::SubplanPart;
     let base = Some(column);
     let mut lines = postgresql_step_lines(&subplan.plan, base, costs);
-    if let Some(measured) = measured
-        && let Some(first) = lines.first_mut()
-    {
-        first.push_str(&actual_group(subplan_measured(measured, subplan.position, false)));
-    }
-    if let Some(measured) = measured
-        && lines.len() > 1
-        && subplan.plan.sources.len() == 1
-        && !subplan.plan.appended
-        && let Some(leaf) = lines.last_mut()
-    {
-        leaf.push_str(&actual_group(subplan_measured(measured, subplan.position, true)));
+    if let Some(measures) = measured {
+        let plan = &subplan.plan;
+        let mut per_step: Vec<Option<Measured>> = vec![None; lines.len()];
+        if let Some(top) = per_step.first_mut() {
+            *top = Some(subplan_measured(measures.subplans, subplan.position, SubplanPart::Top));
+        }
+        if plan.sorted
+            && plan.limited
+            && let Some(sort) = per_step.get_mut(1)
+        {
+            *sort = Some(subplan_measured(measures.subplans, subplan.position, SubplanPart::Sort));
+        }
+        if per_step.len() > 1
+            && plan.sources.len() == 1
+            && !plan.appended
+            && let Some(leaf) = per_step.last_mut()
+        {
+            *leaf = Some(subplan_measured(measures.subplans, subplan.position, SubplanPart::Scan));
+        }
+        if !plan.appended
+            && let Some(join) = measures.joins.iter().find(|join| join.position == subplan.position)
+        {
+            let mut joined: Vec<Option<Measured>> = vec![None; per_step.len()];
+            join_measured(plan, &join.per_run(), &mut joined);
+            for (slot, found) in per_step.iter_mut().zip(joined) {
+                if slot.is_none() {
+                    *slot = found.map(|found| match found {
+                        Measured::Ran(times) => Measured::Looped { times, loops: join.runs },
+                        Measured::Looped { times, loops } => Measured::Looped {
+                            times,
+                            loops: loops.saturating_mul(join.runs),
+                        },
+                        Measured::NeverExecuted => Measured::NeverExecuted,
+                    });
+                }
+            }
+        }
+        for (line, found) in lines.iter_mut().zip(per_step) {
+            if let Some(found) = found {
+                line.push_str(&actual_group(found));
+            }
+        }
     }
     add_subplans(&subplan.plan, base, &mut lines, measured, costs);
     lines
@@ -1172,7 +1220,7 @@ fn add_subplans(
     query: &ExplainedQuery,
     base: Option<usize>,
     lines: &mut Vec<String>,
-    measured: Option<&[MeasuredSubplan]>,
+    measured: Option<SubplanMeasures<'_>>,
     costs: Option<&TableRows>,
 ) {
     if query.subplans.is_empty() {
@@ -1489,6 +1537,7 @@ mod tests {
             selects,
             subplans: Vec::new(),
             joins: Vec::new(),
+            subplan_joins: Vec::new(),
         }
     }
 
