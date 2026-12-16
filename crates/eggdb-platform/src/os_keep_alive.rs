@@ -29,10 +29,15 @@ pub fn set_tcp_keep_alive_stream(stream: &TcpStream, keep_alive: TcpKeepAlive) -
 /// sockets: macOS copies `SO_KEEPALIVE`, the interval and the count but not the idle time, and
 /// NetBSD copies only `SO_KEEPALIVE`. Elsewhere the accepted socket already has all of it.
 /// Fails with the error `accept` gives; a failure to copy the timing leaves the connection with
-/// the system's timing rather than failing it.
+/// the system's timing rather than failing it. The peer of a connection a TLS relay of this
+/// process made is the relayed client ([`crate::connection_limits::real_peer`]).
 pub fn accept_tcp(listener: &TcpListener) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
     let (stream, peer) = listener.accept()?;
     let _ = system::copy_from_listener(listener, &stream);
+    let peer = match stream.local_addr() {
+        Ok(local) => crate::connection_limits::real_peer(local, peer),
+        Err(_) => peer,
+    };
     Ok((stream, peer))
 }
 

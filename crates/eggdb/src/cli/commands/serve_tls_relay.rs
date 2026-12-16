@@ -71,6 +71,7 @@ impl TlsRelays {
         let inner = inner_listener
             .local_addr()
             .map_err(|error| cannot_listen(what, loopback, error))?;
+        eggdb_platform::connection_limits::note_relayed_listener(inner);
         self.relays.push(Relay {
             flag,
             public,
@@ -127,12 +128,19 @@ fn relay_connection(client: TcpStream, config: &ServerConfig, inner: SocketAddr)
     let Ok(raw) = client.try_clone() else {
         return;
     };
+    let Ok(client_address) = raw.peer_addr() else {
+        return;
+    };
     let Ok(tls) = TlsStream::accept(client, config) else {
         return;
     };
     let Ok(server) = TcpStream::connect(inner) else {
         return;
     };
+    let Ok(relay_side) = server.local_addr() else {
+        return;
+    };
+    let _relayed = eggdb_platform::connection_limits::note_relayed_connection(relay_side, client_address);
     let _ = server.set_nodelay(true);
     let _ = raw.set_nodelay(true);
     let Ok(server_reader) = server.try_clone() else {

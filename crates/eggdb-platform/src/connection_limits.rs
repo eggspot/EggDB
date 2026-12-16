@@ -11,7 +11,7 @@
 //!   [`DEFAULT_IDLE_TIMEOUT`].
 
 use std::collections::VecDeque;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use eggdb_platform_core::time::Instant;
@@ -337,6 +337,69 @@ impl Drop for OwnedReservation {
     }
 }
 
+/// How long a server waits, after accepting a connection on a relayed listener, for the relay
+/// that made it to say which client it carries.
+const RELAY_REGISTRATION_WAIT: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct Relayed {
+    listeners: std::collections::HashSet<SocketAddr>,
+    connections: std::collections::HashMap<SocketAddr, SocketAddr>,
+}
+
+fn relayed() -> std::sync::MutexGuard<'static, Relayed> {
+    static RELAYED: std::sync::OnceLock<Mutex<Relayed>> = std::sync::OnceLock::new();
+    RELAYED
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Records that the loopback listener at `inner` receives only connections a TLS relay of this
+/// process makes for clients on other machines (#355).
+pub fn note_relayed_listener(inner: SocketAddr) {
+    relayed().listeners.insert(inner);
+}
+
+/// A connection a relay made for `client`, known until it is dropped.
+#[derive(Debug)]
+pub struct RelayedConnection {
+    relay_side: SocketAddr,
+}
+
+impl Drop for RelayedConnection {
+    fn drop(&mut self) {
+        relayed().connections.remove(&self.relay_side);
+    }
+}
+
+/// Records that the relay's connection from `relay_side` to a relayed listener carries
+/// `client`, so the server that accepts it counts it as `client` ([`real_peer`]).
+pub fn note_relayed_connection(relay_side: SocketAddr, client: SocketAddr) -> RelayedConnection {
+    relayed().connections.insert(relay_side, client);
+    RelayedConnection { relay_side }
+}
+
+/// The address a connection accepted at `local` from `peer` really comes from: for one a TLS
+/// relay of this process made, the relayed client's address, which login and connection
+/// limits, rate limits, client lists and audit records then use; otherwise `peer`. On a relayed
+/// listener it waits up to [`RELAY_REGISTRATION_WAIT`] for the relay to record the connection.
+pub fn real_peer(local: SocketAddr, peer: SocketAddr) -> SocketAddr {
+    if !relayed().listeners.contains(&local) {
+        return peer;
+    }
+    let deadline = Instant::now() + RELAY_REGISTRATION_WAIT;
+    loop {
+        if let Some(client) = relayed().connections.get(&peer) {
+            return *client;
+        }
+        if Instant::now() >= deadline {
+            return peer;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LoginSlots, MemoryBudget, UNCOUNTED_BUFFER_BYTES};
@@ -489,5 +552,19 @@ mod tests {
         assert_eq!(budget.used_bytes(), 0);
         assert!(MemoryBudget::reserve_owned(&budget, usize::MAX).is_none());
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn a_relayed_connection_is_counted_by_its_client_and_others_by_their_own_address() {
+        let inner: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let relay_side: SocketAddr = "127.0.0.1:52002".parse().unwrap();
+        let client: SocketAddr = "203.0.113.7:61000".parse().unwrap();
+        super::note_relayed_listener(inner);
+        let connection = super::note_relayed_connection(relay_side, client);
+        assert_eq!(super::real_peer(inner, relay_side), client);
+        let elsewhere: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        assert_eq!(super::real_peer(elsewhere, relay_side), relay_side);
+        drop(connection);
+        assert_eq!(super::real_peer(inner, relay_side), relay_side);
     }
 }

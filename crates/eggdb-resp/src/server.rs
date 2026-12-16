@@ -440,6 +440,7 @@ fn serve_connection(
         return;
     };
     if let Ok(peer_address) = stream.peer_addr() {
+        let peer_address = eggdb_platform::connection_limits::real_peer(local_address, peer_address);
         clients.register(id, peer_address, local_address, stream.try_clone().ok());
     }
     let notifying = NotifyingKeyspace {
