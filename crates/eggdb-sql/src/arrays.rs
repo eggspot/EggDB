@@ -254,8 +254,9 @@ impl ArrayElement {
     }
 }
 
-/// A one-dimensional array: its element type, the subscript of its first element (1 unless
-/// written otherwise) and its elements, each NULL or a value of the element type.
+/// An array: its element type, the subscript of its first element (1 unless written otherwise)
+/// and its items, each NULL or a value of the element type; an array of more than one dimension
+/// holds arrays of one shape as its items, one per row (`array_dimensions`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArrayValue {
     /// The type of every element.
@@ -273,13 +274,6 @@ impl ArrayValue {
             lower_bound: 1,
             items,
         }
-    }
-
-    fn upper_bound(&self) -> Option<i64> {
-        if self.items.is_empty() {
-            return None;
-        }
-        Some(i64::from(self.lower_bound) + self.items.len() as i64 - 1)
     }
 }
 
@@ -326,8 +320,11 @@ pub(crate) fn check_upper_bound(lower_bound: i32, length: usize) -> SqlResult<()
     Ok(())
 }
 
-fn multidimensional() -> SqlError {
-    SqlError::not_supported("multidimensional arrays are not supported yet")
+fn nested_in_one_dimension() -> SqlError {
+    SqlError::new(
+        SqlState::DATATYPE_MISMATCH,
+        "an array cannot be an element of a one-dimensional array; build a multidimensional array with ARRAY[ARRAY[...], ...]",
+    )
 }
 
 struct ArrayBuilder {
@@ -347,7 +344,7 @@ impl ArrayBuilder {
 
     fn push(&mut self, value: Value) -> SqlResult<()> {
         if matches!(value, Value::Array(_)) {
-            return Err(multidimensional());
+            return Err(nested_in_one_dimension());
         }
         if self.items.len() >= MAX_ITEMS {
             return Err(too_many_items());
@@ -401,6 +398,10 @@ fn format_items(items: &[Value]) -> String {
         if index > 0 {
             out.push(',');
         }
+        if let Value::Array(inner) = item {
+            out.push_str(&format_items(&inner.items));
+            continue;
+        }
         let Some(text) = item.to_text() else {
             out.push_str("NULL");
             continue;
@@ -432,10 +433,11 @@ pub(crate) fn format_text(array: &ArrayValue) -> String {
             .join(" ");
     }
     let items = format_items(&array.items);
-    match array.upper_bound() {
-        Some(upper) if array.lower_bound != 1 => format!("[{}:{upper}]={items}", array.lower_bound),
-        _ => items,
+    let shape = crate::array_dimensions::dimensions(array);
+    if shape.iter().all(|(lower, _)| *lower == 1) {
+        return items;
     }
+    format!("{}={items}", crate::array_dimensions::dimensions_text(array).unwrap_or_default())
 }
 
 fn is_array_space(character: char) -> bool {
@@ -476,138 +478,193 @@ fn element_from_text(text: &str, element: ArrayElement) -> SqlResult<Value> {
     }
 }
 
-pub(crate) fn parse_text(text: &str, element: ArrayElement) -> SqlResult<ArrayValue> {
-    let characters: Vec<char> = text.chars().collect();
-    let mut at = 0;
-    let skip_spaces = |at: &mut usize| {
-        while characters.get(*at).copied().is_some_and(is_array_space) {
-            *at += 1;
+struct ArrayText<'t> {
+    text: &'t str,
+    characters: Vec<char>,
+    at: usize,
+    element: ArrayElement,
+}
+
+impl ArrayText<'_> {
+    fn skip_spaces(&mut self) {
+        while self.characters.get(self.at).copied().is_some_and(is_array_space) {
+            self.at += 1;
         }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.characters.get(self.at).copied()
+    }
+
+    fn malformed(&self, detail: &str) -> SqlError {
+        malformed(self.text, detail)
+    }
+
+    fn quoted_item(&mut self) -> SqlResult<String> {
+        self.at += 1;
+        let mut item = String::new();
+        loop {
+            match self.peek() {
+                None => return Err(self.malformed("Unexpected end of input.")),
+                Some('\\') => {
+                    self.at += 1;
+                    let Some(escaped) = self.peek() else {
+                        return Err(self.malformed("Unexpected end of input."));
+                    };
+                    item.push(escaped);
+                    self.at += 1;
+                }
+                Some('"') => {
+                    self.at += 1;
+                    return Ok(item);
+                }
+                Some(other) => {
+                    item.push(other);
+                    self.at += 1;
+                }
+            }
+        }
+    }
+
+    fn plain_item(&mut self) -> SqlResult<(String, bool)> {
+        let mut item = String::new();
+        let mut kept = 0;
+        let mut escaped_any = false;
+        loop {
+            match self.peek() {
+                None => return Err(self.malformed("Unexpected end of input.")),
+                Some(',' | '}') => break,
+                Some('"') => return Err(self.malformed("Unexpected array element.")),
+                Some('{') => return Err(self.malformed("Unexpected \"{\" character.")),
+                Some('\\') => {
+                    self.at += 1;
+                    let Some(escaped) = self.peek() else {
+                        return Err(self.malformed("Unexpected end of input."));
+                    };
+                    item.push(escaped);
+                    kept = item.len();
+                    escaped_any = true;
+                    self.at += 1;
+                }
+                Some(other) => {
+                    item.push(other);
+                    if !is_array_space(other) {
+                        kept = item.len();
+                    }
+                    self.at += 1;
+                }
+            }
+        }
+        item.truncate(kept);
+        Ok((item, escaped_any))
+    }
+
+    fn level(&mut self, depth: usize) -> SqlResult<ArrayValue> {
+        if depth > crate::array_dimensions::MOST_DIMENSIONS {
+            return Err(SqlError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                format!(
+                    "number of array dimensions exceeds the maximum allowed ({})",
+                    crate::array_dimensions::MOST_DIMENSIONS
+                ),
+            ));
+        }
+        self.at += 1;
+        let mut builder = ArrayBuilder::new(self.element);
+        let mut rows: Vec<ArrayValue> = Vec::new();
+        self.skip_spaces();
+        if self.peek() == Some('}') {
+            self.at += 1;
+            return Ok(builder.finish());
+        }
+        loop {
+            self.skip_spaces();
+            match self.peek() {
+                None => return Err(self.malformed("Unexpected end of input.")),
+                Some('{') if builder.items.is_empty() => {
+                    rows.push(self.level(depth + 1)?);
+                    self.skip_spaces();
+                }
+                Some('{') => return Err(self.malformed("Unexpected \"{\" character.")),
+                Some(',') => return Err(self.malformed("Unexpected \",\" character.")),
+                Some('}') => return Err(self.malformed("Unexpected \"}\" character.")),
+                Some(_) if !rows.is_empty() => return Err(self.malformed("Unexpected array element.")),
+                Some('"') => {
+                    let item = self.quoted_item()?;
+                    self.skip_spaces();
+                    builder.push(element_from_text(&item, self.element)?)?;
+                }
+                Some(_) => {
+                    let (item, quoted) = self.plain_item()?;
+                    let value = if !quoted && item.eq_ignore_ascii_case("null") {
+                        Value::Null
+                    } else {
+                        element_from_text(&item, self.element)?
+                    };
+                    builder.push(value)?;
+                }
+            }
+            match self.peek() {
+                Some(',') => self.at += 1,
+                Some('}') => {
+                    self.at += 1;
+                    break;
+                }
+                None => return Err(self.malformed("Unexpected end of input.")),
+                Some(_) => return Err(self.malformed("Unexpected array element.")),
+            }
+        }
+        if rows.is_empty() {
+            return Ok(builder.finish());
+        }
+        crate::array_dimensions::stacked(self.element, rows).map_err(|_| {
+            self.malformed("Multidimensional arrays must have sub-arrays with matching dimensions.")
+        })
+    }
+}
+
+pub(crate) fn parse_text(text: &str, element: ArrayElement) -> SqlResult<ArrayValue> {
+    let mut reader = ArrayText {
+        text,
+        characters: text.chars().collect(),
+        at: 0,
+        element,
     };
-    skip_spaces(&mut at);
-    let bounds = if characters.get(at) == Some(&'[') {
-        let (bounds, next) = dimension_bounds(text, &characters, at)?;
-        at = next;
-        skip_spaces(&mut at);
+    reader.skip_spaces();
+    let bounds = if reader.peek() == Some('[') {
+        let (bounds, next) = dimension_bounds(text, &reader.characters, reader.at)?;
+        reader.at = next;
+        reader.skip_spaces();
         Some(bounds)
     } else {
         None
     };
-    match characters.get(at) {
-        Some('{') => at += 1,
-        _ => {
-            return Err(malformed(
-                text,
-                "Array value must start with \"{\" or dimension information.",
-            ));
-        }
+    if reader.peek() != Some('{') {
+        return Err(malformed(
+            text,
+            "Array value must start with \"{\" or dimension information.",
+        ));
     }
-    let mut builder = ArrayBuilder::new(element);
-    skip_spaces(&mut at);
-    if characters.get(at) == Some(&'}') {
-        at += 1;
-    } else {
-        loop {
-            skip_spaces(&mut at);
-            let (item, quoted) = match characters.get(at) {
-                None => return Err(malformed(text, "Unexpected end of input.")),
-                Some('{') => return Err(multidimensional()),
-                Some(',') => return Err(malformed(text, "Unexpected \",\" character.")),
-                Some('}') => return Err(malformed(text, "Unexpected \"}\" character.")),
-                Some('"') => {
-                    at += 1;
-                    let mut item = String::new();
-                    loop {
-                        match characters.get(at) {
-                            None => return Err(malformed(text, "Unexpected end of input.")),
-                            Some('\\') => {
-                                at += 1;
-                                let Some(&escaped) = characters.get(at) else {
-                                    return Err(malformed(text, "Unexpected end of input."));
-                                };
-                                item.push(escaped);
-                                at += 1;
-                            }
-                            Some('"') => {
-                                at += 1;
-                                break;
-                            }
-                            Some(&other) => {
-                                item.push(other);
-                                at += 1;
-                            }
-                        }
-                    }
-                    skip_spaces(&mut at);
-                    (item, true)
-                }
-                Some(_) => {
-                    let mut item = String::new();
-                    let mut kept = 0;
-                    let mut escaped_any = false;
-                    loop {
-                        match characters.get(at) {
-                            None => return Err(malformed(text, "Unexpected end of input.")),
-                            Some(',' | '}') => break,
-                            Some('"') => return Err(malformed(text, "Unexpected array element.")),
-                            Some('{') => {
-                                return Err(malformed(text, "Unexpected \"{\" character."));
-                            }
-                            Some('\\') => {
-                                at += 1;
-                                let Some(&escaped) = characters.get(at) else {
-                                    return Err(malformed(text, "Unexpected end of input."));
-                                };
-                                item.push(escaped);
-                                kept = item.len();
-                                escaped_any = true;
-                                at += 1;
-                            }
-                            Some(&other) => {
-                                item.push(other);
-                                if !is_array_space(other) {
-                                    kept = item.len();
-                                }
-                                at += 1;
-                            }
-                        }
-                    }
-                    item.truncate(kept);
-                    (item, escaped_any)
-                }
-            };
-            match characters.get(at) {
-                Some(',') | Some('}') => {}
-                None => return Err(malformed(text, "Unexpected end of input.")),
-                Some(_) => return Err(malformed(text, "Unexpected array element.")),
-            }
-            let value = if !quoted && item.eq_ignore_ascii_case("null") {
-                Value::Null
-            } else {
-                element_from_text(&item, element)?
-            };
-            builder.push(value)?;
-            let closing = characters.get(at) == Some(&'}');
-            at += 1;
-            if closing {
-                break;
-            }
-        }
-    }
-    skip_spaces(&mut at);
-    if at < characters.len() {
+    let mut array = reader.level(1)?;
+    reader.skip_spaces();
+    if reader.at < reader.characters.len() {
         return Err(malformed(text, "Junk after closing right brace."));
     }
-    let mut array = builder.finish();
-    if let Some((lower, upper)) = bounds {
-        let declared = i64::from(upper) - i64::from(lower) + 1;
-        if declared != array.items.len() as i64 {
+    if let Some(bounds) = bounds {
+        let shape = crate::array_dimensions::dimensions(&array);
+        let declared: Vec<usize> = bounds
+            .iter()
+            .map(|(lower, upper)| usize::try_from(i64::from(*upper) - i64::from(*lower) + 1).unwrap_or(0))
+            .collect();
+        let found: Vec<usize> = shape.iter().map(|(_, length)| *length).collect();
+        if declared != found {
             return Err(malformed(
                 text,
                 "Specified array dimensions do not match array contents.",
             ));
         }
-        array.lower_bound = lower;
+        let lowers: Vec<i32> = bounds.iter().map(|(lower, _)| *lower).collect();
+        crate::array_dimensions::set_lower_bounds(&mut array, &lowers);
     }
     Ok(array)
 }
@@ -651,32 +708,46 @@ fn dimension_bounds(
     text: &str,
     characters: &[char],
     start: usize,
-) -> SqlResult<((i32, i32), usize)> {
-    let mut at = start + 1;
-    let first = dimension_number(text, characters, &mut at)?;
-    let (lower, upper) = if characters.get(at) == Some(&':') {
+) -> SqlResult<(Vec<(i32, i32)>, usize)> {
+    let mut at = start;
+    let mut bounds = Vec::new();
+    loop {
         at += 1;
-        (first, dimension_number(text, characters, &mut at)?)
-    } else {
-        (1, first)
-    };
-    if characters.get(at) != Some(&']') {
-        return Err(malformed(text, "Missing \"]\" after array dimensions."));
-    }
-    at += 1;
-    if upper < lower {
-        return Err(SqlError::new(
-            SqlState::INVALID_TEXT_REPRESENTATION,
-            "upper bound cannot be less than lower bound",
-        ));
-    }
-    while characters.get(at).copied().is_some_and(is_array_space) {
+        let first = dimension_number(text, characters, &mut at)?;
+        let (lower, upper) = if characters.get(at) == Some(&':') {
+            at += 1;
+            (first, dimension_number(text, characters, &mut at)?)
+        } else {
+            (1, first)
+        };
+        if characters.get(at) != Some(&']') {
+            return Err(malformed(text, "Missing \"]\" after array dimensions."));
+        }
         at += 1;
-    }
-    match characters.get(at) {
-        Some('[') => Err(multidimensional()),
-        Some('=') => Ok(((lower, upper), at + 1)),
-        _ => Err(malformed(text, "Missing \"=\" after array dimensions.")),
+        if upper < lower {
+            return Err(SqlError::new(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                "upper bound cannot be less than lower bound",
+            ));
+        }
+        bounds.push((lower, upper));
+        if bounds.len() > crate::array_dimensions::MOST_DIMENSIONS {
+            return Err(SqlError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                format!(
+                    "number of array dimensions exceeds the maximum allowed ({})",
+                    crate::array_dimensions::MOST_DIMENSIONS
+                ),
+            ));
+        }
+        while characters.get(at).copied().is_some_and(is_array_space) {
+            at += 1;
+        }
+        match characters.get(at) {
+            Some('[') => {}
+            Some('=') => return Ok((bounds, at + 1)),
+            _ => return Err(malformed(text, "Missing \"=\" after array dimensions.")),
+        }
     }
 }
 
@@ -687,6 +758,20 @@ pub(crate) fn convert_to(
 ) -> SqlResult<Value> {
     match value {
         Value::Null => Ok(Value::Null),
+        Value::Array(array) if crate::array_dimensions::is_nested(&array) => {
+            let lower_bound = array.lower_bound;
+            let rows = array
+                .items
+                .into_iter()
+                .map(|item| match convert_to(item, element, conversion)? {
+                    Value::Array(row) => Ok(*row),
+                    _ => Err(nested_in_one_dimension()),
+                })
+                .collect::<SqlResult<Vec<ArrayValue>>>()?;
+            let mut converted = crate::array_dimensions::stacked(element, rows)?;
+            converted.lower_bound = lower_bound;
+            Ok(Value::Array(Box::new(converted)))
+        }
         Value::Array(array) => {
             let mut builder = ArrayBuilder::new(element);
             for item in array.items {
@@ -746,7 +831,11 @@ pub(crate) fn encode_stored(array: &ArrayValue) -> Vec<u8> {
     if array.element == ArrayElement::Record {
         return encode_stored_records(array);
     }
-    let text = format_items(&array.items);
+    let text = if crate::array_dimensions::is_nested(array) {
+        format_text(array)
+    } else {
+        format_items(&array.items)
+    };
     let mut out = Vec::with_capacity(4 + text.len());
     out.extend_from_slice(&array.lower_bound.to_le_bytes());
     out.extend_from_slice(text.as_bytes());
@@ -803,10 +892,6 @@ fn array_of(value: &Value) -> Option<&ArrayValue> {
     }
 }
 
-fn dimension_is_one(value: &Value) -> Option<bool> {
-    value.as_integer().map(|dimension| dimension == 1)
-}
-
 fn integer(value: i64) -> SqlResult<Value> {
     crate::types::integer_value(value, SqlType::Integer)
 }
@@ -814,7 +899,7 @@ fn integer(value: i64) -> SqlResult<Value> {
 fn joined(array: &ArrayValue, separator: &str, null_text: Option<&str>) -> SqlResult<Value> {
     let mut out = String::new();
     let mut first = true;
-    for item in &array.items {
+    for item in crate::array_dimensions::leaves(array) {
         let text = match item.to_text() {
             Some(text) => text,
             None => match null_text {
@@ -884,6 +969,11 @@ fn editing_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
         ("array_append", [Value::Null, item]) | ("array_prepend", [item, Value::Null]) => {
             array_value(element_of_value(item), vec![item.clone()])
         }
+        ("array_append", [Value::Array(array), _]) | ("array_prepend", [_, Value::Array(array)])
+            if crate::array_dimensions::is_nested(array) =>
+        {
+            Err(SqlError::new(SqlState::DATA_EXCEPTION, "argument must be empty or one-dimensional array"))
+        }
         ("array_append", [Value::Array(array), item]) => {
             let mut items = array.items.clone();
             items.push(item.clone());
@@ -896,6 +986,11 @@ fn editing_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
             array_value(array.element, items)
         }
         ("array_cat", [Value::Null, other]) | ("array_cat", [other, Value::Null]) => Ok(other.clone()),
+        ("array_cat", [Value::Array(left), Value::Array(right)])
+            if crate::array_dimensions::is_nested(left) || crate::array_dimensions::is_nested(right) =>
+        {
+            crate::array_dimensions::concatenated(left.element, left, right).map(|joined| Value::Array(Box::new(joined)))
+        }
         ("array_cat", [Value::Array(left), Value::Array(right)]) => {
             array_value(left.element, left.items.iter().chain(&right.items).cloned().collect())
         }
@@ -981,6 +1076,28 @@ fn editing_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
                 Some(Value::Null) => return Some(Err(SqlError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "dimension array or low bound array cannot be null"))),
                 _ => vec![Some(1)],
             };
+            if lengths.len() > 1 {
+                if lengths.len() != bounds.len() && bounds.len() != 1 {
+                    return Some(Err(SqlError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts")));
+                }
+                let mut shape = Vec::with_capacity(lengths.len());
+                for (at, length) in lengths.iter().enumerate() {
+                    let lower = if bounds.len() == 1 { Some(1) } else { bounds.get(at).copied().flatten() };
+                    match (length.and_then(|length| usize::try_from(length).ok()), lower.and_then(|lower| i32::try_from(lower).ok())) {
+                        (Some(length), Some(lower)) => shape.push((lower, length)),
+                        _ => return Some(Err(SqlError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, "array size must be a non-negative number"))),
+                    }
+                }
+                let count = shape.iter().map(|(_, length)| *length).fold(1usize, usize::saturating_mul);
+                if let Err(error) = crate::memory::check_value_bytes(count.saturating_mul(8)) {
+                    return Some(Err(error));
+                }
+                let element = if item.is_null() { ArrayElement::Text } else { element_of_value(item) };
+                return Some(
+                    crate::array_dimensions::from_leaves(element, &shape, vec![item.clone(); count])
+                        .map(|filled| Value::Array(Box::new(filled))),
+                );
+            }
             match (lengths.as_slice(), bounds.as_slice()) {
                 ([Some(length)], [Some(lower)]) if *length >= 0 => match i32::try_from(*lower) {
                     Ok(lower) => {
@@ -996,7 +1113,7 @@ fn editing_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
                     Err(_) => Err(SqlError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "array lower bound is too large")),
                 },
                 ([_], [_]) => Err(SqlError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, "array size must be a non-negative number")),
-                _ => Err(SqlError::not_supported("multidimensional arrays in array_fill")),
+                _ => Err(SqlError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts")),
             }
         }
         ("array_shuffle" | "array_sample", [Value::Null, ..]) => Ok(Value::Null),
@@ -1008,12 +1125,7 @@ fn editing_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
                 format!("sample size must be between 0 and {}", array.items.len()),
             )),
         },
-        ("array_dims", [Value::Array(array)]) if array.items.is_empty() => Ok(Value::Null),
-        ("array_dims", [Value::Array(array)]) => Ok(Value::Text(format!(
-            "[{}:{}]",
-            array.lower_bound,
-            array.upper_bound().unwrap_or(i64::from(array.lower_bound))
-        ))),
+        ("array_dims", [Value::Array(array)]) => Ok(crate::array_dimensions::dimensions_text(array).map_or(Value::Null, Value::Text)),
         ("string_to_array", [Value::Null, ..]) => Ok(Value::Null),
         ("string_to_array", [text, delimiter, rest @ ..]) if rest.len() <= 1 => {
             let Some(text) = text.to_text() else {
@@ -1059,24 +1171,36 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
             null_text.character_text(),
         ),
         ("array_length" | "array_upper" | "array_lower", [dimension]) => {
-            match dimension_is_one(dimension) {
-                Some(true) if !array.items.is_empty() => match name {
-                    "array_length" => integer(array.items.len() as i64),
-                    "array_upper" => integer(array.upper_bound().unwrap_or(0)),
-                    _ => integer(i64::from(array.lower_bound)),
+            let Some(dimension) = dimension.as_integer() else {
+                return if dimension.is_null() { Some(Ok(Value::Null)) } else { None };
+            };
+            let shape = crate::array_dimensions::dimensions(array);
+            match usize::try_from(dimension).ok().and_then(|dimension| dimension.checked_sub(1)).and_then(|at| shape.get(at)) {
+                Some((lower, length)) => match name {
+                    "array_length" => integer(*length as i64),
+                    "array_upper" => integer(i64::from(*lower) + *length as i64 - 1),
+                    _ => integer(i64::from(*lower)),
                 },
-                Some(_) => Ok(Value::Null),
-                None if dimension.is_null() => Ok(Value::Null),
-                None => return None,
+                None => Ok(Value::Null),
             }
         }
         ("array_ndims", []) if array.items.is_empty() => Ok(Value::Null),
-        ("array_ndims", []) => integer(1),
-        ("cardinality", []) => integer(array.items.len() as i64),
-        ("array_subscript", [Value::Null]) => Ok(Value::Null),
-        ("array_subscript", [subscript]) => subscripted(array, subscript),
-        ("array_slice", [Value::Null, _] | [_, Value::Null]) => Ok(Value::Null),
-        ("array_slice", [low, high]) => sliced(array, low, high),
+        ("array_ndims", []) => integer(crate::array_dimensions::dimensions(array).len() as i64),
+        ("cardinality", []) => integer(crate::array_dimensions::leaf_count(array) as i64),
+        ("array_subscript", subscripts) if subscripts.iter().any(Value::is_null) => Ok(Value::Null),
+        ("array_subscript", [subscript]) if !crate::array_dimensions::is_nested(array) => subscripted(array, subscript),
+        ("array_subscript", subscripts) if !subscripts.is_empty() => subscripts
+            .iter()
+            .map(|subscript| subscript_number(subscript).map(i64::from))
+            .collect::<SqlResult<Vec<i64>>>()
+            .map(|subscripts| crate::array_dimensions::element_at(array, &subscripts)),
+        ("array_slice", bounds) if bounds.iter().any(Value::is_null) => Ok(Value::Null),
+        ("array_slice", [low, high]) if !crate::array_dimensions::is_nested(array) => sliced(array, low, high),
+        ("array_slice", bounds) if !bounds.is_empty() && bounds.len().is_multiple_of(2) => bounds
+            .chunks(2)
+            .map(|pair| Ok((slice_bound(&pair[0])?, slice_bound(&pair[1])?)))
+            .collect::<SqlResult<Vec<(i64, i64)>>>()
+            .map(|ranges| Value::Array(Box::new(crate::array_dimensions::sliced(array, &ranges)))),
         _ => return None,
     })
 }
@@ -1107,6 +1231,16 @@ fn sliced(array: &ArrayValue, low: &Value, high: &Value) -> SqlResult<Value> {
 }
 
 fn subscripted(array: &ArrayValue, subscript: &Value) -> SqlResult<Value> {
+    let subscript = subscript_number(subscript)?;
+    let index = i64::from(subscript) - i64::from(array.lower_bound);
+    Ok(usize::try_from(index)
+        .ok()
+        .and_then(|index| array.items.get(index))
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+fn subscript_number(subscript: &Value) -> SqlResult<i32> {
     let whole = match subscript {
         Value::Numeric(number) => number.to_i128_rounded(),
         other => match other.as_integer() {
@@ -1119,15 +1253,9 @@ fn subscripted(array: &ArrayValue, subscript: &Value) -> SqlResult<Value> {
             }
         },
     };
-    let subscript = whole
+    whole
         .and_then(|whole| i32::try_from(whole).ok())
-        .ok_or_else(|| crate::types::out_of_range(SqlType::Integer))?;
-    let index = i64::from(subscript) - i64::from(array.lower_bound);
-    Ok(usize::try_from(index)
-        .ok()
-        .and_then(|index| array.items.get(index))
-        .cloned()
-        .unwrap_or(Value::Null))
+        .ok_or_else(|| crate::types::out_of_range(SqlType::Integer))
 }
 
 fn is_unknown(expr: &Expr) -> bool {
@@ -1176,8 +1304,8 @@ pub(crate) fn construct(
                     return construct_from_values(evaluator, arguments);
                 }
             };
-            if let SqlType::Array(_) = sql_type {
-                return Err(multidimensional());
+            if let SqlType::Array(element) = sql_type {
+                return construct_rows(evaluator, arguments, element);
             }
             ArrayElement::required(sql_type)?
         }
@@ -1207,6 +1335,26 @@ pub(crate) fn cast_constructor(
     )
 }
 
+fn rows_of(values: Vec<Value>, element: ArrayElement) -> SqlResult<Value> {
+    let rows = values
+        .into_iter()
+        .filter(|value| !value.is_null())
+        .map(|value| match convert_to(value, element, Conversion::Assignment)? {
+            Value::Array(row) => Ok(*row),
+            _ => Err(nested_in_one_dimension()),
+        })
+        .collect::<SqlResult<Vec<ArrayValue>>>()?;
+    Ok(Value::Array(Box::new(crate::array_dimensions::stacked(element, rows)?)))
+}
+
+fn construct_rows(evaluator: &Evaluator<'_>, arguments: &[Expr], element: ArrayElement) -> SqlResult<Value> {
+    let values = arguments
+        .iter()
+        .map(|argument| evaluator.eval(argument, Some(SqlType::Array(element))))
+        .collect::<SqlResult<Vec<Value>>>()?;
+    rows_of(values, element)
+}
+
 fn construct_from_values(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlResult<Value> {
     let mut values = Vec::with_capacity(arguments.len());
     let mut common: Option<SqlType> = None;
@@ -1234,8 +1382,8 @@ fn construct_from_values(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlRe
         values.push(value);
     }
     let sql_type = common.unwrap_or(SqlType::Text);
-    if let SqlType::Array(_) = sql_type {
-        return Err(multidimensional());
+    if let SqlType::Array(element) = sql_type {
+        return rows_of(values, element);
     }
     let mut builder = ArrayBuilder::new(ArrayElement::required(sql_type)?);
     for value in values {
@@ -1248,8 +1396,8 @@ pub(crate) fn from_rows(values: Vec<Value>, sql_type: Option<SqlType>) -> SqlRes
     let sql_type = sql_type
         .or_else(|| values.iter().find_map(Value::sql_type))
         .unwrap_or(SqlType::Text);
-    if let SqlType::Array(_) = sql_type {
-        return Err(multidimensional());
+    if let SqlType::Array(element) = sql_type {
+        return rows_of(values, element);
     }
     let mut builder = ArrayBuilder::new(ArrayElement::required(sql_type)?);
     for value in values {
@@ -1500,6 +1648,7 @@ pub(crate) fn function_type(
 ) -> Option<Option<SqlType>> {
     Some(match name {
         "array_constructor" => match common_element_type(arguments, scope) {
+            Some(Some(SqlType::Array(element))) => Some(SqlType::Array(element)),
             Some(Some(sql_type)) => ArrayElement::of(sql_type).map(SqlType::Array),
             Some(None) if !arguments.is_empty() => Some(SqlType::Array(ArrayElement::Text)),
             _ => None,

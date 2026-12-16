@@ -400,9 +400,10 @@ fn result_type(function: AggregateFunction, argument: Option<SqlType>) -> Option
         },
         AggregateFunction::JsonAgg | AggregateFunction::JsonObjectAgg => Some(SqlType::Json),
         AggregateFunction::JsonbAgg | AggregateFunction::JsonbObjectAgg => Some(SqlType::Jsonb),
-        AggregateFunction::ArrayAgg => argument
-            .and_then(|sql_type| crate::arrays::ArrayElement::of(sql_type.without_modifier()))
-            .map(SqlType::Array),
+        AggregateFunction::ArrayAgg => argument.and_then(|sql_type| match sql_type.without_modifier() {
+            SqlType::Array(element) => Some(SqlType::Array(element)),
+            other => crate::arrays::ArrayElement::of(other).map(SqlType::Array),
+        }),
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr | AggregateFunction::Every => {
             Some(SqlType::Boolean)
         }

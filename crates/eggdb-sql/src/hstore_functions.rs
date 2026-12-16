@@ -407,12 +407,19 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
 }
 
 fn matrix(hstore: &HstoreValue) -> SqlResult<Value> {
-    if hstore.pairs().is_empty() {
-        return text_array(Vec::new());
-    }
-    Err(SqlError::not_supported(
-        "hstore_to_matrix and %# of a non-empty hstore need multidimensional arrays, which are not supported yet",
-    ))
+    let rows = hstore
+        .pairs()
+        .iter()
+        .map(|(key, value)| {
+            ArrayValue::new(
+                ArrayElement::Text,
+                vec![Value::Text(key.clone()), value.clone().map_or(Value::Null, Value::Text)],
+            )
+        })
+        .collect();
+    let matrix = crate::array_dimensions::stacked(ArrayElement::Text, rows)?;
+    crate::memory::check_value_bytes(crate::arrays::held_bytes(&matrix))?;
+    Ok(Value::Array(Box::new(matrix)))
 }
 
 fn not_a_row_type() -> SqlError {

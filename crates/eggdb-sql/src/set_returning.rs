@@ -797,7 +797,7 @@ fn unnest_type(types: &[Option<SqlType>]) -> SqlResult<SqlType> {
 
 fn unnest_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
     if let [Value::Array(array)] = values {
-        for item in &array.items {
+        for item in crate::array_dimensions::leaves(array) {
             sink(item.clone())?;
         }
     }
@@ -816,12 +816,18 @@ fn subscripts_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> SqlR
     let (Some(Value::Array(array)), Some(dimension)) = (values.first(), values.get(1)) else {
         return Ok(());
     };
-    if dimension.as_integer() != Some(1) {
+    let shape = crate::array_dimensions::dimensions(array);
+    let Some(&(lower, count)) = dimension
+        .as_integer()
+        .and_then(|dimension| usize::try_from(dimension).ok())
+        .and_then(|dimension| dimension.checked_sub(1))
+        .and_then(|at| shape.get(at))
+    else {
         return Ok(());
-    }
+    };
     let reverse = matches!(values.get(2), Some(Value::Boolean(true)));
-    let lower = i64::from(array.lower_bound);
-    let count = array.items.len() as i64;
+    let lower = i64::from(lower);
+    let count = count as i64;
     let mut emit = |offset: i64| match i32::try_from(lower + offset) {
         Ok(subscript) => sink(Value::Integer(subscript)),
         Err(_) => Ok(()),

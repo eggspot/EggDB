@@ -441,17 +441,19 @@ fn array_binary(array: &ArrayValue, zone: TimeZone) -> SqlResult<Vec<u8>> {
             crate::pg_catalog::type_oid(SqlType::Array(array.element)),
         )
     };
-    let length = i32::try_from(array.items.len()).map_err(|_| too_long())?;
-    let mut out = Vec::with_capacity(20 + array.items.len() * 8);
-    let dimensions: i32 = if array.items.is_empty() { 0 } else { 1 };
+    let shape = crate::array_dimensions::dimensions(array);
+    let leaves = crate::array_dimensions::leaves(array);
+    let mut out = Vec::with_capacity(12 + shape.len() * 8 + leaves.len() * 8);
+    let dimensions = i32::try_from(shape.len()).map_err(|_| too_long())?;
     out.extend_from_slice(&dimensions.to_be_bytes());
-    out.extend_from_slice(&i32::from(array.items.iter().any(Value::is_null)).to_be_bytes());
+    out.extend_from_slice(&i32::from(leaves.iter().any(|item| item.is_null())).to_be_bytes());
     out.extend_from_slice(&element_oid.to_be_bytes());
-    if dimensions == 1 {
+    for (lower, length) in &shape {
+        let length = i32::try_from(*length).map_err(|_| too_long())?;
         out.extend_from_slice(&length.to_be_bytes());
-        out.extend_from_slice(&array.lower_bound.to_be_bytes());
+        out.extend_from_slice(&lower.to_be_bytes());
     }
-    for item in &array.items {
+    for item in leaves {
         match encode_pg_binary(item, element_oid, zone)? {
             None => out.extend_from_slice(&(-1i32).to_be_bytes()),
             Some(bytes) => {
@@ -831,7 +833,7 @@ fn header_word(bytes: &[u8], at: usize) -> SqlResult<i32> {
 }
 
 pub(crate) fn decode_array(bytes: &[u8], element: ArrayElement) -> SqlResult<ArrayValue> {
-    let (lower_bound, texts) = decode_array_texts(bytes, element)?;
+    let (shape, texts) = decode_array_shaped(bytes, element)?;
     let items = texts
         .iter()
         .map(|text| match text {
@@ -839,15 +841,27 @@ pub(crate) fn decode_array(bytes: &[u8], element: ArrayElement) -> SqlResult<Arr
             Some(text) => crate::eval::string_constant(text, Some(element.sql_type())),
         })
         .collect::<SqlResult<Vec<_>>>()?;
-    let mut array = ArrayValue::new(element, items);
-    array.lower_bound = lower_bound;
-    Ok(array)
+    crate::array_dimensions::from_leaves(element, &shape, items)
 }
 
 pub(crate) fn decode_array_texts(
     bytes: &[u8],
     element: ArrayElement,
 ) -> SqlResult<(i32, Vec<Option<String>>)> {
+    let (shape, texts) = decode_array_shaped(bytes, element)?;
+    match shape.as_slice() {
+        [] => Ok((1, texts)),
+        [(lower, _)] => Ok((*lower, texts)),
+        _ => Err(SqlError::not_supported(
+            "a multidimensional array where a one-dimensional one is read",
+        )),
+    }
+}
+
+fn decode_array_shaped(
+    bytes: &[u8],
+    element: ArrayElement,
+) -> SqlResult<(Vec<(i32, usize)>, Vec<Option<String>>)> {
     let dimensions = header_word(bytes, 0)?;
     let flags = header_word(bytes, 4)?;
     let element_oid = u32::from_be_bytes(four(bytes.get(8..12).ok_or_else(incorrect_binary)?));
@@ -869,17 +883,12 @@ pub(crate) fn decode_array_texts(
     match dimensions {
         0 => {
             return if bytes.len() == 12 {
-                Ok((1, Vec::new()))
+                Ok((Vec::new(), Vec::new()))
             } else {
                 Err(incorrect_binary())
             };
         }
-        1 => {}
-        more if more > 1 => {
-            return Err(SqlError::not_supported(
-                "multidimensional arrays are not supported yet",
-            ));
-        }
+        more if (1..=crate::array_dimensions::MOST_DIMENSIONS as i32).contains(&more) => {}
         _ => {
             return Err(SqlError::new(
                 SqlState::INVALID_BINARY_REPRESENTATION,
@@ -887,18 +896,25 @@ pub(crate) fn decode_array_texts(
             ));
         }
     }
-    let length = header_word(bytes, 12)?;
-    let lower_bound = header_word(bytes, 16)?;
-    let count = usize::try_from(length).map_err(|_| incorrect_binary())?;
-    if count > MAX_ARRAY_ITEMS
-        || i64::from(lower_bound) + i64::from(length) - 1 > i64::from(i32::MAX)
-    {
-        return Err(SqlError::new(
-            SqlState::PROGRAM_LIMIT_EXCEEDED,
-            "array size exceeds the maximum allowed",
-        ));
+    let dimension_count = usize::try_from(dimensions).map_err(|_| incorrect_binary())?;
+    let mut shape = Vec::with_capacity(dimension_count);
+    let mut count: usize = 1;
+    for dimension in 0..dimension_count {
+        let length = header_word(bytes, 12 + dimension * 8)?;
+        let lower_bound = header_word(bytes, 16 + dimension * 8)?;
+        let size = usize::try_from(length).map_err(|_| incorrect_binary())?;
+        count = count.saturating_mul(size);
+        if count > MAX_ARRAY_ITEMS
+            || i64::from(lower_bound) + i64::from(length) - 1 > i64::from(i32::MAX)
+        {
+            return Err(SqlError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "array size exceeds the maximum allowed",
+            ));
+        }
+        shape.push((lower_bound, size));
     }
-    let mut at = 20;
+    let mut at = 12 + dimension_count * 8;
     let mut texts = Vec::with_capacity(count.min(bytes.len() / 4));
     for _ in 0..count {
         let size = header_word(bytes, at)?;
@@ -916,7 +932,7 @@ pub(crate) fn decode_array_texts(
     if at != bytes.len() {
         return Err(incorrect_binary());
     }
-    Ok((lower_bound, texts))
+    Ok((shape, texts))
 }
 
 #[cfg(test)]

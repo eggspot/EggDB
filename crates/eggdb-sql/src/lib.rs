@@ -26,6 +26,7 @@ mod advisory_locks;
 mod attached;
 mod aggregate;
 mod alter;
+mod array_dimensions;
 mod arrays;
 mod ast;
 mod bivariate_aggregates;

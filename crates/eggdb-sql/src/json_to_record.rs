@@ -228,9 +228,22 @@ fn array(
         .filter(|node| matches!(node.value, Json::Array(_)))
         .count();
     if nested > 0 && nested == elements.len() {
-        return Err(SqlError::not_supported(
-            "multidimensional arrays are not supported yet",
-        ));
+        let rows = elements
+            .iter()
+            .map(|node| match &node.value {
+                Json::Array(inner) => match array(document, inner, element, binary)? {
+                    Value::Array(row) => Ok(*row),
+                    _ => Err(SqlError::new(SqlState::INVALID_TEXT_REPRESENTATION, "expected JSON array")),
+                },
+                _ => Err(SqlError::new(SqlState::INVALID_TEXT_REPRESENTATION, "expected JSON array")),
+            })
+            .collect::<SqlResult<Vec<ArrayValue>>>()?;
+        return crate::array_dimensions::stacked(element, rows)
+            .map(|stacked| Value::Array(Box::new(stacked)))
+            .map_err(|_| {
+                SqlError::new(SqlState::INVALID_TEXT_REPRESENTATION, "malformed JSON array")
+                    .with_detail("Multidimensional arrays must have sub-arrays with matching dimensions.")
+            });
     }
     if nested > 0 {
         return Err(

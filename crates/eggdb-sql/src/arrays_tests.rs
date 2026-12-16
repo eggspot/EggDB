@@ -68,13 +68,18 @@ fn malformed_literals_are_22p02_and_unsupported_forms_0a000() {
     ] {
         assert_eq!(refused(text), "22P02", "{text}");
     }
-    for text in ["{{1,2},{3,4}}", "[1:2][1:1]={{1},{2}}", "{1,{2}}"] {
-        assert!(
-            ["0A000", "22P02"].contains(&refused(text).as_str()),
-            "{text}"
-        );
+    for (text, shown) in [
+        ("{{1,2},{3,4}}", "{{1,2},{3,4}}"),
+        ("[1:2][1:1]={{1},{2}}", "{{1},{2}}"),
+        ("[0:1][2:3]={{1,2},{3,4}}", "[0:1][2:3]={{1,2},{3,4}}"),
+        (" { { 1 , NULL } , { \"x\" , 4 } } ", "{{1,NULL},{x,4}}"),
+    ] {
+        let parsed = parse_text(text, ArrayElement::Text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        assert_eq!(format_text(&parsed), shown, "{text}");
     }
-    assert_eq!(refused("{{1}}"), "0A000");
+    for text in ["{1,{2}}", "{{1},2}", "{{1,2},{3}}", "{{{{{{{1}}}}}}}"] {
+        assert!(["22P02", "54000"].contains(&refused(text).as_str()), "{text}");
+    }
     for text in [
         "[0:1]={1}",
         "[0:1]={1,2,3}",
@@ -87,7 +92,7 @@ fn malformed_literals_are_22p02_and_unsupported_forms_0a000() {
     ] {
         assert_eq!(refused(text), "22P02", "{text}");
     }
-    assert_eq!(refused("[1:2][1:2]={{1,2},{3,4}}"), "0A000");
+    assert_eq!(refused("[1:2][1:3]={{1,2},{3,4}}"), "22P02");
     assert_eq!(refused("[0:99999999999]={1}"), "22003");
     assert_eq!(refused("{a}"), "22P02");
     assert_eq!(refused("{99999999999}"), "22003");
@@ -289,8 +294,8 @@ fn arrays_are_values_of_expressions_columns_views_and_intermediate_results() {
         .unwrap(),
         "a\n{1}\n{2}\nSELECT 2"
     );
-    assert_eq!(state(&mut session, "SELECT '{{1}}'::int[]"), "0A000");
-    assert_eq!(state(&mut session, "SELECT ARRAY[ARRAY[1]]"), "0A000");
+    assert_eq!(run(&mut session, "SELECT '{{1}}'::int[] AS a").unwrap(), "a\n{{1}}\nSELECT 1");
+    assert_eq!(run(&mut session, "SELECT ARRAY[ARRAY[1]] AS a").unwrap(), "a\n{{1}}\nSELECT 1");
     assert_eq!(state(&mut session, "SELECT (ARRAY[1, 2])[1:2]"), "0A000");
     assert_eq!(state(&mut session, "SELECT '{1}'::date[]"), "22007");
 }
@@ -799,4 +804,40 @@ fn array_fill_repeats_a_value_from_a_lower_bound() {
         "f|l\n{7,7,7}|5\nSELECT 1"
     );
     assert_eq!(state(&mut session, "SELECT array_fill(1, NULL)"), "22004");
+}
+
+#[test]
+fn multidimensional_arrays_build_read_slice_and_describe_themselves() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    let answer = |session: &mut Session<'_>, sql: &str| run(session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    assert_eq!(answer(&mut session, "SELECT ARRAY[[1,2,3],[4,5,6]] AS m"), "m\n{{1,2,3},{4,5,6}}\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]] AS m"), "m\n{{1,2},{3,4}}\nSELECT 1");
+    assert_eq!(
+        answer(&mut session, "SELECT m[2][3] AS e, m[2] AS row_alone, m[1:2][2:3] AS s, m[2:2] AS r FROM (SELECT ARRAY[[1,2,3],[4,5,6]] AS m) t"),
+        "e|row_alone|s|r\n6||{{2,3},{5,6}}|{{4,5,6}}\nSELECT 1"
+    );
+    assert_eq!(
+        answer(
+            &mut session,
+            "SELECT array_ndims(m) AS n, array_dims(m) AS d, array_length(m, 2) AS l2, array_upper(m, 1) AS u1, cardinality(m) AS c FROM (SELECT '[0:1][1:3]={{1,2,3},{4,5,6}}'::int[] AS m) t"
+        ),
+        "n|d|l2|u1|c\n2|[0:1][1:3]|3|1|6\nSELECT 1"
+    );
+    assert_eq!(answer(&mut session, "SELECT unnest(ARRAY[[1,2],[3,4]]) AS x"), "x\n1\n2\n3\n4\nSELECT 4");
+    assert_eq!(answer(&mut session, "SELECT array_to_string(ARRAY[[1,2],[3,NULL]], ',', '*') AS t"), "t\n1,2,3,*\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT array_fill(7, ARRAY[2,2]) AS f"), "f\n{{7,7},{7,7}}\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT array_cat(ARRAY[[1,2]], ARRAY[3,4]) AS c"), "c\n{{1,2},{3,4}}\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT ARRAY[[1,2],[3,4]] = '{{1,2},{3,4}}'::int[] AS same"), "same\nt\nSELECT 1");
+    answer(&mut session, "CREATE TABLE grids (id integer PRIMARY KEY, cells integer[])");
+    answer(&mut session, "INSERT INTO grids VALUES (1, '[0:1][0:1]={{1,2},{3,4}}')");
+    assert_eq!(answer(&mut session, "SELECT cells, cells[1][0] AS c FROM grids"), "cells|c\n[0:1][0:1]={{1,2},{3,4}}|3\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT array_agg(r) AS a FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) v(r)"), "a\n{{1,2},{3,4}}\nSELECT 1");
+    for (sql, code) in [
+        ("SELECT ARRAY[[1,2],[3]]", "2202E"),
+        ("SELECT array_append(ARRAY[[1,2]], 3)", "22000"),
+        ("SELECT '{{1},2}'::int[]", "22P02"),
+    ] {
+        assert_eq!(state(&mut session, sql), code, "{sql}");
+    }
 }

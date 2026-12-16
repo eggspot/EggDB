@@ -623,10 +623,7 @@ fn hstore_prefix_operators_and_populate_record_follow_postgresql() {
     for (sql, expected) in cases {
         assert_eq!(ok(&mut session, sql), expected, "{sql}");
     }
-    assert_eq!(
-        state(&mut session, "SELECT hstore_to_matrix(attrs) FROM item"),
-        "0A000"
-    );
+    assert!(ok(&mut session, "SELECT hstore_to_matrix(attrs) AS m FROM item").starts_with("m\n{{"));
     assert_eq!(
         state(&mut session, "SELECT populate_record(1, 'a=>1'::hstore)"),
         "22023"

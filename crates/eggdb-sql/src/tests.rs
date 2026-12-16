@@ -583,7 +583,6 @@ fn not_supported_yet_answers_0a000_with_a_hint() {
     let store = MemoryStore::default();
     let mut session = with_people(&store);
     for sql in [
-        "SELECT '{{1}}'::int[]",
         "CREATE TABLE ts (t money)",
         "CREATE TABLE js (j inet)",
     ] {

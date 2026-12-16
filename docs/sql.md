@@ -2365,8 +2365,16 @@ its text. A literal may start with its bounds, `'[0:2]={1,2,3}'`, giving an arra
 subscript is 0; such an array prints with its bounds, keeps them when stored and in PostgreSQL's
 binary format both ways (parameters included), and `array_lower` reports them; bounds that do not
 match the elements are `22P02` (D288). `citext[]` and `hstore[]` columns work like the others
-(D288). Multidimensional arrays, slices (`a[1:2]`) and arrays of other element types answer
-`0A000`. Parameters declared with an array type OID (`int4[]`, `text[]` and every array a column
+(D288). Arrays have up to six dimensions, as in PostgreSQL: `ARRAY[[1,2],[3,4]]`,
+`ARRAY[ARRAY[1,2], ARRAY[3,4]]`, `'{{1,2},{3,4}}'` and `'[0:1][1:2]={{1,2},{3,4}}'` build them,
+`array_agg` of arrays stacks them, and every row must have one shape (`2202E`, or `22P02` in a
+literal). `m[i][j]` reads an element (NULL with fewer subscripts than dimensions), `m[1:2][2:3]`
+a slice (a single subscript among slices means `1:n`), and `array_ndims`, `array_dims`,
+`array_length`, `array_lower` and `array_upper` with a dimension, `cardinality`, `unnest`,
+`generate_subscripts`, `array_to_string`, `array_fill` with several lengths and `array_cat` of a
+matrix and a row see every dimension; `array_append` and `array_prepend` of one are `22000`.
+They are stored, compared and sent in PostgreSQL's binary format with all their bounds. Arrays of
+other element types answer `0A000`. Parameters declared with an array type OID (`int4[]`, `text[]` and every array a column
 can hold) bind in the text and binary formats (D265). An array may
 hold at most 2^27 elements (`54000`) and counts against the session's value limit.
 
@@ -3400,8 +3408,8 @@ parameters, D288) and its text and binary forms on the wire.
   whose name is a key to that key's value read as the field's type (`22023` when the first
   argument is not a row) (D288).
 
-Not yet: `hstore_to_matrix` and `%#` of a non-empty `hstore` (they need multidimensional arrays,
-`0A000`; an empty one gives `{}`) (D288).
+`hstore_to_matrix(h)` and `%# h` give the pairs as a two-dimensional `text[]`,
+`{{key,value},...}`, and `{}` for an empty one.
 
 ## Vectors (pgvector)
 

@@ -63,6 +63,12 @@ fn no_operator(symbol: &str, position: usize) -> SqlError {
     .at(position)
 }
 
+enum EarlierSubscripts {
+    None,
+    Elements(Vec<Expr>),
+    Ranges(Vec<Expr>),
+}
+
 impl Parser<'_> {
     /// PostgreSQL's `ts_stat('query'[, 'weights'])` in `FROM` (D1259's follow-up, D1268,
     /// D1308): each lexeme of the `tsvector` the query's first column holds, with `ndoc` the
@@ -284,6 +290,31 @@ impl Parser<'_> {
 
     pub(super) fn subscript(&mut self, array: Expr) -> SqlResult<Expr> {
         let position = array.position;
+        let (array, earlier) = match array.kind {
+            ExprKind::Function { name, arguments } if name == "array_subscript" && arguments.len() >= 2 => {
+                let mut arguments = arguments.into_iter();
+                let base = arguments.next().unwrap_or(Expr { kind: ExprKind::Literal(crate::ast::Literal::Null), position });
+                (base, EarlierSubscripts::Elements(arguments.collect()))
+            }
+            ExprKind::Function { name, arguments } if name == "array_slice" && arguments.len() >= 3 => {
+                let mut arguments = arguments.into_iter();
+                let base = arguments.next().unwrap_or(Expr { kind: ExprKind::Literal(crate::ast::Literal::Null), position });
+                (base, EarlierSubscripts::Ranges(arguments.collect()))
+            }
+            kind => (Expr { kind, position }, EarlierSubscripts::None),
+        };
+        let one = || Expr {
+            kind: ExprKind::Literal(crate::ast::Literal::Integer(1)),
+            position,
+        };
+        let as_ranges = |indexes: Vec<Expr>| -> Vec<Expr> {
+            indexes.into_iter().flat_map(|index| [one(), index]).collect()
+        };
+        let dimension = 1 + match &earlier {
+            EarlierSubscripts::None => 0,
+            EarlierSubscripts::Elements(indexes) => indexes.len(),
+            EarlierSubscripts::Ranges(bounds) => bounds.len() / 2,
+        };
         self.expect(&TokenKind::LeftBracket)?;
         let low = if self.peek_kind() == &TokenKind::Colon {
             None
@@ -295,7 +326,17 @@ impl Parser<'_> {
                 return Err(self.unexpected());
             };
             self.expect(&TokenKind::RightBracket)?;
-            return Ok(function("array_subscript", vec![array, index], position));
+            return Ok(match earlier {
+                EarlierSubscripts::Ranges(mut bounds) => {
+                    bounds.extend([one(), index]);
+                    function("array_slice", std::iter::once(array).chain(bounds).collect(), position)
+                }
+                EarlierSubscripts::Elements(mut indexes) => {
+                    indexes.push(index);
+                    function("array_subscript", std::iter::once(array).chain(indexes).collect(), position)
+                }
+                EarlierSubscripts::None => function("array_subscript", vec![array, index], position),
+            });
         }
         let high = if self.peek_kind() == &TokenKind::RightBracket {
             None
@@ -303,13 +344,19 @@ impl Parser<'_> {
             Some(self.expression()?)
         };
         self.expect(&TokenKind::RightBracket)?;
-        let first_dimension = || Expr {
-            kind: ExprKind::Literal(crate::ast::Literal::Integer(1)),
+        let this_dimension = || Expr {
+            kind: ExprKind::Literal(crate::ast::Literal::Integer(dimension as i64)),
             position,
         };
-        let low = low.unwrap_or_else(|| function("array_lower", vec![array.clone(), first_dimension()], position));
-        let high = high.unwrap_or_else(|| function("array_upper", vec![array.clone(), first_dimension()], position));
-        Ok(function("array_slice", vec![array, low, high], position))
+        let low = low.unwrap_or_else(|| function("array_lower", vec![array.clone(), this_dimension()], position));
+        let high = high.unwrap_or_else(|| function("array_upper", vec![array.clone(), this_dimension()], position));
+        let mut bounds = match earlier {
+            EarlierSubscripts::None => Vec::new(),
+            EarlierSubscripts::Elements(indexes) => as_ranges(indexes),
+            EarlierSubscripts::Ranges(bounds) => bounds,
+        };
+        bounds.extend([low, high]);
+        Ok(function("array_slice", std::iter::once(array).chain(bounds).collect(), position))
     }
 
     pub(super) fn array_constructor(&mut self) -> SqlResult<Expr> {
@@ -323,15 +370,41 @@ impl Parser<'_> {
         if !self.take(&TokenKind::RightBracket) {
             loop {
                 if self.peek_kind() == &TokenKind::LeftBracket {
-                    return Err(self.not_supported("multidimensional arrays"));
+                    elements.push(self.bracketed_array()?);
+                } else {
+                    elements.push(self.expression()?);
                 }
-                elements.push(self.expression()?);
                 if !self.take(&TokenKind::Comma) {
                     break;
                 }
             }
             self.expect(&TokenKind::RightBracket)?;
         }
+        Ok(function("array_constructor", elements, position))
+    }
+
+    fn bracketed_array(&mut self) -> SqlResult<Expr> {
+        let position = self.position();
+        self.depth += 1;
+        if self.depth > super::MAX_NESTING {
+            return Err(super::too_deep(position));
+        }
+        self.expect(&TokenKind::LeftBracket)?;
+        let mut elements = Vec::new();
+        if !self.take(&TokenKind::RightBracket) {
+            loop {
+                if self.peek_kind() == &TokenKind::LeftBracket {
+                    elements.push(self.bracketed_array()?);
+                } else {
+                    elements.push(self.expression()?);
+                }
+                if !self.take(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RightBracket)?;
+        }
+        self.depth -= 1;
         Ok(function("array_constructor", elements, position))
     }
 
