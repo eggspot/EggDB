@@ -907,6 +907,7 @@ impl<'t> Parser<'t> {
             name,
             unique: false,
             nulls_not_distinct: false,
+            collations: Vec::new(),
             columns: columns.names,
             position,
             method: crate::encoding::IndexMethod::BTree,

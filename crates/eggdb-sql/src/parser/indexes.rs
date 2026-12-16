@@ -10,6 +10,7 @@ use crate::lexer::TokenKind;
 pub(super) struct IndexColumns {
     pub(super) names: Vec<Name>,
     pub(super) sort_options: SortOptions,
+    pub(super) collations: Vec<Option<String>>,
     order_written: bool,
     nulls_order_written: bool,
 }
@@ -144,6 +145,7 @@ impl Parser<'_> {
                 name,
                 unique,
                 nulls_not_distinct,
+                collations: columns.collations,
                 columns: columns.names,
                 position,
                 method,
@@ -340,6 +342,7 @@ impl Parser<'_> {
     pub(super) fn ordered_index_column_list(&mut self, unique: bool) -> SqlResult<IndexColumns> {
         self.expect(&TokenKind::LeftParen)?;
         let mut columns = Vec::new();
+        let mut collations: Vec<Option<String>> = Vec::new();
         let mut sort_options = SortOptions::default();
         let mut order_written = false;
         let mut nulls_order_written = false;
@@ -363,17 +366,32 @@ impl Parser<'_> {
                 return Err(self.not_supported("indexes on expressions"));
             }
             let postgresql = !self.mysql() && !self.sqlite() && !self.oracle();
+            let mut collation_of_column = None;
             if (postgresql || self.sqlite()) && self.take_word("collate") {
                 let collation = self.label()?;
-                let byte_order = if self.sqlite() {
-                    collation.eq_ignore_ascii_case("binary")
-                } else {
-                    collation == "C" || collation == "POSIX"
-                };
-                if !byte_order {
-                    return Err(self.not_supported("index columns with a collation"));
+                if self.sqlite() {
+                    if !collation.eq_ignore_ascii_case("binary") {
+                        return Err(self.not_supported("index columns with a collation"));
+                    }
+                } else if !matches!(collation.as_str(), "C" | "POSIX" | "default" | "ucs_basic") {
+                    let target = if crate::collations::named(&collation).is_some() {
+                        Some(collation.clone())
+                    } else {
+                        crate::user_types::user_collation(&collation).flatten()
+                    };
+                    match target {
+                        Some(target) if target != "C" => collation_of_column = Some(target),
+                        Some(_) => {}
+                        None => {
+                            return Err(SqlError::new(
+                                SqlState::UNDEFINED_OBJECT,
+                                format!("collation \"{collation}\" for encoding \"UTF8\" does not exist"),
+                            ));
+                        }
+                    }
                 }
             }
+            collations.push(collation_of_column);
             if postgresql
                 && let TokenKind::Word(word) = self.peek_kind()
                 && (word.to_ascii_lowercase().ends_with("_ops")
@@ -428,6 +446,7 @@ impl Parser<'_> {
         Ok(IndexColumns {
             names: columns,
             sort_options,
+            collations,
             order_written,
             nulls_order_written,
         })

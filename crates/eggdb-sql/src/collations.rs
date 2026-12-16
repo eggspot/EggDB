@@ -1,8 +1,11 @@
 //! Linguistic collations (D1345): PostgreSQL's ICU-style names (`"und-x-icu"`, `"en-US-x-icu"`,
-//! `"de-DE"`, `"unicode"`, ...) for the languages whose CLDR standard collation is the root one,
-//! ordered by the Unicode Collation Algorithm. `x COLLATE "de-x-icu"` makes a text value that
-//! compares by it; `-u-ks-level1` and `-u-ks-level2` make the ones that ignore accents and case,
-//! or case, nondeterministic as PostgreSQL's are.
+//! `"de-DE"`, `"unicode"`, `"sv-SE-x-icu"`, ...) ordered by the Unicode Collation Algorithm, for
+//! the languages whose CLDR standard collation is the root one and for those with a tailoring
+//! EggDB has (#360: Swedish, Finnish, Danish, Norwegian, Spanish, Turkish, Azerbaijani, Polish,
+//! Czech, Slovak and Lithuanian). `x COLLATE "de-x-icu"` makes a text value that compares by
+//! it; `-u-ks-level1` and `-u-ks-level2` make the ones that ignore accents and case, or case,
+//! nondeterministic as PostgreSQL's are. A collation also decides how `upper` and `lower` map
+//! the Turkish and Azerbaijani i.
 
 use crate::types::{DefinedValue, Value};
 use eggdb_text::Strength;
@@ -18,6 +21,8 @@ pub struct Collation {
     pub strength: Strength,
     /// Whether texts equal at its strength are still told apart by their code points.
     pub deterministic: bool,
+    /// The language whose alphabet reorders it, if any.
+    pub tailoring: eggdb_text::Tailoring,
 }
 
 /// A text value with a linguistic collation, as `COLLATE` makes it.
@@ -47,7 +52,12 @@ pub(crate) fn named(name: &str) -> Option<Collation> {
     let mut parts = base.split('-');
     let language = parts.next()?;
     let region = parts.next();
-    if parts.next().is_some() || !ROOT_LANGUAGES.contains(&language) || (language == "fr" && region == Some("ca")) {
+    let tailoring = match eggdb_text::Tailoring::of_language(language) {
+        Some(tailoring) => tailoring,
+        None if ROOT_LANGUAGES.contains(&language) => eggdb_text::Tailoring::Root,
+        None => return None,
+    };
+    if parts.next().is_some() || (language == "fr" && region == Some("ca")) {
         return None;
     }
     if region.is_some_and(|region| region.len() != 2 || !region.bytes().all(|byte| byte.is_ascii_alphabetic())) {
@@ -56,6 +66,7 @@ pub(crate) fn named(name: &str) -> Option<Collation> {
     Some(Collation {
         strength: strength.unwrap_or(Strength::Tertiary),
         deterministic: strength.is_none(),
+        tailoring,
     })
 }
 
@@ -73,12 +84,34 @@ pub(crate) fn collated_of(value: &Value) -> Option<&CollatedText> {
     }
 }
 
+/// The sort key of `text` under `collation`: bytewise order of keys is the collation's order.
+pub(crate) fn sort_key(text: &str, collation: Collation) -> Vec<u8> {
+    eggdb_text::sort_key(&collation.tailoring.rewritten(text), collation.strength)
+}
+
+/// The key a collated index column keeps for `text`: the sort key, followed by the text itself
+/// for a deterministic collation so that only identical texts share a key.
+pub(crate) fn index_key(text: &str, collation: Collation) -> Vec<u8> {
+    let mut key = sort_key(text, collation);
+    if collation.deterministic {
+        key.push(0);
+        key.extend_from_slice(text.as_bytes());
+    }
+    key
+}
+
 /// Orders two texts under `collation`.
 pub(crate) fn compare(left: &str, right: &str, collation: Collation) -> Ordering {
-    if collation.deterministic {
-        eggdb_text::compare_collated(left, right, collation.strength)
+    let order = sort_key(left, collation).cmp(&sort_key(right, collation));
+    if collation.deterministic { order.then_with(|| left.cmp(right)) } else { order }
+}
+
+/// `upper` or `lower` of `text` as `collation`'s language writes it.
+pub(crate) fn case_mapped(text: &str, collation: Collation, upper: bool) -> String {
+    if upper {
+        collation.tailoring.upper(text)
     } else {
-        eggdb_text::sort_key(left, collation.strength).cmp(&eggdb_text::sort_key(right, collation.strength))
+        collation.tailoring.lower(text)
     }
 }
 
@@ -98,7 +131,7 @@ pub(crate) fn equality_key(out: &mut Vec<u8>, collated: &CollatedText) {
         out.extend_from_slice(&(collated.text.len() as u64).to_le_bytes());
         out.extend_from_slice(collated.text.as_bytes());
     } else {
-        let key = eggdb_text::sort_key(&collated.text, collated.collation.strength);
+        let key = sort_key(&collated.text, collated.collation);
         out.push(31);
         out.extend_from_slice(&(key.len() as u64).to_le_bytes());
         out.extend_from_slice(&key);
@@ -116,7 +149,9 @@ mod tests {
         assert!(named("de_DE.utf8").is_some());
         assert!(named("unicode").is_some());
         assert_eq!(named("und-u-ks-level2").map(|found| found.deterministic), Some(false));
-        assert!(named("sv-SE-x-icu").is_none());
+        assert_eq!(named("sv-SE-x-icu").map(|found| found.tailoring), Some(eggdb_text::Tailoring::Swedish));
+        assert_eq!(named("tr-TR-x-icu").map(|found| found.tailoring), Some(eggdb_text::Tailoring::Turkish));
+        assert!(named("ja-JP-x-icu").is_none());
         assert!(named("fr-CA-x-icu").is_none());
         assert!(named("C").is_none());
     }

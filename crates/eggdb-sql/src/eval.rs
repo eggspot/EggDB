@@ -1968,6 +1968,15 @@ impl Evaluator<'_> {
             }
             ("lower", [Value::Text(text)]) => crate::string_functions::case_mapped(text, false),
             ("upper", [Value::Text(text)]) => crate::string_functions::case_mapped(text, true),
+            ("lower" | "upper", [value]) if crate::collations::collated_of(value).is_some() => {
+                let Some(collated) = crate::collations::collated_of(value) else {
+                    return Ok(Value::Null);
+                };
+                Ok(crate::collations::value(
+                    crate::collations::case_mapped(&collated.text, collated.collation, name == "upper"),
+                    collated.collation,
+                ))
+            }
             ("pg_notify", [channel, payload]) => {
                 let text = |value: &Value| match value {
                     Value::Null => String::new(),

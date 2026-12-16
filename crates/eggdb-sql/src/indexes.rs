@@ -21,10 +21,28 @@ pub(crate) fn column_types<'a>(
     table: &'a TableDefinition,
     index: &'a IndexDefinition,
 ) -> impl Iterator<Item = SqlType> + Clone + 'a {
-    index
-        .columns
-        .iter()
-        .map(|&column| table.columns[column].sql_type)
+    index.columns.iter().enumerate().map(|(position, &column)| {
+        if index.collations.get(position).is_some_and(Option::is_some) {
+            SqlType::Bytea
+        } else {
+            table.columns[column].sql_type
+        }
+    })
+}
+
+fn push_column_key(key: &mut Vec<u8>, table: &TableDefinition, index: &IndexDefinition, position: usize, value: &Value) {
+    let column = index.columns[position];
+    match (index.collation_at(position), value) {
+        (Some(_), Value::Null) => encode_column_key(key, value, SqlType::Bytea),
+        (Some(collation), value) => {
+            let text = crate::collations::collated_of(value)
+                .map(|collated| collated.text.clone())
+                .or_else(|| value.character_text().map(str::to_owned))
+                .unwrap_or_default();
+            encode_column_key(key, &Value::Bytea(crate::collations::index_key(&text, collation)), SqlType::Bytea);
+        }
+        (None, value) => encode_column_key(key, value, table.columns[column].sql_type),
+    }
 }
 
 pub(crate) fn entry_key(
@@ -47,8 +65,8 @@ pub(crate) fn write_entry_key(
 ) {
     key.clear();
     push_index_prefix(key, table.id, index.id);
-    for &column in &index.columns {
-        encode_column_key(key, &row[column], table.columns[column].sql_type);
+    for (position, &column) in index.columns.iter().enumerate() {
+        push_column_key(key, table, index, position, &row[column]);
     }
     key.extend_from_slice(row_key.get(ROW_KEY_PREFIX_LENGTH..).unwrap_or(&[]));
 }
@@ -94,8 +112,8 @@ pub(crate) fn unique_conflict(
         return Ok(None);
     }
     let mut start = index_prefix(table.id, index.id);
-    for &column in &index.columns {
-        encode_column_key(&mut start, &row[column], table.columns[column].sql_type);
+    for (position, &column) in index.columns.iter().enumerate() {
+        push_column_key(&mut start, table, index, position, &row[column]);
     }
     let end = prefix_end(&start);
     let mut found = None;
@@ -460,6 +478,11 @@ pub(crate) fn define_index(
         backs_unique_constraint: spec.unique && (constraint || dialect == Dialect::MySql),
         building: false,
         nulls_not_distinct: spec.unique && spec.nulls_not_distinct,
+        collations: if spec.collations.iter().any(Option::is_some) {
+            spec.collations.iter().cloned().chain(std::iter::repeat(None)).take(spec.columns.len()).collect()
+        } else {
+            Vec::new()
+        },
     });
     Ok(table.indexes.len() - 1)
 }

@@ -6,9 +6,11 @@
 //! Algorithm over the default table ([`compare_collated`], [`sort_key`], D1345).
 
 mod collation;
+mod tailoring;
 mod tables;
 
 pub use collation::{Strength, compare_collated, sort_key};
+pub use tailoring::Tailoring;
 
 use std::cmp::Ordering;
 use tables::{

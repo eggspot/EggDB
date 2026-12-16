@@ -172,3 +172,28 @@ fn diagnostics_check_indexes_prewarm_tables_and_list_aggregates() {
         "prokind|aggkind\na|n\nSELECT 1"
     );
 }
+
+#[test]
+fn tailored_collations_order_map_case_and_key_unique_indexes() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE TABLE words (w text)");
+    answer(&mut session, "INSERT INTO words VALUES ('öl'), ('zebra'), ('ål'), ('apa')");
+    assert_eq!(
+        answer(&mut session, "SELECT w FROM words ORDER BY w COLLATE \"sv-SE-x-icu\""),
+        "w\napa\nzebra\nål\nöl\nSELECT 4"
+    );
+    assert_eq!(
+        answer(&mut session, "SELECT upper('istanbul' COLLATE \"tr-TR-x-icu\") AS u, lower('ILIK' COLLATE \"tr-TR-x-icu\") AS l"),
+        "u|l\nİSTANBUL|ılık\nSELECT 1"
+    );
+    answer(&mut session, "CREATE TABLE users (email text)");
+    answer(&mut session, "CREATE UNIQUE INDEX users_email ON users (email COLLATE \"und-u-ks-level2\")");
+    answer(&mut session, "INSERT INTO users VALUES ('Ann@example.com')");
+    assert_eq!(state(&mut session, "INSERT INTO users VALUES ('ann@EXAMPLE.com')"), "23505");
+    assert_eq!(
+        answer(&mut session, "SELECT pg_get_indexdef('users_email'::regclass) AS d"),
+        "d\nCREATE UNIQUE INDEX users_email ON public.users USING btree (email COLLATE \"und-u-ks-level2\")\nSELECT 1"
+    );
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM users WHERE email = 'ann@example.com'"), "n\n0\nSELECT 1");
+}

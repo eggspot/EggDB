@@ -66,6 +66,7 @@ const MAX_NESTING: usize = 32;
 const UNIQUE_INDEX_WITHOUT_CONSTRAINT: u8 = 1;
 const INDEX_BUILDING: u8 = 2;
 const INDEX_NULLS_NOT_DISTINCT: u8 = 4;
+const INDEX_COLLATED: u8 = 8;
 const SEQUENCE_SPACE: u8 = 0x05;
 const REFERENCE_SPACE: u8 = 0x06;
 const NO_PRECISION: u8 = 0xFF;
@@ -429,6 +430,23 @@ pub(crate) struct IndexDefinition {
     pub(crate) backs_unique_constraint: bool,
     pub(crate) building: bool,
     pub(crate) nulls_not_distinct: bool,
+    pub(crate) collations: Vec<Option<String>>,
+}
+
+impl IndexDefinition {
+    /// The linguistic collation of the index's column at `position`, if it has one.
+    pub(crate) fn collation_at(&self, position: usize) -> Option<crate::collations::Collation> {
+        self.collations
+            .get(position)
+            .and_then(Option::as_deref)
+            .and_then(crate::collations::named)
+    }
+
+    /// Whether some column of the index is kept by its collation's sort key, so the planner
+    /// cannot look values up in it by their own bytes.
+    pub(crate) fn has_collations(&self) -> bool {
+        self.collations.iter().any(Option::is_some)
+    }
 }
 
 impl IndexDefinition {
@@ -438,6 +456,7 @@ impl IndexDefinition {
             || (self.unique && !self.backs_unique_constraint)
             || self.building
             || self.nulls_not_distinct
+            || self.has_collations()
     }
 }
 
@@ -1095,9 +1114,23 @@ impl TableDefinition {
             if index.nulls_not_distinct {
                 flags |= INDEX_NULLS_NOT_DISTINCT;
             }
+            if index.has_collations() {
+                flags |= INDEX_COLLATED;
+            }
             out.push(flags);
             out.extend_from_slice(&index.sort_options.descending.to_le_bytes());
             out.extend_from_slice(&index.sort_options.nulls_first.to_le_bytes());
+            if index.has_collations() {
+                for position in 0..index.columns.len() {
+                    match index.collations.get(position).and_then(Option::as_deref) {
+                        Some(name) => {
+                            out.push(1);
+                            put_bytes(out, name.as_bytes());
+                        }
+                        None => out.push(0),
+                    }
+                }
+            }
         }
     }
 
@@ -1578,7 +1611,7 @@ fn decode_options(
     for index in indexes.iter_mut() {
         let method = IndexMethod::of_code(reader.byte()?).ok_or_else(|| reader.damaged())?;
         let flags = reader.byte()?;
-        if flags & !(UNIQUE_INDEX_WITHOUT_CONSTRAINT | INDEX_BUILDING | INDEX_NULLS_NOT_DISTINCT) != 0 {
+        if flags & !(UNIQUE_INDEX_WITHOUT_CONSTRAINT | INDEX_BUILDING | INDEX_NULLS_NOT_DISTINCT | INDEX_COLLATED) != 0 {
             return Err(reader.damaged());
         }
         let without_constraint = flags & UNIQUE_INDEX_WITHOUT_CONSTRAINT != 0;
@@ -1588,6 +1621,26 @@ fn decode_options(
             descending: u32::from_le_bytes(reader.array()?),
             nulls_first: u32::from_le_bytes(reader.array()?),
         };
+        if flags & INDEX_COLLATED != 0 {
+            let mut collations = Vec::with_capacity(index.columns.len());
+            for _ in 0..index.columns.len() {
+                collations.push(match reader.byte()? {
+                    0 => None,
+                    1 => {
+                        let name = reader.text()?;
+                        if crate::collations::named(&name).is_none() {
+                            return Err(reader.damaged());
+                        }
+                        Some(name)
+                    }
+                    _ => return Err(reader.damaged()),
+                });
+            }
+            if method != IndexMethod::BTree || collations.iter().all(Option::is_none) {
+                return Err(reader.damaged());
+            }
+            index.collations = collations;
+        }
         let hash_misused = (method == IndexMethod::Hash
             && (index.unique || index.columns.len() != 1 || !sort_options.is_default()))
             || (!method.is_searched() && (index.unique || !sort_options.is_default()));

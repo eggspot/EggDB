@@ -1,7 +1,7 @@
 use super::oids;
 use super::relations::{index_columns, index_is_unique, index_method, index_sort_options};
 use super::routines::ArgumentList;
-use super::snapshot::{self, CatalogSnapshot, ConstraintSource, RelationSource};
+use super::snapshot::{self, CatalogSnapshot, ConstraintSource, IndexSource, RelationSource};
 use super::types::oid_number;
 use super::{CatalogRelation, CatalogType, RegKind, deparse};
 use crate::ast::ReferentialAction;
@@ -657,9 +657,17 @@ pub(crate) fn index_definition(
                 (false, true) => " NULLS FIRST",
                 (true, false) => " NULLS LAST",
             };
+            let collation = match index {
+                IndexSource::Secondary(at) => owner
+                    .indexes
+                    .get(*at)
+                    .and_then(|found| found.collations.get(position).cloned().flatten()),
+                IndexSource::Primary => None,
+            };
             Some(format!(
-                "{}{}{order}",
+                "{}{}{}{order}",
                 quote_ident(&column.name),
+                collation.map_or_else(String::new, |name| format!(" COLLATE \"{}\"", name.replace('"', "\"\""))),
                 if descending { " DESC" } else { "" }
             ))
         })

@@ -79,6 +79,7 @@ fn spec_for(parent: &TableDefinition, index: &IndexDefinition, dialect: Dialect)
         }),
         unique: index.unique,
         nulls_not_distinct: index.nulls_not_distinct,
+        collations: index.collations.clone(),
         columns: column_names(parent, index)
             .into_iter()
             .map(|name| Name {

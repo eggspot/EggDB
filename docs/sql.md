@@ -2418,9 +2418,18 @@ hold at most 2^27 elements (`54000`) and counts against the session's value limi
   `similar_to_escape`.
 - `OPERATOR(op)` and `OPERATOR(pg_catalog.op)` for every binary operator, as psql writes them,
   with PostgreSQL's precedence; `expr COLLATE "C"`, `"POSIX"`, `"default"` or `ucs_basic`
-  (optionally `pg_catalog.`), which changes nothing since text compares bytewise as in `C` (any
-  other collation is `42704`, a non-text operand `42804`); and type names written
-  `pg_catalog.int4` (another schema is `42704`).
+  (optionally `pg_catalog.`), which changes nothing since text compares bytewise as in `C`;
+  `expr COLLATE` a linguistic collation in PostgreSQL's ICU or libc spelling (`"und-x-icu"`,
+  `"en-US-x-icu"`, `"de_DE.utf8"`, `-u-ks-level1` or `-u-ks-level2` for accent- and
+  case-insensitive ones), ordered by the Unicode Collation Algorithm, with the CLDR tailorings
+  of Swedish, Finnish, Danish, Norwegian, Spanish, Turkish, Azerbaijani, Polish, Czech, Slovak
+  and Lithuanian (`"sv-SE-x-icu"` sorts `å`, `ä`, `ö` after `z`, `"cs-CZ-x-icu"` puts `ch` after
+  `h`); `upper` and `lower` of a Turkish or Azerbaijani value map `i` to `İ` and `I` to `ı`;
+  any other collation is `42704`, a non-text operand `42804`; and type names written
+  `pg_catalog.int4` (another schema is `42704`). An index column may name a linguistic
+  collation (`CREATE UNIQUE INDEX ON users (email COLLATE "und-u-ks-level2")`): its entries
+  are the collation's sort keys, so a unique index treats texts its collation makes equal as
+  duplicates; the planner does not look values up through such an index.
 - Comparisons `= <> != < <= > >=`, `BETWEEN`, `IN (list)`, `LIKE` and `ILIKE` with `%`, `_`
   and `\` escapes, `[NOT] LIKE | ILIKE pattern ESCAPE 'c'` in every dialect (D299; `ESCAPE ''`
   means no escape character, a longer one and a pattern ending in its escape character are
@@ -3458,7 +3467,8 @@ they are told apart by their number of arguments, and the other options (`COMBIN
   `pg_cast` lists user casts. Assignment and implicit casts apply to explicit casts only.
 - `CREATE COLLATION name (LOCALE = '...' [, PROVIDER = icu | libc] [, DETERMINISTIC = false])` and
   `CREATE COLLATION name FROM existing` name one of EggDB's linguistic collations (the Unicode
-  root collation and the languages that use it) or byte order (`C`, `POSIX`); `COLLATE name`
+  root collation, the languages that use it and the tailored languages above) or byte order
+  (`C`, `POSIX`); `COLLATE name`
   then orders and compares by it, and `pg_collation` lists it. Other locales answer `0A000`.
   `CREATE CONVERSION` and `DROP CONVERSION` are kept.
 - `CREATE [OR REPLACE] RULE name AS ON INSERT | UPDATE | DELETE TO table [WHERE condition] DO

@@ -2333,6 +2333,7 @@ impl<'t> Parser<'t> {
             name,
             unique: true,
             nulls_not_distinct,
+            collations: Vec::new(),
             columns,
             position,
             method: IndexMethod::BTree,

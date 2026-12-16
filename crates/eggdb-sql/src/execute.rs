@@ -620,6 +620,7 @@ fn unique_columns(create: &CreateTable) -> impl Iterator<Item = crate::ast::Inde
             name: name.clone(),
             unique: true,
             nulls_not_distinct: column.unique_nulls_not_distinct,
+            collations: Vec::new(),
             columns: vec![column.name.clone()],
             position: column.name.position,
             method: crate::encoding::IndexMethod::BTree,

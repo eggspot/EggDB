@@ -693,7 +693,7 @@ pub(crate) fn plan(
         keys.push((KeyChoice::Primary, &table.primary_key, true));
     }
     for (position, index) in table.indexes.iter().enumerate() {
-        if index.building || !index.method.is_searched() {
+        if index.building || !index.method.is_searched() || index.has_collations() {
             continue;
         }
         keys.push((KeyChoice::Index(position), &index.columns, index.unique));
