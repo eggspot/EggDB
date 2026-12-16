@@ -295,6 +295,7 @@ pub struct WriteTransaction<'db> {
     counts: KeptCounts,
     archived_keys: Option<Vec<Vec<u8>>>,
     captured: Option<std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    prepared_gid: Option<String>,
     turn: WriterTurn<'db>,
 }
 
@@ -325,6 +326,7 @@ impl<'db> WriteTransaction<'db> {
             counts: KeptCounts::default(),
             archived_keys: (database.change_archive().is_some() || database.primary().is_some()).then(Vec::new),
             captured: database.row_capture().map(|_| std::collections::BTreeMap::new()),
+            prepared_gid: None,
             turn,
         })
     }
@@ -629,6 +631,12 @@ impl<'db> WriteTransaction<'db> {
         Ok(())
     }
 
+    /// Marks this commit as the `COMMIT PREPARED` of the transaction prepared under `gid`, so
+    /// its captured changes carry that identifier for two-phase logical decoding (#318).
+    pub(crate) fn commit_as_prepared(&mut self, gid: &str) {
+        self.prepared_gid = Some(gid.to_owned());
+    }
+
     fn write_capture_record(&mut self) -> Result<()> {
         let Some(captured) = self.captured.take() else {
             return Ok(());
@@ -646,7 +654,11 @@ impl<'db> WriteTransaction<'db> {
         let sequence = self.next_capture_sequence()?;
         let mut record_key = eggdb_sql::cdc::CAPTURE_PREFIX.to_vec();
         record_key.extend_from_slice(&sequence.to_be_bytes());
-        self.put_raw(&record_key, &eggdb_sql::cdc::encode_capture(&keys))
+        let record = match &self.prepared_gid {
+            Some(gid) => eggdb_sql::cdc::encode_capture_prepared(&keys, gid),
+            None => eggdb_sql::cdc::encode_capture(&keys),
+        };
+        self.put_raw(&record_key, &record)
     }
 
     fn next_capture_sequence(&self) -> Result<u64> {

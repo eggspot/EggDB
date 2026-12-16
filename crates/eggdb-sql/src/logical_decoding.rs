@@ -53,6 +53,8 @@ pub struct DecodedTransaction {
     pub lsn: u64,
     /// Its row changes.
     pub changes: Vec<DecodedChange>,
+    /// The identifier it was prepared under, when it was committed with `COMMIT PREPARED`.
+    pub gid: Option<String>,
 }
 
 pub(crate) fn slot_key(name: &str) -> Vec<u8> {
@@ -162,7 +164,7 @@ pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlR
     let id_at = crate::encoding::NAMESPACE.len() + 1;
     let mut transactions = Vec::with_capacity(records.len());
     for (lsn, value) in records {
-        let keys = crate::cdc::decode_capture_record(&value).ok_or_else(|| crate::encoding::corrupt("captured changes"))?;
+        let (keys, gid) = crate::cdc::decode_capture_parts(&value).ok_or_else(|| crate::encoding::corrupt("captured changes"))?;
         let mut changes = Vec::new();
         let truncated: Vec<u32> = keys
             .iter()
@@ -219,7 +221,7 @@ pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlR
                 after: decoded(definition, after.as_deref())?,
             });
         }
-        transactions.push(DecodedTransaction { lsn, changes });
+        transactions.push(DecodedTransaction { lsn, changes, gid });
     }
     Ok(transactions)
 }
@@ -264,6 +266,7 @@ mod tests {
         let operations: Vec<DecodedOperation> = decoded[0].changes.iter().map(|change| change.operation).collect();
         assert_eq!(operations, [DecodedOperation::Truncate, DecodedOperation::Insert]);
         assert_eq!(decoded[0].changes[0].table, "eggs");
+        assert_eq!(decoded[0].gid, None);
         assert!(decoded[0].changes[1].before.is_none());
         assert!(crate::cdc::is_row_key(&crate::cdc::truncate_mark_key(id)));
     }

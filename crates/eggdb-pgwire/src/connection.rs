@@ -1895,12 +1895,12 @@ impl<'a, 's> Connection<'a, 's> {
             ReplicationCommand::DropSlot { name } => self.session.drop_logical_slot(&name).map(|()| {
                 self.wire.outbox.command_complete("DROP_REPLICATION_SLOT");
             }),
-            ReplicationCommand::StartReplication { slot, lsn, options } => match crate::walsender::protocol_version(&options) {
-                Ok(_) => match crate::walsender::publication_names(&options)
+            ReplicationCommand::StartReplication { slot, lsn, options } => match crate::walsender::output_options(&options) {
+                Ok(output) => match crate::walsender::publication_names(&options)
                     .map_err(|message| SqlError::new(SqlState::INVALID_PARAMETER_VALUE, message))
                     .and_then(|names| self.session.publication_filter(&names))
                 {
-                    Ok(filter) => return self.stream_changes(&slot, lsn, &filter, crate::walsender::binary(&options)),
+                    Ok(filter) => return self.stream_changes(&slot, lsn, &filter, &output),
                     Err(error) => Err(error),
                 },
                 Err(message) => Err(SqlError::new(SqlState::FEATURE_NOT_SUPPORTED, message)),
@@ -1916,7 +1916,7 @@ impl<'a, 's> Connection<'a, 's> {
         self.wire.flush().is_ok()
     }
 
-    fn stream_changes(&mut self, slot: &str, start: u64, filter: &eggdb_sql::PublicationFilter, binary: bool) -> bool {
+    fn stream_changes(&mut self, slot: &str, start: u64, filter: &eggdb_sql::PublicationFilter, output: &crate::walsender::OutputOptions) -> bool {
         use crate::walsender::{flushed_lsn, keepalive, sequence_of, transaction_messages, xlog_data};
         let confirmed = match self.session.logical_slot_position(slot) {
             Ok(confirmed) => confirmed,
@@ -1938,7 +1938,7 @@ impl<'a, 's> Connection<'a, 's> {
                 Ok(transactions) => {
                     for transaction in &transactions {
                         let published = crate::walsender::published(transaction, filter);
-                        for (lsn, message) in published.iter().flat_map(|kept| transaction_messages(kept, &mut described, binary)) {
+                        for (lsn, message) in published.iter().flat_map(|kept| transaction_messages(kept, &mut described, output)) {
                             if self.wire.outbox.copy_data(&xlog_data(lsn, &message)).is_err() {
                                 return false;
                             }

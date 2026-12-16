@@ -663,6 +663,7 @@ impl Database {
             return Ok(false);
         };
         let (_, changes) = decode_prepared(&record)?;
+        writer.commit_as_prepared(gid);
         apply_changes(&mut writer, &changes)?;
         writer.delete_raw(&key)?;
         writer.commit()?;

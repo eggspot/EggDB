@@ -639,7 +639,25 @@ pub fn encode_capture(keys: &[CapturedKey]) -> Vec<u8> {
     out
 }
 
+const PREPARED_TRAILER: u8 = b'G';
+
+/// The capture record of the commit of a transaction prepared under `gid`, so logical
+/// decoding can send it as a two-phase transaction (#318).
+pub fn encode_capture_prepared(keys: &[CapturedKey], gid: &str) -> Vec<u8> {
+    let mut out = encode_capture(keys);
+    out.push(PREPARED_TRAILER);
+    out.extend_from_slice(&(gid.len() as u64).to_le_bytes());
+    out.extend_from_slice(gid.as_bytes());
+    out
+}
+
 pub(crate) fn decode_capture_record(bytes: &[u8]) -> Option<Vec<CapturedKey>> {
+    decode_capture_parts(bytes).map(|(keys, _)| keys)
+}
+
+/// A capture record's keys and, when its commit was a `COMMIT PREPARED`, the identifier the
+/// transaction was prepared under.
+pub(crate) fn decode_capture_parts(bytes: &[u8]) -> Option<(Vec<CapturedKey>, Option<String>)> {
     let mut at = 0usize;
     let number = |at: &mut usize| -> Option<u64> {
         let value = u64::from_le_bytes(bytes.get(*at..*at + 8)?.try_into().ok()?);
@@ -666,7 +684,15 @@ pub(crate) fn decode_capture_record(bytes: &[u8]) -> Option<Vec<CapturedKey>> {
         let after = part(&mut at)?;
         keys.push((key, before, after));
     }
-    (at == bytes.len()).then_some(keys)
+    if at == bytes.len() {
+        return Some((keys, None));
+    }
+    if *bytes.get(at)? != PREPARED_TRAILER {
+        return None;
+    }
+    let length = usize::try_from(u64::from_le_bytes(bytes.get(at + 1..at + 9)?.try_into().ok()?)).ok()?;
+    let gid = bytes.get(at + 9..at.checked_add(9)?.checked_add(length)?)?;
+    (at + 9 + length == bytes.len()).then(|| (keys, Some(String::from_utf8_lossy(gid).into_owned())))
 }
 
 fn row_json(definition: &crate::encoding::TableDefinition, stored: &[u8]) -> SqlResult<String> {
@@ -911,5 +937,9 @@ mod capture_tests {
         let keys = vec![(b"k1".to_vec(), None, Some(b"v".to_vec())), (b"k2".to_vec(), Some(b"old".to_vec()), None)];
         assert_eq!(decode_capture_record(&encode_capture(&keys)), Some(keys));
         assert!(decode_capture_record(b"\x01").is_none());
+        let prepared = encode_capture_prepared(&keys, "order-7");
+        assert_eq!(decode_capture_parts(&prepared), Some((keys.clone(), Some("order-7".to_owned()))));
+        assert_eq!(decode_capture_record(&prepared), Some(keys.clone()));
+        assert!(decode_capture_parts(&prepared[..prepared.len() - 1]).is_none());
     }
 }

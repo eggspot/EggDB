@@ -1,8 +1,11 @@
 //! The server side of PostgreSQL's streaming replication protocol for logical replication
 //! (D1031): `IDENTIFY_SYSTEM`, `CREATE_REPLICATION_SLOT ... LOGICAL pgoutput`,
 //! `DROP_REPLICATION_SLOT` and `START_REPLICATION SLOT ... LOGICAL`, streaming the changes the
-//! engine captured (D1030) as `pgoutput` protocol version 1 messages in `XLogData`, so a
-//! PostgreSQL subscription, Debezium's PostgreSQL connector or `eggdb follow` can follow EggDB.
+//! engine captured (D1030) as `pgoutput` messages in `XLogData`, so a PostgreSQL subscription,
+//! Debezium's PostgreSQL connector or `eggdb follow` can follow EggDB. With `streaming` on
+//! (protocol 2 and up) a transaction larger than `logical_decoding_work_mem` is sent in stream
+//! blocks before its stream commit; with `two_phase` on (protocol 3 and up) a transaction
+//! committed by `COMMIT PREPARED` is sent with its prepare and its commit prepared (#318).
 
 use crate::replication::{format_lsn, parse_lsn};
 use eggdb_sql::logical_decoding::{DecodedChange, DecodedOperation, DecodedTransaction};
@@ -23,10 +26,76 @@ pub(crate) enum ReplicationCommand {
     StartReplication { slot: String, lsn: u64, options: Vec<(String, String)> },
 }
 
-/// The highest `pgoutput` protocol version a subscriber may ask for. Versions 2 to 4 add
-/// streamed, two-phase and parallel transactions, which a server may always send whole, so
-/// every version gets version 1's messages (D1243).
+/// The highest `pgoutput` protocol version a subscriber may ask for: version 2 adds streamed
+/// transactions, 3 two-phase ones and 4 parallel apply of streamed ones (D1243, #318).
 pub(crate) const MOST_PROTOCOL_VERSION: u32 = 4;
+
+const STREAMING_VERSION: u32 = 2;
+const TWO_PHASE_VERSION: u32 = 3;
+const PARALLEL_STREAMING_VERSION: u32 = 4;
+
+/// PostgreSQL's default `logical_decoding_work_mem`, 64 MB: a transaction whose messages are
+/// larger is streamed when the subscriber allows it.
+const LOGICAL_DECODING_WORK_MEM: usize = 64 * 1024 * 1024;
+
+/// The changes one stream block carries before its Stream Stop.
+const STREAM_BLOCK_CHANGES: usize = 4096;
+
+/// How a subscriber asked `START_REPLICATION` to send its changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputOptions {
+    pub(crate) binary: bool,
+    pub(crate) streaming: bool,
+    pub(crate) two_phase: bool,
+    pub(crate) stream_above_bytes: usize,
+}
+
+fn switch(options: &[(String, String)], name: &str) -> Result<Option<bool>, String> {
+    let Some((_, value)) = options.iter().find(|(key, _)| key == name) else {
+        return Ok(None);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" | "" => Ok(Some(true)),
+        "false" | "off" | "0" | "no" => Ok(Some(false)),
+        _ => Err(format!("{name} requires a Boolean value")),
+    }
+}
+
+/// The output options of `START_REPLICATION`, checked against the protocol version as
+/// `pgoutput` checks them.
+///
+/// # Errors
+///
+/// A bad `proto_version`, an unreadable switch, or streaming, parallel streaming or two-phase
+/// asked of a protocol version without them, with PostgreSQL's messages.
+pub(crate) fn output_options(options: &[(String, String)]) -> Result<OutputOptions, String> {
+    let version = protocol_version(options)?;
+    let streaming = match options.iter().find(|(key, _)| key == "streaming").map(|(_, value)| value.to_ascii_lowercase()) {
+        Some(value) if value == "parallel" => {
+            if version < PARALLEL_STREAMING_VERSION {
+                return Err(format!(
+                    "requested proto_version={version} does not support parallel streaming, need {PARALLEL_STREAMING_VERSION} or higher"
+                ));
+            }
+            true
+        }
+        Some(_) => switch(options, "streaming")?.unwrap_or(false),
+        None => false,
+    };
+    if streaming && version < STREAMING_VERSION {
+        return Err(format!("requested proto_version={version} does not support streaming, need {STREAMING_VERSION} or higher"));
+    }
+    let two_phase = switch(options, "two_phase")?.unwrap_or(false);
+    if two_phase && version < TWO_PHASE_VERSION {
+        return Err(format!("requested proto_version={version} does not support two-phase commit, need {TWO_PHASE_VERSION} or higher"));
+    }
+    Ok(OutputOptions {
+        binary: binary(options),
+        streaming,
+        two_phase,
+        stream_above_bytes: LOGICAL_DECODING_WORK_MEM,
+    })
+}
 
 /// The options in parentheses after `START_REPLICATION ... LOGICAL <lsn>`, as name and value
 /// with their quotes taken off.
@@ -105,6 +174,7 @@ pub(crate) fn published(transaction: &DecodedTransaction, filter: &eggdb_sql::Pu
     (!changes.is_empty()).then(|| DecodedTransaction {
         lsn: transaction.lsn,
         changes,
+        gid: transaction.gid.clone(),
     })
 }
 
@@ -183,8 +253,16 @@ fn put_string(out: &mut Vec<u8>, text: &str) {
     out.push(0);
 }
 
-fn relation_message(change: &DecodedChange) -> Vec<u8> {
-    let mut out = vec![b'R'];
+fn with_xid(kind: u8, xid: Option<u32>) -> Vec<u8> {
+    let mut out = vec![kind];
+    if let Some(xid) = xid {
+        out.extend_from_slice(&xid.to_be_bytes());
+    }
+    out
+}
+
+fn relation_message(change: &DecodedChange, xid: Option<u32>) -> Vec<u8> {
+    let mut out = with_xid(b'R', xid);
     out.extend_from_slice(&change.table_id.to_be_bytes());
     put_string(&mut out, &change.schema);
     put_string(&mut out, &change.table);
@@ -235,18 +313,22 @@ fn tuple(out: &mut Vec<u8>, values: &[Value], only: Option<&[usize]>, binary_typ
     }
 }
 
-fn change_message(change: &DecodedChange, binary: bool) -> Vec<u8> {
-    let mut out = Vec::new();
+fn change_message(change: &DecodedChange, binary: bool, xid: Option<u32>) -> Vec<u8> {
     let types = binary.then_some(change.columns.as_slice());
+    let kind = match change.operation {
+        DecodedOperation::Insert => b'I',
+        DecodedOperation::Update => b'U',
+        DecodedOperation::Delete => b'D',
+        DecodedOperation::Truncate => b'T',
+    };
+    let mut out = with_xid(kind, xid);
     match change.operation {
         DecodedOperation::Insert => {
-            out.push(b'I');
             out.extend_from_slice(&change.table_id.to_be_bytes());
             out.push(b'N');
             tuple(&mut out, change.after.as_deref().unwrap_or_default(), None, types);
         }
         DecodedOperation::Update => {
-            out.push(b'U');
             out.extend_from_slice(&change.table_id.to_be_bytes());
             if let Some(before) = &change.before {
                 out.push(b'O');
@@ -256,13 +338,11 @@ fn change_message(change: &DecodedChange, binary: bool) -> Vec<u8> {
             tuple(&mut out, change.after.as_deref().unwrap_or_default(), None, types);
         }
         DecodedOperation::Delete => {
-            out.push(b'D');
             out.extend_from_slice(&change.table_id.to_be_bytes());
             out.push(b'O');
             tuple(&mut out, change.before.as_deref().unwrap_or_default(), None, types);
         }
         DecodedOperation::Truncate => {
-            out.push(b'T');
             out.extend_from_slice(&1u32.to_be_bytes());
             out.push(0);
             out.extend_from_slice(&change.table_id.to_be_bytes());
@@ -289,28 +369,164 @@ pub(crate) fn sequence_of(lsn: u64) -> u64 {
     lsn / 16
 }
 
-/// One transaction as `pgoutput` messages: begin, a relation message for each table the stream
-/// has not described yet, its changes (with binary column values when `binary`), commit.
-pub(crate) fn transaction_messages(transaction: &DecodedTransaction, described: &mut HashSet<u32>, binary: bool) -> Vec<(u64, Vec<u8>)> {
-    let lsn = commit_lsn(transaction.lsn);
-    let time = now_postgres_micros();
-    let mut messages = Vec::with_capacity(transaction.changes.len() + 2);
+fn xid_of(sequence: u64) -> u32 {
+    (sequence & 0xFFFF_FFFF) as u32
+}
+
+fn begin_message(lsn: u64, time: i64, xid: u32) -> Vec<u8> {
     let mut begin = vec![b'B'];
     begin.extend_from_slice(&lsn.to_be_bytes());
     begin.extend_from_slice(&time.to_be_bytes());
-    begin.extend_from_slice(&((transaction.lsn & 0xFFFF_FFFF) as u32).to_be_bytes());
-    messages.push((lsn, begin));
-    for change in &transaction.changes {
-        if described.insert(change.table_id) {
-            messages.push((lsn, relation_message(change)));
-        }
-        messages.push((lsn, change_message(change, binary)));
-    }
+    begin.extend_from_slice(&xid.to_be_bytes());
+    begin
+}
+
+fn commit_message(lsn: u64, time: i64) -> Vec<u8> {
     let mut commit = vec![b'C', 0];
     commit.extend_from_slice(&lsn.to_be_bytes());
     commit.extend_from_slice(&(lsn + 1).to_be_bytes());
     commit.extend_from_slice(&time.to_be_bytes());
-    messages.push((lsn + 1, commit));
+    commit
+}
+
+fn begin_prepare_message(lsn: u64, time: i64, xid: u32, gid: &str) -> Vec<u8> {
+    let mut out = vec![b'b'];
+    out.extend_from_slice(&lsn.to_be_bytes());
+    out.extend_from_slice(&(lsn + 1).to_be_bytes());
+    out.extend_from_slice(&time.to_be_bytes());
+    out.extend_from_slice(&xid.to_be_bytes());
+    put_string(&mut out, gid);
+    out
+}
+
+fn prepare_message(kind: u8, lsn: u64, time: i64, xid: u32, gid: &str) -> Vec<u8> {
+    let mut out = vec![kind, 0];
+    out.extend_from_slice(&lsn.to_be_bytes());
+    out.extend_from_slice(&(lsn + 1).to_be_bytes());
+    out.extend_from_slice(&time.to_be_bytes());
+    out.extend_from_slice(&xid.to_be_bytes());
+    put_string(&mut out, gid);
+    out
+}
+
+fn commit_prepared_message(lsn: u64, time: i64, xid: u32, gid: &str) -> Vec<u8> {
+    let mut out = vec![b'K', 0];
+    out.extend_from_slice(&(lsn + 2).to_be_bytes());
+    out.extend_from_slice(&(lsn + 3).to_be_bytes());
+    out.extend_from_slice(&time.to_be_bytes());
+    out.extend_from_slice(&xid.to_be_bytes());
+    put_string(&mut out, gid);
+    out
+}
+
+fn stream_start_message(xid: u32, first_segment: bool) -> Vec<u8> {
+    let mut out = vec![b'S'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.push(u8::from(first_segment));
+    out
+}
+
+fn stream_commit_message(xid: u32, lsn: u64, time: i64) -> Vec<u8> {
+    let mut out = vec![b'c'];
+    out.extend_from_slice(&xid.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(&lsn.to_be_bytes());
+    out.extend_from_slice(&(lsn + 1).to_be_bytes());
+    out.extend_from_slice(&time.to_be_bytes());
+    out
+}
+
+/// The relation and change messages of `transaction`, each with the transaction ID when it is
+/// streamed, in the order they are sent.
+fn change_messages(transaction: &DecodedTransaction, described: &mut HashSet<u32>, binary: bool, xid: Option<u32>) -> Vec<(bool, Vec<u8>)> {
+    let mut messages = Vec::with_capacity(transaction.changes.len() + 1);
+    for change in &transaction.changes {
+        if described.insert(change.table_id) {
+            messages.push((false, relation_message(change, xid)));
+        }
+        messages.push((true, change_message(change, binary, xid)));
+    }
+    messages
+}
+
+fn streamed_size(transaction: &DecodedTransaction) -> usize {
+    transaction
+        .changes
+        .iter()
+        .map(|change| {
+            let row = |values: &Option<Vec<Value>>| {
+                values
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|value| value.to_text().map_or(1, |text| text.len() + 5))
+                    .sum::<usize>()
+            };
+            8 + row(&change.before) + row(&change.after)
+        })
+        .sum()
+}
+
+/// One transaction as `pgoutput` messages, each with the LSN it is sent at:
+/// - whole: begin, a relation message for each table the stream has not described yet, its
+///   changes (with binary column values when `options.binary`), commit;
+/// - streamed, when `options.streaming` and its messages are larger than
+///   `options.stream_above_bytes`: stream blocks of at most [`STREAM_BLOCK_CHANGES`] changes,
+///   each between Stream Start and Stream Stop, then Stream Commit;
+/// - two-phase, when `options.two_phase` and it was committed by `COMMIT PREPARED`: Begin
+///   Prepare, its changes and Prepare (or its stream blocks and Stream Prepare), then Commit
+///   Prepared. Its changes are captured at the commit, so its prepare is sent then too, as
+///   PostgreSQL does for a transaction prepared before the slot enabled two-phase decoding.
+pub(crate) fn transaction_messages(transaction: &DecodedTransaction, described: &mut HashSet<u32>, options: &OutputOptions) -> Vec<(u64, Vec<u8>)> {
+    let lsn = commit_lsn(transaction.lsn);
+    let time = now_postgres_micros();
+    let xid = xid_of(transaction.lsn);
+    let gid = transaction.gid.as_deref().filter(|_| options.two_phase);
+    let streamed = options.streaming && streamed_size(transaction) > options.stream_above_bytes;
+    let mut messages = Vec::with_capacity(transaction.changes.len() + 4);
+    if streamed {
+        let changes = change_messages(transaction, described, options.binary, Some(xid));
+        let mut in_block = 0usize;
+        let mut open = false;
+        let mut first_segment = true;
+        for (is_change, message) in changes {
+            if !open {
+                messages.push((lsn, stream_start_message(xid, first_segment)));
+                first_segment = false;
+                open = true;
+            }
+            messages.push((lsn, message));
+            in_block += usize::from(is_change);
+            if in_block >= STREAM_BLOCK_CHANGES {
+                messages.push((lsn, vec![b'E']));
+                in_block = 0;
+                open = false;
+            }
+        }
+        if open {
+            messages.push((lsn, vec![b'E']));
+        }
+        match gid {
+            Some(gid) => {
+                messages.push((lsn + 1, prepare_message(b'p', lsn, time, xid, gid)));
+                messages.push((lsn + 3, commit_prepared_message(lsn, time, xid, gid)));
+            }
+            None => messages.push((lsn + 1, stream_commit_message(xid, lsn, time))),
+        }
+        return messages;
+    }
+    match gid {
+        Some(gid) => messages.push((lsn, begin_prepare_message(lsn, time, xid, gid))),
+        None => messages.push((lsn, begin_message(lsn, time, xid))),
+    }
+    messages.extend(change_messages(transaction, described, options.binary, None).into_iter().map(|(_, message)| (lsn, message)));
+    match gid {
+        Some(gid) => {
+            messages.push((lsn + 1, prepare_message(b'P', lsn, time, xid, gid)));
+            messages.push((lsn + 3, commit_prepared_message(lsn, time, xid, gid)));
+        }
+        None => messages.push((lsn + 1, commit_message(lsn, time))),
+    }
     messages
 }
 
@@ -413,17 +629,106 @@ mod tests {
             before: None,
             after: Some(vec![Value::Integer(5), Value::Null]),
         };
-        let message = change_message(&change, true);
+        let message = change_message(&change, true, None);
         assert_eq!(&message[..6], &[b'I', 0, 0, 0, 7, b'N']);
         assert_eq!(&message[6..8], &2u16.to_be_bytes());
         assert_eq!(message[8], b'b');
         assert_eq!(&message[9..13], &4i32.to_be_bytes());
         assert_eq!(&message[13..17], &5i32.to_be_bytes());
         assert_eq!(message[17], b'n');
-        let text = change_message(&change, false);
+        let text = change_message(&change, false, None);
         assert_eq!(text[8], b't');
         assert_eq!(&text[13..14], b"5");
         let truncate = DecodedChange { operation: DecodedOperation::Truncate, after: None, ..change };
-        assert_eq!(change_message(&truncate, false), [b'T', 0, 0, 0, 1, 0, 0, 0, 0, 7]);
+        assert_eq!(change_message(&truncate, false, None), [b'T', 0, 0, 0, 1, 0, 0, 0, 0, 7]);
+        assert_eq!(change_message(&truncate, false, Some(9))[..5], [b'T', 0, 0, 0, 9]);
+    }
+
+    fn eggs_transaction(rows: i32, gid: Option<&str>) -> DecodedTransaction {
+        DecodedTransaction {
+            lsn: 3,
+            changes: (0..rows)
+                .map(|row| DecodedChange {
+                    table_id: 7,
+                    schema: "public".to_owned(),
+                    table: "eggs".to_owned(),
+                    columns: vec![("id".to_owned(), SqlType::Integer)],
+                    key_columns: vec![0],
+                    operation: DecodedOperation::Insert,
+                    before: None,
+                    after: Some(vec![Value::Integer(i64::from(row))]),
+                })
+                .collect(),
+            gid: gid.map(str::to_owned),
+        }
+    }
+
+    fn kinds(messages: &[(u64, Vec<u8>)]) -> String {
+        messages.iter().map(|(_, message)| char::from(message[0])).collect()
+    }
+
+    fn sent_options(text: &str) -> Result<OutputOptions, String> {
+        match replication_command(text) {
+            Some(ReplicationCommand::StartReplication { options, .. }) => output_options(&options),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn streaming_and_two_phase_are_refused_below_their_protocol_versions() {
+        let start = "START_REPLICATION SLOT \"s\" LOGICAL 0/10 (publication_names '\"p\"', ";
+        assert!(sent_options(&format!("{start}proto_version '1', streaming 'on')")).unwrap_err().contains("need 2 or higher"));
+        assert!(sent_options(&format!("{start}proto_version '3', streaming 'parallel')")).unwrap_err().contains("need 4 or higher"));
+        assert!(sent_options(&format!("{start}proto_version '2', two_phase 'on')")).unwrap_err().contains("need 3 or higher"));
+        assert!(sent_options(&format!("{start}proto_version '2', streaming 'maybe')")).is_err());
+        let four = sent_options(&format!("{start}proto_version '4', streaming 'parallel', two_phase 'on')")).unwrap();
+        assert!(four.streaming && four.two_phase && !four.binary);
+        let one = sent_options(&format!("{start}proto_version '1')")).unwrap();
+        assert!(!one.streaming && !one.two_phase);
+    }
+
+    #[test]
+    fn large_transactions_stream_in_blocks_before_their_stream_commit() {
+        let options = OutputOptions { binary: false, streaming: true, two_phase: false, stream_above_bytes: 0 };
+        let rows = i32::try_from(STREAM_BLOCK_CHANGES).unwrap() + 1;
+        let messages = transaction_messages(&eggs_transaction(rows, None), &mut HashSet::new(), &options);
+        let sent = kinds(&messages);
+        let block = "I".repeat(STREAM_BLOCK_CHANGES - 1);
+        assert_eq!(sent, format!("SRI{block}ESIEc"));
+        assert_eq!(&messages[0].1, &[b'S', 0, 0, 0, 3, 1]);
+        assert_eq!(&messages[1].1[..5], &[b'R', 0, 0, 0, 3]);
+        assert_eq!(&messages[2].1[..5], &[b'I', 0, 0, 0, 3]);
+        let second_start = messages.iter().filter(|(_, message)| message[0] == b'S').nth(1).unwrap();
+        assert_eq!(second_start.1[5], 0);
+        let commit = &messages.last().unwrap().1;
+        assert_eq!(&commit[..6], &[b'c', 0, 0, 0, 3, 0]);
+        assert_eq!(&commit[6..14], &48u64.to_be_bytes());
+        let small = OutputOptions { stream_above_bytes: usize::MAX, ..options };
+        assert_eq!(kinds(&transaction_messages(&eggs_transaction(2, None), &mut HashSet::new(), &small)), "BRIIC");
+    }
+
+    #[test]
+    fn prepared_transactions_send_their_prepare_and_commit_prepared_when_two_phase_is_on() {
+        let options = OutputOptions { binary: false, streaming: false, two_phase: true, stream_above_bytes: usize::MAX };
+        let transaction = eggs_transaction(1, Some("order-7"));
+        let messages = transaction_messages(&transaction, &mut HashSet::new(), &options);
+        assert_eq!(kinds(&messages), "bRIPK");
+        let begin = crate::replication::parse_logical_message(&messages[0].1).unwrap();
+        assert_eq!(
+            begin,
+            crate::replication::LogicalMessage::BeginPrepare { prepare_lsn: 48, end_lsn: 49, xid: 3, gid: "order-7".to_owned() }
+        );
+        assert!(matches!(
+            crate::replication::parse_logical_message(&messages[3].1).unwrap(),
+            crate::replication::LogicalMessage::Prepare(prepared) if prepared.gid == "order-7" && prepared.prepare_lsn == 48
+        ));
+        assert!(matches!(
+            crate::replication::parse_logical_message(&messages[4].1).unwrap(),
+            crate::replication::LogicalMessage::CommitPrepared { commit_lsn: 50, ref gid, .. } if gid == "order-7"
+        ));
+        let whole = OutputOptions { two_phase: false, ..options };
+        assert_eq!(kinds(&transaction_messages(&transaction, &mut HashSet::new(), &whole)), "BRIC");
+        let streamed = OutputOptions { streaming: true, stream_above_bytes: 0, ..options };
+        assert_eq!(kinds(&transaction_messages(&transaction, &mut HashSet::new(), &streamed)), "SRIEpK");
     }
 }
