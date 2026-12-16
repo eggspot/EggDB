@@ -40,6 +40,28 @@ fn describe(content: &str) -> (String, Vec<(String, String)>) {
 }
 
 const ACTUAL_GROUP: &str = " (actual time=";
+const COST_GROUP: &str = "  (cost=";
+
+fn costed(content: &str) -> (&str, Vec<(String, String)>) {
+    let Some(at) = content.find(COST_GROUP) else {
+        return (content, Vec::new());
+    };
+    let group = content[at + COST_GROUP.len()..].trim_end().trim_end_matches(')');
+    let mut details = Vec::new();
+    let mut words = group.split_whitespace();
+    if let Some((startup, total)) = words.next().and_then(|costs| costs.split_once("..")) {
+        details.push(("Startup Cost".to_owned(), startup.to_owned()));
+        details.push(("Total Cost".to_owned(), total.to_owned()));
+    }
+    for word in words {
+        match word.split_once('=') {
+            Some(("rows", rows)) => details.push(("Plan Rows".to_owned(), rows.to_owned())),
+            Some(("width", width)) => details.push(("Plan Width".to_owned(), width.to_owned())),
+            _ => {}
+        }
+    }
+    (&content[..at], details)
+}
 const NEVER_EXECUTED: &str = " (never executed)";
 
 fn measured(content: &str) -> (&str, Vec<(String, String)>) {
@@ -67,7 +89,7 @@ fn measured(content: &str) -> (&str, Vec<(String, String)>) {
 }
 
 fn is_number_field(key: &str) -> bool {
-    key.starts_with("Actual ")
+    key.starts_with("Actual ") || matches!(key, "Startup Cost" | "Total Cost" | "Plan Rows" | "Plan Width")
 }
 
 fn tree(lines: &[String]) -> (Vec<Node>, Option<usize>) {
@@ -86,7 +108,9 @@ fn tree(lines: &[String]) -> (Vec<Node>, Option<usize>) {
                 stack.pop();
             }
             let (rest, actual) = measured(rest);
+            let (rest, cost) = costed(rest);
             let (node_type, mut details) = describe(rest);
+            details.extend(cost);
             details.extend(actual);
             let index = nodes.len();
             let mut node = Node {

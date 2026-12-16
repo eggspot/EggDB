@@ -2596,7 +2596,12 @@ dependencies otherwise; `pg_statistic_ext` lists the objects, `DROP STATISTICS` 
 join it reads under `Update t1 (buffered)` or `Delete from t1 (buffered)`, and `EXPLAIN ANALYZE`
 runs it; a single-table one under `EXPLAIN ANALYZE` answers 1235 as MySQL does, and its tree is
 `<not executable by iterator executor>`. `TABLE t` is explained as `SELECT * FROM t` (D345).
-`EXPLAIN (ANALYZE,
+`EXPLAIN (COSTS)` (also `COSTS ON` or `TRUE`, with any `FORMAT`) adds PostgreSQL's
+`  (cost=startup..total rows=n width=w)` to each node, and `Startup Cost`, `Total Cost`, `Plan
+Rows` and `Plan Width` in JSON, YAML and XML: the cost before the first row and of all rows in
+EggDB's own cost model (D345), the rows a node hands up, and their average width from the
+columns' types. Plans leave them out unless asked, so their text stays the same as EggDB's cost
+model changes; PostgreSQL prints them by default. `EXPLAIN (ANALYZE,
 BUFFERS)` adds the page cache's lookups in PostgreSQL's form: `Buffers: shared hit=N read=M`
 under the top node for the whole statement (pages found in memory, pages read from the file;
 a count of zero is left out) and the same under `Planning:` for planning, counted on the

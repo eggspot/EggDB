@@ -163,6 +163,20 @@ pub(crate) struct Planned {
     pub(crate) write: Option<PlannedWrite>,
     pub(crate) table_rows: TableRows,
     pub(crate) modified: Option<ModifiedNode>,
+    pub(crate) costs: bool,
+}
+
+impl Planned {
+    /// Estimates the plan's costs for `EXPLAIN (COSTS)`, from the tables' row counts.
+    pub(crate) fn add_costs(&mut self, reader: &dyn KeyValueRead) -> SqlResult<()> {
+        self.table_rows = TableRows::read(reader, &self.query)?;
+        self.costs = true;
+        Ok(())
+    }
+
+    fn cost_rows(&self) -> Option<&TableRows> {
+        self.costs.then_some(&self.table_rows)
+    }
 }
 
 /// PostgreSQL's node on top of a write's plan (`Update on t`), and the line that stands for
@@ -398,6 +412,7 @@ pub(crate) fn plan(
         write,
         table_rows,
         modified,
+        costs: false,
     })
 }
 
@@ -407,17 +422,17 @@ pub(crate) fn render(planned: &Planned, style: ExplainStyle, dialect: Dialect) -
         (ExplainStyle::Tree, _) => vec![vec![Value::Text(mysql_tree::tree_text(planned, None))]],
         (ExplainStyle::Json, _) => vec![vec![Value::Text(mysql_json::json_text(planned))]],
         (ExplainStyle::PostgresJson, _) => {
-            vec![vec![Value::Json(postgres_formats::json(&under_modified(planned.modified.as_ref(), postgresql_lines(query))))]]
+            vec![vec![Value::Json(postgres_formats::json(&under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))))]]
         }
         (ExplainStyle::PostgresYaml, _) => {
-            vec![vec![Value::Text(postgres_formats::yaml(&under_modified(planned.modified.as_ref(), postgresql_lines(query))))]]
+            vec![vec![Value::Text(postgres_formats::yaml(&under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))))]]
         }
         (ExplainStyle::PostgresXml, _) => {
-            vec![vec![Value::Text(postgres_formats::xml(&under_modified(planned.modified.as_ref(), postgresql_lines(query))))]]
+            vec![vec![Value::Text(postgres_formats::xml(&under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))))]]
         }
         (ExplainStyle::QueryPlan, _) | (_, Dialect::Sqlite) => sqlite_rows(query),
         (ExplainStyle::Plan, Dialect::MySql) => mysql_rows(query),
-        (ExplainStyle::Plan, _) => under_modified(planned.modified.as_ref(), postgresql_lines(query))
+        (ExplainStyle::Plan, _) => under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))
             .into_iter()
             .map(|line| vec![Value::Text(line)])
             .collect(),
@@ -736,7 +751,7 @@ fn analyzed_lines_under(query: &ExplainedQuery, modified: Option<&ModifiedNode>,
 
 fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed) -> Vec<String> {
     let measured = measured_steps(query, analyzed);
-    let mut lines: Vec<String> = postgresql_step_lines(query, None)
+    let mut lines: Vec<String> = postgresql_step_lines(query, None, None)
         .into_iter()
         .zip(measured)
         .map(|(mut line, measured)| {
@@ -746,7 +761,7 @@ fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed) -> Vec<Strin
             line
         })
         .collect();
-    add_subplans(query, None, &mut lines, Some(&analyzed.subplans));
+    add_subplans(query, None, &mut lines, Some(&analyzed.subplans), None);
     if let Some(buffers) = &analyzed.buffers
         && let Some(line) = buffers_line("  ", buffers.execution)
     {
@@ -931,23 +946,200 @@ fn property_column(base: Option<usize>, level: usize) -> usize {
     arrow_column(base, level).map_or(2, |column| column + 6)
 }
 
-fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>) -> Vec<String> {
-    steps(query)
-        .into_iter()
-        .map(|(level, step)| match arrow_column(base, level) {
-            None => postgresql_step(&step),
-            Some(column) => format!("{}->  {}", " ".repeat(column), postgresql_step(&step)),
+fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Option<&TableRows>) -> Vec<String> {
+    let all = steps(query);
+    let estimated = costs.map(|table_rows| step_costs(query, &all, table_rows));
+    all.iter()
+        .enumerate()
+        .map(|(at, (level, step))| {
+            let mut line = match arrow_column(base, *level) {
+                None => postgresql_step(step),
+                Some(column) => format!("{}->  {}", " ".repeat(column), postgresql_step(step)),
+            };
+            if let Some(cost) = estimated.as_ref().and_then(|estimated| estimated.get(at)) {
+                line.push_str(&cost.group());
+            }
+            line
         })
         .collect()
+}
+
+/// A node's estimate as PostgreSQL prints it: the cost before its first row and of all its
+/// rows, the rows it hands up and their average width in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct NodeCost {
+    startup: f64,
+    total: f64,
+    rows: f64,
+    width: u64,
+}
+
+impl NodeCost {
+    fn group(self) -> String {
+        format!(
+            "  (cost={:.2}..{:.2} rows={} width={})",
+            self.startup,
+            self.total,
+            self.rows.round().max(if self.rows > 0.0 { 1.0 } else { 0.0 }) as u64,
+            self.width
+        )
+    }
+}
+
+fn type_width(sql_type: SqlType) -> u64 {
+    match sql_type {
+        SqlType::Boolean => 1,
+        SqlType::SmallInt => 2,
+        SqlType::Integer | SqlType::Real | SqlType::Date => 4,
+        SqlType::BigInt | SqlType::Double | SqlType::Timestamp(_) | SqlType::TimestampTz(_) | SqlType::Time(_) => 8,
+        SqlType::Uuid | SqlType::Interval { .. } => 16,
+        SqlType::Numeric(_) => 8,
+        _ => 32,
+    }
+}
+
+fn source_width(source: &ExplainedSource) -> u64 {
+    source.table.columns.iter().map(|column| type_width(column.sql_type)).sum::<u64>().max(1)
+}
+
+fn child_positions_of(all: &[(usize, Step<'_>)], at: usize) -> Vec<usize> {
+    let Some((level, _)) = all.get(at) else {
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    for (position, (child_level, _)) in all.iter().enumerate().skip(at + 1) {
+        if *child_level <= *level {
+            break;
+        }
+        if *child_level == level + 1 {
+            children.push(position);
+        }
+    }
+    children
+}
+
+fn step_source<'q>(all: &[(usize, Step<'q>)], at: usize) -> Option<&'q ExplainedSource> {
+    match all.get(at).map(|(_, step)| step) {
+        Some(Step::Scan(source) | Step::FullScan(source) | Step::KeyLookup(source, _)) => Some(source),
+        Some(Step::Hash) => child_positions_of(all, at).first().and_then(|child| step_source(all, *child)),
+        _ => None,
+    }
+}
+
+fn step_costs(query: &ExplainedQuery, all: &[(usize, Step<'_>)], table_rows: &TableRows) -> Vec<NodeCost> {
+    let mut costs = vec![NodeCost::default(); all.len()];
+    let single_source = query.sources.len() == 1 && !query.appended;
+    for at in (0..all.len()).rev() {
+        let children: Vec<NodeCost> = child_positions_of(all, at).into_iter().map(|child| costs[child]).collect();
+        let first = children.first().copied().unwrap_or_default();
+        let estimated = match &all[at].1 {
+            Step::Result => NodeCost {
+                startup: 0.0,
+                total: 0.01,
+                rows: 1.0,
+                width: 4,
+            },
+            Step::Append => children.iter().fold(NodeCost::default(), |sum, child| NodeCost {
+                startup: sum.startup,
+                total: sum.total + child.total,
+                rows: sum.rows + child.rows,
+                width: sum.width.max(child.width),
+            }),
+            Step::Sort => {
+                let sorted = first.total + estimates::sort_cost(first.rows);
+                NodeCost {
+                    startup: sorted,
+                    total: sorted + estimates::ROW_COST * first.rows,
+                    rows: first.rows,
+                    width: first.width,
+                }
+            }
+            Step::Limit => {
+                let left = (first.rows - query.row_offset as f64).max(0.0);
+                let rows = query.row_limit.map_or(left, |limit| left.min(limit as f64));
+                let fraction = if first.rows > 0.0 {
+                    ((rows + query.row_offset as f64) / first.rows).min(1.0)
+                } else {
+                    1.0
+                };
+                NodeCost {
+                    startup: first.startup,
+                    total: first.startup + (first.total - first.startup) * fraction,
+                    rows,
+                    width: first.width,
+                }
+            }
+            Step::Hash => NodeCost {
+                startup: first.total,
+                ..first
+            },
+            Step::NestedLoop | Step::HashJoin => {
+                let inner = children.get(1).copied().unwrap_or_default();
+                let inner_position = child_positions_of(all, at).get(1).copied();
+                let inner_source = inner_position.and_then(|position| step_source(all, position));
+                let looked_up = inner_position.is_some_and(|position| matches!(all[position].1, Step::KeyLookup(..)));
+                let fraction = if looked_up {
+                    1.0
+                } else {
+                    inner_source
+                        .and_then(|source| query.sources.iter().position(|candidate| std::ptr::eq(candidate, source)))
+                        .and_then(|position| query.join_conditions.get(position))
+                        .and_then(Option::as_ref)
+                        .map_or(1.0, estimates::selectivity)
+                };
+                let rows = first.rows * inner.rows * fraction;
+                let (startup, total) = if matches!(all[at].1, Step::HashJoin) {
+                    (inner.total, first.total + inner.total + estimates::ROW_COST * (first.rows + inner.rows))
+                } else {
+                    (first.startup + inner.startup, first.total + first.rows * inner.total)
+                };
+                NodeCost {
+                    startup,
+                    total,
+                    rows,
+                    width: first.width + inner.width,
+                }
+            }
+            Step::Scan(source) | Step::FullScan(source) => {
+                let read = table_rows.of(&source.table);
+                let mut rows = if matches!(all[at].1, Step::Scan(_)) {
+                    estimates::scanned_rows(source, table_rows)
+                } else {
+                    read
+                };
+                if single_source && let Some(filter) = &query.filter {
+                    rows *= estimates::selectivity(filter);
+                }
+                NodeCost {
+                    startup: 0.0,
+                    total: estimates::SEEK_COST + estimates::ROW_COST * read,
+                    rows,
+                    width: source_width(source),
+                }
+            }
+            Step::KeyLookup(source, key) => {
+                let rows = estimates::lookup_rows(source, *key, table_rows);
+                NodeCost {
+                    startup: estimates::SEEK_COST,
+                    total: estimates::SEEK_COST + estimates::ROW_COST * rows,
+                    rows,
+                    width: source_width(source),
+                }
+            }
+        };
+        costs[at] = estimated;
+    }
+    costs
 }
 
 fn subplan_lines(
     subplan: &Subplan,
     column: usize,
     measured: Option<&[MeasuredSubplan]>,
+    costs: Option<&TableRows>,
 ) -> Vec<String> {
     let base = Some(column);
-    let mut lines = postgresql_step_lines(&subplan.plan, base);
+    let mut lines = postgresql_step_lines(&subplan.plan, base, costs);
     if let Some(measured) = measured
         && let Some(first) = lines.first_mut()
     {
@@ -961,7 +1153,7 @@ fn subplan_lines(
     {
         leaf.push_str(&actual_group(subplan_measured(measured, subplan.position, true)));
     }
-    add_subplans(&subplan.plan, base, &mut lines, measured);
+    add_subplans(&subplan.plan, base, &mut lines, measured, costs);
     lines
 }
 
@@ -970,6 +1162,7 @@ fn add_subplans(
     base: Option<usize>,
     lines: &mut Vec<String>,
     measured: Option<&[MeasuredSubplan]>,
+    costs: Option<&TableRows>,
 ) {
     if query.subplans.is_empty() {
         return;
@@ -996,20 +1189,20 @@ fn add_subplans(
     let initial = |subplan: &&Subplan| matches!(subplan.role, subplans::SubplanRole::Init { .. });
     for subplan in query.subplans.iter().filter(initial) {
         under_attach.push(format!("{indent}{}", subplans::subplan_label(subplan)));
-        under_attach.extend(subplan_lines(subplan, column + 2, measured));
+        under_attach.extend(subplan_lines(subplan, column + 2, measured, costs));
     }
     let below = lines.split_off((attach + 1).min(lines.len()));
     lines.extend(under_attach);
     lines.extend(below);
     for subplan in query.subplans.iter().filter(|subplan| !initial(subplan)) {
         lines.push(format!("{indent}{}", subplans::subplan_label(subplan)));
-        lines.extend(subplan_lines(subplan, column + 2, measured));
+        lines.extend(subplan_lines(subplan, column + 2, measured, costs));
     }
 }
 
-fn postgresql_lines(query: &ExplainedQuery) -> Vec<String> {
-    let mut lines = postgresql_step_lines(query, None);
-    add_subplans(query, None, &mut lines, None);
+fn postgresql_lines(query: &ExplainedQuery, costs: Option<&TableRows>) -> Vec<String> {
+    let mut lines = postgresql_step_lines(query, None, costs);
+    add_subplans(query, None, &mut lines, None, costs);
     lines
 }
 

@@ -864,3 +864,17 @@ fn explain_analyze_counts_each_join_steps_rows_and_loops() {
         assert_eq!(actual(inner), Some((1, 3)), "{lines:?}");
     }
 }
+
+#[test]
+fn explain_costs_prints_postgresqls_estimates_in_every_format() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    last(&mut session, "CREATE TABLE costed (id integer PRIMARY KEY, amount bigint)");
+    last(&mut session, "INSERT INTO costed SELECT n, n * 10 FROM generate_series(1, 20) AS n");
+    let plan = last(&mut session, "EXPLAIN (COSTS) SELECT * FROM costed");
+    assert!(plan.contains("Seq Scan on costed  (cost=0.00..2.25 rows=20 width=12)"), "{plan}");
+    let plain = last(&mut session, "EXPLAIN SELECT * FROM costed");
+    assert!(!plain.contains("cost="), "{plain}");
+    let json = last(&mut session, "EXPLAIN (COSTS, FORMAT JSON) SELECT * FROM costed");
+    assert!(json.contains("\"Total Cost\": 2.25") && json.contains("\"Plan Rows\": 20"), "{json}");
+}

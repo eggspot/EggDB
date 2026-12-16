@@ -1202,6 +1202,7 @@ pub(crate) struct Explain {
     pub(crate) style: ExplainStyle,
     pub(crate) analyze: bool,
     pub(crate) buffers: bool,
+    pub(crate) costs: bool,
     pub(crate) statement: Box<Statement>,
     pub(crate) plan_table: Option<PlanTableTarget>,
 }

@@ -509,15 +509,18 @@ impl Parser<'_> {
         !off
     }
 
-    fn explain_options(&mut self) -> SqlResult<(bool, bool, ExplainStyle)> {
+    fn explain_options(&mut self) -> SqlResult<(bool, bool, ExplainStyle, bool)> {
         let mut analyze = false;
         let mut buffers = false;
+        let mut costs = false;
         let mut style = ExplainStyle::Plan;
         loop {
             if self.take_word("analyze") || self.take_word("analyse") {
                 analyze = self.explain_switch();
             } else if self.take_word("buffers") {
                 buffers = self.explain_switch();
+            } else if self.take_word("costs") {
+                costs = self.explain_switch();
             } else if self.take_word("format") {
                 style = if self.take_word("text") {
                     ExplainStyle::Plan
@@ -530,7 +533,7 @@ impl Parser<'_> {
                 } else {
                     return Err(self.not_supported("EXPLAIN formats other than TEXT, JSON, YAML and XML"));
                 };
-            } else if ["verbose", "costs", "timing", "summary", "settings", "wal"]
+            } else if ["verbose", "timing", "summary", "settings", "wal"]
                 .iter()
                 .any(|word| self.is_word(word))
             {
@@ -547,13 +550,14 @@ impl Parser<'_> {
             }
         }
         self.expect(&TokenKind::RightParen)?;
-        Ok((analyze, buffers, style))
+        Ok((analyze, buffers, style, costs))
     }
 
     pub(super) fn explain(&mut self) -> SqlResult<Statement> {
         self.expect_word("explain")?;
         let mut analyze = false;
         let mut buffers = false;
+        let mut costs = false;
         let mut chosen = ExplainStyle::Plan;
         let style = if self.sqlite() {
             if !(self.is_word("query") && self.is_word_at(1, "plan")) {
@@ -571,7 +575,7 @@ impl Parser<'_> {
             if self.postgresql() && (self.take_word("analyze") || self.take_word("analyse")) {
                 analyze = true;
             } else if self.postgresql() && self.take(&TokenKind::LeftParen) {
-                (analyze, buffers, chosen) = self.explain_options()?;
+                (analyze, buffers, chosen, costs) = self.explain_options()?;
             } else if self.peek_kind() == &TokenKind::LeftParen
                 || self.is_word("analyze")
                 || self.is_word("verbose")
@@ -596,6 +600,7 @@ impl Parser<'_> {
             style,
             analyze,
             buffers,
+            costs,
             statement: Box::new(statement),
             plan_table: None,
         }))
@@ -654,6 +659,7 @@ impl Parser<'_> {
             style,
             analyze,
             buffers: false,
+            costs: false,
             statement: Box::new(statement),
             plan_table: None,
         }))
@@ -689,6 +695,7 @@ impl Parser<'_> {
             style: ExplainStyle::Plan,
             analyze: false,
             buffers: false,
+            costs: false,
             statement: Box::new(statement),
             plan_table: Some(target),
         }))

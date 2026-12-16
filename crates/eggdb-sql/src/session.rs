@@ -4086,9 +4086,14 @@ impl<'s> Session<'s> {
             }
             Statement::Explain(explain) => {
                 let style = explain.style;
+                let costs = explain.costs && dialect == Dialect::PostgreSql;
                 self.read(|reader, tables| {
                     binding.statement(reader, tables, &mut explain.statement)?;
-                    crate::explain::plan(reader, tables, &explain.statement, style, dialect)
+                    let mut planned = crate::explain::plan(reader, tables, &explain.statement, style, dialect)?;
+                    if costs {
+                        planned.add_costs(reader)?;
+                    }
+                    Ok(planned)
                 })
                 .map(|planned| crate::explain::render(&planned, style, dialect))
             }
