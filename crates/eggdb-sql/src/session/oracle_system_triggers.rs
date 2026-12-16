@@ -194,9 +194,46 @@ impl Session<'_> {
             None => self.run_statement(statement, io),
         };
         if let Err(error) = &outcome {
+            if error.state().code().starts_with("53") {
+                self.fire_suspend_triggers(error);
+            }
             self.fire_server_error_triggers(error);
         }
         outcome
+    }
+
+    fn fire_suspend_triggers(&mut self, error: &SqlError) {
+        let Ok(triggers) = self.triggers_for("AFTER", "suspend") else {
+            return;
+        };
+        if triggers.is_empty() {
+            return;
+        }
+        let event = SystemEvent {
+            sysevent: "SUSPEND".to_owned(),
+            login_user: self.oracle_login_user(),
+            server_error: Some((error.vendor_code().map_or(0, i64::from), error.message().to_owned())),
+            ..SystemEvent::default()
+        };
+        let _ = self.run_system_trigger_bodies(&triggers, event);
+    }
+
+    /// Fires the `{BEFORE | AFTER} SET CONTAINER` triggers around `ALTER SESSION SET
+    /// CONTAINER`, `timing` being `BEFORE` or `AFTER`.
+    pub(super) fn fire_set_container_triggers(&mut self, timing: &str) -> SqlResult<()> {
+        if !self.system_triggers_stored() {
+            return Ok(());
+        }
+        let triggers = self.triggers_for(timing, "set_container")?;
+        if triggers.is_empty() {
+            return Ok(());
+        }
+        let event = SystemEvent {
+            sysevent: "SET_CONTAINER".to_owned(),
+            login_user: self.oracle_login_user(),
+            ..SystemEvent::default()
+        };
+        self.run_system_trigger_bodies(&triggers, event)
     }
 
     fn run_ddl_with_system_triggers(
@@ -301,6 +338,13 @@ impl Session<'_> {
     /// to log, and the shutdown goes on.
     pub fn fire_shutdown_triggers(&mut self) -> SqlResult<()> {
         self.fire_instance_triggers("BEFORE", "shutdown", "SHUTDOWN")
+    }
+
+    /// Fires the `AFTER DB_ROLE_CHANGE ON DATABASE` triggers, as Oracle does when a standby
+    /// becomes the primary; `eggdb serve` calls it once a replica has been promoted. Errors are
+    /// returned for the caller to log, and the node stays the primary.
+    pub fn fire_role_change_triggers(&mut self) -> SqlResult<()> {
+        self.fire_instance_triggers("AFTER", "db_role_change", "DB_ROLE_CHANGE")
     }
 
     fn fire_instance_triggers(

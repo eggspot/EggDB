@@ -2687,6 +2687,20 @@ impl<'s> Session<'s> {
     }
 
     fn alter_session(&mut self, settings: &[(String, String)]) -> SqlResult<QueryResult> {
+        if let Some((_, container)) = settings.iter().find(|(name, _)| name == "container") {
+            let wanted = container.trim_matches('\'').trim_matches('"').to_ascii_lowercase();
+            let current = self.settings.database.to_ascii_lowercase();
+            if wanted != current && wanted != "cdb$root" {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("ALTER SESSION SET CONTAINER names {container}, which is not this session's database"),
+                )
+                .with_oracle_code(65011));
+            }
+            self.fire_set_container_triggers("BEFORE")?;
+            self.fire_set_container_triggers("AFTER")?;
+            return Ok(QueryResult::command("ALTER SESSION"));
+        }
         for (name, value) in settings {
             if name == "current_schema" {
                 if value.starts_with('\'') {

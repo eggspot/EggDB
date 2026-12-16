@@ -498,6 +498,7 @@ impl Driver<'_> {
                     *shared = Some(Arc::clone(&primary));
                 }
                 self.primary = Some(primary);
+                super::serve_failover::fire_role_change_triggers(self.db);
             }
             (Some(primary), false) if self.node.role() != Role::Leader => {
                 primary.retire();

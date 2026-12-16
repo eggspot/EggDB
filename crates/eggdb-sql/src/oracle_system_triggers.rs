@@ -6,28 +6,42 @@ use crate::types::Value;
 use std::cell::RefCell;
 
 /// The DDL events a system trigger may name; `DDL` stands for all of them.
-pub(crate) const DDL_EVENTS: [&str; 9] =
-    ["create", "alter", "drop", "truncate", "rename", "grant", "revoke", "comment", "ddl"];
+pub(crate) const DDL_EVENTS: [&str; 14] = [
+    "create",
+    "alter",
+    "drop",
+    "truncate",
+    "rename",
+    "grant",
+    "revoke",
+    "comment",
+    "analyze",
+    "audit",
+    "noaudit",
+    "associate",
+    "disassociate",
+    "ddl",
+];
 
-/// The database events EggDB fires.
-pub(crate) const DATABASE_EVENTS: [&str; 5] = ["logon", "servererror", "logoff", "startup", "shutdown"];
-
-/// Database events Oracle has that EggDB does not fire yet.
-pub(crate) const UNSUPPORTED_EVENTS: [&str; 7] = [
+/// The database events EggDB fires: `SUSPEND` when a statement fails for want of space or
+/// memory, `DB_ROLE_CHANGE` when a replica becomes the primary, `SET CONTAINER` when a session
+/// sets its container. `CLONE` and `UNPLUG` are kept for scripts that create them; EggDB has
+/// no pluggable database to clone or unplug.
+pub(crate) const DATABASE_EVENTS: [&str; 10] = [
+    "logon",
+    "servererror",
+    "logoff",
+    "startup",
+    "shutdown",
     "suspend",
     "db_role_change",
     "clone",
     "unplug",
-    "set",
-    "analyze",
-    "audit",
+    "set_container",
 ];
 
 pub(crate) fn is_system_event(word: &str) -> bool {
-    DDL_EVENTS.contains(&word)
-        || DATABASE_EVENTS.contains(&word)
-        || UNSUPPORTED_EVENTS.contains(&word)
-        || matches!(word, "noaudit" | "associate" | "disassociate")
+    DDL_EVENTS.contains(&word) || DATABASE_EVENTS.contains(&word) || word == "set"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

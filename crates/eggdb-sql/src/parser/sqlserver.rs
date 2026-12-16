@@ -806,6 +806,7 @@ impl<'t> Parser<'t> {
             word if BATCH_LOGIC_STATEMENTS.contains(&word) => {
                 return Err(outside_a_batch(&self.keyword_text()).at(position));
             }
+            "create" | "alter" | "drop" if self.is_word_at(1, "endpoint") => self.sqlserver_endpoint()?,
             "exec" | "execute" => self.sqlserver_execute()?,
             "declare" if self.at_cursor_declaration() => self.tsql_declare_cursor()?,
             "declare" => self.sqlserver_declare()?,
@@ -2455,5 +2456,87 @@ mod tests {
                 "{word}"
             );
         }
+    }
+}
+
+impl Parser<'_> {
+    fn endpoint_state(&mut self) -> SqlResult<Option<String>> {
+        if !self.take_word("state") {
+            return Ok(None);
+        }
+        let _ = self.take_operator("=");
+        let state = self.label()?.to_ascii_uppercase();
+        if !matches!(state.as_str(), "STARTED" | "STOPPED" | "DISABLED") {
+            return Err(self.unexpected());
+        }
+        Ok(Some(state))
+    }
+
+    fn endpoint_options(&mut self) -> SqlResult<Vec<(String, String)>> {
+        let mut options = Vec::new();
+        if !self.take(&TokenKind::LeftParen) {
+            return Ok(options);
+        }
+        let mut depth = 1usize;
+        let mut name = String::new();
+        while depth > 0 && !self.at_end() {
+            match self.peek_kind().clone() {
+                TokenKind::LeftParen => depth += 1,
+                TokenKind::RightParen => depth -= 1,
+                TokenKind::Word(word) if name.is_empty() => name = word.to_ascii_lowercase(),
+                TokenKind::Integer(digits) if !name.is_empty() => {
+                    options.push((std::mem::take(&mut name), digits.to_string()));
+                }
+                TokenKind::Comma => name.clear(),
+                _ => {}
+            }
+            self.at += 1;
+        }
+        Ok(options)
+    }
+
+    pub(super) fn sqlserver_endpoint(&mut self) -> SqlResult<Statement> {
+        let verb = self.label()?.to_ascii_lowercase();
+        self.expect_word("endpoint")?;
+        let name = self.name()?;
+        if verb == "drop" {
+            return Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::DropEndpoint { name }));
+        }
+        let owner = if self.take_word("authorization") { Some(self.label()?) } else { None };
+        let mut state = self.endpoint_state()?;
+        let mut protocol = String::new();
+        let mut port = None;
+        let mut payload = String::new();
+        while !self.at_statement_end() {
+            if self.take_word("as") {
+                protocol = self.label()?.to_ascii_uppercase();
+                port = self
+                    .endpoint_options()?
+                    .into_iter()
+                    .find(|(option, _)| option == "listener_port")
+                    .and_then(|(_, value)| value.parse::<u16>().ok());
+            } else if self.take_word("for") {
+                payload = self.label()?.to_ascii_uppercase();
+                self.endpoint_options()?;
+            } else if let Some(found) = self.endpoint_state()? {
+                state = Some(found);
+            } else {
+                return Err(self.unexpected());
+            }
+        }
+        if verb == "alter" {
+            return Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::AlterEndpoint { name, state }));
+        }
+        if protocol.is_empty() || payload.is_empty() {
+            return Err(self.unexpected());
+        }
+        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::CreateEndpoint {
+            name,
+            state: state.unwrap_or_else(|| "STOPPED".to_owned()),
+            protocol,
+            port,
+            payload,
+            owner,
+        }))
     }
 }

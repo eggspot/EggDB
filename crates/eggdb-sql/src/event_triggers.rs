@@ -162,6 +162,7 @@ pub(crate) fn ddl_tag(statement: &Statement) -> Option<&'static str> {
                 "REVOKE"
             }
         }
+        Statement::PgObject(command) => command.tag(),
         _ => return None,
     })
 }

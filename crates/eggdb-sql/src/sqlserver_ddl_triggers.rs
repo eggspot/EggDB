@@ -64,7 +64,10 @@ pub(crate) const TRIGGERS_TABLE: &str = "eggdb_internal.sqlserver_ddl_triggers";
 pub(crate) const CREATE_TRIGGERS_TABLE: &str = "CREATE SCHEMA IF NOT EXISTS eggdb_internal; CREATE TABLE IF NOT EXISTS eggdb_internal.sqlserver_ddl_triggers (name text PRIMARY KEY, scope text NOT NULL, events text NOT NULL, body text NOT NULL, enabled boolean NOT NULL, created timestamp NOT NULL)";
 
 /// The event types EggDB fires, each with the groups that contain it.
-const EVENT_GROUPS: [(&str, &[&str]); 42] = [
+const EVENT_GROUPS: [(&str, &[&str]); 45] = [
+    ("CREATE_ENDPOINT", &["DDL_ENDPOINT_EVENTS"]),
+    ("ALTER_ENDPOINT", &["DDL_ENDPOINT_EVENTS"]),
+    ("DROP_ENDPOINT", &["DDL_ENDPOINT_EVENTS"]),
     ("CREATE_LOGIN", &["DDL_LOGIN_EVENTS", "DDL_SERVER_SECURITY_EVENTS"]),
     ("ALTER_LOGIN", &["DDL_LOGIN_EVENTS", "DDL_SERVER_SECURITY_EVENTS"]),
     ("DROP_LOGIN", &["DDL_LOGIN_EVENTS", "DDL_SERVER_SECURITY_EVENTS"]),
@@ -113,8 +116,22 @@ const LEVEL_GROUPS: [&str; 3] = ["DDL_DATABASE_LEVEL_EVENTS", "DDL_SERVER_LEVEL_
 
 /// The events only a server-scoped trigger (`ON ALL SERVER`) sees, and the groups made only of
 /// them; `ALTER_DATABASE` fires at both levels, as in SQL Server.
-const SERVER_ONLY_EVENTS: [&str; 5] = ["CREATE_LOGIN", "ALTER_LOGIN", "DROP_LOGIN", "CREATE_DATABASE", "DROP_DATABASE"];
-const SERVER_ONLY_GROUPS: [&str; 3] = ["DDL_SERVER_LEVEL_EVENTS", "DDL_LOGIN_EVENTS", "DDL_SERVER_SECURITY_EVENTS"];
+const SERVER_ONLY_EVENTS: [&str; 8] = [
+    "CREATE_LOGIN",
+    "ALTER_LOGIN",
+    "DROP_LOGIN",
+    "CREATE_DATABASE",
+    "DROP_DATABASE",
+    "CREATE_ENDPOINT",
+    "ALTER_ENDPOINT",
+    "DROP_ENDPOINT",
+];
+const SERVER_ONLY_GROUPS: [&str; 4] = [
+    "DDL_SERVER_LEVEL_EVENTS",
+    "DDL_LOGIN_EVENTS",
+    "DDL_SERVER_SECURITY_EVENTS",
+    "DDL_ENDPOINT_EVENTS",
+];
 
 /// Whether a trigger on a database may not name `name`: a server-only event or group.
 pub(crate) fn needs_server_scope(name: &str) -> bool {

@@ -34,6 +34,7 @@ const CAST: u8 = 8;
 const CONVERSION: u8 = 9;
 const COLLATION: u8 = 10;
 const RULE: u8 = 11;
+const ENDPOINT: u8 = 12;
 /// The internal call a binary operator nobody built in becomes.
 pub(crate) const USER_OPERATOR: &str = "*user_operator*";
 /// The internal call a prefix operator nobody built in becomes.
@@ -216,6 +217,21 @@ pub(crate) enum ObjectCommand {
         table: Name,
         if_exists: bool,
     },
+    CreateEndpoint {
+        name: Name,
+        state: String,
+        protocol: String,
+        port: Option<u16>,
+        payload: String,
+        owner: Option<String>,
+    },
+    AlterEndpoint {
+        name: Name,
+        state: Option<String>,
+    },
+    DropEndpoint {
+        name: Name,
+    },
 }
 
 /// How a user cast converts.
@@ -305,6 +321,9 @@ impl ObjectCommand {
             Self::DropCollation { .. } => "DROP COLLATION",
             Self::CreateRule { .. } => "CREATE RULE",
             Self::DropRule { .. } => "DROP RULE",
+            Self::CreateEndpoint { .. } => "CREATE ENDPOINT",
+            Self::AlterEndpoint { .. } => "ALTER ENDPOINT",
+            Self::DropEndpoint { .. } => "DROP ENDPOINT",
         }
     }
 }
@@ -846,6 +865,52 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 ));
             }
         }
+        ObjectCommand::CreateEndpoint {
+            name,
+            state,
+            protocol,
+            port,
+            payload,
+            owner,
+        } => {
+            let stored_key = key(ENDPOINT, &name.text.to_lowercase());
+            if writer.get(&stored_key)?.is_some() {
+                return Err(SqlError::new(
+                    SqlState::DUPLICATE_OBJECT,
+                    format!("An endpoint named '{}' already exists.", name.text),
+                )
+                .with_vendor_code(7862));
+            }
+            let port = port.map_or_else(String::new, |port| port.to_string());
+            let owner = owner.clone().unwrap_or_else(current_user);
+            writer.put(&stored_key, &joined(&[&name.text, state, protocol, &port, payload, &owner]))?;
+        }
+        ObjectCommand::AlterEndpoint { name, state } => {
+            let stored_key = key(ENDPOINT, &name.text.to_lowercase());
+            let Some(stored) = writer.get(&stored_key)? else {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("The endpoint '{}' does not exist.", name.text),
+                )
+                .with_vendor_code(7607));
+            };
+            let mut parts = split(&stored)?;
+            parts.resize(6, String::new());
+            if let Some(state) = state {
+                parts[1] = state.clone();
+            }
+            let borrowed: Vec<&str> = parts.iter().map(String::as_str).collect();
+            writer.put(&stored_key, &joined(&borrowed))?;
+        }
+        ObjectCommand::DropEndpoint { name } => {
+            if !writer.delete(&key(ENDPOINT, &name.text.to_lowercase()))? {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("The endpoint '{}' does not exist.", name.text),
+                )
+                .with_vendor_code(7607));
+            }
+        }
     }
     Ok(done)
 }
@@ -1158,4 +1223,29 @@ pub(crate) fn type_oid_named(name: &str) -> u32 {
     };
     let mut parser = crate::parser::Parser::new(name, &tokens);
     parser.sql_type().map_or(0, crate::pg_catalog::type_oid)
+}
+
+/// A SQL Server endpoint, as `sys.endpoints` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredEndpoint {
+    pub(crate) name: String,
+    pub(crate) state: String,
+    pub(crate) protocol: String,
+    pub(crate) port: Option<u16>,
+    pub(crate) payload: String,
+    pub(crate) owner: String,
+}
+
+pub(crate) fn every_endpoint(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredEndpoint>> {
+    Ok(entries(reader, ENDPOINT)?
+        .into_iter()
+        .map(|(_, parts)| StoredEndpoint {
+            name: parts.first().cloned().unwrap_or_default(),
+            state: parts.get(1).cloned().unwrap_or_default(),
+            protocol: parts.get(2).cloned().unwrap_or_default(),
+            port: parts.get(3).and_then(|port| port.parse().ok()),
+            payload: parts.get(4).cloned().unwrap_or_default(),
+            owner: parts.get(5).cloned().unwrap_or_default(),
+        })
+        .collect())
 }

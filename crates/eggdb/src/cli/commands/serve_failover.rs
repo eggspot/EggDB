@@ -125,6 +125,7 @@ impl<'d> ReplicationNode<'d> {
         }
         note_role(Some(primary), None);
         self.touch();
+        fire_role_change_triggers(self.db);
         Ok(())
     }
 
@@ -399,4 +400,13 @@ pub(super) fn token_hook() -> Option<(u64, u64)> {
         None if PROGRESS.replica.load(Ordering::Acquire) => Some(applied_position()),
         None => None,
     }
+}
+
+/// Fires Oracle's `AFTER DB_ROLE_CHANGE` triggers on a node that has just become the primary;
+/// a failing trigger is rolled back and the node stays the primary, as in Oracle.
+pub(super) fn fire_role_change_triggers(db: &Database) {
+    let store = eggdb::sql::Store(db);
+    let mut session = eggdb_sql::Session::with_dialect(&store, eggdb_sql::Dialect::Oracle);
+    let _ = session.fire_role_change_triggers();
+    let _ = session.close();
 }

@@ -20,8 +20,15 @@ impl Parser<'_> {
         let crate::lexer::TokenKind::Word(word) = self.peek_kind() else {
             return Err(self.unexpected());
         };
-        let event = word.to_ascii_lowercase();
+        let mut event = word.to_ascii_lowercase();
         self.at += 1;
+        if event == "set" {
+            self.expect_word("container")?;
+            event = "set_container".to_owned();
+        }
+        if matches!(event.as_str(), "associate" | "disassociate") {
+            self.expect_word("statistics")?;
+        }
         if DDL_EVENTS.contains(&event.as_str()) || DATABASE_EVENTS.contains(&event.as_str()) {
             return Ok(event);
         }
@@ -55,9 +62,17 @@ impl Parser<'_> {
         if timing == SystemTiming::After && events.iter().any(|event| event == "shutdown") {
             return Err(self.not_supported("AFTER SHUTDOWN"));
         }
+        if timing == SystemTiming::Before
+            && events.iter().any(|event| matches!(event.as_str(), "suspend" | "db_role_change" | "clone"))
+        {
+            return Err(self.not_supported("BEFORE SUSPEND, BEFORE DB_ROLE_CHANGE and BEFORE CLONE"));
+        }
+        if timing == SystemTiming::After && events.iter().any(|event| event == "unplug") {
+            return Err(self.not_supported("AFTER UNPLUG"));
+        }
         let instance_event = events
             .iter()
-            .any(|event| matches!(event.as_str(), "startup" | "shutdown"));
+            .any(|event| matches!(event.as_str(), "startup" | "shutdown" | "db_role_change" | "clone" | "unplug"));
         self.expect_word("on")?;
         if instance_event && !self.is_word("database") && !self.is_word("pluggable") {
             return Err(self.not_supported("STARTUP and SHUTDOWN triggers on a schema"));

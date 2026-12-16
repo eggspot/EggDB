@@ -3347,7 +3347,22 @@ DISABLE | RENAME TO | OWNER TO` and `DROP EVENT TRIGGER [IF EXISTS]` keep event 
 `pg_event_trigger_dropped_objects()` (at `sql_drop`, one row per dropped object; OIDs are 0). They fire around the
 DDL a client sends (not around statements EggDB runs for itself or inside functions), in name order, inside one
 transaction with the command, so a failing trigger undoes it (D787). `table_rewrite` triggers are accepted but never
-fire.
+fire. They also fire for the catalog commands of [Other catalog objects](#other-catalog-objects) (`CREATE AGGREGATE`,
+`CREATE OPERATOR`, `CREATE RULE` and the rest).
+
+In Oracle's dialect, besides the DDL triggers (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `RENAME`, `GRANT`, `REVOKE`,
+`COMMENT`, `ANALYZE`, `AUDIT`, `NOAUDIT`, `ASSOCIATE STATISTICS`, `DISASSOCIATE STATISTICS` or `DDL`) and `AFTER LOGON`,
+`BEFORE LOGOFF`, `AFTER SERVERERROR`, `AFTER STARTUP` and `BEFORE SHUTDOWN`, `CREATE TRIGGER ... ON DATABASE` takes
+`AFTER SUSPEND` (fired when a statement fails for want of space or memory, SQLSTATE class `53`, before
+`SERVERERROR`), `AFTER DB_ROLE_CHANGE` (fired by `eggdb serve` when a replica becomes the primary), `BEFORE` and
+`AFTER SET CONTAINER` (around `ALTER SESSION SET CONTAINER` to the session's own database; another container is
+`ORA-65011`), and `AFTER CLONE` and `BEFORE UNPLUG`, kept for scripts that create them: EggDB has no pluggable
+database to clone or unplug.
+
+In SQL Server's dialect, `CREATE ENDPOINT name [AUTHORIZATION login] [STATE = STARTED | STOPPED | DISABLED] AS TCP
+(LISTENER_PORT = n, ...) FOR TSQL | SERVICE_BROKER | DATABASE_MIRRORING (...)`, `ALTER ENDPOINT ... STATE = ...` and
+`DROP ENDPOINT` keep endpoint definitions, and server DDL triggers fire on `CREATE_ENDPOINT`, `ALTER_ENDPOINT`,
+`DROP_ENDPOINT` and `DDL_ENDPOINT_EVENTS`. `eggdb serve` listens on the ports its own options give.
 
 ## Geometry (PostGIS-compatible functions)
 
