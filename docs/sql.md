@@ -4500,7 +4500,14 @@ SELECT eggdb_advisor.apply(1);
 a parameter (`=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`), and keeps each column of the schema's tables that the
 planner reads with a sequential scan (`scans_sequentially(schema, table, column)` asks `EXPLAIN`), with how many
 statements, calls and milliseconds it would serve and the `CREATE INDEX` to make. `apply(id)` runs one and
-`apply_all(least_total_ms)` every one above a cost; nothing is created on its own.
+`apply_all(least_total_ms)` every one above a cost; nothing is created unless asked.
+
+`configuration_advice()` lists settings worth changing (`statement_timeout`, `idle_in_transaction_session_timeout`,
+`log_min_duration_statement`) with the reason; `apply_configuration()` makes each one the database's default
+(`ALTER DATABASE ... SET`) and the session's, and records it in `eggdb_advisor.applied_settings` with the value it
+replaced; `revert_configuration()` resets them. `enable_auto_tuning([schedule, least_total_ms])` installs pg_cron
+when needed and schedules a job (hourly by default) that finds and creates the indexes worth at least that many
+milliseconds and applies the configuration advice; `disable_auto_tuning()` removes the job.
 
 ## Resumable copies with verified differences (eggdb_migration)
 

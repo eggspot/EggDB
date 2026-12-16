@@ -158,6 +158,51 @@ BEGIN
     END IF;
 END
 $$;
+CREATE TABLE eggdb_advisor.applied_settings (setting text PRIMARY KEY, previous text, applied text NOT NULL, reason text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now());
+CREATE FUNCTION eggdb_advisor.apply_configuration() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    advised record;
+    applied bigint := 0;
+BEGIN
+    FOR advised IN SELECT c.setting, c.current, c.recommended, c.reason FROM eggdb_advisor.configuration_advice() c WHERE EXISTS (SELECT 1 FROM pg_settings s WHERE s.name = c.setting) LOOP
+        EXECUTE format('ALTER DATABASE %I SET %I = %L', current_database(), advised.setting, advised.recommended);
+        EXECUTE format('SET %I = %L', advised.setting, advised.recommended);
+        INSERT INTO eggdb_advisor.applied_settings (setting, previous, applied, reason)
+            VALUES (advised.setting, advised.current, advised.recommended, advised.reason)
+            ON CONFLICT (setting) DO UPDATE SET applied = EXCLUDED.applied, reason = EXCLUDED.reason, applied_at = now();
+        applied := applied + 1;
+    END LOOP;
+    RETURN applied;
+END
+$$;
+CREATE FUNCTION eggdb_advisor.revert_configuration() RETURNS bigint LANGUAGE plpgsql AS $$
+DECLARE
+    applied record;
+    reverted bigint := 0;
+BEGIN
+    FOR applied IN SELECT a.setting FROM eggdb_advisor.applied_settings a LOOP
+        EXECUTE format('ALTER DATABASE %I RESET %I', current_database(), applied.setting);
+        DELETE FROM eggdb_advisor.applied_settings WHERE setting = applied.setting;
+        reverted := reverted + 1;
+    END LOOP;
+    RETURN reverted;
+END
+$$;
+CREATE FUNCTION eggdb_advisor.enable_auto_tuning(job_schedule text DEFAULT '0 * * * *', least_total_ms double precision DEFAULT 1000) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    EXECUTE 'CREATE EXTENSION IF NOT EXISTS pg_cron';
+    RETURN cron.schedule('eggdb_advisor_auto_tuning', job_schedule,
+        format('SELECT eggdb_advisor.find_indexes(%s); SELECT eggdb_advisor.apply_all(%s); SELECT eggdb_advisor.apply_configuration()', least_total_ms, least_total_ms));
+END
+$$;
+CREATE FUNCTION eggdb_advisor.disable_auto_tuning() RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'cron') THEN
+        RETURN false;
+    END IF;
+    RETURN cron.unschedule('eggdb_advisor_auto_tuning');
+END
+$$;
 "#;
 
 #[cfg(test)]
@@ -189,6 +234,14 @@ mod tests {
             "kind|ddl\nunused index|DROP INDEX public.orders_customer\nSELECT 1"
         );
         run(&mut session, "SELECT setting FROM eggdb_advisor.configuration_advice()").unwrap();
+        let applied = run(&mut session, "SELECT eggdb_advisor.apply_configuration() AS applied").unwrap();
+        assert!(!applied.contains("applied\n0\n"), "{applied}");
+        let timeout = run(&mut session, "SHOW statement_timeout").unwrap();
+        assert!(timeout.contains("5min"), "{timeout}");
+        let kept = run(&mut session, "SELECT count(*) AS n FROM eggdb_advisor.applied_settings").unwrap();
+        assert!(!kept.contains("n\n0\n"), "{kept}");
+        let reverted = run(&mut session, "SELECT eggdb_advisor.revert_configuration() AS reverted").unwrap();
+        assert!(!reverted.contains("reverted\n0\n"), "{reverted}");
     }
 
     #[test]
