@@ -287,7 +287,8 @@ and for what the code is built from.
   hand, the next few issues, and facts that took effort to find. A few dozen lines, not a history.
 
 **The flow**
-1. **Pick** an open `P0` or `P1` bug first, then the open goal with the lowest number:
+1. **Pick** an open `P0` or `P1` bug first (never one labelled `needs-owner`), then the open goal with the lowest
+   number:
    `gh issue list --label goal --state open`. Stay on that goal until every line is done. When you start one, compare it
    with the product it names (PostgreSQL's own documentation and release notes, for example) and
    add every missing feature to the checklist, so the list is the whole goal.
@@ -296,8 +297,8 @@ and for what the code is built from.
    Nothing is built or tested until all of the goal is written.
 3. **Commit a group at a time.** The subject says what was built; the body says the choices made and why and names any
    source learned from (also in the module's NOTICE file); the last line is `Part of #<goal>`. Tick the lines in the
-   same command (`gh issue edit <goal> --body-file <file>`). The commit that finishes the last line ends with `Closes
-   #<goal>`.
+   same command (`gh issue edit <goal> --body-file <file>`). The commit that finishes the last line ends with
+   `Closes #<goal>`.
 4. **Found more to do?** Add a line to the goal's checklist. Never a new issue, and never a "Left:", "Not yet" or
    "Follow-up" line in Markdown or code.
 5. **Code-only mode:** commit subjects start with "Code written, unbuilt:" and contain `[skip ci]`
