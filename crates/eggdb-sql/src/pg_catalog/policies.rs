@@ -63,7 +63,7 @@ fn command_name(command: PolicyCommand) -> &'static str {
     }
 }
 
-fn role_oid(snapshot: &CatalogSnapshot, name: &str) -> u32 {
+pub(super) fn role_oid(snapshot: &CatalogSnapshot, name: &str) -> u32 {
     if name == crate::roles::PUBLIC {
         return 0;
     }

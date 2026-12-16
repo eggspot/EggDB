@@ -224,6 +224,8 @@ pub(crate) enum CatalogRelation {
     Publication,
     PublicationRel,
     PublicationNamespace,
+    LargeObject,
+    LargeObjectMetadata,
     Trigger,
     Rewrite,
     AuthMembers,
@@ -296,7 +298,7 @@ const INT2_VECTOR: SqlType = SqlType::Array(ArrayElement::Int2Vector);
 const OID_VECTOR: SqlType = SqlType::Array(ArrayElement::OidVector);
 
 impl CatalogRelation {
-    pub(crate) const IN_PG_CATALOG: [Self; 33] = [
+    pub(crate) const IN_PG_CATALOG: [Self; 35] = [
         Self::Class,
         Self::Attribute,
         Self::Type,
@@ -318,6 +320,8 @@ impl CatalogRelation {
         Self::Publication,
         Self::PublicationRel,
         Self::PublicationNamespace,
+        Self::LargeObject,
+        Self::LargeObjectMetadata,
         Self::Trigger,
         Self::Rewrite,
         Self::AuthMembers,
@@ -355,6 +359,8 @@ impl CatalogRelation {
             Self::Publication => "pg_publication",
             Self::PublicationRel => "pg_publication_rel",
             Self::PublicationNamespace => "pg_publication_namespace",
+            Self::LargeObject => "pg_largeobject",
+            Self::LargeObjectMetadata => "pg_largeobject_metadata",
             Self::Trigger => "pg_trigger",
             Self::Rewrite => "pg_rewrite",
             Self::AuthMembers => "pg_auth_members",
@@ -419,6 +425,8 @@ impl CatalogRelation {
             Self::Publication => 6104,
             Self::PublicationRel => 6106,
             Self::PublicationNamespace => 6237,
+            Self::LargeObject => 2613,
+            Self::LargeObjectMetadata => 2995,
             Self::Trigger => 2620,
             Self::Rewrite => 2618,
             Self::AuthMembers => 1261,
@@ -498,6 +506,8 @@ impl CatalogRelation {
             Self::Publication => &PUBLICATION_COLUMNS,
             Self::PublicationRel => &PUBLICATION_REL_COLUMNS,
             Self::PublicationNamespace => &PUBLICATION_NAMESPACE_COLUMNS,
+            Self::LargeObject => &LARGE_OBJECT_COLUMNS,
+            Self::LargeObjectMetadata => &LARGE_OBJECT_METADATA_COLUMNS,
             Self::Roles => &ROLES_COLUMNS,
             Self::Settings => &SETTINGS_COLUMNS,
             Self::TimezoneNames => &TIMEZONE_NAMES_COLUMNS,
@@ -864,6 +874,18 @@ const PUBLICATION_NAMESPACE_COLUMNS: [CatalogColumn; 3] = [
     column("oid", OID),
     column("pnpubid", OID),
     column("pnnspid", OID),
+];
+
+const LARGE_OBJECT_COLUMNS: [CatalogColumn; 3] = [
+    column("loid", OID),
+    column("pageno", SqlType::Integer),
+    column("data", SqlType::Bytea),
+];
+
+const LARGE_OBJECT_METADATA_COLUMNS: [CatalogColumn; 3] = [
+    column("oid", OID),
+    column("lomowner", OID),
+    column("lomacl", ACL_ITEMS),
 ];
 
 const ROLES_COLUMNS: [CatalogColumn; 13] = [

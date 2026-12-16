@@ -634,6 +634,9 @@ impl Preparing<'_> {
         for child in children_mut(expr) {
             self.expr(child)?;
         }
+        if self.large_object_call(expr)? {
+            return Ok(());
+        }
         let Some(call) = self.user_call(expr)? else {
             return Ok(());
         };
@@ -660,6 +663,16 @@ impl Preparing<'_> {
     ) -> SqlResult<()> {
         for child in children_mut(expr) {
             self.expr(child)?;
+        }
+        let large_object_function = match &expr.kind {
+            ExprKind::Function { name, .. } => crate::large_objects::function_named(name),
+            _ => None,
+        };
+        if self.large_object_call(expr)? {
+            if alias.is_none() {
+                *alias = large_object_function.map(str::to_owned);
+            }
+            return Ok(());
         }
         let Some(call) = self.user_call(expr)? else {
             return Ok(());
@@ -696,6 +709,26 @@ impl Preparing<'_> {
         }
         *alias = Some(label);
         Ok(())
+    }
+
+    fn large_object_call(&mut self, expr: &mut Expr) -> SqlResult<bool> {
+        let ExprKind::Function { name, arguments } = &expr.kind else {
+            return Ok(false);
+        };
+        let Some(function) = crate::large_objects::function_named(name) else {
+            return Ok(false);
+        };
+        if !arguments.iter().all(is_row_independent) {
+            return Ok(false);
+        }
+        let evaluator = constant_evaluator();
+        let values = arguments
+            .iter()
+            .map(|argument| evaluator.eval(argument, None))
+            .collect::<SqlResult<Vec<Value>>>()?;
+        let value = crate::large_objects::call(&mut *self.writer, function, &values)?;
+        *expr = constant(value, crate::large_objects::result_type(function), expr.position);
+        Ok(true)
     }
 
     fn runs_now(&self, call: &UserCall) -> bool {

@@ -3411,6 +3411,19 @@ parameters, D288) and its text and binary forms on the wire.
 `hstore_to_matrix(h)` and `%# h` give the pairs as a two-dimensional `text[]`,
 `{{key,value},...}`, and `{}` for an empty one.
 
+## Large objects
+
+Large objects keep byte strings of up to 4 TB under an OID, in 2 KB pages, as PostgreSQL's do:
+`lo_create(oid)` (0 picks the next free OID, from 16384), `lo_creat(mode)`,
+`lo_from_bytea(oid, bytes)`, `lo_get(oid [, offset, length])`, `lo_put(oid, offset, bytes)` and
+`lo_unlink(oid)`, and inside a transaction the descriptors of `lo_open(oid, mode)` with
+`loread`, `lowrite`, `lo_lseek`, `lo_tell`, `lo_truncate` (and their `64` forms) and `lo_close`.
+`pg_largeobject` and `pg_largeobject_metadata` list them, and the functions answer the
+protocol's function calls, so libpq's and JDBC's large object APIs work. Functions that write
+take arguments that do not depend on the row. `lo_import` and `lo_export` would read and write
+files on the server, which EggDB never does: they answer `42501`, and the client's
+`\lo_import` and `\lo_export` work instead.
+
 ## Contrib extensions
 
 `CREATE EXTENSION` accepts PostgreSQL's contrib extensions `pgcrypto`, `"uuid-ossp"`,

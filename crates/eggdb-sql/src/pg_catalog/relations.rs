@@ -203,6 +203,8 @@ pub(crate) fn build(
         CatalogRelation::Inherits => inherits_rows(snapshot),
         CatalogRelation::Policy => super::policies::policy_rows(snapshot)?,
         CatalogRelation::Publication => publication_rows(snapshot),
+        CatalogRelation::LargeObject => large_object_rows(snapshot),
+        CatalogRelation::LargeObjectMetadata => large_object_metadata_rows(snapshot),
         CatalogRelation::PublicationRel => publication_rel_rows(snapshot),
         CatalogRelation::StatisticExt => statistic_ext_rows(snapshot),
         CatalogRelation::PublicationNamespace
@@ -1864,6 +1866,34 @@ fn hashed_oid(base: u32, text: &str) -> u32 {
         .bytes()
         .fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
     base + (hash & 0x00ff_ffff)
+}
+
+fn large_object_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    snapshot
+        .large_object_pages
+        .iter()
+        .map(|page| {
+            Row::new(CatalogRelation::LargeObject)
+                .set("loid", oid(page.oid))
+                .set("pageno", Value::Integer(i32::try_from(page.page).unwrap_or(i32::MAX)))
+                .set("data", Value::Bytea(page.bytes.clone()))
+                .done()
+        })
+        .collect()
+}
+
+fn large_object_metadata_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    snapshot
+        .large_objects
+        .iter()
+        .map(|object| {
+            Row::new(CatalogRelation::LargeObjectMetadata)
+                .set("oid", oid(object.oid))
+                .set("lomowner", oid(super::policies::role_oid(snapshot, &object.owner)))
+                .set("lomacl", Value::Null)
+                .done()
+        })
+        .collect()
 }
 
 fn publication_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {

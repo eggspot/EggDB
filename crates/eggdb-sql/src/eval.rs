@@ -1803,6 +1803,15 @@ impl Evaluator<'_> {
         if let Some(result) = crate::pgcrypto::function(name, &values) {
             return result;
         }
+        if let Some(function) = crate::large_objects::function_named(name) {
+            return match self.correlation {
+                Some(correlation) => crate::large_objects::read_call(correlation.reader(), function, &values),
+                None => Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("{function} takes values that do not depend on the row here"),
+                )),
+            };
+        }
         if let Some(result) = crate::uuid_ossp::function(name, &values) {
             return result;
         }

@@ -5244,6 +5244,7 @@ impl<'s> Session<'s> {
 
     fn commit(&mut self) -> SqlResult<QueryResult> {
         self.writer_snapshot = None;
+        crate::large_objects::close_all();
         self.save_points.clear();
         if self.savepoints.aborted {
             self.savepoints.clear();
@@ -5297,6 +5298,7 @@ impl<'s> Session<'s> {
 
     fn rollback(&mut self) -> SqlResult<QueryResult> {
         self.writer_snapshot = None;
+        crate::large_objects::close_all();
         self.notifications.rollback();
         crate::activity::rolled_back();
         self.deferred.clear();

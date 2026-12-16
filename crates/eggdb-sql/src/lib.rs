@@ -75,6 +75,7 @@ mod collations;
 mod column_lineage;
 mod compiled_filter;
 mod fuzzy_functions;
+mod large_objects;
 mod contrib_types;
 mod cube;
 mod intarray;
@@ -330,6 +331,8 @@ mod with_statement;
 mod arrays_tests;
 #[cfg(test)]
 mod contrib_extension_tests;
+#[cfg(test)]
+mod large_object_tests;
 #[cfg(test)]
 mod user_aggregates_tests;
 #[cfg(test)]

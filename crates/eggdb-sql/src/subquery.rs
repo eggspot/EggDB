@@ -975,6 +975,10 @@ impl<'a> Correlation<'a> {
         }
     }
 
+    pub(crate) fn reader(&self) -> &dyn KeyValueRead {
+        self.reader
+    }
+
     pub(crate) fn call_routine(
         &self,
         name: &str,

@@ -245,6 +245,9 @@ pub(crate) fn load_for_stored_text(reader: &dyn KeyValueRead, text: &str) -> Sql
 }
 
 pub(crate) fn load_for_tokens(reader: &dyn KeyValueRead, tokens: &[Token<'_>]) -> SqlResult<()> {
+    crate::large_objects::want_pages(
+        tokens.iter().any(|token| matches!(&token.kind, TokenKind::Word(word) if word.as_ref() == "pg_largeobject")),
+    );
     if snapshot_missing() && mentions_catalog(tokens) {
         snapshot_for(reader)?;
     }
@@ -493,6 +496,8 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) synonyms: Vec<crate::synonyms::StoredSynonym>,
     pub(crate) role_connection_limits: HashMap<String, u32>,
     pub(crate) publications: Vec<crate::publications::StoredPublication>,
+    pub(crate) large_objects: Vec<crate::large_objects::StoredLargeObject>,
+    pub(crate) large_object_pages: Vec<crate::large_objects::StoredPage>,
     pub(crate) grants: Vec<crate::roles::TableGrant>,
     pub(crate) column_grants: Vec<crate::roles::ColumnGrant>,
     pub(crate) access: crate::roles::AccessRecords,
@@ -877,6 +882,12 @@ impl CatalogSnapshot {
                 limits
             },
             publications: crate::publications::every_publication(reader)?,
+            large_objects: crate::large_objects::every_large_object(reader)?,
+            large_object_pages: if crate::large_objects::pages_wanted() {
+                crate::large_objects::every_page(reader)?
+            } else {
+                Vec::new()
+            },
             stored_roles: crate::roles::stored_roles(reader)?,
             synonyms: crate::synonyms::every_synonym(reader)?,
             grants: crate::roles::every_grant(reader)?,

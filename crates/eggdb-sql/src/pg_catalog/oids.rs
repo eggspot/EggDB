@@ -46,6 +46,8 @@ pub(crate) const ARRAY_SEND: u32 = 2401;
 const BYTEA_TYPE: u32 = 17;
 const OID_TYPE: u32 = 26;
 const INT4_TYPE: u32 = 23;
+const INT8_TYPE: u32 = 20;
+const TEXT_TYPE: u32 = 25;
 const ANY_ARRAY_TYPE: u32 = 2277;
 const VOID_TYPE: u32 = 2278;
 const RECORD_ARRAY_TYPE: u32 = 2287;
@@ -59,7 +61,7 @@ pub(crate) struct BuiltinFunction {
     pub(crate) argument_types: &'static [u32],
 }
 
-pub(crate) const BUILTIN_FUNCTIONS: [BuiltinFunction; 4] = [
+pub(crate) const BUILTIN_FUNCTIONS: [BuiltinFunction; 23] = [
     BuiltinFunction {
         oid: ARRAY_IN,
         name: "array_in",
@@ -83,6 +85,120 @@ pub(crate) const BUILTIN_FUNCTIONS: [BuiltinFunction; 4] = [
         name: "array_send",
         result_type: BYTEA_TYPE,
         argument_types: &[ANY_ARRAY_TYPE],
+    },
+    BuiltinFunction {
+        oid: 715,
+        name: "lo_create",
+        result_type: OID_TYPE,
+        argument_types: &[OID_TYPE],
+    },
+    BuiltinFunction {
+        oid: 957,
+        name: "lo_creat",
+        result_type: OID_TYPE,
+        argument_types: &[INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 964,
+        name: "lo_unlink",
+        result_type: INT4_TYPE,
+        argument_types: &[OID_TYPE],
+    },
+    BuiltinFunction {
+        oid: 952,
+        name: "lo_open",
+        result_type: INT4_TYPE,
+        argument_types: &[OID_TYPE, INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 953,
+        name: "lo_close",
+        result_type: INT4_TYPE,
+        argument_types: &[INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 954,
+        name: "loread",
+        result_type: BYTEA_TYPE,
+        argument_types: &[INT4_TYPE, INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 955,
+        name: "lowrite",
+        result_type: INT4_TYPE,
+        argument_types: &[INT4_TYPE, BYTEA_TYPE],
+    },
+    BuiltinFunction {
+        oid: 956,
+        name: "lo_lseek",
+        result_type: INT4_TYPE,
+        argument_types: &[INT4_TYPE, INT4_TYPE, INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 3170,
+        name: "lo_lseek64",
+        result_type: INT8_TYPE,
+        argument_types: &[INT4_TYPE, INT8_TYPE, INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 958,
+        name: "lo_tell",
+        result_type: INT4_TYPE,
+        argument_types: &[INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 3171,
+        name: "lo_tell64",
+        result_type: INT8_TYPE,
+        argument_types: &[INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 1004,
+        name: "lo_truncate",
+        result_type: INT4_TYPE,
+        argument_types: &[INT4_TYPE, INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 3172,
+        name: "lo_truncate64",
+        result_type: INT4_TYPE,
+        argument_types: &[INT4_TYPE, INT8_TYPE],
+    },
+    BuiltinFunction {
+        oid: 3457,
+        name: "lo_from_bytea",
+        result_type: OID_TYPE,
+        argument_types: &[OID_TYPE, BYTEA_TYPE],
+    },
+    BuiltinFunction {
+        oid: 3458,
+        name: "lo_get",
+        result_type: BYTEA_TYPE,
+        argument_types: &[OID_TYPE],
+    },
+    BuiltinFunction {
+        oid: 3459,
+        name: "lo_get",
+        result_type: BYTEA_TYPE,
+        argument_types: &[OID_TYPE, INT8_TYPE, INT4_TYPE],
+    },
+    BuiltinFunction {
+        oid: 3460,
+        name: "lo_put",
+        result_type: VOID_TYPE,
+        argument_types: &[OID_TYPE, INT8_TYPE, BYTEA_TYPE],
+    },
+    BuiltinFunction {
+        oid: 764,
+        name: "lo_import",
+        result_type: OID_TYPE,
+        argument_types: &[TEXT_TYPE],
+    },
+    BuiltinFunction {
+        oid: 765,
+        name: "lo_export",
+        result_type: INT4_TYPE,
+        argument_types: &[OID_TYPE, TEXT_TYPE],
     },
 ];
 

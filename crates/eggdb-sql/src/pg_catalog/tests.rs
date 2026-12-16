@@ -916,7 +916,7 @@ fn array_types_name_their_receive_function_in_pg_proc() {
             &mut session,
             "SELECT (SELECT count(*) FROM pg_range), (SELECT count(*) FROM pg_proc)"
         )),
-        ["0|4"]
+        ["0|23"]
     );
 }
 
