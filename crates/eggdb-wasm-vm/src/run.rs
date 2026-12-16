@@ -137,7 +137,14 @@ struct Label {
 /// name and its arguments, it returns the function's results or a trap.
 pub type HostCall = dyn FnMut(&str, &str, &[Value]) -> Result<Vec<Value>, Trap>;
 
-struct Host(Box<HostCall>);
+/// A host that also reads and writes the instance's linear memory, for imported functions that
+/// take a pointer and a length.
+pub type MemoryHostCall = dyn FnMut(&str, &str, &[Value], &mut [u8]) -> Result<Vec<Value>, Trap>;
+
+enum Host {
+    Plain(Box<HostCall>),
+    WithMemory(Box<MemoryHostCall>),
+}
 
 impl std::fmt::Debug for Host {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -312,7 +319,13 @@ impl Instance {
 
     /// Prepares `module` to run with `host` answering its imported functions.
     pub fn with_host(module: Module, limits: &Limits, host: Box<HostCall>) -> Result<Self, Trap> {
-        Self::prepare(module, limits, Some(Host(host)))
+        Self::prepare(module, limits, Some(Host::Plain(host)))
+    }
+
+    /// Prepares `module` to run with `host` answering its imported functions, given the
+    /// instance's linear memory on every call.
+    pub fn with_memory_host(module: Module, limits: &Limits, host: Box<MemoryHostCall>) -> Result<Self, Trap> {
+        Self::prepare(module, limits, Some(Host::WithMemory(host)))
     }
 
     fn prepare(module: Module, limits: &Limits, host: Option<Host>) -> Result<Self, Trap> {
@@ -504,11 +517,15 @@ impl Instance {
             .zip(&signature.params)
             .map(|(bits, value_type)| value_of(bits, *value_type))
             .collect();
+        let memory = &mut self.memory;
         let host = self
             .host
             .as_mut()
             .ok_or(Trap::Invalid("an imported function has no host to answer it"))?;
-        let results = (host.0)(&import.module, &import.name, &arguments)?;
+        let results = match host {
+            Host::Plain(call) => call(&import.module, &import.name, &arguments)?,
+            Host::WithMemory(call) => call(&import.module, &import.name, &arguments, memory)?,
+        };
         if results.len() != signature.results.len() {
             return Err(Trap::Invalid("a host function returned the wrong number of values"));
         }

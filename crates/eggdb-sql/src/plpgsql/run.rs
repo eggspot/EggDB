@@ -200,7 +200,12 @@ fn invoke_in(
             base_name(&definition.name)
         ),
         RoutineLanguage::Wasm => {
-            return crate::wasm_routines::invoke(&definition, call.arguments, &crate::wasm_routines::limits_for(settings));
+            return crate::wasm_routines::invoke(
+                &definition,
+                call.arguments,
+                &crate::wasm_routines::limits_for(settings),
+                settings,
+            );
         }
         RoutineLanguage::Tsql => {
             return crate::tsql::invoke_function(

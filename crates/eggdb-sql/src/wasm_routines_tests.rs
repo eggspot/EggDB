@@ -216,3 +216,27 @@ fn a_wasm_function_returning_a_table_yields_a_column_per_value() {
     )
     .is_err());
 }
+
+
+const CLOCK_MODULE: &str = "\\x0061736d010000000105016000017e0216010565676764620c636c6f636b5f6d6963726f73000003020100070701036e6f7700010a0601040010000b";
+
+#[test]
+fn host_functions_with_effects_need_a_declared_and_granted_capability() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    let refused = run(
+        &mut session,
+        &format!("CREATE FUNCTION wclock() RETURNS bigint LANGUAGE wasm AS '{CLOCK_MODULE}', 'now'"),
+    )
+    .expect_err("the capability is not declared");
+    assert_eq!(refused.state().code(), "42501", "{refused}");
+    run(
+        &mut session,
+        &format!(
+            "CREATE FUNCTION wclock() RETURNS bigint LANGUAGE wasm SET eggdb.wasm_capabilities = 'clock' AS '{CLOCK_MODULE}', 'now'"
+        ),
+    )
+    .expect("created with the capability");
+    let answer = run(&mut session, "SELECT wclock() > 0 AS ticking").expect("a superuser holds every capability");
+    assert!(answer.contains('t'), "{answer}");
+}

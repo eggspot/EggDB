@@ -14,7 +14,7 @@ mod float;
 mod run;
 
 pub use decode::{Module, ValueType, WasmError};
-pub use run::{HostCall, Instance, Limits, Trap, Value};
+pub use run::{HostCall, Instance, Limits, MemoryHostCall, Trap, Value};
 
 #[cfg(test)]
 mod tests;

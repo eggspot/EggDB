@@ -15,32 +15,171 @@ const MOST_MODULE_BYTES: usize = 64 << 20;
 const MICROS_FROM_1970_TO_2000: i64 = 946_684_800_000_000;
 const NOW_IMPORT: (&str, &str) = ("eggdb", "now_micros");
 const ABORT_IMPORT: (&str, &str) = ("env", "abort");
+const NOTICE_IMPORT: (&str, &str) = ("eggdb", "notice");
+const LOG_IMPORT: (&str, &str) = ("eggdb", "log");
+const RANDOM_IMPORT: (&str, &str) = ("eggdb", "random_bytes");
+const CLOCK_IMPORT: (&str, &str) = ("eggdb", "clock_micros");
+/// The setting that names the effects a function may have (on the function) and may be
+/// granted (on a role): `notice`, `log`, `random` and `clock`, separated by commas.
+pub(crate) const CAPABILITIES_SETTING: &str = "eggdb.wasm_capabilities";
+const MOST_MESSAGE_BYTES: u32 = 64 << 10;
+const MOST_RANDOM_BYTES: u32 = 64 << 10;
+
+/// An effect a `LANGUAGE wasm` function may have through a host function, granted per role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Capability {
+    Notice,
+    Log,
+    Random,
+    Clock,
+}
+
+impl Capability {
+    const ALL: [Self; 4] = [Self::Notice, Self::Log, Self::Random, Self::Clock];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Log => "log",
+            Self::Random => "random",
+            Self::Clock => "clock",
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+
+    fn of_import(module: &str, name: &str) -> Option<Self> {
+        match (module, name) {
+            NOTICE_IMPORT => Some(Self::Notice),
+            LOG_IMPORT => Some(Self::Log),
+            RANDOM_IMPORT => Some(Self::Random),
+            CLOCK_IMPORT => Some(Self::Clock),
+            _ => None,
+        }
+    }
+}
+
+/// The capabilities named in a `eggdb.wasm_capabilities` value, as bits.
+pub(crate) fn capability_bits(value: &str) -> u8 {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter_map(|word| {
+            if word == "all" {
+                return Some(Capability::ALL.iter().fold(0, |bits, capability| bits | capability.bit()));
+            }
+            Capability::ALL.iter().find(|capability| capability.name() == word).map(|capability| capability.bit())
+        })
+        .fold(0, |bits, bit| bits | bit)
+}
+
+fn declared_capabilities(definition: &RoutineDefinition) -> u8 {
+    definition
+        .settings
+        .iter()
+        .filter(|(name, _)| name == CAPABILITIES_SETTING)
+        .map(|(_, value)| capability_bits(value))
+        .fold(0, |bits, more| bits | more)
+}
+
+/// The effects a call of `definition` may have in this session: those the function declares
+/// that the session's role was granted (a superuser has every one).
+pub(crate) fn capabilities_for(settings: &crate::settings::Settings, definition: &RoutineDefinition) -> u8 {
+    let granted = if settings.is_superuser() {
+        u8::MAX
+    } else {
+        settings.wasm_ceiling.capabilities
+    };
+    declared_capabilities(definition) & granted
+}
 
 fn provided(module: &str, name: &str) -> Option<(Vec<ValueType>, Vec<ValueType>)> {
     match (module, name) {
-        NOW_IMPORT => Some((Vec::new(), vec![ValueType::I64])),
+        NOW_IMPORT | CLOCK_IMPORT => Some((Vec::new(), vec![ValueType::I64])),
         ABORT_IMPORT => Some((vec![ValueType::I32; 4], Vec::new())),
+        NOTICE_IMPORT | LOG_IMPORT => Some((vec![ValueType::I32; 2], Vec::new())),
+        RANDOM_IMPORT => Some((vec![ValueType::I32; 2], vec![ValueType::I32])),
         _ => None,
     }
 }
 
-fn check_imports(module: &Module) -> SqlResult<()> {
+fn check_imports(module: &Module, allowed: u8) -> SqlResult<()> {
     for (from, name) in module.imports() {
         let fits = provided(from, name).is_some_and(|wanted| module.import_types(from, name) == Some(wanted));
         if !fits {
             return Err(invalid(format!(
-                "the WebAssembly module imports {from}.{name}, which EggDB does not provide: a module may import eggdb.now_micros() -> i64 (the statement's time in microseconds since 1970) and env.abort(i32, i32, i32, i32), which traps"
+                "the WebAssembly module imports {from}.{name}, which EggDB does not provide: a module may import eggdb.now_micros() -> i64 (the statement's time in microseconds since 1970), env.abort(i32, i32, i32, i32), which traps, and, with the capability its function declares in eggdb.wasm_capabilities, eggdb.notice(i32, i32) (notice), eggdb.log(i32, i32) (log), eggdb.random_bytes(i32, i32) -> i32 (random) and eggdb.clock_micros() -> i64 (clock)"
             )));
+        }
+        if let Some(capability) = Capability::of_import(from, name)
+            && allowed & capability.bit() == 0
+        {
+            return Err(SqlError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!(
+                    "the WebAssembly module imports {from}.{name}, which needs the capability \"{}\" in the function's and the role's eggdb.wasm_capabilities",
+                    capability.name()
+                ),
+            ));
         }
     }
     Ok(())
 }
 
-fn host_for(now_micros: i64) -> Box<eggdb_wasm_vm::HostCall> {
-    Box::new(move |from: &str, name: &str, _: &[eggdb_wasm_vm::Value]| match (from, name) {
-        NOW_IMPORT => Ok(vec![eggdb_wasm_vm::Value::I64(now_micros)]),
-        _ => Err(eggdb_wasm_vm::Trap::Unreachable),
-    })
+fn message(memory: &[u8], pointer: &eggdb_wasm_vm::Value, length: &eggdb_wasm_vm::Value) -> Result<String, eggdb_wasm_vm::Trap> {
+    let (eggdb_wasm_vm::Value::I32(pointer), eggdb_wasm_vm::Value::I32(length)) = (pointer, length) else {
+        return Err(eggdb_wasm_vm::Trap::Unreachable);
+    };
+    let length = (*length as u32).min(MOST_MESSAGE_BYTES) as usize;
+    let start = *pointer as u32 as usize;
+    let bytes = start
+        .checked_add(length)
+        .and_then(|end| memory.get(start..end))
+        .ok_or(eggdb_wasm_vm::Trap::MemoryOutOfBounds)?;
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn host_for(now_micros: i64, settings: crate::settings::Settings) -> Box<eggdb_wasm_vm::MemoryHostCall> {
+    Box::new(
+        move |from: &str, name: &str, arguments: &[eggdb_wasm_vm::Value], memory: &mut [u8]| match (from, name) {
+            NOW_IMPORT => Ok(vec![eggdb_wasm_vm::Value::I64(now_micros)]),
+            CLOCK_IMPORT => {
+                let micros = eggdb_platform_core::time::SystemTime::now()
+                    .duration_since(eggdb_platform_core::time::UNIX_EPOCH)
+                    .map_or(0, |since| i64::try_from(since.as_micros()).unwrap_or(i64::MAX));
+                Ok(vec![eggdb_wasm_vm::Value::I64(micros)])
+            }
+            NOTICE_IMPORT | LOG_IMPORT => {
+                let [pointer, length] = arguments else {
+                    return Err(eggdb_wasm_vm::Trap::Unreachable);
+                };
+                let text = message(memory, pointer, length)?;
+                let level = if (from, name) == NOTICE_IMPORT {
+                    crate::plpgsql::RaiseLevel::Notice
+                } else {
+                    crate::plpgsql::RaiseLevel::Log
+                };
+                crate::plpgsql::push_notice(level, &text, &settings);
+                Ok(Vec::new())
+            }
+            RANDOM_IMPORT => {
+                let [eggdb_wasm_vm::Value::I32(pointer), eggdb_wasm_vm::Value::I32(length)] = arguments else {
+                    return Err(eggdb_wasm_vm::Trap::Unreachable);
+                };
+                let length = (*length as u32).min(MOST_RANDOM_BYTES) as usize;
+                let start = *pointer as u32 as usize;
+                let slot = start
+                    .checked_add(length)
+                    .and_then(|end| memory.get_mut(start..end))
+                    .ok_or(eggdb_wasm_vm::Trap::MemoryOutOfBounds)?;
+                let filled = crate::random::fill(slot).is_ok();
+                Ok(vec![eggdb_wasm_vm::Value::I32(if filled { length as i32 } else { -1 })])
+            }
+            _ => Err(eggdb_wasm_vm::Trap::Unreachable),
+        },
+    )
 }
 
 thread_local! {
@@ -170,12 +309,17 @@ pub(crate) struct WasmCeiling {
     fuel: Option<u64>,
     memory_pages: Option<u64>,
     call_depth: Option<u64>,
+    pub(crate) capabilities: u8,
 }
 
 impl WasmCeiling {
     pub(crate) fn of_settings(settings: &[(String, String)]) -> Self {
         let mut ceiling = Self::default();
         for (name, value) in settings {
+            if name == CAPABILITIES_SETTING {
+                ceiling.capabilities |= capability_bits(value);
+                continue;
+            }
             let Ok(number) = value.trim().parse::<u64>() else {
                 continue;
             };
@@ -253,7 +397,7 @@ pub(crate) fn check(definition: &RoutineDefinition) -> SqlResult<()> {
     }
     let (written, export) = parts(definition);
     let module = parsed(written)?;
-    check_imports(&module)?;
+    check_imports(&module, declared_capabilities(definition))?;
     let Some((params, results)) = module.export_types(export) else {
         return Err(invalid(format!(
             "the WebAssembly module exports no function named \"{export}\" over number types"
@@ -411,7 +555,12 @@ fn result_value(results: &[eggdb_wasm_vm::Value], sql_type: Option<SqlType>, ins
 
 /// Runs a `LANGUAGE wasm` function on a fresh instance of its module, within the default
 /// fuel, memory and call-depth limits; a trap fails the statement with 38000.
-pub(crate) fn invoke(definition: &RoutineDefinition, arguments: Vec<Value>, limits: &Limits) -> SqlResult<Returned> {
+pub(crate) fn invoke(
+    definition: &RoutineDefinition,
+    arguments: Vec<Value>,
+    limits: &Limits,
+    settings: &crate::settings::Settings,
+) -> SqlResult<Returned> {
     let nothing = || {
         if returns_set(definition) {
             Returned::Set(Vec::new())
@@ -434,9 +583,10 @@ pub(crate) fn invoke(definition: &RoutineDefinition, arguments: Vec<Value>, limi
     }
     let (written, export) = parts(definition);
     let module = parsed(written)?;
-    check_imports(&module)?;
+    check_imports(&module, capabilities_for(settings, definition))?;
     let now_micros = crate::datetime::statement_now().saturating_add(MICROS_FROM_1970_TO_2000);
-    let mut instance = Instance::with_host((*module).clone(), limits, host_for(now_micros)).map_err(trapped)?;
+    let mut instance =
+        Instance::with_memory_host((*module).clone(), limits, host_for(now_micros, settings.clone())).map_err(trapped)?;
     let mut values = Vec::with_capacity(arguments.len());
     for (value, parameter) in arguments.iter().zip(&definition.parameters) {
         if value.is_null() {

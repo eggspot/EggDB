@@ -3433,6 +3433,27 @@ parameters, D288) and its text and binary forms on the wire.
 `hstore_to_matrix(h)` and `%# h` give the pairs as a two-dimensional `text[]`,
 `{{key,value},...}`, and `{}` for an empty one.
 
+## WebAssembly functions
+
+`CREATE FUNCTION name (arguments) RETURNS type LANGUAGE wasm AS '\x0061736d...', 'export'` runs
+a WebAssembly module's exported function on EggDB's own interpreter, sandboxed: `boolean`,
+`smallint` and `integer` are `i32`, `bigint` is `i64`, `real` is `f32`, `double precision` is
+`f64`, and `text`, `varchar` and `bytea` are a pointer and a length in the module's memory
+(arguments go through its `eggdb_alloc(i32) -> i32` export). `RETURNS SETOF` and `RETURNS
+TABLE` functions take the row's index and return a row flag first. Each call runs within the
+fuel, memory and call-depth limits `eggdb.wasm_fuel`, `eggdb.wasm_memory_pages` and
+`eggdb.wasm_call_depth` set, which `ALTER ROLE ... SET` caps per role; a trap answers `38000`.
+
+A module may import `eggdb.now_micros() -> i64` (the statement's time) and `env.abort`, and,
+when its function declares the capability with `SET eggdb.wasm_capabilities = '...'` and the
+calling role was granted it (`ALTER ROLE r SET eggdb.wasm_capabilities = 'notice, random'`; a
+superuser holds every one), the host functions with effects: `eggdb.notice(i32, i32)` sends a
+`NOTICE` with the text at a pointer and length (`notice`), `eggdb.log(i32, i32)` a `LOG`
+message (`log`), `eggdb.random_bytes(i32, i32) -> i32` fills memory with random bytes and
+answers how many (`random`), and `eggdb.clock_micros() -> i64` reads the wall clock
+(`clock`). A function that imports one without declaring it is refused when created, and a
+call by a role without the grant answers `42501`.
+
 ## User aggregates
 
 `CREATE [OR REPLACE] AGGREGATE name (argument types) (SFUNC = f, STYPE = type [, INITCOND = '...']

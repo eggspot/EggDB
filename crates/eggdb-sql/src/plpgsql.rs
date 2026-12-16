@@ -19,7 +19,7 @@ pub(crate) use collections::{
 };
 pub(crate) use conditions::{condition_name, condition_states};
 pub(crate) use frame::{FrameVariable, RoutineFrame, row_record};
-pub(crate) use raise::{push_statement_notices, take_raised_notices};
+pub(crate) use raise::{push_notice, push_statement_notices, take_raised_notices};
 pub(crate) use run::{
     Call, DynamicCursors, OpenCursor, PlsqlTriggerCall, PlsqlTriggerEnd, Returned, TransactionControl,
     TransactionEnd, TriggerCall, invoke, invoke_nonatomic, local_program, local_routines,
