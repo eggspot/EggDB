@@ -1,4 +1,5 @@
 mod estimates;
+mod nested;
 mod expression_text;
 mod mysql_json;
 mod mysql_tree;
@@ -15,6 +16,7 @@ pub(crate) use oracle_plan::{
     plan_rows, written_plan_table,
 };
 pub(crate) use showplan::{showplan_all, showplan_text};
+pub(crate) use nested::SetOperationPlan;
 pub(crate) use subplans::{Subplan, explain_subplans};
 
 use crate::ast::{
@@ -263,6 +265,9 @@ fn explained(
     statement: &Statement,
     with_subplans: bool,
 ) -> SqlResult<ExplainedQuery> {
+    if with_subplans && let Some(query) = nested::explain_statement(reader, tables, statement)? {
+        return Ok(query);
+    }
     if with_subplans {
         execute::explain_with_subplans(reader, tables, statement)
     } else {
@@ -769,6 +774,17 @@ fn analyzed_lines_under(
 }
 
 fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed, costs: Option<&TableRows>) -> Vec<String> {
+    if query.has_nested() {
+        let mut lines = postgresql_step_lines(query, None, costs);
+        if let Some(first) = lines.first_mut() {
+            first.push_str(&actual_group(Measured::Ran(RowTimes {
+                first_row: analyzed.execution,
+                last_row: analyzed.execution,
+                rows: analyzed.rows,
+            })));
+        }
+        return lines;
+    }
     let measured = measured_steps(query, analyzed);
     let mut lines: Vec<String> = postgresql_step_lines(query, None, costs)
         .into_iter()
@@ -974,22 +990,174 @@ fn property_column(base: Option<usize>, level: usize) -> usize {
     arrow_column(base, level).map_or(2, |column| column + 6)
 }
 
+fn arrowed(base: Option<usize>, level: usize, text: &str) -> String {
+    match arrow_column(base, level) {
+        None => text.to_owned(),
+        Some(column) => format!("{}->  {text}", " ".repeat(column)),
+    }
+}
+
+fn quoted_label(label: &str) -> String {
+    if !label.is_empty() && label.chars().all(|character| character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_') {
+        label.to_owned()
+    } else {
+        format!("\"{}\"", label.replace('"', "\"\""))
+    }
+}
+
+fn derived_plan<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Option<&'q ExplainedQuery> {
+    query.derived_plans.iter().find(|(label, _)| *label == source.label).map(|(_, plan)| plan)
+}
+
+fn cte_scanned<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Option<&'q str> {
+    query.cte_scans.iter().find(|(label, _)| *label == source.label).map(|(_, name)| name.as_str())
+}
+
 fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Option<&TableRows>) -> Vec<String> {
+    if let Some(set) = &query.set_operation {
+        return set_operation_lines(query, set, base, costs);
+    }
     let all = steps(query);
     let estimated = costs.map(|table_rows| step_costs(query, &all, table_rows));
-    all.iter()
-        .enumerate()
-        .map(|(at, (level, step))| {
-            let mut line = match arrow_column(base, *level) {
+    let mut lines = Vec::with_capacity(all.len());
+    for (at, (level, step)) in all.iter().enumerate() {
+        let source = match step {
+            Step::Scan(source) | Step::FullScan(source) => Some(*source),
+            _ => None,
+        };
+        let nested = source.and_then(|source| derived_plan(query, source));
+        let text = match (source, nested) {
+            (Some(source), Some(_)) => format!("Subquery Scan on {}", quoted_label(&source.label)),
+            (Some(source), None) => match cte_scanned(query, source) {
+                Some(name) if name == source.label => format!("CTE Scan on {}", quoted_label(name)),
+                Some(name) => format!("CTE Scan on {} {}", quoted_label(name), quoted_label(&source.label)),
                 None => postgresql_step(step),
-                Some(column) => format!("{}->  {}", " ".repeat(column), postgresql_step(step)),
-            };
-            if let Some(cost) = estimated.as_ref().and_then(|estimated| estimated.get(at)) {
-                line.push_str(&cost.group());
+            },
+            _ => postgresql_step(step),
+        };
+        let mut line = arrowed(base, *level, &text);
+        if let Some(cost) = estimated.as_ref().and_then(|estimated| estimated.get(at)) {
+            line.push_str(&cost.group());
+        }
+        lines.push(line);
+        if let Some(plan) = nested {
+            let child = arrow_column(base, level + 1);
+            let mut child_lines = postgresql_step_lines(plan, child, costs);
+            add_subplans(plan, child, &mut child_lines, None, costs);
+            lines.extend(child_lines);
+        }
+    }
+    if !query.ctes.is_empty() {
+        let column = property_column(base, 0);
+        let indent = " ".repeat(column);
+        let mut sections = Vec::new();
+        for (name, plan) in &query.ctes {
+            sections.push(format!("{indent}CTE {}", quoted_label(name)));
+            let child = Some(column + 2);
+            let mut child_lines = postgresql_step_lines(plan, child, costs);
+            add_subplans(plan, child, &mut child_lines, None, costs);
+            sections.extend(child_lines);
+        }
+        let below = lines.split_off(1.min(lines.len()));
+        lines.extend(sections);
+        lines.extend(below);
+    }
+    lines
+}
+
+fn set_operation_node(set: &SetOperationPlan) -> Option<&'static str> {
+    match (set.operator, set.all) {
+        (crate::ast::SetOperator::Union, true) => None,
+        (crate::ast::SetOperator::Union, false) => Some("HashAggregate"),
+        (crate::ast::SetOperator::Intersect, false) => Some("HashSetOp Intersect"),
+        (crate::ast::SetOperator::Intersect, true) => Some("HashSetOp Intersect All"),
+        (crate::ast::SetOperator::Except, false) => Some("HashSetOp Except"),
+        (crate::ast::SetOperator::Except, true) => Some("HashSetOp Except All"),
+    }
+}
+
+fn set_operation_costs(query: &ExplainedQuery, set: &SetOperationPlan, table_rows: &TableRows) -> Vec<NodeCost> {
+    let branches: Vec<NodeCost> = set.branches.iter().map(|branch| root_cost(branch, table_rows)).collect();
+    let append = branches.iter().fold(NodeCost::default(), |sum, branch| NodeCost {
+        startup: sum.startup,
+        total: sum.total + branch.total,
+        rows: sum.rows + branch.rows,
+        width: sum.width.max(branch.width),
+    });
+    let mut chain = vec![append];
+    if set_operation_node(set).is_some() {
+        let rows = match set.operator {
+            crate::ast::SetOperator::Union => append.rows,
+            _ => branches.first().map_or(0.0, |first| first.rows),
+        };
+        let hashed = append.total + estimates::ROW_COST * append.rows;
+        chain.insert(0, NodeCost { startup: hashed, total: hashed, rows, width: append.width });
+    }
+    let below = chain[0];
+    if query.sorted {
+        let sorted = below.total + estimates::sort_cost(below.rows);
+        chain.insert(0, NodeCost { startup: sorted, total: sorted + estimates::ROW_COST * below.rows, ..below });
+    }
+    if query.limited {
+        let below = chain[0];
+        let left = (below.rows - query.row_offset as f64).max(0.0);
+        let rows = query.row_limit.map_or(left, |limit| left.min(limit as f64));
+        chain.insert(0, NodeCost { rows, ..below });
+    }
+    chain
+}
+
+fn root_cost(query: &ExplainedQuery, table_rows: &TableRows) -> NodeCost {
+    match &query.set_operation {
+        Some(set) => set_operation_costs(query, set, table_rows).first().copied().unwrap_or_default(),
+        None => {
+            let all = steps(query);
+            step_costs(query, &all, table_rows).first().copied().unwrap_or_default()
+        }
+    }
+}
+
+fn set_operation_lines(query: &ExplainedQuery, set: &SetOperationPlan, base: Option<usize>, costs: Option<&TableRows>) -> Vec<String> {
+    let estimated = costs.map(|table_rows| set_operation_costs(query, set, table_rows));
+    let mut nodes: Vec<&str> = Vec::new();
+    if query.limited {
+        nodes.push("Limit");
+    }
+    if query.sorted {
+        nodes.push("Sort");
+    }
+    if let Some(node) = set_operation_node(set) {
+        nodes.push(node);
+    }
+    nodes.push("Append");
+    let mut lines = Vec::new();
+    for (level, node) in nodes.iter().enumerate() {
+        let mut line = arrowed(base, level, node);
+        if let Some(cost) = estimated.as_ref().and_then(|estimated| estimated.get(level)) {
+            line.push_str(&cost.group());
+        }
+        lines.push(line);
+    }
+    let append_level = nodes.len() - 1;
+    let wrapped = set.operator != crate::ast::SetOperator::Union;
+    for (number, branch) in set.branches.iter().enumerate() {
+        let child_level = append_level + 1;
+        let plan_level = if wrapped {
+            let mut line = arrowed(base, child_level, &format!("Subquery Scan on \"*SELECT* {}\"", number + 1));
+            if let Some(table_rows) = costs {
+                line.push_str(&root_cost(branch, table_rows).group());
             }
-            line
-        })
-        .collect()
+            lines.push(line);
+            child_level + 1
+        } else {
+            child_level
+        };
+        let child = arrow_column(base, plan_level);
+        let mut child_lines = postgresql_step_lines(branch, child, costs);
+        add_subplans(branch, child, &mut child_lines, None, costs);
+        lines.extend(child_lines);
+    }
+    lines
 }
 
 /// A node's estimate as PostgreSQL prints it: the cost before its first row and of all its
@@ -1126,6 +1294,14 @@ fn step_costs(query: &ExplainedQuery, all: &[(usize, Step<'_>)], table_rows: &Ta
                     total,
                     rows,
                     width: first.width + inner.width,
+                }
+            }
+            Step::Scan(source) | Step::FullScan(source) if derived_plan(query, source).is_some() => {
+                let nested = derived_plan(query, source).map(|plan| root_cost(plan, table_rows)).unwrap_or_default();
+                NodeCost {
+                    startup: nested.startup,
+                    total: nested.total + estimates::ROW_COST * nested.rows,
+                    ..nested
                 }
             }
             Step::Scan(source) | Step::FullScan(source) => {

@@ -1453,6 +1453,30 @@ fn explains_as_subplans(select: &Select) -> bool {
         && select_expressions(select).all(subqueries_explain_as_subplans)
 }
 
+/// Explains `query`, a lone `SELECT` with its WITH tables, after its derived tables and WITH
+/// tables become the intermediate tables EXPLAIN reads their columns from (their rows are not
+/// computed).
+pub(crate) fn explain_prepared_query(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    query: &Query,
+    explain: &mut dyn FnMut(&dyn KeyValueRead, &mut TableCache, &Select) -> SqlResult<crate::execute::ExplainedQuery>,
+) -> SqlResult<crate::execute::ExplainedQuery> {
+    let names = TempTableNames::default();
+    let env = Env {
+        reader,
+        names: &names,
+        columns_only: true,
+    };
+    let mut prepared = Prepared::new();
+    let (prepared_query, _) = prepare_query(&env, tables, query, None, None, &mut prepared)?;
+    let SetExpr::Select(select) = &prepared_query.body else {
+        return Err(subplans_not_supported());
+    };
+    let overlay = Overlay::new(reader, &prepared.temp);
+    explain(&overlay, tables, select)
+}
+
 pub(crate) fn prepare_for_explain(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,

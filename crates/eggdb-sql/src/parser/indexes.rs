@@ -589,6 +589,7 @@ impl Parser<'_> {
         if !(self.is_word("select")
             || self.is_word("update")
             || self.is_word("delete")
+            || (self.postgresql() && (self.is_word("with") || self.peek_kind() == &TokenKind::LeftParen))
             || self.at_table_query_at(0))
         {
             return Err(

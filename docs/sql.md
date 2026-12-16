@@ -1673,7 +1673,13 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   a `SubPlan n` evaluated per row. The step that uses them carries a `Filter:` line when its
   `WHERE` names one (other steps still print no conditions), a nested subquery is numbered
   before the one holding it, and `EXPLAIN ANALYZE` gives each subplan's top node
-  `(actual time=a..b rows=n loops=n)` per run, averaged over its `loops` (D327).
+  `(actual time=a..b rows=n loops=n)` per run, averaged over its `loops` (D327). A derived
+  table is a `Subquery Scan on alias` over its own plan (EggDB computes it before the query that
+  reads it), a `WITH` table is a `CTE Scan on name` with its plan under `CTE name` below the top
+  node, and a set operation is an `Append` of its branches' plans, under `HashAggregate` for
+  `UNION` and `HashSetOp Intersect` or `HashSetOp Except` (with `All`) over `Subquery Scan on
+  "*SELECT* n"` branches, with `Sort` and `Limit` above for its `ORDER BY` and `LIMIT`.
+  `WITH RECURSIVE` and subqueries in expressions of such queries answer `0A000`.
 - `DROP TABLE [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`: removes the definition and every
   row, in one transaction, and the sequences its columns own. A table another table's foreign
   key references, or whose owned sequence another table's default uses, is `2BP01` unless

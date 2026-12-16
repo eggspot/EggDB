@@ -896,3 +896,32 @@ fn explain_analyze_times_the_sort_and_join_inside_a_subplan() {
         .unwrap_or_default();
     assert!(join_line.contains("(actual time="), "{joined}");
 }
+
+#[test]
+fn explain_shows_derived_tables_with_tables_and_set_operations() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    assert_eq!(
+        plan(&mut session, "EXPLAIN SELECT * FROM (SELECT ten FROM tenk1 ORDER BY ten) AS d"),
+        ["Subquery Scan on d", "  ->  Sort", "        ->  Seq Scan on tenk1"]
+    );
+    assert_eq!(
+        plan(&mut session, "EXPLAIN WITH w AS (SELECT four FROM tenk1) SELECT * FROM w"),
+        ["CTE Scan on w", "  CTE w", "    ->  Seq Scan on tenk1"]
+    );
+    assert_eq!(
+        plan(&mut session, "EXPLAIN SELECT ten FROM tenk1 UNION SELECT ten FROM onek"),
+        ["HashAggregate", "  ->  Append", "        ->  Seq Scan on tenk1", "        ->  Seq Scan on onek"]
+    );
+    assert_eq!(
+        plan(&mut session, "EXPLAIN SELECT ten FROM tenk1 INTERSECT SELECT ten FROM onek"),
+        [
+            "HashSetOp Intersect",
+            "  ->  Append",
+            "        ->  Subquery Scan on \"*SELECT* 1\"",
+            "              ->  Seq Scan on tenk1",
+            "        ->  Subquery Scan on \"*SELECT* 2\"",
+            "              ->  Seq Scan on onek",
+        ]
+    );
+}

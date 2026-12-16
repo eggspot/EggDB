@@ -3839,6 +3839,17 @@ pub(crate) struct ExplainedQuery {
     pub(crate) row_offset: u64,
     pub(crate) subplans: Vec<crate::explain::Subplan>,
     pub(crate) grouping: Option<crate::explain::ExplainedGrouping>,
+    pub(crate) set_operation: Option<Box<crate::explain::SetOperationPlan>>,
+    pub(crate) derived_plans: Vec<(String, ExplainedQuery)>,
+    pub(crate) cte_scans: Vec<(String, String)>,
+    pub(crate) ctes: Vec<(String, ExplainedQuery)>,
+}
+
+impl ExplainedQuery {
+    /// Whether the plan holds plans of its own: a set operation, derived tables or WITH tables.
+    pub(crate) fn has_nested(&self) -> bool {
+        self.set_operation.is_some() || !self.derived_plans.is_empty() || !self.ctes.is_empty()
+    }
 }
 
 pub(crate) fn explain_select(
@@ -3908,7 +3919,7 @@ fn write_with_subqueries(
     crate::subquery::needs_preparation(&select).then_some(select)
 }
 
-fn union_branches(query: &Select) -> Option<Vec<&Select>> {
+pub(crate) fn union_branches(query: &Select) -> Option<Vec<&Select>> {
     let from = query.from.as_ref()?;
     if !from.joins.is_empty() {
         return None;
