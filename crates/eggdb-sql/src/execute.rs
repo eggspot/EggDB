@@ -3842,13 +3842,18 @@ pub(crate) struct ExplainedQuery {
     pub(crate) set_operation: Option<Box<crate::explain::SetOperationPlan>>,
     pub(crate) derived_plans: Vec<(String, ExplainedQuery)>,
     pub(crate) cte_scans: Vec<(String, String)>,
+    pub(crate) worktable_scans: Vec<(String, String)>,
     pub(crate) ctes: Vec<(String, ExplainedQuery)>,
+    pub(crate) recursive_union: Option<Box<(ExplainedQuery, ExplainedQuery)>>,
 }
 
 impl ExplainedQuery {
     /// Whether the plan holds plans of its own: a set operation, derived tables or WITH tables.
     pub(crate) fn has_nested(&self) -> bool {
-        self.set_operation.is_some() || !self.derived_plans.is_empty() || !self.ctes.is_empty()
+        self.set_operation.is_some()
+            || self.recursive_union.is_some()
+            || !self.derived_plans.is_empty()
+            || !self.ctes.is_empty()
     }
 }
 

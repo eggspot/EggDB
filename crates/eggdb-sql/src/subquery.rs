@@ -1956,7 +1956,7 @@ fn dialect_of(query: &Query) -> Option<Dialect> {
     }
 }
 
-fn references_table(query: &Query, name: &str) -> bool {
+pub(crate) fn references_table(query: &Query, name: &str) -> bool {
     let mut found = false;
     for table in &query.with {
         found |= table.name.text != name && references_table(&table.query, name);

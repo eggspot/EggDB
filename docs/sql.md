@@ -1679,7 +1679,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   node, and a set operation is an `Append` of its branches' plans, under `HashAggregate` for
   `UNION` and `HashSetOp Intersect` or `HashSetOp Except` (with `All`) over `Subquery Scan on
   "*SELECT* n"` branches, with `Sort` and `Limit` above for its `ORDER BY` and `LIMIT`.
-  `WITH RECURSIVE` and subqueries in expressions of such queries answer `0A000`.
+  A recursive `WITH` table is a `Recursive Union` of its first part and a `WorkTable Scan` of
+  the rows found so far.
 - `DROP TABLE [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`: removes the definition and every
   row, in one transaction, and the sequences its columns own. A table another table's foreign
   key references, or whose owned sequence another table's default uses, is `2BP01` unless

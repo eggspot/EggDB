@@ -925,3 +925,22 @@ fn explain_shows_derived_tables_with_tables_and_set_operations() {
         ]
     );
 }
+
+#[test]
+fn explain_shows_recursive_with_tables_and_subqueries_beside_derived_tables() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    assert_eq!(
+        plan(
+            &mut session,
+            "EXPLAIN WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3) SELECT * FROM n",
+        ),
+        ["CTE Scan on n", "  CTE n", "    ->  Recursive Union", "          ->  Result", "          ->  WorkTable Scan on n"]
+    );
+    let with_subquery = plan(
+        &mut session,
+        "EXPLAIN SELECT * FROM (SELECT ten FROM tenk1) AS d WHERE d.ten IN (SELECT ten FROM onek)",
+    );
+    assert_eq!(with_subquery.first().map(String::as_str), Some("Subquery Scan on d"), "{with_subquery:?}");
+    assert!(with_subquery.iter().any(|line| line.contains("SubPlan")), "{with_subquery:?}");
+}

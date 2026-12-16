@@ -41,7 +41,7 @@ pub(crate) fn explain_statement(
     match statement {
         Statement::Query(query) => explain_query(reader, tables, query, &[]).map(Some),
         Statement::Select(select) if reads_derived_tables(select) && crate::execute::union_branches(select).is_none() => {
-            explain_select(reader, tables, select, &[]).map(Some)
+            explain_select(reader, tables, select, &[], None).map(Some)
         }
         _ => Ok(None),
     }
@@ -63,19 +63,48 @@ fn with_scope(query: &Query, ctes: &[CommonTable]) -> Query {
     scoped
 }
 
-fn explain_query(reader: &dyn KeyValueRead, tables: &mut TableCache, query: &Query, outer: &[CommonTable]) -> SqlResult<ExplainedQuery> {
-    if query.recursive {
-        return Err(not_supported("WITH RECURSIVE"));
+fn recursive_plan(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    cte: &CommonTable,
+    earlier: &[CommonTable],
+) -> SqlResult<ExplainedQuery> {
+    let SetExpr::Operation(operation) = &cte.query.body else {
+        return Err(not_supported("a recursive WITH table that is not a UNION"));
+    };
+    if operation.operator != SetOperator::Union {
+        return Err(not_supported("a recursive WITH table that is not a UNION"));
     }
+    let mut in_scope = earlier.to_vec();
+    let non_recursive = match &operation.left {
+        SetExpr::Select(select) => explain_select(reader, tables, select, &in_scope, None)?,
+        SetExpr::Query(query) => explain_query(reader, tables, query, &in_scope)?,
+        SetExpr::Operation(_) => return Err(not_supported("a recursive WITH table whose first part is a set operation")),
+    };
+    in_scope.push(cte.clone());
+    let SetExpr::Select(recursive) = &operation.right else {
+        return Err(not_supported("a recursive WITH table whose recursive part is not a SELECT"));
+    };
+    let recursive = explain_select(reader, tables, recursive, &in_scope, Some(&cte.name.text))?;
+    let mut plan = ExplainedQuery::default();
+    plan.recursive_union = Some(Box::new((non_recursive, recursive)));
+    Ok(plan)
+}
+
+fn explain_query(reader: &dyn KeyValueRead, tables: &mut TableCache, query: &Query, outer: &[CommonTable]) -> SqlResult<ExplainedQuery> {
     let mut ctes: Vec<CommonTable> = outer.to_vec();
     let mut cte_plans = Vec::with_capacity(query.with.len());
     for cte in &query.with {
-        let plan = explain_query(reader, tables, &cte.query, &ctes)?;
+        let plan = if query.recursive && crate::subquery::references_table(&cte.query, &cte.name.text) {
+            recursive_plan(reader, tables, cte, &ctes)?
+        } else {
+            explain_query(reader, tables, &cte.query, &ctes)?
+        };
         cte_plans.push((cte.name.text.clone(), plan));
         ctes.push(cte.clone());
     }
     let mut explained = match &query.body {
-        SetExpr::Select(select) => explain_select(reader, tables, select, &ctes)?,
+        SetExpr::Select(select) => explain_select(reader, tables, select, &ctes, None)?,
         SetExpr::Query(inner) => explain_query(reader, tables, inner, &ctes)?,
         SetExpr::Operation(_) => {
             let mut plan = ExplainedQuery::default();
@@ -115,7 +144,7 @@ fn set_operation(reader: &dyn KeyValueRead, tables: &mut TableCache, body: &SetE
     let mut planned = Vec::with_capacity(leaves.len());
     for leaf in leaves {
         planned.push(match leaf {
-            SetExpr::Select(select) => explain_select(reader, tables, select, ctes)?,
+            SetExpr::Select(select) => explain_select(reader, tables, select, ctes, None)?,
             SetExpr::Query(query) => explain_query(reader, tables, query, ctes)?,
             nested @ SetExpr::Operation(_) => {
                 let mut plan = ExplainedQuery::default();
@@ -131,7 +160,29 @@ fn set_operation(reader: &dyn KeyValueRead, tables: &mut TableCache, body: &SetE
     })
 }
 
-fn explain_select(reader: &dyn KeyValueRead, tables: &mut TableCache, select: &Select, ctes: &[CommonTable]) -> SqlResult<ExplainedQuery> {
+fn with_prepared_names(original: &Select, prepared: &Select) -> Select {
+    let mut renamed = original.clone();
+    if let (Some(from), Some(prepared_from)) = (&mut renamed.from, &prepared.from) {
+        let prepared_tables = std::iter::once(&prepared_from.first).chain(prepared_from.joins.iter().map(|join| &join.table));
+        let tables = std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
+        for (table, prepared_table) in tables.zip(prepared_tables) {
+            if table.alias.is_none() {
+                table.alias = prepared_table.alias.clone().or_else(|| Some(table.name.text.clone()));
+            }
+            table.name.text = prepared_table.name.text.clone();
+            table.derived = None;
+        }
+    }
+    renamed
+}
+
+fn explain_select(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    select: &Select,
+    ctes: &[CommonTable],
+    worktable: Option<&str>,
+) -> SqlResult<ExplainedQuery> {
     let nested = reads_derived_tables(select) || names_common_table(select, ctes);
     if !nested {
         return if crate::subquery::needs_preparation(select) {
@@ -140,12 +191,15 @@ fn explain_select(reader: &dyn KeyValueRead, tables: &mut TableCache, select: &S
             crate::execute::explain_select(reader, tables, select)
         };
     }
-    if crate::subquery::select_expressions(select).any(crate::subquery::mentions_subquery) {
-        return Err(not_supported("a subquery in an expression of a query that reads derived tables or WITH tables"));
-    }
-    let scoped = with_scope(&Query::of_select(select.clone(), 0), ctes);
-    let mut explained = crate::subquery::explain_prepared_query(reader, tables, &scoped, &mut |reader, tables, rewritten| {
-        crate::execute::explain_select(reader, tables, rewritten)
+    let with_subqueries = crate::subquery::select_expressions(select).any(crate::subquery::mentions_subquery);
+    let mut scoped = with_scope(&Query::of_select(select.clone(), 0), ctes);
+    scoped.recursive = worktable.is_some();
+    let mut explained = crate::subquery::explain_prepared_query(reader, tables, &scoped, &mut |reader, tables, prepared| {
+        if with_subqueries {
+            super::explain_subplans(reader, tables, &with_prepared_names(select, prepared))
+        } else {
+            crate::execute::explain_select(reader, tables, prepared)
+        }
     })?;
     let Some(from) = &select.from else {
         return Ok(explained);
@@ -158,8 +212,10 @@ fn explain_select(reader: &dyn KeyValueRead, tables: &mut TableCache, select: &S
                 explained.derived_plans.push((label, plan));
             }
             None => {
-                if ctes.iter().any(|cte| cte.name.text == table.name.text) {
-                    let label = table.alias.clone().unwrap_or_else(|| table.name.text.clone());
+                let label = table.alias.clone().unwrap_or_else(|| table.name.text.clone());
+                if worktable == Some(table.name.text.as_str()) {
+                    explained.worktable_scans.push((label, table.name.text.clone()));
+                } else if ctes.iter().any(|cte| cte.name.text == table.name.text) {
                     explained.cte_scans.push((label, table.name.text.clone()));
                 }
             }

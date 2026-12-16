@@ -1009,13 +1009,48 @@ fn derived_plan<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Opti
     query.derived_plans.iter().find(|(label, _)| *label == source.label).map(|(_, plan)| plan)
 }
 
-fn cte_scanned<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Option<&'q str> {
-    query.cte_scans.iter().find(|(label, _)| *label == source.label).map(|(_, name)| name.as_str())
+fn cte_scanned<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Option<(&'static str, &'q str)> {
+    query
+        .worktable_scans
+        .iter()
+        .find(|(label, _)| *label == source.label)
+        .map(|(_, name)| ("WorkTable Scan", name.as_str()))
+        .or_else(|| {
+            query
+                .cte_scans
+                .iter()
+                .find(|(label, _)| *label == source.label)
+                .map(|(_, name)| ("CTE Scan", name.as_str()))
+        })
 }
 
 fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Option<&TableRows>) -> Vec<String> {
     if let Some(set) = &query.set_operation {
         return set_operation_lines(query, set, base, costs);
+    }
+    if let Some(parts) = &query.recursive_union {
+        let (non_recursive, recursive) = parts.as_ref();
+        let mut line = arrowed(base, 0, "Recursive Union");
+        if let Some(table_rows) = costs {
+            let (first, second) = (root_cost(non_recursive, table_rows), root_cost(recursive, table_rows));
+            line.push_str(
+                &NodeCost {
+                    startup: first.startup,
+                    total: first.total + second.total * 10.0,
+                    rows: first.rows + second.rows * 10.0,
+                    width: first.width.max(second.width),
+                }
+                .group(),
+            );
+        }
+        let mut lines = vec![line];
+        for part in [non_recursive, recursive] {
+            let child = arrow_column(base, 1);
+            let mut child_lines = postgresql_step_lines(part, child, costs);
+            add_subplans(part, child, &mut child_lines, None, costs);
+            lines.extend(child_lines);
+        }
+        return lines;
     }
     let all = steps(query);
     let estimated = costs.map(|table_rows| step_costs(query, &all, table_rows));
@@ -1029,8 +1064,8 @@ fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Opt
         let text = match (source, nested) {
             (Some(source), Some(_)) => format!("Subquery Scan on {}", quoted_label(&source.label)),
             (Some(source), None) => match cte_scanned(query, source) {
-                Some(name) if name == source.label => format!("CTE Scan on {}", quoted_label(name)),
-                Some(name) => format!("CTE Scan on {} {}", quoted_label(name), quoted_label(&source.label)),
+                Some((node, name)) if name == source.label => format!("{node} on {}", quoted_label(name)),
+                Some((node, name)) => format!("{node} on {} {}", quoted_label(name), quoted_label(&source.label)),
                 None => postgresql_step(step),
             },
             _ => postgresql_step(step),
@@ -1108,6 +1143,15 @@ fn set_operation_costs(query: &ExplainedQuery, set: &SetOperationPlan, table_row
 }
 
 fn root_cost(query: &ExplainedQuery, table_rows: &TableRows) -> NodeCost {
+    if let Some(parts) = &query.recursive_union {
+        let (first, second) = (root_cost(&parts.0, table_rows), root_cost(&parts.1, table_rows));
+        return NodeCost {
+            startup: first.startup,
+            total: first.total + second.total * 10.0,
+            rows: first.rows + second.rows * 10.0,
+            width: first.width.max(second.width),
+        };
+    }
     match &query.set_operation {
         Some(set) => set_operation_costs(query, set, table_rows).first().copied().unwrap_or_default(),
         None => {
