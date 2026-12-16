@@ -120,6 +120,12 @@ const AGGREGATES: &[&str] = &[
     "jsonb_object_agg",
 ];
 
+enum SampleMethod {
+    Percent,
+    Rows,
+    Time,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
     Or,
@@ -3289,9 +3295,16 @@ impl<'t> Parser<'t> {
 
     fn table_sample(&mut self, table: &str, alias: &str) -> SqlResult<TableReference> {
         self.at += 1;
-        if !(self.take_word("bernoulli") || self.take_word("system")) && !self.sqlserver() {
-            return Err(self.not_supported("TABLESAMPLE methods other than BERNOULLI and SYSTEM"));
-        }
+        let by_postgresql = matches!(self.dialect, Dialect::PostgreSql);
+        let method = if self.take_word("bernoulli") || self.take_word("system") || self.sqlserver() {
+            SampleMethod::Percent
+        } else if by_postgresql && self.take_word("system_rows") {
+            SampleMethod::Rows
+        } else if by_postgresql && self.take_word("system_time") {
+            SampleMethod::Time
+        } else {
+            return Err(self.not_supported("TABLESAMPLE methods other than BERNOULLI, SYSTEM, SYSTEM_ROWS and SYSTEM_TIME"));
+        };
         self.expect(&TokenKind::LeftParen)?;
         let start = self.peek().start;
         self.expression()?;
@@ -3318,10 +3331,27 @@ impl<'t> Parser<'t> {
             Dialect::SqlServer => format!("[{}]", alias.replace(']', "]]")),
             _ => format!("\"{}\"", alias.replace('"', "\"\"")),
         };
-        let text = format!(
-            "(SELECT * FROM {table} WHERE {}({percent}, {seed}) = 1) {quoted}",
-            crate::table_sample::FUNCTION
-        );
+        let text = match method {
+            SampleMethod::Percent => format!(
+                "(SELECT * FROM {table} WHERE {}({percent}, {seed}) = 1) {quoted}",
+                crate::table_sample::FUNCTION
+            ),
+            SampleMethod::Rows => format!(
+                "(SELECT * FROM {table} ORDER BY {}({seed}) LIMIT {}({percent})) {quoted}",
+                crate::table_sample::ORDER_FUNCTION,
+                crate::table_sample::ROWS_FUNCTION
+            ),
+            SampleMethod::Time if seed != "NULL" => {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "tablesample method system_time does not support REPEATABLE",
+                ));
+            }
+            SampleMethod::Time => format!(
+                "(SELECT * FROM {table} WHERE {}({percent}) = 1) {quoted}",
+                crate::table_sample::TIME_FUNCTION
+            ),
+        };
         let tokens = crate::lexer::tokenize_in(&text, self.dialect)?;
         let mut parser = Parser::new(&text, &tokens).in_dialect(self.dialect);
         parser.derived_table()

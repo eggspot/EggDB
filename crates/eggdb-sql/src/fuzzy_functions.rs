@@ -7,7 +7,7 @@ const MAX_LEVENSHTEIN_CHARACTERS: usize = 255;
 const MAX_METAPHONE_LENGTH: i64 = 255;
 const MAX_TRIGRAM_CHARACTERS: usize = 1 << 16;
 
-const FUNCTIONS: [&str; 10] = [
+const FUNCTIONS: [&str; 12] = [
     "levenshtein",
     "levenshtein_less_equal",
     "soundex",
@@ -18,12 +18,14 @@ const FUNCTIONS: [&str; 10] = [
     "strict_word_similarity",
     "show_trgm",
     "similarity_dist",
+    "dmetaphone",
+    "dmetaphone_alt",
 ];
 
 pub(crate) fn result_type(name: &str) -> Option<SqlType> {
     match name {
         "levenshtein" | "levenshtein_less_equal" | "difference" => Some(SqlType::Integer),
-        "soundex" | "metaphone" => Some(SqlType::Text),
+        "soundex" | "metaphone" | "dmetaphone" | "dmetaphone_alt" => Some(SqlType::Text),
         "similarity" | "word_similarity" | "strict_word_similarity" | "similarity_dist" => {
             Some(SqlType::Real)
         }
@@ -82,6 +84,8 @@ fn call(name: &str, values: &[Value]) -> SqlResult<Value> {
             levenshtein_value(left, right, costs, Some(most))
         }
         ("soundex", [word]) => Ok(Value::Text(soundex(word))),
+        ("dmetaphone", [word]) => Ok(Value::Text(crate::double_metaphone::double_metaphone(word).0)),
+        ("dmetaphone_alt", [word]) => Ok(Value::Text(crate::double_metaphone::double_metaphone(word).1)),
         ("difference", [left, right]) => {
             let (left, right) = (soundex(left), soundex(right));
             let same = left

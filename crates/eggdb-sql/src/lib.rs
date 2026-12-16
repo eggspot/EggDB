@@ -75,6 +75,10 @@ mod collations;
 mod column_lineage;
 mod compiled_filter;
 mod fuzzy_functions;
+mod double_metaphone;
+mod pgcrypto;
+mod unaccent;
+mod uuid_ossp;
 mod generated_columns;
 #[cfg(test)]
 mod generated_columns_tests;
@@ -319,6 +323,8 @@ mod with_statement;
 
 #[cfg(test)]
 mod arrays_tests;
+#[cfg(test)]
+mod contrib_extension_tests;
 #[cfg(test)]
 mod user_aggregates_tests;
 #[cfg(test)]

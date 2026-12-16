@@ -66,7 +66,7 @@ impl Thesaurus {
             return Ok(None);
         }
         match subdictionary.recognize(word) {
-            Recognition::Lexeme(lexeme) => Ok(Some(lexeme)),
+            Recognition::Lexeme(lexeme) | Recognition::Filtered(lexeme) => Ok(Some(lexeme)),
             Recognition::Stop => Err(rule_error("sample", word, "is a stop word; use \"?\" to stand for one", rule)),
             Recognition::Unknown => Err(rule_error("sample", word, "isn't recognized by subdictionary", rule)),
         }
@@ -77,7 +77,7 @@ impl Thesaurus {
             return Ok((!kept.is_empty()).then(|| kept.to_lowercase()));
         }
         match subdictionary.recognize(word) {
-            Recognition::Lexeme(lexeme) => Ok(Some(lexeme)),
+            Recognition::Lexeme(lexeme) | Recognition::Filtered(lexeme) => Ok(Some(lexeme)),
             Recognition::Stop => Ok(None),
             Recognition::Unknown => Err(rule_error("substitute", word, "isn't recognized by subdictionary", rule)),
         }

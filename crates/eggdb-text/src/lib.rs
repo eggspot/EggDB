@@ -182,6 +182,44 @@ pub fn normalize(text: &str, form: Form) -> String {
     }
 }
 
+/// `text` without its accents, as PostgreSQL's `unaccent` dictionary makes it: each letter
+/// decomposed and its combining marks dropped, and the letters that do not decompose
+/// (`ß`, `æ`, `ø`, `đ`, `ł`, `þ` and the like) spelled with plain letters.
+pub fn unaccent(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for character in decompose(text, true).into_iter().filter_map(char::from_u32) {
+        if combining_class(character) != 0 || ('\u{300}'..='\u{36f}').contains(&character) {
+            continue;
+        }
+        match character {
+            'ß' => out.push_str("ss"),
+            'ẞ' => out.push_str("SS"),
+            'æ' => out.push_str("ae"),
+            'Æ' => out.push_str("AE"),
+            'œ' => out.push_str("oe"),
+            'Œ' => out.push_str("OE"),
+            'ø' => out.push('o'),
+            'Ø' => out.push('O'),
+            'đ' | 'ð' => out.push('d'),
+            'Đ' | 'Ð' => out.push('D'),
+            'ł' => out.push('l'),
+            'Ł' => out.push('L'),
+            'þ' => out.push_str("th"),
+            'Þ' => out.push_str("TH"),
+            'ħ' => out.push('h'),
+            'Ħ' => out.push('H'),
+            'ı' => out.push('i'),
+            'ŧ' => out.push('t'),
+            'Ŧ' => out.push('T'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Whether `text` is already in normalization form `form`.
 pub fn is_normalized(text: &str, form: Form) -> bool {
     text.is_ascii() || normalize(text, form) == text

@@ -192,7 +192,9 @@ fn added_function_type(
         }
         "ts_rank" | "ts_rank_cd" => Some(SqlType::Real),
         crate::parser::mysql_match::MATCH_FUNCTION => Some(SqlType::Double),
-        crate::table_sample::FUNCTION => Some(SqlType::Integer),
+        crate::table_sample::FUNCTION | crate::table_sample::TIME_FUNCTION => Some(SqlType::Integer),
+        crate::table_sample::ORDER_FUNCTION => Some(SqlType::Double),
+        crate::table_sample::ROWS_FUNCTION => Some(SqlType::BigInt),
         crate::sqlserver_fulltext::CONTAINS_FUNCTION | crate::sqlserver_fulltext::FREETEXT_FUNCTION => {
             Some(SqlType::Boolean)
         }
@@ -372,6 +374,15 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
         return Some(sql_type);
     }
     if let Some(sql_type) = crate::fuzzy_functions::result_type(name) {
+        return Some(sql_type);
+    }
+    if let Some(sql_type) = crate::pgcrypto::result_type(name) {
+        return Some(sql_type);
+    }
+    if let Some(sql_type) = crate::uuid_ossp::result_type(name) {
+        return Some(sql_type);
+    }
+    if let Some(sql_type) = crate::unaccent::result_type(name) {
         return Some(sql_type);
     }
     if let Some(sql_type) = crate::network_types::result_type(name) {

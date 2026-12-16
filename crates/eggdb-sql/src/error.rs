@@ -171,6 +171,8 @@ impl SqlState {
     pub const DUPLICATE_OBJECT: Self = Self(*b"42710");
     /// `38000` external_routine_exception.
     pub const EXTERNAL_ROUTINE_EXCEPTION: Self = Self(*b"38000");
+    /// `39000` external_routine_invocation_exception, as pgcrypto reports its failures.
+    pub const EXTERNAL_ROUTINE_INVOCATION_EXCEPTION: Self = Self(*b"39000");
     /// `39P03` event_trigger_protocol_violated.
     pub const EVENT_TRIGGER_PROTOCOL_VIOLATED: Self = Self(*b"39P03");
     /// `42830` invalid_foreign_key.

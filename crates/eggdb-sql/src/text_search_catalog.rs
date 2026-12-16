@@ -148,6 +148,7 @@ enum Template {
     Synonym,
     Ispell,
     Thesaurus,
+    Unaccent,
 }
 
 impl Template {
@@ -158,6 +159,7 @@ impl Template {
             "synonym" => Some(Self::Synonym),
             "ispell" => Some(Self::Ispell),
             "thesaurus" => Some(Self::Thesaurus),
+            "unaccent" => Some(Self::Unaccent),
             _ => None,
         }
     }
@@ -169,6 +171,7 @@ impl Template {
             Self::Synonym => "synonym",
             Self::Ispell => "ispell",
             Self::Thesaurus => "thesaurus",
+            Self::Unaccent => "unaccent",
         }
     }
 }
@@ -341,6 +344,9 @@ fn boolean_option(value: Option<&String>, default: bool) -> bool {
 }
 
 fn built_in_dictionary(name: &str) -> Option<Dictionary> {
+    if base(name) == "unaccent" {
+        return Some(Dictionary::Unaccent);
+    }
     if base(name) == SIMPLE_DICTIONARY {
         return Some(Dictionary::Simple {
             stop_words: StopWords::None,
@@ -435,6 +441,7 @@ impl StoredDictionary {
                     stop_words,
                 }
             }
+            Template::Unaccent => Dictionary::Unaccent,
             Template::Thesaurus => {
                 let rules = match (option("dictlist"), option("dictfile")) {
                     (Some(listed), _) => listed,
@@ -670,7 +677,7 @@ fn create_dictionary(writer: &mut dyn KeyValueWrite, name: &Name, options: &[(Na
     let template = Template::named(&template_name).ok_or_else(|| {
         SqlError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
-            format!("text search template \"{template_name}\" is not supported yet: EggDB has the simple, snowball, synonym, ispell and thesaurus templates"),
+            format!("text search template \"{template_name}\" is not supported yet: EggDB has the simple, snowball, synonym, ispell, thesaurus and unaccent templates"),
         )
         .at(name.position)
     })?;

@@ -40,6 +40,7 @@
 mod aead;
 mod aes;
 mod base64;
+mod blowfish;
 mod cbc;
 mod bignum;
 mod chacha20;
@@ -66,6 +67,7 @@ mod x25519;
 pub use aead::{AEAD_NONCE_BYTES, AEAD_TAG_BYTES, AeadError, ChaCha20Poly1305};
 pub use aes::{AES_BLOCK_BYTES, Aes, AesKeyLengthError};
 pub use base64::{Base64Error, base64_decode, base64_encode};
+pub use blowfish::{BCRYPT_COSTS, BLOWFISH_BLOCK_BYTES, Blowfish, bcrypt, bcrypt_salt, md5_crypt, md5_crypt_salt};
 pub use cbc::{
     CbcError, aes_cbc_pkcs7_decrypt, aes_cbc_pkcs7_encrypt, cbc_decrypt, cbc_encrypt, pkcs7_padded,
     pkcs7_unpadded_length,

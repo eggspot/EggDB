@@ -3411,6 +3411,34 @@ parameters, D288) and its text and binary forms on the wire.
 `hstore_to_matrix(h)` and `%# h` give the pairs as a two-dimensional `text[]`,
 `{{key,value},...}`, and `{}` for an empty one.
 
+## Contrib extensions
+
+`CREATE EXTENSION` accepts PostgreSQL's contrib extensions `pgcrypto`, `"uuid-ossp"`,
+`unaccent`, `fuzzystrmatch`, `pg_trgm`, `tsm_system_rows` and `tsm_system_time`; their
+functions are built in and work with or without it.
+
+- **pgcrypto**: `digest(data, type)` and `hmac(data, key, type)` for `md5`, `sha1`, `sha224`,
+  `sha256`, `sha384` and `sha512`; `crypt(password, salt)` with bcrypt (`$2a$`) and MD5-crypt
+  (`$1$`) salts, and `gen_salt('bf' [, cost])` (cost 4 to 31, 6 by default) and `gen_salt('md5')`
+  (`des` and `xdes` answer `0A000`); `encrypt`, `decrypt`, `encrypt_iv` and `decrypt_iv` with
+  `aes` and `bf`, `cbc` or `ecb`, padding `pkcs` or `none`; `pgp_sym_encrypt`,
+  `pgp_sym_decrypt` and their `_bytea` forms, writing OpenPGP (RFC 4880) symmetric messages
+  with the options `cipher-algo` (`aes128`, `aes192`, `aes256`), `s2k-mode`, `s2k-digest-algo`,
+  `s2k-count` and `unicode-mode`, and reading compressed ones; `armor`, `dearmor`,
+  `pgp_key_id` and `pgp_armor_headers`. A wrong key or a damaged message answers `39000`.
+- **uuid-ossp**: `uuid_generate_v1()`, `uuid_generate_v1mc()` (time-based, with a random node
+  marked as multicast), `uuid_generate_v3(namespace, name)` (MD5), `uuid_generate_v4()`,
+  `uuid_generate_v5(namespace, name)` (SHA-1), `uuid_nil()` and the namespaces `uuid_ns_dns()`,
+  `uuid_ns_url()`, `uuid_ns_oid()` and `uuid_ns_x500()`.
+- **unaccent**: `unaccent([dictionary,] text)` drops accents and spells out special letters
+  (`ß` as `ss`, `æ` as `ae`, `đ` as `d`), and the text search dictionary `unaccent` does the
+  same inside a configuration, passing the word on to the next dictionary of the mapping.
+- **fuzzystrmatch**: `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`,
+  `metaphone`, and Double Metaphone's `dmetaphone(text)` and `dmetaphone_alt(text)`.
+- **tsm_system_rows** and **tsm_system_time**: `TABLESAMPLE system_rows(n)` reads at most `n`
+  rows, picked at random, and `TABLESAMPLE system_time(milliseconds)` the rows read within
+  that time (`REPEATABLE` is refused, `0A000`); a negative argument answers `2202H`.
+
 ## Vectors (pgvector)
 
 Vectors are written as pgvector writes them, `'[1,2,3]'` (D203). `CREATE EXTENSION vector` is

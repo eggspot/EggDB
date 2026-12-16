@@ -93,6 +93,9 @@ pub enum Recognition {
     Stop,
     /// The dictionary does not know the word; the next one in the mapping is asked.
     Unknown,
+    /// The dictionary changed the word, and the next one in the mapping is asked about the
+    /// changed word, as a filtering dictionary does.
+    Filtered(String),
 }
 
 /// A text search dictionary, after one of PostgreSQL's templates.
@@ -135,6 +138,9 @@ pub enum Dictionary {
         /// The rules and the subdictionary normalizing them.
         thesaurus: Box<Thesaurus>,
     },
+    /// The `unaccent` template, a filtering dictionary: the word without its accents goes on
+    /// to the next dictionary.
+    Unaccent,
 }
 
 impl Dictionary {
@@ -176,6 +182,7 @@ impl Dictionary {
                 }
             }
             Self::Thesaurus { thesaurus } => thesaurus.recognize(word),
+            Self::Unaccent => Recognition::Filtered(eggdb_text::unaccent(word)),
         }
     }
 }
@@ -263,14 +270,20 @@ impl Lexer for &Analyzer {
 
     fn lexeme(self, word: &str) -> Option<String> {
         let dictionaries = self.mappings.get(token_type_of(word))?;
+        let mut current = word.to_owned();
+        let mut filtered = false;
         for dictionary in dictionaries {
-            match dictionary.recognize(word) {
+            match dictionary.recognize(&current) {
                 Recognition::Lexeme(lexeme) => return Some(lexeme),
                 Recognition::Stop => return None,
                 Recognition::Unknown => {}
+                Recognition::Filtered(changed) => {
+                    current = changed;
+                    filtered = true;
+                }
             }
         }
-        None
+        filtered.then(|| current.to_lowercase())
     }
 
     fn lexemes(self, words: &[&str]) -> Vec<(usize, String)> {

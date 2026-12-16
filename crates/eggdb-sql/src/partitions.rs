@@ -19,6 +19,13 @@ pub(crate) const MAX_BOUND_VALUES: usize = 65_536;
 pub(crate) const MAX_INDEX_LINKS: usize = 65_536;
 const CHANGING_FUNCTIONS: &[&str] = &[
     "eggdb_tablesample",
+    "eggdb_tablesample_order",
+    "eggdb_tablesample_time",
+    "uuid_generate_v1",
+    "uuid_generate_v1mc",
+    "gen_salt",
+    "pgp_sym_encrypt",
+    "pgp_sym_encrypt_bytea",
     "random",
     "rand",
     "now",

@@ -1493,6 +1493,15 @@ impl Evaluator<'_> {
             crate::table_sample::FUNCTION => {
                 return crate::table_sample::function(&self.arguments(arguments)?);
             }
+            crate::table_sample::ORDER_FUNCTION => {
+                return crate::table_sample::order(&self.arguments(arguments)?);
+            }
+            crate::table_sample::ROWS_FUNCTION => {
+                return crate::table_sample::rows(&self.arguments(arguments)?);
+            }
+            crate::table_sample::TIME_FUNCTION => {
+                return crate::table_sample::within_time(&self.arguments(arguments)?);
+            }
             crate::parser::mysql_match::MATCH_FUNCTION => {
                 return crate::mysql_fulltext::match_against(&self.arguments(arguments)?);
             }
@@ -1713,6 +1722,15 @@ impl Evaluator<'_> {
             return result;
         }
         if let Some(result) = crate::fuzzy_functions::function(name, &values) {
+            return result;
+        }
+        if let Some(result) = crate::pgcrypto::function(name, &values) {
+            return result;
+        }
+        if let Some(result) = crate::uuid_ossp::function(name, &values) {
+            return result;
+        }
+        if let Some(result) = crate::unaccent::function(name, &values) {
             return result;
         }
         if let Some(result) = crate::mysql_set::function(name, &values) {
