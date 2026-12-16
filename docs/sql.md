@@ -3414,8 +3414,9 @@ parameters, D288) and its text and binary forms on the wire.
 ## Contrib extensions
 
 `CREATE EXTENSION` accepts PostgreSQL's contrib extensions `pgcrypto`, `"uuid-ossp"`,
-`unaccent`, `fuzzystrmatch`, `pg_trgm`, `tsm_system_rows` and `tsm_system_time`; their
-functions are built in and work with or without it.
+`unaccent`, `fuzzystrmatch`, `pg_trgm`, `tsm_system_rows`, `tsm_system_time`, `ltree`,
+`intarray`, `isn`, `cube` and `earthdistance`; their functions and types are built in and work
+with or without it.
 
 - **pgcrypto**: `digest(data, type)` and `hmac(data, key, type)` for `md5`, `sha1`, `sha224`,
   `sha256`, `sha384` and `sha512`; `crypt(password, salt)` with bcrypt (`$2a$`) and MD5-crypt
@@ -3435,6 +3436,30 @@ functions are built in and work with or without it.
   same inside a configuration, passing the word on to the next dictionary of the mapping.
 - **fuzzystrmatch**: `levenshtein`, `levenshtein_less_equal`, `soundex`, `difference`,
   `metaphone`, and Double Metaphone's `dmetaphone(text)` and `dmetaphone_alt(text)`.
+- **pg_trgm**: `similarity`, `word_similarity`, `strict_word_similarity`, `show_trgm`,
+  `set_limit` and `show_limit`, and the operators `%` (similarity at least
+  `pg_trgm.similarity_threshold`, 0.3), `<%` and `%>` (word similarity, 0.6), `<<%` and `%>>`
+  (strict word similarity, 0.5), and the distances `<->`, `<<->`, `<->>`, `<<<->` and `<->>>`.
+- **ltree**: the types `ltree`, `lquery` (`*{n,m}`, alternatives `a|b`, the modifiers `@`, `*`
+  and `%`, `!` and quantifiers on any level) and `ltxtquery` (`&`, `|`, `!`); the operators
+  `@>`, `<@`, `~`, `?` (any of an array of patterns), `@`, `||`, `?@>`, `?<@`, `?~` and `?@`
+  (the first matching path of an array); and `subltree`, `subpath`, `nlevel`, `index`,
+  `text2ltree`, `ltree2text` and `lca`. Labels hold letters, digits, `_` and `-`.
+- **intarray**: `icount` (also prefix `#`), `sort`, `sort_asc`, `sort_desc`, `uniq`, `idx`,
+  `subarray` and `intset`; `int[] + int`, `int[] + int[]`, `int[] - int`, `int[] - int[]`, `|`
+  (union), `&` (intersection), `int[] # int` (position) and `int[] @@ query_int` with queries
+  such as `1&(2|3)`. Arrays with NULLs answer `22004`.
+- **isn**: `ean13`, `isbn13`, `ismn13`, `issn13`, `isbn`, `ismn`, `issn` and `upc`, checked by
+  their check digits (`22P02` otherwise), cast into one another when the number allows it, and
+  compared as EAN13 numbers; `isn_weak`, `make_valid` and `is_valid`. ISBNs of groups 0 and 1
+  and ISMNs are hyphenated by the agencies' range tables; other ISBN groups print without
+  inner hyphens.
+- **cube** and **earthdistance**: `cube` values `(x,...),(y,...)` of up to 100 dimensions, the
+  `cube(...)` constructors, `cube_dim`, `cube_ll_coord`, `cube_ur_coord`, `cube_is_point`,
+  `cube_distance`, `cube_subset`, `cube_union`, `cube_inter`, `cube_size` and `cube_enlarge`;
+  `&&`, `@>`, `<@`, `->`, `~>`, `<->`, `<#>` and `<=>`; and `earth()`, `ll_to_earth`, `latitude`,
+  `longitude`, `earth_distance`, `earth_box`, `sec_to_gc`, `gc_to_sec` and `point <@> point`
+  (statute miles).
 - **tsm_system_rows** and **tsm_system_time**: `TABLESAMPLE system_rows(n)` reads at most `n`
   rows, picked at random, and `TABLESAMPLE system_time(milliseconds)` the rows read within
   that time (`REPEATABLE` is refused, `0A000`); a negative argument answers `2202H`.

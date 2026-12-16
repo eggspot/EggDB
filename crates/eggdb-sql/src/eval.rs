@@ -364,7 +364,8 @@ fn name_and_whether_it_names_a_value(expr: &Expr) -> (String, bool) {
         }
         ExprKind::Function { name, .. }
             if crate::ranges::is_operator_function(name)
-                || crate::hstore_functions::is_operator_function(name) =>
+                || crate::hstore_functions::is_operator_function(name)
+                || crate::contrib_types::is_operator_function(name) =>
         {
             ("?column?".into(), false)
         }
@@ -742,6 +743,17 @@ impl Evaluator<'_> {
         }
     }
 
+    fn integer_array_typed(&self, expr: &Expr) -> bool {
+        matches!(
+            crate::typing::static_type(expr, self.scope),
+            Some(SqlType::Array(
+                crate::arrays::ArrayElement::Integer
+                    | crate::arrays::ArrayElement::SmallInt
+                    | crate::arrays::ArrayElement::BigInt
+            ))
+        )
+    }
+
     pub(crate) fn type_of(&self, value: &Value, expr: &Expr) -> Option<SqlType> {
         if let ExprKind::Slot {
             sql_type: Some(declared),
@@ -907,6 +919,12 @@ impl Evaluator<'_> {
                     let right_value = self.eval(right, Some(SqlType::Text))?;
                     return crate::hstore_functions::subtract(&left_value, &right_value);
                 }
+                if matches!(left_value, Value::Array(_))
+                    && let Some(result) =
+                        crate::intarray::arithmetic(operator, &left_value, &self.eval(right, None)?)
+                {
+                    return result;
+                }
                 let right_value = self.eval(right, left_type)?;
                 if crate::constraints::current_dialect() == crate::Dialect::Oracle
                     && self.oracle_timestamp_operands(left, right)
@@ -922,6 +940,11 @@ impl Evaluator<'_> {
             | BinaryOperator::JsonHasAllKeys => {
                 let document = self.eval(left, Some(SqlType::Jsonb))?;
                 let keys = self.eval(right, Some(SqlType::Text))?;
+                if operator == BinaryOperator::JsonHasKey
+                    && let Some(result) = crate::ltree::matches_any(&document, &keys)
+                {
+                    return result;
+                }
                 if crate::hstore::hstore_of(&document).is_some() {
                     return crate::hstore_functions::has_key(operator.symbol(), &document, &keys);
                 }
@@ -930,6 +953,12 @@ impl Evaluator<'_> {
             BinaryOperator::TextSearchMatch => {
                 if !is_unknown_literal(left) {
                     let left_value = self.eval(left, None)?;
+                    if matches!(left_value, Value::Array(_))
+                        && let Some(result) =
+                            crate::intarray::matches_query(&left_value, &self.eval(right, Some(SqlType::Text))?)
+                    {
+                        return result;
+                    }
                     if matches!(left_value, Value::Jsonb(_)) {
                         let path = self.eval(right, Some(SqlType::Text))?;
                         return crate::json_path::match_operator(&left_value, &path);
@@ -950,6 +979,14 @@ impl Evaluator<'_> {
             | BinaryOperator::VectorNegativeInnerProduct
             | BinaryOperator::VectorL1Distance => {
                 let (left, right) = self.pair(left, right)?;
+                if let Some(result) = crate::cube::distance(operator, &left, &right) {
+                    return result;
+                }
+                if operator == BinaryOperator::VectorL2Distance
+                    && let Some(result) = crate::fuzzy_functions::distance_operator(&left, &right)
+                {
+                    return result;
+                }
                 if operator == BinaryOperator::VectorL2Distance
                     && let Some(result) = crate::geometric_types::distance_between(&left, &right)
                 {
@@ -984,16 +1021,36 @@ impl Evaluator<'_> {
                 }
                 arithmetic(operator, &left_value, &right_value)
             }
+            BinaryOperator::Add if !is_unknown_literal(left) && self.integer_array_typed(left) => {
+                let left_value = self.eval(left, None)?;
+                let right_value = self.eval(right, None)?;
+                match crate::intarray::arithmetic(operator, &left_value, &right_value) {
+                    Some(result) => result,
+                    None => arithmetic(operator, &left_value, &right_value),
+                }
+            }
             BinaryOperator::Add
             | BinaryOperator::Subtract
             | BinaryOperator::Multiply
             | BinaryOperator::Modulo
             | BinaryOperator::Power => {
                 let (left, right) = self.pair(left, right)?;
+                if operator == BinaryOperator::Modulo
+                    && let Some(result) = crate::fuzzy_functions::similar_operator(&left, &right)
+                {
+                    return result;
+                }
                 arithmetic(operator, &left, &right)
             }
             BinaryOperator::JsonContains | BinaryOperator::JsonContainedIn => {
                 let (left, right) = self.pair(left, right)?;
+                let contains = operator == BinaryOperator::JsonContains;
+                if let Some(result) = crate::ltree::containment(contains, &left, &right) {
+                    return result;
+                }
+                if let Some(result) = crate::cube::containment(contains, &left, &right) {
+                    return result;
+                }
                 if let Some(result) = crate::ranges::multiranges::containment(
                     operator == BinaryOperator::JsonContains,
                     &left,
@@ -1043,6 +1100,11 @@ impl Evaluator<'_> {
             | BinaryOperator::RegexNoMatchFolded => {
                 let text = self.eval(left, Some(SqlType::Text))?;
                 let pattern = self.eval(right, Some(SqlType::Text))?;
+                if operator == BinaryOperator::RegexMatch
+                    && let Some(result) = crate::ltree::pattern_match(&text, &pattern)
+                {
+                    return result;
+                }
                 let (text, pattern, folded) = crate::citext::regex_operands(text, pattern);
                 let operator = match operator {
                     BinaryOperator::RegexMatch if folded => BinaryOperator::RegexMatchFolded,
@@ -1061,6 +1123,14 @@ impl Evaluator<'_> {
                     && crate::hstore::hstore_of(&document).is_some()
                 {
                     return crate::hstore_functions::fetch(&document, &selector);
+                }
+                if operator == BinaryOperator::JsonField
+                    && crate::contrib_types::of_kind(&document, crate::contrib_types::ContribKind::Cube).is_some()
+                {
+                    let index = self.eval(right, None)?;
+                    if let Some(result) = crate::cube::coordinate_operator(&document, &index) {
+                        return result;
+                    }
                 }
                 if matches!(operator, BinaryOperator::JsonField | BinaryOperator::JsonFieldText)
                     && let Some(result) = crate::mysql_json::arrow(&document, &selector, operator == BinaryOperator::JsonFieldText)
@@ -1090,6 +1160,9 @@ impl Evaluator<'_> {
             return joined.map(Concatenated::scalar);
         }
         if let Some(joined) = crate::bit_strings::concatenated(&left_operand.value, &right_operand.value) {
+            return joined.map(Concatenated::scalar);
+        }
+        if let Some(joined) = crate::ltree::concatenated(&left_operand.value, &right_operand.value) {
             return joined.map(Concatenated::scalar);
         }
         let jsonb_pair = match (&left_operand.value, &right_operand.value) {
@@ -1663,6 +1736,9 @@ impl Evaluator<'_> {
             return result;
         }
         if let Some(result) = crate::geometric_types::operator(name, &values) {
+            return result;
+        }
+        if let Some(result) = crate::contrib_types::function(name, &values) {
             return result;
         }
         if name == crate::ranges::OVERLAPS

@@ -29,6 +29,11 @@ fn is_untyped_literal(expr: &Expr) -> bool {
     )
 }
 
+fn is_character_type(sql_type: Option<SqlType>) -> bool {
+    matches!(sql_type, Some(SqlType::Text | SqlType::Varchar(_) | SqlType::Bpchar(_)))
+        || sql_type.is_some_and(|sql_type| sql_type == SqlType::Defined(crate::types::DefinedType::CITEXT))
+}
+
 fn arithmetic_type(
     operator: BinaryOperator,
     left: &Expr,
@@ -323,6 +328,9 @@ fn defined_function_type(
     let second = arguments
         .get(1)
         .and_then(|argument| static_type(argument, scope));
+    if let Some(sql_type) = crate::contrib_types::result_type(name, first(), second) {
+        return Some(Some(sql_type));
+    }
     crate::ranges::function_type(name, first(), second)
 }
 
@@ -699,6 +707,32 @@ pub(crate) fn static_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
             })
         }
         ExprKind::Binary(operator, left, right) => match operator {
+            BinaryOperator::Modulo if is_character_type(static_type(left, scope)) || is_character_type(static_type(right, scope)) => {
+                Some(SqlType::Boolean)
+            }
+            BinaryOperator::VectorL2Distance
+                if is_character_type(static_type(left, scope)) || is_character_type(static_type(right, scope)) =>
+            {
+                Some(SqlType::Real)
+            }
+            BinaryOperator::Add | BinaryOperator::Subtract
+                if crate::intarray::arithmetic_type(*operator, static_type(left, scope)).is_some() =>
+            {
+                crate::intarray::arithmetic_type(*operator, static_type(left, scope))
+            }
+            BinaryOperator::JsonField
+                if crate::contrib_types::kind_of_type(static_type(left, scope))
+                    == Some(crate::contrib_types::ContribKind::Cube) =>
+            {
+                Some(SqlType::Double)
+            }
+            BinaryOperator::Concat
+                if [static_type(left, scope), static_type(right, scope)]
+                    .into_iter()
+                    .any(|side| crate::contrib_types::kind_of_type(side) == Some(crate::contrib_types::ContribKind::Ltree)) =>
+            {
+                Some(SqlType::Defined(crate::contrib_types::ContribKind::Ltree.defined_type()))
+            }
             BinaryOperator::Equal
             | BinaryOperator::NotEqual
             | BinaryOperator::Less

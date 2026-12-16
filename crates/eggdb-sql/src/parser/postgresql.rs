@@ -126,6 +126,7 @@ impl Parser<'_> {
             "~" => crate::ranges::INTEGER_NOT,
             "%%" => crate::hstore_functions::TO_ARRAY_OPERATOR,
             "%#" => crate::hstore_functions::TO_MATRIX_OPERATOR,
+            "#" => crate::intarray::COUNT_OPERATOR,
             _ => return None,
         })
     }

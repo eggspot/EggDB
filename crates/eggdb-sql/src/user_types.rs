@@ -590,6 +590,9 @@ fn parse_base(text: &str, defined: DefinedType) -> SqlResult<Value> {
     if let Some(value) = crate::text_types::parse(text, defined) {
         return value;
     }
+    if let Some(kind) = crate::contrib_types::kind_of(defined) {
+        return crate::contrib_types::parse(text, kind);
+    }
     if let Some(kind) = crate::network_types::kind_of(defined) {
         return crate::network_types::parse(text, kind).map(crate::network_types::value);
     }
@@ -684,6 +687,18 @@ fn convert_to_base(value: Value, target: DefinedType, conversion: Conversion) ->
                 crate::network_types::parse(text, kind).map(crate::network_types::value)
             }
             _ => Err(cannot_cast(&value, target)),
+        };
+    }
+    if let Some(kind) = crate::contrib_types::kind_of(target) {
+        let from_same_family = crate::contrib_types::contrib_of(&value)
+            .is_some_and(|contrib| contrib.kind == kind || (contrib.kind.is_isn() && kind.is_isn()));
+        return match (text, conversion) {
+            _ if from_same_family => crate::contrib_types::convert(&value, kind).unwrap_or_else(|| Err(cannot_cast(&value, target))),
+            (Some(text), Conversion::Explicit | Conversion::Assignment) => crate::contrib_types::parse(text, kind),
+            (None, Conversion::Explicit) => {
+                crate::contrib_types::convert(&value, kind).unwrap_or_else(|| Err(cannot_cast(&value, target)))
+            }
+            (None, Conversion::Assignment) => Err(cannot_cast(&value, target)),
         };
     }
     if crate::text_types::is_text_type(target) {

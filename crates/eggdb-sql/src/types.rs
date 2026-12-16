@@ -204,6 +204,9 @@ impl DefinedType {
     };
 
     pub(crate) fn builtin_base_named(name: &str) -> Option<Self> {
+        if let Some(kind) = crate::contrib_types::kind_named(name) {
+            return Some(kind.defined_type());
+        }
         match name {
             "money" => Some(Self::MONEY),
             "bit" => Some(Self::BIT),
@@ -230,6 +233,9 @@ impl DefinedType {
     }
 
     pub(crate) fn builtin_base_name(oid: u32) -> Option<&'static str> {
+        if let Some(kind) = crate::contrib_types::kind_of_oid(oid) {
+            return Some(kind.name());
+        }
         match oid {
             crate::citext::CITEXT_OID => Some("citext"),
             crate::text_types::TSVECTOR_OID => Some("tsvector"),
@@ -308,6 +314,9 @@ pub enum DefinedValue {
     Multirange(crate::ranges::multiranges::MultirangeValue),
     /// Text with a linguistic collation, as `COLLATE` makes it.
     Collated(crate::collations::CollatedText),
+    /// A value of a contrib extension's type: `ltree`, `lquery`, `ltxtquery`, `query_int`, an
+    /// isn number or a `cube`.
+    Contrib(crate::contrib_types::ContribValue),
 }
 
 impl DefinedValue {
@@ -336,6 +345,7 @@ impl DefinedValue {
                 SqlType::Defined(crate::ranges::multiranges::defined_type(multirange.type_oid))
             }
             Self::Collated(_) => SqlType::Text,
+            Self::Contrib(contrib) => SqlType::Defined(contrib.kind.defined_type()),
         }
     }
 
@@ -358,6 +368,7 @@ impl DefinedValue {
             Self::Geometric(geometric) => crate::geometric_types::to_text(geometric),
             Self::Multirange(multirange) => crate::ranges::multiranges::format(multirange),
             Self::Collated(collated) => collated.text.clone(),
+            Self::Contrib(contrib) => contrib.text.clone(),
         }
     }
 }
@@ -1579,6 +1590,9 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Ordering {
 
 fn compare_defined(left: &DefinedValue, right: &DefinedValue) -> Ordering {
     match (left, right) {
+        (DefinedValue::Contrib(a), DefinedValue::Contrib(b)) => crate::contrib_types::compare(a, b),
+        (DefinedValue::Contrib(_), _) => Ordering::Greater,
+        (_, DefinedValue::Contrib(_)) => Ordering::Less,
         (DefinedValue::Network(a), DefinedValue::Network(b)) => crate::network_types::compare(a, b),
         (DefinedValue::Network(_), _) => Ordering::Greater,
         (_, DefinedValue::Network(_)) => Ordering::Less,
@@ -1667,6 +1681,7 @@ pub(crate) fn equality_key(out: &mut Vec<u8>, value: &Value) {
                 out.extend_from_slice(&cents.to_le_bytes());
             }
             DefinedValue::Collated(collated) => crate::collations::equality_key(out, collated),
+            DefinedValue::Contrib(contrib) => crate::contrib_types::equality_key(out, contrib),
             DefinedValue::Multirange(multirange) => {
                 out.push(30);
                 crate::ranges::multiranges::equality_key_of(out, multirange);

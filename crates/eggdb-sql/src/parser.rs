@@ -4571,6 +4571,7 @@ impl<'t> Parser<'t> {
                         .iter()
                         .chain(crate::network_types::OPERATORS.iter())
                         .chain(crate::geometric_types::OPERATORS.iter())
+                        .chain(crate::contrib_types::OPERATORS.iter())
                         .find(|(written, _)| written == symbol)
                 {
                     self.at += 1;

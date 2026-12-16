@@ -403,6 +403,114 @@ fn checked_length(text: &str) -> SqlResult<()> {
     Ok(())
 }
 
+thread_local! {
+    static SIMILARITY_LIMIT: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+const SIMILARITY_THRESHOLD: &str = "pg_trgm.similarity_threshold";
+const WORD_SIMILARITY_THRESHOLD: &str = "pg_trgm.word_similarity_threshold";
+const STRICT_WORD_SIMILARITY_THRESHOLD: &str = "pg_trgm.strict_word_similarity_threshold";
+
+fn threshold(setting: &str, default: f64) -> f64 {
+    if let crate::routine_settings::JournalValue::Set(value) = crate::routine_settings::current_value(setting)
+        && let Ok(parsed) = value.trim().parse::<f64>()
+    {
+        return parsed;
+    }
+    if setting == SIMILARITY_THRESHOLD
+        && let Some(limit) = SIMILARITY_LIMIT.with(std::cell::Cell::get)
+    {
+        return limit;
+    }
+    default
+}
+
+fn similarity_threshold() -> f64 {
+    threshold(SIMILARITY_THRESHOLD, 0.3)
+}
+
+fn is_text(value: &Value) -> bool {
+    matches!(value, Value::Text(_) | Value::Bpchar(_)) || crate::citext::text_of(value).is_some()
+}
+
+/// `text % text`: whether the similarity of the two reaches `pg_trgm.similarity_threshold`.
+pub(crate) fn similar_operator(left: &Value, right: &Value) -> Option<SqlResult<Value>> {
+    if !is_text(left) || !is_text(right) {
+        return None;
+    }
+    let (left, right) = (text(left)?, text(right)?);
+    Some((|| {
+        let found = similarity(&trigram_set(&left)?, &trigram_set(&right)?);
+        Ok(Value::Boolean(found >= similarity_threshold()))
+    })())
+}
+
+/// `text <-> text`: one minus their similarity.
+pub(crate) fn distance_operator(left: &Value, right: &Value) -> Option<SqlResult<Value>> {
+    if !is_text(left) || !is_text(right) {
+        return None;
+    }
+    let (left, right) = (text(left)?, text(right)?);
+    Some((|| Ok(Value::Real((1.0 - similarity(&trigram_set(&left)?, &trigram_set(&right)?)) as f32)))())
+}
+
+/// The type of the word-similarity operators and of `set_limit` and `show_limit`.
+pub(crate) fn trigram_operator_type(name: &str) -> Option<SqlType> {
+    match crate::contrib_types::operator_symbol(name) {
+        Some("<%" | "%>" | "<<%" | "%>>") => Some(SqlType::Boolean),
+        Some("<<->" | "<->>" | "<<<->" | "<->>>") => Some(SqlType::Real),
+        _ => matches!(name, "set_limit" | "show_limit").then_some(SqlType::Real),
+    }
+}
+
+/// The word-similarity operators `<%`, `%>`, `<<%`, `%>>`, `<<->`, `<->>`, `<<<->` and
+/// `<->>>`, and `set_limit` and `show_limit`.
+pub(crate) fn trigram_operator(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
+    match (name, values) {
+        ("show_limit", []) => return Some(Ok(Value::Real(similarity_threshold() as f32))),
+        ("set_limit", [limit]) => {
+            let Some(limit) = limit.as_float() else {
+                return Some(Ok(Value::Null));
+            };
+            if !(0.0..=1.0).contains(&limit) {
+                return Some(Err(SqlError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("invalid value for parameter \"{SIMILARITY_THRESHOLD}\": \"{limit}\""),
+                )));
+            }
+            SIMILARITY_LIMIT.with(|held| held.set(Some(limit)));
+            return Some(Ok(Value::Real(limit as f32)));
+        }
+        _ => {}
+    }
+    let symbol = crate::contrib_types::operator_symbol(name)?;
+    let strict = symbol.starts_with("<<%") || symbol.starts_with("%>>") || symbol.starts_with("<<<") || symbol.ends_with(">>>");
+    let commuted = matches!(symbol, "%>" | "%>>" | "<->>" | "<->>>");
+    let distance = symbol.contains("->");
+    if !matches!(symbol, "<%" | "%>" | "<<%" | "%>>" | "<<->" | "<->>" | "<<<->" | "<->>>") {
+        return None;
+    }
+    let [left, right] = values else {
+        return Some(Err(wrong_arguments(symbol)));
+    };
+    if left.is_null() || right.is_null() {
+        return Some(Ok(Value::Null));
+    }
+    let (Some(left), Some(right)) = (text(left), text(right)) else {
+        return Some(Err(wrong_arguments(symbol)));
+    };
+    let (needle, haystack) = if commuted { (right, left) } else { (left, right) };
+    Some(word_similarity(&needle, &haystack, strict).map(|found| {
+        if distance {
+            Value::Real((1.0 - found) as f32)
+        } else if strict {
+            Value::Boolean(found >= threshold(STRICT_WORD_SIMILARITY_THRESHOLD, 0.5))
+        } else {
+            Value::Boolean(found >= threshold(WORD_SIMILARITY_THRESHOLD, 0.6))
+        }
+    }))
+}
+
 fn trigram_set(text: &str) -> SqlResult<BTreeSet<String>> {
     checked_length(text)?;
     Ok(trigram_words(text)
