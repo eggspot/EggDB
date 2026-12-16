@@ -141,6 +141,29 @@ fn text_argument(values: &[Value], at: usize) -> Option<&str> {
     values.get(at).and_then(Value::character_text)
 }
 
+fn folded_length(text: &str) -> usize {
+    let mut scratch = String::new();
+    text.chars()
+        .map(|character| {
+            scratch.clear();
+            eggdb_text::case_fold_into(character, &mut scratch);
+            scratch.len()
+        })
+        .fold(0, usize::saturating_add)
+}
+
+fn check_folded_size(text: &str) -> SqlResult<()> {
+    if text.is_ascii() {
+        return Ok(());
+    }
+    crate::memory::check_grown_value_bytes(text.len().saturating_mul(3), || folded_length(text))
+}
+
+fn folded_text(text: &str) -> SqlResult<FoldedText> {
+    check_folded_size(text)?;
+    Ok(FoldedText::new(text))
+}
+
 fn spliced(text: &str, found: &[Range<usize>], to: &str) -> SqlResult<String> {
     let removed: usize = found.iter().map(|range| range.end - range.start).sum();
     let length = text
@@ -162,7 +185,10 @@ fn spliced(text: &str, found: &[Range<usize>], to: &str) -> SqlResult<String> {
 fn replaced(values: &[Value]) -> Option<SqlResult<Value>> {
     let [text, from, to] = [0, 1, 2].map(|at| text_argument(values, at));
     let (text, from, to) = (text?, from?, to?);
-    let found = FoldedText::new(text).matches(from, usize::MAX);
+    let found = match folded_text(text) {
+        Ok(folded) => folded.matches(from, usize::MAX),
+        Err(error) => return Some(Err(error)),
+    };
     Some(spliced(text, &found, to).map(Value::Text))
 }
 
@@ -181,7 +207,10 @@ fn split_part(values: &[Value]) -> Option<SqlResult<Value>> {
             Value::Text(character.to_string())
         })));
     }
-    let found = FoldedText::new(text).matches(delimiter, at.saturating_add(1));
+    let found = match folded_text(text) {
+        Ok(folded) => folded.matches(delimiter, at.saturating_add(1)),
+        Err(error) => return Some(Err(error)),
+    };
     let start = match at.checked_sub(1) {
         None => Some(0),
         Some(before) => found.get(before).map(|range| range.end),
@@ -198,10 +227,11 @@ fn position(values: &[Value]) -> Option<SqlResult<Value>> {
     let start = if wanted.is_empty() {
         Some(0)
     } else {
-        FoldedText::new(text)
-            .matches(wanted, 1)
-            .first()
-            .map(|range| range.start)
+        let folded = match folded_text(text) {
+            Ok(folded) => folded,
+            Err(error) => return Some(Err(error)),
+        };
+        folded.matches(wanted, 1).first().map(|range| range.start)
     };
     let position = start.and_then(|start| text.get(..start)).map_or(0, |head| {
         i64::try_from(head.chars().count())
@@ -215,12 +245,29 @@ fn translated(values: &[Value]) -> Option<SqlResult<Value>> {
     let [text, from, to] = [0, 1, 2].map(|at| text_argument(values, at));
     let (text, from, to) = (text?, from?, to?);
     let to: Vec<char> = to.chars().collect();
+    let widest = to.iter().map(|character| character.len_utf8()).max().unwrap_or(1);
     let mut first_of: BTreeMap<String, usize> = BTreeMap::new();
     let mut key = String::new();
     for (index, character) in from.chars().enumerate() {
         key.clear();
         eggdb_text::case_fold_into(character, &mut key);
         first_of.entry(key.clone()).or_insert(index);
+    }
+    let exact = || {
+        let mut scratch = String::new();
+        text.chars()
+            .map(|character| {
+                scratch.clear();
+                eggdb_text::case_fold_into(character, &mut scratch);
+                match first_of.get(scratch.as_str()) {
+                    Some(index) => to.get(*index).map_or(0, |replacement| replacement.len_utf8()),
+                    None => character.len_utf8(),
+                }
+            })
+            .fold(0, usize::saturating_add)
+    };
+    if let Err(error) = crate::memory::check_grown_value_bytes(text.len().saturating_mul(widest), exact) {
+        return Some(Err(error));
     }
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
