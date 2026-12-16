@@ -38,7 +38,7 @@ pub(crate) use monitoring::{
 };
 pub(crate) use oids::{OidRequest, Space as OidSpace, assign as assign_oids};
 pub(crate) use oids::{
-    PREDEFINED_ROLES, builtin_type, builtin_type_named, format_type, type_modifier,
+    PREDEFINED_ROLES, builtin_type, builtin_type_named, format_type, type_modifier, type_oid,
 };
 pub(crate) use privilege_inquiry::is_inquiry as is_privilege_inquiry;
 pub(crate) use relations::generated_rows;
@@ -228,6 +228,7 @@ pub(crate) enum CatalogRelation {
     LargeObjectMetadata,
     SecLabel,
     SecLabels,
+    Rules,
     Trigger,
     Rewrite,
     AuthMembers,
@@ -300,7 +301,7 @@ const INT2_VECTOR: SqlType = SqlType::Array(ArrayElement::Int2Vector);
 const OID_VECTOR: SqlType = SqlType::Array(ArrayElement::OidVector);
 
 impl CatalogRelation {
-    pub(crate) const IN_PG_CATALOG: [Self; 37] = [
+    pub(crate) const IN_PG_CATALOG: [Self; 38] = [
         Self::Class,
         Self::Attribute,
         Self::Type,
@@ -326,6 +327,7 @@ impl CatalogRelation {
         Self::LargeObjectMetadata,
         Self::SecLabel,
         Self::SecLabels,
+        Self::Rules,
         Self::Trigger,
         Self::Rewrite,
         Self::AuthMembers,
@@ -367,6 +369,7 @@ impl CatalogRelation {
             Self::LargeObjectMetadata => "pg_largeobject_metadata",
             Self::SecLabel => "pg_seclabel",
             Self::SecLabels => "pg_seclabels",
+            Self::Rules => "pg_rules",
             Self::Trigger => "pg_trigger",
             Self::Rewrite => "pg_rewrite",
             Self::AuthMembers => "pg_auth_members",
@@ -435,6 +438,7 @@ impl CatalogRelation {
             Self::LargeObjectMetadata => 2995,
             Self::SecLabel => 3596,
             Self::SecLabels => 12004,
+            Self::Rules => 12005,
             Self::Trigger => 2620,
             Self::Rewrite => 2618,
             Self::AuthMembers => 1261,
@@ -518,6 +522,7 @@ impl CatalogRelation {
             Self::LargeObjectMetadata => &LARGE_OBJECT_METADATA_COLUMNS,
             Self::SecLabel => &SECLABEL_COLUMNS,
             Self::SecLabels => &SECLABELS_COLUMNS,
+            Self::Rules => &RULES_COLUMNS,
             Self::Roles => &ROLES_COLUMNS,
             Self::Settings => &SETTINGS_COLUMNS,
             Self::TimezoneNames => &TIMEZONE_NAMES_COLUMNS,
@@ -890,6 +895,13 @@ const LARGE_OBJECT_COLUMNS: [CatalogColumn; 3] = [
     column("loid", OID),
     column("pageno", SqlType::Integer),
     column("data", SqlType::Bytea),
+];
+
+const RULES_COLUMNS: [CatalogColumn; 4] = [
+    column("schemaname", NAME),
+    column("tablename", NAME),
+    column("rulename", NAME),
+    column("definition", SqlType::Text),
 ];
 
 const SECLABEL_COLUMNS: [CatalogColumn; 5] = [

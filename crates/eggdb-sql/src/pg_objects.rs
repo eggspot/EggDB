@@ -1,6 +1,13 @@
 //! PostgreSQL's catalog objects that have no storage of their own in EggDB (#360):
-//! `CREATE AGGREGATE` (kept by [`crate::user_aggregates`]), tablespaces, procedural languages,
+//! `CREATE AGGREGATE` (kept by [`crate::user_aggregates`]), operators with their classes and
+//! families, casts, conversions, collations, rules, tablespaces, procedural languages,
 //! transforms, access methods and security labels.
+//!
+//! A user operator is parsed into an internal call that the statement's preparation turns
+//! into a call of its function; a user cast is checked against the value's own type when the
+//! cast runs; a user collation stands for one of EggDB's linguistic collations; a rule becomes
+//! a row trigger that runs its commands, before the row change for `DO INSTEAD` (or instead
+//! of it on a view) and after it for `DO ALSO`.
 //!
 //! EggDB keeps every database in one data directory (D3), so a tablespace is a name with an
 //! owner and a recorded location that `pg_tablespace` lists; tables and indexes placed in it
@@ -20,6 +27,19 @@ const TABLESPACE: u8 = 1;
 const TRANSFORM: u8 = 2;
 const ACCESS_METHOD: u8 = 3;
 const SECURITY_LABEL: u8 = 4;
+const OPERATOR: u8 = 5;
+const OPERATOR_CLASS: u8 = 6;
+const OPERATOR_FAMILY: u8 = 7;
+const CAST: u8 = 8;
+const CONVERSION: u8 = 9;
+const COLLATION: u8 = 10;
+const RULE: u8 = 11;
+/// The internal call a binary operator nobody built in becomes.
+pub(crate) const USER_OPERATOR: &str = "*user_operator*";
+/// The internal call a prefix operator nobody built in becomes.
+pub(crate) const USER_PREFIX_OPERATOR: &str = "*user_prefix_operator*";
+/// The internal call a cast to a type with user casts becomes.
+pub(crate) const USER_CAST: &str = "*user_cast*";
 /// The one security label provider EggDB has.
 pub(crate) const LABEL_PROVIDER: &str = "eggdb";
 const LANGUAGES: [&str; 2] = ["plpgsql", "sql"];
@@ -108,6 +128,150 @@ pub(crate) enum ObjectCommand {
         object_name: String,
         label: Option<String>,
     },
+    CreateOperator {
+        symbol: String,
+        left: Option<String>,
+        right: Option<String>,
+        function: String,
+        commutator: Option<String>,
+        negator: Option<String>,
+    },
+    DropOperator {
+        operators: Vec<(String, Option<String>, Option<String>)>,
+        if_exists: bool,
+    },
+    CreateOperatorClass {
+        name: Name,
+        method: String,
+        type_name: String,
+        default: bool,
+        family: Option<String>,
+        items: String,
+    },
+    CreateOperatorFamily {
+        name: Name,
+        method: String,
+    },
+    AlterOperatorFamily {
+        name: Name,
+        method: String,
+    },
+    DropOperatorClass {
+        name: Name,
+        method: String,
+        family: bool,
+        if_exists: bool,
+    },
+    CreateCast {
+        source: String,
+        target: String,
+        function: Option<String>,
+        method: CastMethod,
+        context: CastContext,
+    },
+    DropCast {
+        source: String,
+        target: String,
+        if_exists: bool,
+    },
+    CreateConversion {
+        name: Name,
+        source_encoding: String,
+        target_encoding: String,
+        function: String,
+        default: bool,
+    },
+    DropConversion {
+        name: Name,
+        if_exists: bool,
+    },
+    CreateCollation {
+        name: Name,
+        if_not_exists: bool,
+        from: Option<String>,
+        locale: Option<String>,
+        provider: Option<String>,
+        deterministic: bool,
+    },
+    AlterCollation {
+        name: Name,
+        rename_to: Option<String>,
+    },
+    DropCollation {
+        name: Name,
+        if_exists: bool,
+    },
+    CreateRule {
+        name: Name,
+        or_replace: bool,
+        event: RuleEvent,
+        table: Name,
+        condition: Option<String>,
+        instead: bool,
+        commands: Vec<String>,
+        text: String,
+    },
+    DropRule {
+        name: Name,
+        table: Name,
+        if_exists: bool,
+    },
+}
+
+/// How a user cast converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CastMethod {
+    Function,
+    Binary,
+    InOut,
+}
+
+impl CastMethod {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Function => "f",
+            Self::Binary => "b",
+            Self::InOut => "i",
+        }
+    }
+}
+
+/// Where a user cast applies, as `pg_cast.castcontext` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CastContext {
+    Explicit,
+    Assignment,
+    Implicit,
+}
+
+impl CastContext {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Explicit => "e",
+            Self::Assignment => "a",
+            Self::Implicit => "i",
+        }
+    }
+}
+
+/// The row change a rule answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuleEvent {
+    Select,
+    Insert,
+    Update,
+    Delete,
+}
+
+impl RuleEvent {
+    pub(crate) fn keyword(self) -> &'static str {
+        match self {
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+        }
+    }
 }
 
 impl ObjectCommand {
@@ -125,6 +289,22 @@ impl ObjectCommand {
             Self::CreateAccessMethod { .. } => "CREATE ACCESS METHOD",
             Self::DropAccessMethod { .. } => "DROP ACCESS METHOD",
             Self::SecurityLabel { .. } => "SECURITY LABEL",
+            Self::CreateOperator { .. } => "CREATE OPERATOR",
+            Self::DropOperator { .. } => "DROP OPERATOR",
+            Self::CreateOperatorClass { .. } => "CREATE OPERATOR CLASS",
+            Self::CreateOperatorFamily { .. } => "CREATE OPERATOR FAMILY",
+            Self::AlterOperatorFamily { .. } => "ALTER OPERATOR FAMILY",
+            Self::DropOperatorClass { family: false, .. } => "DROP OPERATOR CLASS",
+            Self::DropOperatorClass { family: true, .. } => "DROP OPERATOR FAMILY",
+            Self::CreateCast { .. } => "CREATE CAST",
+            Self::DropCast { .. } => "DROP CAST",
+            Self::CreateConversion { .. } => "CREATE CONVERSION",
+            Self::DropConversion { .. } => "DROP CONVERSION",
+            Self::CreateCollation { .. } => "CREATE COLLATION",
+            Self::AlterCollation { .. } => "ALTER COLLATION",
+            Self::DropCollation { .. } => "DROP COLLATION",
+            Self::CreateRule { .. } => "CREATE RULE",
+            Self::DropRule { .. } => "DROP RULE",
         }
     }
 }
@@ -434,6 +614,548 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 }
             }
         }
+        ObjectCommand::CreateOperator {
+            symbol,
+            left,
+            right,
+            function,
+            commutator,
+            negator,
+        } => {
+            if right.is_none() {
+                return Err(SqlError::new(
+                    SqlState::INVALID_FUNCTION_DEFINITION,
+                    "operator right argument type must be specified",
+                ));
+            }
+            let stored_key = key(OPERATOR, &operator_key(symbol, left.as_deref(), right.as_deref()));
+            if writer.get(&stored_key)?.is_some() {
+                return Err(SqlError::new(
+                    SqlState::DUPLICATE_FUNCTION,
+                    format!("operator {symbol} already exists"),
+                ));
+            }
+            writer.put(
+                &stored_key,
+                &joined(&[
+                    function,
+                    commutator.as_deref().unwrap_or_default(),
+                    negator.as_deref().unwrap_or_default(),
+                ]),
+            )?;
+        }
+        ObjectCommand::DropOperator { operators, if_exists } => {
+            for (symbol, left, right) in operators {
+                if !writer.delete(&key(OPERATOR, &operator_key(symbol, left.as_deref(), right.as_deref())))? && !*if_exists {
+                    return Err(SqlError::new(
+                        SqlState::UNDEFINED_FUNCTION,
+                        format!(
+                            "operator does not exist: {} {symbol} {}",
+                            left.as_deref().unwrap_or("NONE"),
+                            right.as_deref().unwrap_or("NONE")
+                        ),
+                    ));
+                }
+            }
+        }
+        ObjectCommand::CreateOperatorClass {
+            name,
+            method,
+            type_name,
+            default,
+            family,
+            items,
+        } => {
+            let stored_key = key(OPERATOR_CLASS, &format!("{method}\0{}", name.text));
+            if writer.get(&stored_key)?.is_some() {
+                return Err(SqlError::new(
+                    SqlState::DUPLICATE_OBJECT,
+                    format!("operator class \"{}\" for access method \"{method}\" already exists", name.text),
+                ));
+            }
+            writer.put(
+                &stored_key,
+                &joined(&[type_name, if *default { "t" } else { "f" }, family.as_deref().unwrap_or(&name.text), items]),
+            )?;
+        }
+        ObjectCommand::CreateOperatorFamily { name, method } => {
+            let stored_key = key(OPERATOR_FAMILY, &format!("{method}\0{}", name.text));
+            if writer.get(&stored_key)?.is_some() {
+                return Err(SqlError::new(
+                    SqlState::DUPLICATE_OBJECT,
+                    format!("operator family \"{}\" for access method \"{method}\" already exists", name.text),
+                ));
+            }
+            writer.put(&stored_key, &joined(&[]))?;
+        }
+        ObjectCommand::AlterOperatorFamily { name, method } => {
+            if writer.get(&key(OPERATOR_FAMILY, &format!("{method}\0{}", name.text)))?.is_none() {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("operator family \"{}\" does not exist for access method \"{method}\"", name.text),
+                ));
+            }
+        }
+        ObjectCommand::DropOperatorClass {
+            name,
+            method,
+            family,
+            if_exists,
+        } => {
+            let kind = if *family { OPERATOR_FAMILY } else { OPERATOR_CLASS };
+            if !writer.delete(&key(kind, &format!("{method}\0{}", name.text)))? && !*if_exists {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!(
+                        "operator {} \"{}\" does not exist for access method \"{method}\"",
+                        if *family { "family" } else { "class" },
+                        name.text
+                    ),
+                ));
+            }
+        }
+        ObjectCommand::CreateCast {
+            source,
+            target,
+            function,
+            method,
+            context,
+        } => {
+            let stored_key = key(CAST, &format!("{target}\0{source}"));
+            if writer.get(&stored_key)?.is_some() {
+                return Err(SqlError::new(
+                    SqlState::DUPLICATE_OBJECT,
+                    format!("cast from type {source} to type {target} already exists"),
+                ));
+            }
+            writer.put(
+                &stored_key,
+                &joined(&[function.as_deref().unwrap_or_default(), method.code(), context.code()]),
+            )?;
+        }
+        ObjectCommand::DropCast { source, target, if_exists } => {
+            if !writer.delete(&key(CAST, &format!("{target}\0{source}")))? && !*if_exists {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("cast from type {source} to type {target} does not exist"),
+                ));
+            }
+        }
+        ObjectCommand::CreateConversion {
+            name,
+            source_encoding,
+            target_encoding,
+            function,
+            default,
+        } => {
+            let stored_key = key(CONVERSION, &name.text);
+            if writer.get(&stored_key)?.is_some() {
+                return Err(duplicate("conversion", &name.text).at(name.position));
+            }
+            writer.put(
+                &stored_key,
+                &joined(&[source_encoding, target_encoding, function, if *default { "t" } else { "f" }]),
+            )?;
+        }
+        ObjectCommand::DropConversion { name, if_exists } => {
+            if !writer.delete(&key(CONVERSION, &name.text))? && !*if_exists {
+                return Err(undefined("conversion", &name.text).at(name.position));
+            }
+        }
+        ObjectCommand::CreateCollation {
+            name,
+            if_not_exists,
+            from,
+            locale,
+            provider,
+            deterministic,
+        } => {
+            let stored_key = key(COLLATION, &name.text);
+            if writer.get(&stored_key)?.is_some() || crate::collations::named(&name.text).is_some() {
+                if *if_not_exists {
+                    return Ok(done.with_notice(format!("NOTICE:  collation \"{}\" already exists, skipping", name.text)));
+                }
+                return Err(duplicate("collation", &name.text).at(name.position));
+            }
+            let (target, provider, deterministic) = match from {
+                Some(from) => match collation_target(&*writer, from)? {
+                    Some(found) => found,
+                    None => return Err(undefined("collation", from)),
+                },
+                None => {
+                    let locale = locale.clone().ok_or_else(|| {
+                        SqlError::new(SqlState::INVALID_OBJECT_DEFINITION, "parameter \"locale\" must be specified")
+                    })?;
+                    let target = if matches!(locale.as_str(), "C" | "POSIX" | "c" | "posix" | "C.UTF-8" | "C.utf8") {
+                        "C".to_owned()
+                    } else if crate::collations::named(&locale).is_some() {
+                        locale
+                    } else {
+                        return Err(SqlError::new(
+                            SqlState::FEATURE_NOT_SUPPORTED,
+                            format!("collation locale \"{locale}\" is not available"),
+                        )
+                        .with_hint("EggDB orders text by the Unicode root collation and the languages that use it (und, en, de, fr, it, pt, nl, ru, id), and by bytes for C and POSIX."));
+                    };
+                    (target, provider.clone().unwrap_or_else(|| "libc".to_owned()), *deterministic)
+                }
+            };
+            writer.put(&stored_key, &joined(&[&target, &provider, if deterministic { "t" } else { "f" }]))?;
+        }
+        ObjectCommand::AlterCollation { name, rename_to } => {
+            let stored_key = key(COLLATION, &name.text);
+            let Some(stored) = writer.get(&stored_key)? else {
+                return Err(undefined("collation", &name.text).at(name.position));
+            };
+            if let Some(new_name) = rename_to {
+                let new_key = key(COLLATION, new_name);
+                if writer.get(&new_key)?.is_some() {
+                    return Err(duplicate("collation", new_name));
+                }
+                writer.delete(&stored_key)?;
+                writer.put(&new_key, &stored)?;
+            }
+        }
+        ObjectCommand::DropCollation { name, if_exists } => {
+            if !writer.delete(&key(COLLATION, &name.text))? && !*if_exists {
+                return Err(undefined("collation", &name.text).at(name.position));
+            }
+        }
+        ObjectCommand::CreateRule {
+            name,
+            or_replace,
+            event,
+            table,
+            text,
+            ..
+        } => {
+            let stored_key = key(RULE, &format!("{}\0{}", table.text, name.text));
+            if writer.get(&stored_key)?.is_some() && !*or_replace {
+                return Err(SqlError::new(
+                    SqlState::DUPLICATE_OBJECT,
+                    format!("rule \"{}\" for relation \"{}\" already exists", name.text, table.text),
+                ));
+            }
+            writer.put(&stored_key, &joined(&[event.keyword(), text]))?;
+        }
+        ObjectCommand::DropRule { name, table, if_exists } => {
+            if !writer.delete(&key(RULE, &format!("{}\0{}", table.text, name.text)))? && !*if_exists {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("rule \"{}\" for relation \"{}\" does not exist", name.text, table.text),
+                ));
+            }
+        }
     }
     Ok(done)
+}
+
+fn operator_key(symbol: &str, left: Option<&str>, right: Option<&str>) -> String {
+    format!("{symbol}\0{}\0{}", left.unwrap_or_default(), right.unwrap_or_default())
+}
+
+/// A user operator: its argument types (`None` for a prefix operator's left) and function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredOperator {
+    pub(crate) symbol: String,
+    pub(crate) left: Option<String>,
+    pub(crate) right: Option<String>,
+    pub(crate) function: String,
+}
+
+pub(crate) fn every_operator(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredOperator>> {
+    Ok(entries(reader, OPERATOR)?
+        .into_iter()
+        .filter_map(|(name, parts)| {
+            let mut pieces = name.split('\0');
+            let symbol = pieces.next()?.to_owned();
+            let left = pieces.next().filter(|left| !left.is_empty()).map(str::to_owned);
+            let right = pieces.next().filter(|right| !right.is_empty()).map(str::to_owned);
+            Some(StoredOperator {
+                symbol,
+                left,
+                right,
+                function: parts.first().cloned().unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+
+/// The user operators written `symbol`.
+pub(crate) fn operators_named(reader: &dyn KeyValueRead, symbol: &str) -> SqlResult<Vec<StoredOperator>> {
+    Ok(every_operator(reader)?.into_iter().filter(|found| found.symbol == symbol).collect())
+}
+
+/// An operator class or family, as `pg_opclass` and `pg_opfamily` list them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredOperatorClass {
+    pub(crate) name: String,
+    pub(crate) method: String,
+    pub(crate) type_name: String,
+    pub(crate) default: bool,
+    pub(crate) family: String,
+}
+
+pub(crate) fn every_operator_class(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredOperatorClass>> {
+    Ok(entries(reader, OPERATOR_CLASS)?
+        .into_iter()
+        .filter_map(|(name, parts)| {
+            let (method, name) = name.split_once('\0')?;
+            Some(StoredOperatorClass {
+                name: name.to_owned(),
+                method: method.to_owned(),
+                type_name: parts.first().cloned().unwrap_or_default(),
+                default: parts.get(1).map(String::as_str) == Some("t"),
+                family: parts.get(2).cloned().unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+
+/// A user cast, its types by OID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredCast {
+    pub(crate) source: String,
+    pub(crate) target: String,
+    pub(crate) function: String,
+    pub(crate) method: String,
+    pub(crate) context: String,
+}
+
+pub(crate) fn every_cast(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredCast>> {
+    Ok(entries(reader, CAST)?
+        .into_iter()
+        .filter_map(|(name, parts)| {
+            let (target, source) = name.split_once('\0')?;
+            Some(StoredCast {
+                source: source.to_owned(),
+                target: target.to_owned(),
+                function: parts.first().cloned().unwrap_or_default(),
+                method: parts.get(1).cloned().unwrap_or_default(),
+                context: parts.get(2).cloned().unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+
+/// The user casts to `target`.
+pub(crate) fn casts_to(reader: &dyn KeyValueRead, target: &str) -> SqlResult<Vec<StoredCast>> {
+    Ok(every_cast(reader)?.into_iter().filter(|cast| cast.target == target).collect())
+}
+
+/// A user collation and the linguistic collation it stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredCollation {
+    pub(crate) name: String,
+    pub(crate) target: String,
+    pub(crate) provider: String,
+    pub(crate) deterministic: bool,
+}
+
+pub(crate) fn every_collation(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredCollation>> {
+    Ok(entries(reader, COLLATION)?
+        .into_iter()
+        .map(|(name, parts)| StoredCollation {
+            name,
+            target: parts.first().cloned().unwrap_or_default(),
+            provider: parts.get(1).cloned().unwrap_or_default(),
+            deterministic: parts.get(2).map(String::as_str) != Some("f"),
+        })
+        .collect())
+}
+
+fn collation_target(reader: &dyn KeyValueRead, name: &str) -> SqlResult<Option<(String, String, bool)>> {
+    if let Some(found) = every_collation(reader)?.into_iter().find(|found| found.name == name) {
+        return Ok(Some((found.target, found.provider, found.deterministic)));
+    }
+    if matches!(name, "C" | "POSIX" | "default" | "ucs_basic") {
+        return Ok(Some(("C".to_owned(), "libc".to_owned(), true)));
+    }
+    Ok(crate::collations::named(name).map(|collation| (name.to_owned(), "icu".to_owned(), collation.deterministic)))
+}
+
+/// A rule, as `pg_rules` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredRule {
+    pub(crate) table: String,
+    pub(crate) name: String,
+    pub(crate) definition: String,
+}
+
+pub(crate) fn every_rule(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredRule>> {
+    Ok(entries(reader, RULE)?
+        .into_iter()
+        .filter_map(|(name, parts)| {
+            let (table, rule) = name.split_once('\0')?;
+            Some(StoredRule {
+                table: table.to_owned(),
+                name: rule.to_owned(),
+                definition: parts.get(1).cloned().unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+
+pub(crate) fn rule_exists(reader: &dyn KeyValueRead, table: &str, name: &str) -> SqlResult<bool> {
+    Ok(reader.get(&key(RULE, &format!("{table}\0{name}")))?.is_some())
+}
+
+/// The internal name of the trigger and trigger function a rule runs through.
+pub(crate) fn rule_routine_name(table: &str, rule: &str) -> String {
+    format!("eggdb_rule_{}_{}", crate::schemas::base_name(table), rule)
+}
+
+/// The statements that make `command`'s rule a row trigger, for a table or, with
+/// `on_view`, a view; or that remove it.
+pub(crate) fn rule_script(command: &ObjectCommand, on_view: bool) -> SqlResult<String> {
+    let quote = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    match command {
+        ObjectCommand::CreateRule {
+            name,
+            event,
+            table,
+            condition,
+            instead,
+            commands,
+            ..
+        } => {
+            if *event == RuleEvent::Select {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "rules on SELECT are not supported",
+                )
+                .with_hint("Use a view, which is what a rule on SELECT makes."));
+            }
+            if on_view && !*instead {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "rules on a view must be DO INSTEAD rules",
+                ));
+            }
+            let routine = rule_routine_name(&table.text, &name.text);
+            let row = if *event == RuleEvent::Delete { "OLD" } else { "NEW" };
+            let body: String = commands.iter().map(|command| format!("    {command};\n")).collect();
+            let finish = if *instead && !on_view { "NULL" } else { row };
+            let timing = if on_view {
+                "INSTEAD OF"
+            } else if *instead {
+                "BEFORE"
+            } else {
+                "AFTER"
+            };
+            Ok(format!(
+                "CREATE OR REPLACE FUNCTION {routine_name}() RETURNS trigger LANGUAGE plpgsql AS $eggdb_rule$\nBEGIN\n  IF {condition} THEN\n{body}    RETURN {finish};\n  END IF;\n  RETURN {row};\nEND\n$eggdb_rule$;\nDROP TRIGGER IF EXISTS {trigger} ON {table_name};\nCREATE TRIGGER {trigger} {timing} {event_name} ON {table_name} FOR EACH ROW EXECUTE FUNCTION {routine_name}()",
+                routine_name = quote(&routine),
+                condition = condition.as_deref().unwrap_or("TRUE"),
+                trigger = quote(&routine),
+                table_name = table.text,
+                event_name = event.keyword(),
+            ))
+        }
+        ObjectCommand::DropRule { name, table, if_exists } => {
+            let routine = rule_routine_name(&table.text, &name.text);
+            let maybe = if *if_exists { " IF EXISTS" } else { "" };
+            Ok(format!(
+                "DROP TRIGGER{maybe} {trigger} ON {table_name};\nDROP FUNCTION{maybe} {trigger}()",
+                trigger = quote(&routine),
+                table_name = table.text,
+            ))
+        }
+        _ => Err(SqlError::new(SqlState::INTERNAL_ERROR, "not a rule command")),
+    }
+}
+
+/// The error for a user operator call nothing defines.
+pub(crate) fn missing_operator(arguments: &[crate::ast::Expr]) -> SqlError {
+    let symbol = match arguments.first().map(|first| &first.kind) {
+        Some(crate::ast::ExprKind::Literal(crate::ast::Literal::String(symbol))) => symbol.as_str(),
+        _ => "?",
+    };
+    SqlError::new(SqlState::UNDEFINED_FUNCTION, format!("operator does not exist: {symbol}"))
+        .with_hint("No operator matches the given name and argument types. You might need to add explicit type casts.")
+}
+
+/// Runs a cast to a type that has user casts: the user cast from the value's own type when
+/// there is one, the built-in conversion otherwise.
+pub(crate) fn user_cast(evaluator: &crate::eval::Evaluator<'_>, arguments: &[crate::ast::Expr]) -> SqlResult<crate::types::Value> {
+    use crate::ast::{Expr, ExprKind, Literal};
+    let (Some(packed), Some(original)) = (arguments.get(1), arguments.get(2)) else {
+        return Err(SqlError::new(SqlState::INTERNAL_ERROR, "a user cast lost its parts"));
+    };
+    let ExprKind::Cast { expr, sql_type } = &original.kind else {
+        return evaluator.eval(original, None);
+    };
+    let ExprKind::Literal(Literal::String(packed)) = &packed.kind else {
+        return evaluator.eval(original, None);
+    };
+    let value = evaluator.eval(expr, None)?;
+    let constant = |value: crate::types::Value| Expr {
+        kind: ExprKind::Constant {
+            sql_type: value.sql_type(),
+            value,
+        },
+        position: original.position,
+    };
+    let cast_to = |inner: Expr, target: crate::types::SqlType| Expr {
+        kind: ExprKind::Cast {
+            expr: Box::new(inner),
+            sql_type: target,
+        },
+        position: original.position,
+    };
+    let own_type = value.sql_type().map(|own| crate::pg_catalog::type_oid(own).to_string());
+    for entry in packed.split('\u{1}').filter(|entry| !entry.is_empty()) {
+        let mut fields = entry.split('\u{2}');
+        let (Some(source), Some(function), Some(method), Some(routine)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        if own_type.as_deref() != Some(source) {
+            continue;
+        }
+        return match method {
+            "f" if routine == "r" => evaluator.eval(
+                &crate::routines::marked_call(function.to_owned(), vec![None], vec![constant(value)], original.position),
+                None,
+            ),
+            "f" => evaluator.eval(
+                &Expr {
+                    kind: ExprKind::Function {
+                        name: function.to_owned(),
+                        arguments: vec![constant(value)],
+                    },
+                    position: original.position,
+                },
+                None,
+            ),
+            "i" => evaluator.eval(&cast_to(cast_to(constant(value), crate::types::SqlType::Text), *sql_type), None),
+            _ => evaluator.eval(&cast_to(constant(value), *sql_type), None),
+        };
+    }
+    evaluator.eval(&cast_to(constant(value), *sql_type), None)
+}
+
+/// The packed list of `casts` a user cast call carries: source, function, method and whether
+/// the function is a routine, per cast.
+pub(crate) fn packed_casts(casts: &[(StoredCast, bool)]) -> String {
+    casts
+        .iter()
+        .map(|(cast, routine)| {
+            format!(
+                "{}\u{2}{}\u{2}{}\u{2}{}\u{1}",
+                cast.source,
+                cast.function,
+                cast.method,
+                if *routine { "r" } else { "b" }
+            )
+        })
+        .collect()
+}
+
+/// The type OID of the type named `name` as a catalog writes it; 0 when it names none.
+pub(crate) fn type_oid_named(name: &str) -> u32 {
+    let Ok(tokens) = crate::lexer::tokenize_in(name, crate::Dialect::PostgreSql) else {
+        return 0;
+    };
+    let mut parser = crate::parser::Parser::new(name, &tokens);
+    parser.sql_type().map_or(0, crate::pg_catalog::type_oid)
 }

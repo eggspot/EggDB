@@ -3430,6 +3430,29 @@ they are told apart by their number of arguments, and the other options (`COMBIN
   CONSTRAINT` and in `CREATE UNIQUE INDEX ... NULLS NOT DISTINCT`, treats NULLs as equal, so a
   second NULL is a duplicate (`23505`); `pg_index.indnullsnotdistinct` and `pg_get_indexdef`
   show it.
+- `CREATE OPERATOR symbol (FUNCTION = f, LEFTARG = type, RIGHTARG = type [, COMMUTATOR = op]
+  [, NEGATOR = op] ...)` adds a binary or (without `LEFTARG`) prefix operator that calls its
+  function; `pg_operator` lists it and `DROP OPERATOR symbol (left | NONE, right)` removes it.
+  An operator nothing defines answers `42883` when the statement runs. Operators overload by
+  being binary or prefix. The prefix operators `@` (absolute value), `|/` (square root) and
+  `||/` (cube root) are built in.
+- `CREATE OPERATOR CLASS ... FOR TYPE ... USING method AS ...`, `CREATE OPERATOR FAMILY`, `ALTER
+  OPERATOR FAMILY` and their `DROP`s are kept and `pg_opclass` lists the classes; an index
+  column may name any operator class, and indexes keep using the type's own ordering.
+- `CREATE CAST (source AS target) WITH FUNCTION f | WITHOUT FUNCTION | WITH INOUT [AS
+  ASSIGNMENT | AS IMPLICIT]` makes `value::target` and `CAST(value AS target)` call the
+  function when the value is of the source type; other types keep the built-in conversion.
+  `pg_cast` lists user casts. Assignment and implicit casts apply to explicit casts only.
+- `CREATE COLLATION name (LOCALE = '...' [, PROVIDER = icu | libc] [, DETERMINISTIC = false])` and
+  `CREATE COLLATION name FROM existing` name one of EggDB's linguistic collations (the Unicode
+  root collation and the languages that use it) or byte order (`C`, `POSIX`); `COLLATE name`
+  then orders and compares by it, and `pg_collation` lists it. Other locales answer `0A000`.
+  `CREATE CONVERSION` and `DROP CONVERSION` are kept.
+- `CREATE [OR REPLACE] RULE name AS ON INSERT | UPDATE | DELETE TO table [WHERE condition] DO
+  [ALSO | INSTEAD] { NOTHING | command | (command; ...) }` runs its commands for each row,
+  with `NEW` and `OLD`: `DO ALSO` after the change, `DO INSTEAD` in its place (on a view,
+  instead of the change). `pg_rules` lists rules and `DROP RULE name ON table` removes one.
+  Rules on `SELECT` answer `0A000`: a view is what they make.
 - `CREATE TABLESPACE name [OWNER role] LOCATION 'path'`, `ALTER TABLESPACE` (`RENAME TO`,
   `OWNER TO`, `SET`) and `DROP TABLESPACE` keep tablespaces in `pg_tablespace`, and `TABLESPACE
   name` and `ALTER TABLE | INDEX ... SET TABLESPACE` place tables and indexes in one. EggDB keeps every database in its one data directory,

@@ -147,8 +147,16 @@ pub(crate) fn called_name(arguments: &[Expr]) -> String {
     }
 }
 
+fn sql_type_name(expr: &Expr) -> String {
+    match &expr.kind {
+        ExprKind::Cast { sql_type, .. } => sql_type.name(),
+        _ => String::new(),
+    }
+}
+
 pub(crate) fn mentions_routine_call(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Function { name, .. } if name == ROUTINE_CALL || name == crate::user_aggregates::FOLD_FUNCTION)
+    matches!(&expr.kind, ExprKind::Function { name, .. }
+        if name == ROUTINE_CALL || name == crate::user_aggregates::FOLD_FUNCTION || name == crate::pg_objects::USER_CAST)
         || children(expr).into_iter().any(mentions_routine_call)
 }
 
@@ -637,6 +645,8 @@ impl Preparing<'_> {
         for child in children_mut(expr) {
             self.expr(child)?;
         }
+        self.user_operator_call(expr)?;
+        self.user_cast_call(expr)?;
         if self.large_object_call(expr)? || self.user_aggregate_call(expr)? {
             return Ok(());
         }
@@ -667,6 +677,8 @@ impl Preparing<'_> {
         for child in children_mut(expr) {
             self.expr(child)?;
         }
+        self.user_operator_call(expr)?;
+        self.user_cast_call(expr)?;
         let large_object_function = match &expr.kind {
             ExprKind::Function { name, .. } => crate::large_objects::function_named(name),
             _ => None,
@@ -742,6 +754,65 @@ impl Preparing<'_> {
         let value = crate::large_objects::call(&mut *self.writer, function, &values)?;
         *expr = constant(value, crate::large_objects::result_type(function), expr.position);
         Ok(true)
+    }
+
+    fn user_operator_call(&mut self, expr: &mut Expr) -> SqlResult<()> {
+        let ExprKind::Function { name, arguments } = &expr.kind else {
+            return Ok(());
+        };
+        let prefix = name == crate::pg_objects::USER_PREFIX_OPERATOR;
+        if !prefix && name != crate::pg_objects::USER_OPERATOR {
+            return Ok(());
+        }
+        let Some(ExprKind::Literal(Literal::String(symbol))) = arguments.first().map(|first| &first.kind) else {
+            return Ok(());
+        };
+        let found = crate::pg_objects::operators_named(&*self.writer, symbol)?
+            .into_iter()
+            .find(|operator| operator.left.is_none() == prefix);
+        let Some(operator) = found else {
+            return Err(crate::pg_objects::missing_operator(arguments).at(expr.position));
+        };
+        let ExprKind::Function { arguments, .. } = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Null)) else {
+            return Ok(());
+        };
+        expr.kind = ExprKind::Function {
+            name: operator.function,
+            arguments: arguments.into_iter().skip(1).collect(),
+        };
+        Ok(())
+    }
+
+    fn user_cast_call(&mut self, expr: &mut Expr) -> SqlResult<()> {
+        let ExprKind::Cast { sql_type, .. } = &expr.kind else {
+            return Ok(());
+        };
+        let casts = crate::pg_objects::casts_to(&*self.writer, &crate::pg_catalog::type_oid(*sql_type).to_string())?;
+        if casts.is_empty() {
+            return Ok(());
+        }
+        let mut resolved = Vec::with_capacity(casts.len());
+        for cast in casts {
+            let routine = !cast.function.is_empty() && resolve(&*self.writer, self.tables, &cast.function)?.is_some();
+            resolved.push((cast, routine));
+        }
+        let position = expr.position;
+        let original = std::mem::replace(expr, Expr {
+            kind: ExprKind::Literal(Literal::Null),
+            position,
+        });
+        *expr = Expr {
+            kind: ExprKind::Function {
+                name: crate::pg_objects::USER_CAST.to_owned(),
+                arguments: vec![
+                    text_literal(sql_type_name(&original), position),
+                    text_literal(crate::pg_objects::packed_casts(&resolved), position),
+                    original,
+                ],
+            },
+            position,
+        };
+        Ok(())
     }
 
     fn user_aggregate_call(&mut self, expr: &mut Expr) -> SqlResult<bool> {
@@ -1660,7 +1731,12 @@ fn could_be_routine(name: &str) -> bool {
 }
 
 fn calls_any_function(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Function { name, .. } if name == ROUTINE_CALL || could_be_routine(name))
+    matches!(&expr.kind, ExprKind::Function { name, .. }
+        if name == ROUTINE_CALL
+            || could_be_routine(name)
+            || name == crate::pg_objects::USER_OPERATOR
+            || name == crate::pg_objects::USER_PREFIX_OPERATOR)
+        || matches!(expr.kind, ExprKind::Cast { .. })
         || children(expr).into_iter().any(calls_any_function)
 }
 

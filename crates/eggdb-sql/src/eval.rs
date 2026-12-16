@@ -1569,6 +1569,10 @@ impl Evaluator<'_> {
             crate::user_aggregates::FOLD_FUNCTION => {
                 return crate::user_aggregates::fold(self, &self.arguments(arguments)?);
             }
+            crate::pg_objects::USER_OPERATOR | crate::pg_objects::USER_PREFIX_OPERATOR => {
+                return Err(crate::pg_objects::missing_operator(arguments));
+            }
+            crate::pg_objects::USER_CAST => return crate::pg_objects::user_cast(self, arguments),
             crate::table_sample::ORDER_FUNCTION => {
                 return crate::table_sample::order(&self.arguments(arguments)?);
             }

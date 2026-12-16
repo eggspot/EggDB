@@ -1061,6 +1061,10 @@ impl<'t> Parser<'t> {
             "drop" if self.at_pg_object() => self.drop_pg_object(),
             "security" if self.postgresql() && self.is_word_at(1, "label") => self.security_label(),
             "alter" if self.postgresql() && self.is_word_at(1, "tablespace") => self.alter_tablespace(),
+            "alter" if self.postgresql() && self.is_word_at(1, "operator") && self.is_word_at(2, "family") => {
+                self.alter_operator_family()
+            }
+            "alter" if self.postgresql() && self.is_word_at(1, "collation") => self.alter_collation(),
             "create" => self.create(),
             "drop" => self.drop(),
             "merge" if self.postgresql() => self.postgresql_merge(),
@@ -4389,6 +4393,37 @@ impl<'t> Parser<'t> {
                 position,
             });
         }
+        if self.postgresql()
+            && let TokenKind::Operator(symbol) = self.peek_kind()
+            && !matches!(*symbol, "-" | "+" | "*" | "?")
+        {
+            let symbol = (*symbol).to_owned();
+            self.at += 1;
+            let operand = self.expression_above(Level::Additive)?;
+            let built_in = match symbol.as_str() {
+                "@" => Some("abs"),
+                "|/" => Some("sqrt"),
+                "||/" => Some("cbrt"),
+                _ => None,
+            };
+            let (name, arguments) = match built_in {
+                Some(name) => (name.to_owned(), vec![operand]),
+                None => (
+                    crate::pg_objects::USER_PREFIX_OPERATOR.to_owned(),
+                    vec![
+                        Expr {
+                            kind: ExprKind::Literal(Literal::String(symbol)),
+                            position,
+                        },
+                        operand,
+                    ],
+                ),
+            };
+            return Ok(Expr {
+                kind: ExprKind::Function { name, arguments },
+                position,
+            });
+        }
         let operator = if self.take_operator("-") {
             UnaryOperator::Minus
         } else if self.take_operator("+") {
@@ -4594,6 +4629,29 @@ impl<'t> Parser<'t> {
                         kind: ExprKind::Function {
                             name: (*function).to_owned(),
                             arguments: vec![left, right],
+                        },
+                        position,
+                    });
+                }
+                if self.postgresql()
+                    && let TokenKind::Operator(symbol) = self.peek_kind()
+                    && *symbol != "||"
+                {
+                    let symbol = (*symbol).to_owned();
+                    let position = left.position;
+                    self.at += 1;
+                    let right = self.expression_above(Level::Additive)?;
+                    return Ok(Expr {
+                        kind: ExprKind::Function {
+                            name: crate::pg_objects::USER_OPERATOR.to_owned(),
+                            arguments: vec![
+                                Expr {
+                                    kind: ExprKind::Literal(Literal::String(symbol)),
+                                    position,
+                                },
+                                left,
+                                right,
+                            ],
                         },
                         position,
                     });

@@ -3029,6 +3029,41 @@ impl<'s> Session<'s> {
         }
     }
 
+    fn run_rule(&mut self, command: &crate::pg_objects::ObjectCommand) -> SqlResult<QueryResult> {
+        use crate::pg_objects::ObjectCommand;
+        let (table, rule, if_exists) = match command {
+            ObjectCommand::CreateRule { table, name, .. } => (table.text.clone(), name.text.clone(), false),
+            ObjectCommand::DropRule { table, name, if_exists } => (table.text.clone(), name.text.clone(), *if_exists),
+            _ => return Err(SqlError::new(SqlState::INTERNAL_ERROR, "not a rule command")),
+        };
+        if let ObjectCommand::CreateRule { or_replace: false, .. } = command
+            && self.read(|reader, _| crate::pg_objects::rule_exists(reader, &table, &rule))?
+        {
+            return Err(SqlError::new(
+                SqlState::DUPLICATE_OBJECT,
+                format!("rule \"{rule}\" for relation \"{table}\" already exists"),
+            ));
+        }
+        if let ObjectCommand::DropRule { .. } = command
+            && !if_exists
+            && !self.read(|reader, _| crate::pg_objects::rule_exists(reader, &table, &rule))?
+        {
+            return Err(SqlError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("rule \"{rule}\" for relation \"{table}\" does not exist"),
+            ));
+        }
+        let mut on_view = false;
+        let base = crate::schemas::base_name(&table).replace('\'', "''");
+        self.execute(
+            &format!("SELECT 1 FROM information_schema.views WHERE table_name = '{base}'"),
+            &mut |result| on_view |= !result.rows.is_empty(),
+        )?;
+        let script = crate::pg_objects::rule_script(command, on_view)?;
+        self.execute(&script, &mut |_| {})?;
+        self.write(command.tag(), |writer, _| crate::pg_objects::run(writer, command))
+    }
+
     fn install_extension(&mut self, name: &str, if_not_exists: bool) -> SqlResult<QueryResult> {
         let (schema, script) = match name {
             "pg_cron" => ("cron", crate::jobs::PG_CRON_SCRIPT),
@@ -4216,6 +4251,10 @@ impl<'s> Session<'s> {
             Statement::TextSearch(command) => self.write(command.tag(), |writer, _| {
                 crate::text_search_catalog::run(writer, &command)
             }),
+            Statement::PgObject(
+                command @ (crate::pg_objects::ObjectCommand::CreateRule { .. }
+                | crate::pg_objects::ObjectCommand::DropRule { .. }),
+            ) => self.run_rule(&command),
             Statement::PgObject(command) => self.write(command.tag(), |writer, _| crate::pg_objects::run(writer, &command)),
             Statement::Publication(command) => self.write(command.tag(), |writer, tables| {
                 crate::publications::run(writer, tables, &command)

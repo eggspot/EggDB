@@ -195,7 +195,7 @@ pub(crate) fn build(
         CatalogRelation::Database => database_rows(snapshot),
         CatalogRelation::Roles => role_rows(snapshot),
         CatalogRelation::Am => am_rows(snapshot),
-        CatalogRelation::Collation => collation_rows(),
+        CatalogRelation::Collation => collation_rows(snapshot),
         CatalogRelation::Sequence => sequence_rows(snapshot),
         CatalogRelation::Depend => depend_rows(snapshot),
         CatalogRelation::Tablespace => tablespace_rows(snapshot),
@@ -209,10 +209,9 @@ pub(crate) fn build(
         CatalogRelation::LargeObjectMetadata => large_object_metadata_rows(snapshot),
         CatalogRelation::PublicationRel => publication_rel_rows(snapshot),
         CatalogRelation::StatisticExt => statistic_ext_rows(snapshot),
-        CatalogRelation::PublicationNamespace
-        | CatalogRelation::Rewrite
-        | CatalogRelation::AuthMembers
-        | CatalogRelation::Opclass => Vec::new(),
+        CatalogRelation::PublicationNamespace | CatalogRelation::Rewrite | CatalogRelation::AuthMembers => Vec::new(),
+        CatalogRelation::Opclass => operator_class_rows(snapshot),
+        CatalogRelation::Rules => rule_rows(snapshot),
         CatalogRelation::Enum => enum_rows(snapshot),
         CatalogRelation::Range => range_rows(snapshot),
         CatalogRelation::Proc => proc_rows(snapshot),
@@ -1871,6 +1870,8 @@ const PUBLICATION_OIDS: u32 = 0x5300_0000;
 const PUBLICATION_REL_OIDS: u32 = 0x5400_0000;
 
 const TABLESPACE_OIDS: u32 = 0x3D00_0000;
+const COLLATION_OIDS: u32 = 0x4100_0000;
+const OPERATOR_CLASS_OIDS: u32 = 0x4200_0000;
 const ACCESS_METHOD_OIDS: u32 = 0x3E00_0000;
 const PG_CLASS_OID: u32 = 1259;
 const PG_NAMESPACE_OID: u32 = 2615;
@@ -2171,8 +2172,8 @@ fn seclabel_rows(snapshot: &CatalogSnapshot, view: bool) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn collation_rows() -> Vec<Vec<Value>> {
-    [
+fn collation_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    let mut rows: Vec<Vec<Value>> = [
         (oids::DEFAULT_COLLATION, "default", "d", -1, None),
         (oids::C_COLLATION, "C", "c", -1, Some("C")),
         (951, "POSIX", "c", -1, Some("POSIX")),
@@ -2193,7 +2194,71 @@ fn collation_rows() -> Vec<Vec<Value>> {
             .set("collctype", locale)
             .done()
     })
-    .collect()
+    .collect();
+    rows.extend(snapshot.user_collations.iter().map(|collation| {
+        let icu = collation.provider == "icu";
+        Row::new(CatalogRelation::Collation)
+            .set("oid", oid(hashed_oid(COLLATION_OIDS, &collation.name)))
+            .set("collname", text(&collation.name))
+            .set("collnamespace", oid(oids::PUBLIC))
+            .set("collowner", oid(oids::SESSION_USER))
+            .set("collprovider", text(if icu { "i" } else { "c" }))
+            .set("collisdeterministic", flag(collation.deterministic))
+            .set("collencoding", int(-1))
+            .set("collcollate", if icu { Value::Null } else { text(&collation.target) })
+            .set("collctype", if icu { Value::Null } else { text(&collation.target) })
+            .set("colliculocale", if icu { text(&collation.target) } else { Value::Null })
+            .done()
+    }));
+    rows
+}
+
+fn operator_class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    snapshot
+        .operator_classes
+        .iter()
+        .map(|class| {
+            let method = match class.method.as_str() {
+                "btree" => oids::BTREE,
+                "hash" => HASH,
+                "gist" => GIST,
+                "gin" => GIN,
+                "spgist" => SPGIST,
+                "brin" => BRIN,
+                _ => 0,
+            };
+            Row::new(CatalogRelation::Opclass)
+                .set("oid", oid(hashed_oid(OPERATOR_CLASS_OIDS, &format!("{}\0{}", class.method, class.name))))
+                .set("opcmethod", oid(method))
+                .set("opcname", text(&class.name))
+                .set("opcnamespace", oid(oids::PUBLIC))
+                .set("opcowner", oid(oids::SESSION_USER))
+                .set("opcfamily", oid(hashed_oid(OPERATOR_CLASS_OIDS, &format!("family\0{}\0{}", class.method, class.family))))
+                .set("opcintype", oid(crate::pg_objects::type_oid_named(&class.type_name)))
+                .set("opcdefault", flag(class.default))
+                .set("opckeytype", oid(0))
+                .done()
+        })
+        .collect()
+}
+
+fn rule_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    snapshot
+        .rules
+        .iter()
+        .map(|rule| {
+            let (schema, table) = match rule.table.split_once('.') {
+                Some((schema, table)) => (schema.to_owned(), table.to_owned()),
+                None => ("public".to_owned(), rule.table.clone()),
+            };
+            Row::new(CatalogRelation::Rules)
+                .set("schemaname", text(&schema))
+                .set("tablename", text(&table))
+                .set("rulename", text(&rule.name))
+                .set("definition", text(&format!("CREATE {};", rule.definition)))
+                .done()
+        })
+        .collect()
 }
 
 fn sequence_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {

@@ -274,7 +274,21 @@ impl Parser<'_> {
             };
             return Ok(function("collate", vec![expr, literal], at));
         }
-        let known = in_catalog && ACCEPTED_COLLATIONS.contains(&name.as_str());
+        let mut known = in_catalog && ACCEPTED_COLLATIONS.contains(&name.as_str());
+        if !known
+            && schema.as_deref().is_none_or(|schema| schema == "public")
+            && let Some(Some(target)) = crate::user_types::user_collation(&name)
+        {
+            if target != "C" {
+                let at = expr.position;
+                let literal = Expr {
+                    kind: ExprKind::Literal(Literal::String(target)),
+                    position,
+                };
+                return Ok(function("collate", vec![expr, literal], at));
+            }
+            known = true;
+        }
         if !known {
             return Err(SqlError::new(
                 SqlState::UNDEFINED_OBJECT,

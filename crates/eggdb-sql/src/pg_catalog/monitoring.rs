@@ -859,7 +859,43 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     .done(),
             ]
         }
-        MonitoringRelation::Cast => cast_rows(row),
+        MonitoringRelation::Cast => {
+            let mut rows = cast_rows(row);
+            rows.extend(snapshot.user_casts.iter().map(|cast| {
+                row()
+                    .set("oid", Value::Oid(user_object_oid(USER_CAST_OIDS, &format!("{}\0{}", cast.source, cast.target))))
+                    .set("castsource", Value::Oid(cast.source.parse().unwrap_or(0)))
+                    .set("casttarget", Value::Oid(cast.target.parse().unwrap_or(0)))
+                    .set("castfunc", Value::Oid(0))
+                    .set("castcontext", Value::Text(cast.context.clone()))
+                    .set("castmethod", Value::Text(cast.method.clone()))
+                    .done()
+            }));
+            rows
+        }
+        MonitoringRelation::Operator => snapshot
+            .user_operators
+            .iter()
+            .map(|operator| {
+                row()
+                    .set(
+                        "oid",
+                        Value::Oid(user_object_oid(
+                            USER_OPERATOR_OIDS,
+                            &format!("{}\0{:?}\0{:?}", operator.symbol, operator.left, operator.right),
+                        )),
+                    )
+                    .set("oprname", Value::Text(operator.symbol.clone()))
+                    .set("oprnamespace", Value::Oid(oids::PUBLIC))
+                    .set("oprowner", Value::Oid(oids::SESSION_USER))
+                    .set("oprkind", Value::Text(if operator.left.is_some() { "b" } else { "l" }.to_owned()))
+                    .set("oprleft", Value::Oid(operator.left.as_deref().map_or(0, crate::pg_objects::type_oid_named)))
+                    .set("oprright", Value::Oid(operator.right.as_deref().map_or(0, crate::pg_objects::type_oid_named)))
+                    .set("oprresult", Value::Oid(0))
+                    .set("oprcode", Value::Oid(0))
+                    .done()
+            })
+            .collect(),
         MonitoringRelation::TsParser => vec![
             row()
                 .set("oid", Value::Oid(TS_DEFAULT_PARSER))
@@ -1060,6 +1096,16 @@ const MORE_BUILT_IN_CASTS: [(u32, u32, CastContext, CastMethod); 6] = {
         (UUID, BYTEA, A, O),
     ]
 };
+
+const USER_CAST_OIDS: u32 = 0x3F00_0000;
+const USER_OPERATOR_OIDS: u32 = 0x4000_0000;
+
+fn user_object_oid(base: u32, text: &str) -> u32 {
+    let hash = text
+        .bytes()
+        .fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    base + (hash & 0x00ff_ffff)
+}
 
 fn cast_rows(row: impl Fn() -> CatalogRow) -> Vec<Vec<Value>> {
     BUILT_IN_CASTS

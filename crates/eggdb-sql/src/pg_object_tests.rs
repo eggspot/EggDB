@@ -102,3 +102,53 @@ fn tablespaces_languages_access_methods_and_security_labels_are_kept() {
     answer(&mut session, "SECURITY LABEL ON TABLE placed IS NULL");
     assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM pg_seclabel"), "n\n0\nSELECT 1");
 }
+
+#[test]
+fn user_operators_casts_collations_and_rules_take_effect() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE FUNCTION approx_equal(numeric, numeric) RETURNS boolean LANGUAGE sql AS 'SELECT abs($1 - $2) < 0.01'");
+    answer(&mut session, "CREATE OPERATOR ~== (FUNCTION = approx_equal, LEFTARG = numeric, RIGHTARG = numeric)");
+    assert_eq!(answer(&mut session, "SELECT 1.001 ~== 1.002 AS a"), "a\nt\nSELECT 1");
+    answer(&mut session, "CREATE FUNCTION negated(int) RETURNS int LANGUAGE sql AS 'SELECT -$1'");
+    answer(&mut session, "CREATE OPERATOR !- (FUNCTION = negated, RIGHTARG = int)");
+    assert_eq!(answer(&mut session, "SELECT !- 5 AS n"), "n\n-5\nSELECT 1");
+    assert_eq!(state(&mut session, "SELECT 1 ### 2"), "42883");
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM pg_operator WHERE oprname = '~=='"), "n\n1\nSELECT 1");
+    answer(&mut session, "DROP OPERATOR ~== (numeric, numeric)");
+    assert_eq!(state(&mut session, "SELECT 1.0 ~== 1.0"), "42883");
+
+    answer(&mut session, "CREATE TYPE mood AS ENUM ('sad', 'happy')");
+    answer(
+        &mut session,
+        "CREATE FUNCTION mood_of(int) RETURNS mood LANGUAGE sql AS 'SELECT CASE WHEN $1 > 0 THEN ''happy''::mood ELSE ''sad''::mood END'",
+    );
+    answer(&mut session, "CREATE CAST (int AS mood) WITH FUNCTION mood_of(int)");
+    assert_eq!(answer(&mut session, "SELECT 5::mood AS m"), "m\nhappy\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT 'sad'::mood AS m"), "m\nsad\nSELECT 1");
+    answer(&mut session, "DROP CAST (int AS mood)");
+
+    answer(&mut session, "CREATE COLLATION german (provider = icu, locale = 'de-DE')");
+    assert_eq!(answer(&mut session, "SELECT 'a' < 'B' COLLATE german AS c"), "c\nt\nSELECT 1");
+    assert_eq!(answer(&mut session, "SELECT collname FROM pg_collation WHERE collname = 'german'"), "collname\ngerman\nSELECT 1");
+    assert_eq!(state(&mut session, "CREATE COLLATION klingon (locale = 'tlh')"), "0A000");
+    answer(&mut session, "DROP COLLATION german");
+
+    answer(&mut session, "CREATE TABLE items (id int, name text)");
+    answer(&mut session, "CREATE TABLE item_log (id int, action text)");
+    answer(&mut session, "CREATE RULE log_insert AS ON INSERT TO items DO ALSO INSERT INTO item_log VALUES (NEW.id, 'insert')");
+    answer(&mut session, "INSERT INTO items VALUES (1, 'a')");
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM item_log"), "n\n1\nSELECT 1");
+    answer(&mut session, "CREATE RULE no_delete AS ON DELETE TO items DO INSTEAD NOTHING");
+    answer(&mut session, "DELETE FROM items");
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM items"), "n\n1\nSELECT 1");
+    assert_eq!(
+        answer(&mut session, "SELECT rulename FROM pg_rules ORDER BY rulename"),
+        "rulename\nlog_insert\nno_delete\nSELECT 2"
+    );
+    assert_eq!(state(&mut session, "CREATE RULE no_delete AS ON DELETE TO items DO INSTEAD NOTHING"), "42710");
+    answer(&mut session, "DROP RULE no_delete ON items");
+    answer(&mut session, "DELETE FROM items");
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM items"), "n\n0\nSELECT 1");
+    assert_eq!(state(&mut session, "CREATE RULE peek AS ON SELECT TO items DO INSTEAD SELECT 1"), "0A000");
+}

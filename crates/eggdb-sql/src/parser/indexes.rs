@@ -376,9 +376,16 @@ impl Parser<'_> {
             }
             if postgresql
                 && let TokenKind::Word(word) = self.peek_kind()
-                && word.to_ascii_lowercase().ends_with("_ops")
+                && (word.to_ascii_lowercase().ends_with("_ops")
+                    || (self.postgresql() && !matches!(word.as_ref(), "asc" | "desc" | "nulls" | "collate")))
             {
                 self.at += 1;
+                while self.take(&TokenKind::Dot) {
+                    self.label()?;
+                }
+                if self.postgresql() && self.peek_kind() == &TokenKind::LeftParen {
+                    self.skip_parenthesized()?;
+                }
             }
             let descending = self.take_word("desc");
             if descending || self.take_word("asc") {

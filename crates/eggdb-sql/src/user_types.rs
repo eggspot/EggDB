@@ -130,6 +130,7 @@ pub(crate) struct Registry {
     by_oid: HashMap<u32, usize>,
     path: Vec<String>,
     tablespaces: Vec<String>,
+    collations: Vec<(String, String)>,
 }
 
 impl Registry {
@@ -171,9 +172,14 @@ impl Registry {
             .into_iter()
             .map(|tablespace| tablespace.name)
             .collect();
+        let collations = crate::pg_objects::every_collation(reader)?
+            .into_iter()
+            .map(|collation| (collation.name, collation.target))
+            .collect();
         let mut registry = Self {
             path,
             tablespaces,
+            collations,
             ..Self::default()
         };
         for user_type in found {
@@ -376,6 +382,25 @@ pub(crate) fn load(reader: &dyn KeyValueRead) -> SqlResult<Arc<Registry>> {
 pub(crate) fn tablespace_exists(name: &str) -> Option<bool> {
     match current() {
         Some(registry) => Some(registry.tablespaces.iter().any(|known| known == name)),
+        None => {
+            WANTED.with(|wanted| wanted.set(true));
+            None
+        }
+    }
+}
+
+/// The linguistic collation the user collation `name` stands for: `Some(None)` when there is
+/// no such collation, `None` when the catalog is not loaded yet (the statement is then parsed
+/// again with it).
+pub(crate) fn user_collation(name: &str) -> Option<Option<String>> {
+    match current() {
+        Some(registry) => Some(
+            registry
+                .collations
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, target)| target.clone()),
+        ),
         None => {
             WANTED.with(|wanted| wanted.set(true));
             None
