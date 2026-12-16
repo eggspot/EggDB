@@ -258,15 +258,20 @@ and the commit history document what is built. Markdown in the repo is kept only
 and for what the code is built from.
 
 **What lives where**
-- **Open work:** one issue per buildable feature, label `roadmap`, milestone `M<n> <name>` (the
-  roadmap's milestone). An item that needs money or accounts carries `needs-owner` and no milestone;
-  agents skip it.
+- **Open work: a few goal issues, never one issue per feature** (owner, 2026-12-16: "we make too much issue in eggos and
+  db too ... make one issue implement all feature of postgres for eggdb then done they do all"). A goal is one whole
+  outcome, such as "EggDB does everything PostgreSQL does", with the labels `roadmap` and `goal` and a title
+  `Goal <n>: <outcome>`. Its checklist is all the work, grouped by milestone. About ten goals are open at most. The older
+  issues a line links are closed, and hold that line's details.
+- **No other new issues,** except a bug that hurts users, data or security now (`bug`, `P0` or `P1`). Anything else found
+  on the way is a new line in a goal's checklist. What needs money or accounts is a line in the one open `needs-owner`
+  issue; agents skip it.
 - **Decisions:** the issue body (what users get, the design) and the commit or PR that closes it
   (what was built, the choice made and why, the source it was learned from). An architecture choice
   also gets the label `decision`, so `gh issue list --label decision --state all` lists them all.
   A `decision` issue is only for a choice that binds later work and that a later session might undo by mistake (an
   architecture, a module's contract, a cross-cutting rule, a trade-off the owner chose): a few per big PR at most,
-  with related choices together in one issue. Tuning values, bug-fix details and small implementation choices stay in
+  with related choices together in one issue, or as a comment on the goal issue. Tuning values, bug-fix details and small implementation choices stay in
   the commit message and the PR description (owner, 2026-12-08, after one engine PR opened 53 decision issues, most of
   them tuning values).
 - **Frozen history:** `docs/decisions/` (D1 to D1374, indexed in `docs/decisions.md`) and the
@@ -276,31 +281,31 @@ and for what the code is built from.
 - **Kept in the repo:** README, the user docs in `docs/` (the CLI, SQL, C API, drivers, tutorial,
   migration guides: the docs site is built from them), the GUI designs in `docs/ux/` (the client's
   screens are built from them), NOTICE files, `docs/releases/`, and `docs/roadmap.md` as the
-  milestone table: a milestone is marked done there when its last issue closes. A change users see
+  milestone table: a milestone is marked done there when its last line closes. A change users see
   still updates its user doc in the same commit.
 - **Progress files** (`.git/progress-*.md`) hold only what a session needs to resume: the issue in
   hand, the next few issues, and facts that took effort to find. A few dozen lines, not a history.
 
 **The flow**
-1. **Pick** the next issue: a `P0` or `P1` issue first, then the open milestone with the lowest M-number (M2 before M10), then
-   `roadmap` issues with no milestone, always skipping `needs-owner`:
-   `gh issue list --label roadmap --state open --milestone "<milestone>"`. Read it with
-   `gh issue view <n>`. Issues filed by the CTO review get the `roadmap` label too, so they are on
-   the same list.
-2. **Write the code and its tests.** A large issue may take several commits; each one ends its body
-   with `Part of #<n>`.
-3. **Close it with the commit or PR that finishes it.** The subject says what was built; the body
-   says the choice made and why and names any source learned from (also in the module's NOTICE file);
-   the last line is `Closes #<n>`. Pushed to `main`, or merged in a PR, GitHub closes the issue.
-4. **Found more to do?** Open a new issue with the same label and milestone instead of writing a
-   "Left:", "Not yet" or "Follow-up" line anywhere, and name it in the closing commit
-   (`Left: #<m>`).
+1. **Pick** an open `P0` or `P1` bug first, then the open goal with the lowest number:
+   `gh issue list --label goal --state open`. Stay on that goal until every line is done. When you start one, compare it
+   with the product it names (PostgreSQL's own documentation and release notes, for example) and
+   add every missing feature to the checklist, so the list is the whole goal.
+2. **Write the whole goal, code and tests,** in the largest groups the work allows: read what a group of lines needs in
+   one or two messages, design it as one change, and write all of it. Never one line, then a commit, then the next. Nothing
+   is built or tested until all of the goal is written.
+3. **Commit a group at a time.** The subject says what was built; the body says the choices made and why and names any
+   source learned from (also in the module's NOTICE file); the last line is `Part of #<goal>`. Tick the lines in the same
+   command (`gh issue edit <goal> --body-file <file>`). The commit that finishes the last line ends with
+   `Closes #<goal>`.
+4. **Found more to do?** Add a line to the goal's checklist. Never a new issue, and never a "Left:", "Not yet" or
+   "Follow-up" line in Markdown or code.
 5. **Code-only mode:** commit subjects start with "Code written, unbuilt:" and contain `[skip ci]`
-   and never carry a `Release:` line, as before. After the issue closes, label it: `gh issue edit <n> --add-label
+   and never carry a `Release:` line, as before. After the goal closes, label it: `gh issue edit <n> --add-label
    "code written (unbuilt)"`. The build-and-fix pass works from
    `gh issue list --label "code written (unbuilt)" --state closed` and removes the label once that
    code builds and its tests pass, reopening the issue if it doesn't.
-6. **A milestone is finished** when it has no open `roadmap` issue: close the GitHub milestone and
+6. **A milestone is finished** when every goal line under its heading is ticked: close the GitHub milestone and
    follow "Releases" below.
 7. **Open questions** are researched as before ("Pull requests" below); the answer goes in an
    issue comment and the closing commit or PR.
