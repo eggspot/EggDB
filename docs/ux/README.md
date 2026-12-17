@@ -1,6 +1,8 @@
 # docs/ux: the EggDB client's design
 
-Every screen a user sees is designed by Claude Fable before it is built (CLAUDE.md note 14, D15).
+A new look, and every new view with no pattern here yet, is designed by Claude Fable before it is built (CLAUDE.md
+note 14, D15). More views in a look already here, other sizes, fixes and polish follow these files on the session's
+own model.
 One file per surface or slice; a new slice gets its own file beside these and a line here.
 
 | File | What it holds |
