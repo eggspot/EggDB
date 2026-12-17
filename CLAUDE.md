@@ -311,6 +311,20 @@ and for what the code is built from.
 7. **Open questions** are researched as before ("Pull requests" below); the answer goes in an
    issue comment and the closing commit or PR.
 
+**Working well is yours to improve** (owner, 2026-12-17: "should be inside their claude ... so they know ourself how
+to work better")
+
+Every message re-reads the whole conversation, so few, big messages write more code in the same time. The aim is more
+finished goal lines per message. How you get there is your choice, because you see the code; this is what has worked:
+- Read everything a group of lines needs in one command, design the group as one change, write all its edits in one or
+  two messages, then check the diff, commit, push and tick the lines in one command.
+- A small look or a small edit on its own is the exception.
+- At the end of each run, write one line in the progress file: lines finished, messages used, and what to do
+  differently next time. Read the last few of those lines when you start.
+- Found a better way that held for a few runs? Change this section yourself, in a commit of its own that says what it
+  replaced and the numbers before and after. The owner's rules above (whole goals, code only, no small issues) are not
+  yours to change.
+
 ## Pull requests: merge them yourself
 The owner doesn't merge PRs by hand. After opening a PR, in the same session:
 1. Review it twice yourself (global PR workflow), then do a final independent review pass yourself over
