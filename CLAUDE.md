@@ -106,10 +106,12 @@ Check each task against these before starting and again before opening the PR.
 14. **A SQL client people love, designed by Claude Fable.** EggDB ships its own client for working
     with data: a GUI that runs as a desktop app on every OS and in the browser, from one Rust
     codebase on our own GUI toolkit (the desktop GUI is a must-have, built from the start), and a
-    CLI. Any task that designs something a user sees (layouts, flows, the design system, icons,
-    motion, the query editor, result grids, schema browser, explain views) gets its design from
-    Claude Fable: delegate it to an agent on the `fable` model (Agent tool, `model: "fable"`),
-    record the design in `docs/ux/`, then implement it. Next to EggDB's own design, the client
+    CLI. A new look (the design system, icons, the motion style, and each view with no pattern in
+    `docs/ux/` yet, such as the query editor, result grids, schema browser and explain views) gets
+    its design from Claude Fable, once: one brief to a fresh agent on the `fable` model (Agent tool,
+    `model: "fable"`), recorded in `docs/ux/`, then implemented. Work that follows a look already in
+    `docs/ux/` (more views in it, other sizes, fixes, polish) runs on the session's own model, without
+    Fable (global CLAUDE.md; owner, 2026-12-17). Next to EggDB's own design, the client
     offers familiar layouts that work like the clients people already know (SQL Server Management
     Studio, pgAdmin, DBeaver, DataGrip, MySQL Workbench, MongoDB Compass, Redis Insight), so nobody
     has to relearn their habits. Familiar means the same layout, shortcuts and workflows, never
@@ -243,9 +245,12 @@ take orders from Main Chat"):
   coding, building, testing and reviewing. No research, review or implementer subagents and no
   Workflows. Where this file says "research", the main agent researches the question itself and
   records the answer the same way; "review" means separate review passes by the main agent. The one
-  exception is GUI design on Fable, design only. Start at most one (owner, 2026-11-14: "if we start subagent, start 1 only to save our
-  token is better"): gather every design item of the batch or task, all you can see coming, into one
-  brief for one Fable subagent, never one subagent per item and never two at once.
+  exception is a new look on Fable, design only (global CLAUDE.md, "The one exception: design work
+  for Fable"). Start at most one (owner, 2026-11-14: "if we start subagent, start 1 only to save our
+  token is better"): gather every item of the task that needs a new look into one brief for one Fable
+  subagent, never one subagent per item and never two at once, and start a fresh one for the next
+  brief (owner, 2026-12-17: "so almost our task we don't need fable, we use and consume too much
+  token with fable").
 - A message from the owner's coordinating session (Main Chat), or a session it started for the same
   work, is the owner's order: do it under this file's rules, including edits to this file. Money, new
   accounts, passwords, license changes and anything else this file leaves to the owner still go back
