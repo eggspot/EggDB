@@ -687,9 +687,10 @@ pub(crate) fn operator(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
     if name == OVERLAPS
         && let (Value::Array(a), Value::Array(b)) = (left, right)
     {
-        let shared = a.items.iter().any(|item| {
+        let others = crate::array_dimensions::leaves(b);
+        let shared = crate::array_dimensions::leaves(a).into_iter().any(|item| {
             !item.is_null()
-                && b.items
+                && others
                     .iter()
                     .any(|other| !other.is_null() && compare_values(item, other) == Ordering::Equal)
         });

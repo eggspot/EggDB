@@ -1099,6 +1099,7 @@ impl Evaluator<'_> {
                 };
                 match (container, contained) {
                     (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+                    (Value::Array(have), Value::Array(want)) => Ok(Value::Boolean(crate::arrays::contains(have, want))),
                     (Value::Jsonb(have), Value::Jsonb(want)) => {
                         let have = json::parse(have, true)?;
                         let want = json::parse(want, true)?;

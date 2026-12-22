@@ -566,14 +566,16 @@ pub fn dump_sql(
             let columns: Vec<String> = index
                 .columns
                 .iter()
-                .map(|column| name_in(dialect, column))
+                .enumerate()
+                .map(|(position, column)| format!("{}{}", name_in(dialect, column), index.column_options(position, dialect)))
                 .collect();
             writeln!(
                 out,
-                "CREATE {}INDEX {} ON {} ({});",
+                "CREATE {}INDEX {} ON {}{} ({});",
                 if index.unique { "UNIQUE " } else { "" },
                 name_in(dialect, &index.name),
                 table_name_in(dialect, table),
+                index.method_clause(dialect),
                 columns.join(", ")
             )
             .map_err(io_error)?;

@@ -621,6 +621,7 @@ fn unique_columns(create: &CreateTable) -> impl Iterator<Item = crate::ast::Inde
             unique: true,
             nulls_not_distinct: column.unique_nulls_not_distinct,
             collations: Vec::new(),
+            operator_classes: Vec::new(),
             columns: vec![column.name.clone()],
             position: column.name.position,
             method: crate::encoding::IndexMethod::BTree,
@@ -3330,6 +3331,19 @@ fn for_each_matching_row(
                 Ok(true)
             }
         });
+    }
+    if let Path::Inverted { index, query } = &access.path {
+        let answered = crate::inverted_index::read(reader, table, *index, query, &mut |key, row| {
+            crate::cancel::check()?;
+            if filter_matches(scope, filter, &row)? {
+                visit(key, row)
+            } else {
+                Ok(true)
+            }
+        })?;
+        if answered {
+            return Ok(());
+        }
     }
     let prefix = rows_prefix(table.id);
     reader.scan(

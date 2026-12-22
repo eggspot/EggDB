@@ -2,7 +2,9 @@
 //! languages whose alphabets put letters of their own after a base letter: Swedish and Finnish
 //! (å, ä, ö after z), Danish and Norwegian (æ, ø, å after z), Spanish (ñ after n), Turkish and
 //! Azerbaijani (ç, ğ, ı, ö, ş, ü, and ə), Polish, Czech and Slovak (with `ch` after `h`), and
-//! Lithuanian. A tailored letter is rewritten as its base letter followed by a private-use code
+//! Lithuanian, Hungarian and Croatian (with their letters of two and three characters),
+//! Romanian, Icelandic, Estonian, Latvian, and German as phone books order it (ä as ae). A
+//! tailored letter is rewritten as its base letter followed by a private-use code
 //! point, whose implicit weight is above every letter's, so it sorts after every word that
 //! goes on with the base letter and before the next letter; letters the rules make equal at
 //! the first level keep their difference at the second. Turkish and Azerbaijani also map case
@@ -38,6 +40,20 @@ pub enum Tailoring {
     Slovak,
     /// Lithuanian.
     Lithuanian,
+    /// German in the order of phone books.
+    GermanPhonebook,
+    /// Hungarian.
+    Hungarian,
+    /// Croatian and Bosnian.
+    Croatian,
+    /// Romanian.
+    Romanian,
+    /// Icelandic.
+    Icelandic,
+    /// Estonian.
+    Estonian,
+    /// Latvian.
+    Latvian,
 }
 
 const MARK: u32 = 0xE000;
@@ -49,6 +65,7 @@ enum Place {
     After(u32),
     BeforeNext,
     SameAsBase,
+    BaseAndE,
 }
 
 struct Letter {
@@ -97,6 +114,25 @@ const fn variant_of(lower: char, upper: char, base: char) -> Letter {
         place: Place::SameAsBase,
         second_level: true,
     }
+}
+
+const fn with_e(lower: char, upper: char, base: char) -> Letter {
+    Letter {
+        lower,
+        upper,
+        base,
+        place: Place::BaseAndE,
+        second_level: true,
+    }
+}
+
+struct Compound {
+    letters: &'static str,
+    rank: u32,
+}
+
+const fn compound(letters: &'static str, rank: u32) -> Compound {
+    Compound { letters, rank }
 }
 
 const NORDIC_SWEDISH: [Letter; 6] = [
@@ -171,6 +207,93 @@ const LITHUANIAN: [Letter; 4] = [
     after('ž', 'Ž', 'z', 0),
 ];
 
+const GERMAN_PHONEBOOK: [Letter; 3] = [with_e('ä', 'Ä', 'a'), with_e('ö', 'Ö', 'o'), with_e('ü', 'Ü', 'u')];
+
+const HUNGARIAN: [Letter; 4] = [
+    after('ö', 'Ö', 'o', 0),
+    like('ő', 'Ő', 'o', 0),
+    after('ü', 'Ü', 'u', 0),
+    like('ű', 'Ű', 'u', 0),
+];
+
+const HUNGARIAN_COMPOUNDS: [Compound; 9] = [
+    compound("dzs", 1),
+    compound("cs", 0),
+    compound("dz", 0),
+    compound("gy", 0),
+    compound("ly", 0),
+    compound("ny", 0),
+    compound("sz", 0),
+    compound("ty", 0),
+    compound("zs", 0),
+];
+
+const CROATIAN: [Letter; 11] = [
+    after('č', 'Č', 'c', 0),
+    after('ć', 'Ć', 'c', 1),
+    after('ǆ', 'Ǆ', 'd', 0),
+    after('ǆ', 'ǅ', 'd', 0),
+    after('đ', 'Đ', 'd', 1),
+    after('ǉ', 'Ǉ', 'l', 0),
+    after('ǉ', 'ǈ', 'l', 0),
+    after('ǌ', 'Ǌ', 'n', 0),
+    after('ǌ', 'ǋ', 'n', 0),
+    after('š', 'Š', 's', 0),
+    after('ž', 'Ž', 'z', 0),
+];
+
+const CROATIAN_COMPOUNDS: [Compound; 3] = [compound("dž", 0), compound("lj", 0), compound("nj", 0)];
+
+const ROMANIAN: [Letter; 8] = [
+    after('ă', 'Ă', 'a', 0),
+    after('â', 'Â', 'a', 1),
+    after('î', 'Î', 'i', 0),
+    after('ș', 'Ș', 's', 0),
+    after('ş', 'Ş', 's', 0),
+    after('ț', 'Ț', 't', 0),
+    after('ţ', 'Ţ', 't', 0),
+    after('ż', 'Ż', 'z', 0),
+];
+
+const ICELANDIC: [Letter; 14] = [
+    after('á', 'Á', 'a', 0),
+    variant_of('đ', 'Đ', 'd'),
+    after('ð', 'Ð', 'd', 0),
+    after('é', 'É', 'e', 0),
+    after('í', 'Í', 'i', 0),
+    after('ó', 'Ó', 'o', 0),
+    after('ú', 'Ú', 'u', 0),
+    after('ý', 'Ý', 'y', 0),
+    after('þ', 'Þ', 'z', 0),
+    after('æ', 'Æ', 'z', 1),
+    like('ä', 'Ä', 'z', 1),
+    after('ö', 'Ö', 'z', 2),
+    like('ø', 'Ø', 'z', 2),
+    after('å', 'Å', 'z', 3),
+];
+
+const ESTONIAN: [Letter; 7] = [
+    after('š', 'Š', 's', 0),
+    after('z', 'Z', 's', 1),
+    after('ž', 'Ž', 's', 2),
+    after('õ', 'Õ', 'w', 0),
+    after('ä', 'Ä', 'w', 1),
+    after('ö', 'Ö', 'w', 2),
+    after('ü', 'Ü', 'w', 3),
+];
+
+const LATVIAN: [Letter; 9] = [
+    after('č', 'Č', 'c', 0),
+    after('ģ', 'Ģ', 'g', 0),
+    variant_of('y', 'Y', 'i'),
+    after('ķ', 'Ķ', 'k', 0),
+    after('ļ', 'Ļ', 'l', 0),
+    after('ņ', 'Ņ', 'n', 0),
+    after('ŗ', 'Ŗ', 'r', 0),
+    after('š', 'Š', 's', 0),
+    after('ž', 'Ž', 'z', 0),
+];
+
 impl Tailoring {
     /// The tailoring of the language with ISO 639 code `language`, or `None` when it has none
     /// of its own.
@@ -187,6 +310,12 @@ impl Tailoring {
             "cs" => Self::Czech,
             "sk" => Self::Slovak,
             "lt" => Self::Lithuanian,
+            "hu" => Self::Hungarian,
+            "hr" | "bs" => Self::Croatian,
+            "ro" => Self::Romanian,
+            "is" => Self::Icelandic,
+            "et" => Self::Estonian,
+            "lv" => Self::Latvian,
             _ => return None,
         })
     }
@@ -203,7 +332,43 @@ impl Tailoring {
             Self::Czech => &CZECH,
             Self::Slovak => &SLOVAK,
             Self::Lithuanian => &LITHUANIAN,
+            Self::GermanPhonebook => &GERMAN_PHONEBOOK,
+            Self::Hungarian => &HUNGARIAN,
+            Self::Croatian => &CROATIAN,
+            Self::Romanian => &ROMANIAN,
+            Self::Icelandic => &ICELANDIC,
+            Self::Estonian => &ESTONIAN,
+            Self::Latvian => &LATVIAN,
         }
+    }
+
+    fn compounds(self) -> &'static [Compound] {
+        match self {
+            Self::Hungarian => &HUNGARIAN_COMPOUNDS,
+            Self::Croatian => &CROATIAN_COMPOUNDS,
+            _ => &[],
+        }
+    }
+
+    /// The compound letter `rest` starts with, how many characters write it and how often it
+    /// is meant: Hungarian writes a doubled one with its first character doubled (`ssz`).
+    fn compound_at(self, rest: &[char]) -> Option<(&'static Compound, usize, usize)> {
+        let starts = |text: &[char], letters: &str| {
+            letters
+                .chars()
+                .enumerate()
+                .all(|(at, wanted)| text.get(at).is_some_and(|found| found.to_lowercase().eq([wanted])))
+        };
+        let compounds = self.compounds();
+        if self == Self::Hungarian
+            && let [first, second, ..] = rest
+            && first.to_lowercase().eq(second.to_lowercase())
+            && let Some(found) = compounds.iter().find(|compound| starts(&rest[1..], compound.letters))
+        {
+            return Some((found, found.letters.chars().count() + 1, 2));
+        }
+        let found = compounds.iter().find(|compound| starts(rest, compound.letters))?;
+        Some((found, found.letters.chars().count(), 1))
     }
 
     fn has_ch(self) -> bool {
@@ -218,10 +383,21 @@ impl Tailoring {
         let composed = normalize(text, Form::Nfc);
         let letters = self.letters();
         let mut out = String::with_capacity(composed.len() + 8);
-        let mut characters = composed.chars().peekable();
-        while let Some(character) = characters.next() {
-            if self.has_ch() && matches!(character, 'c' | 'C') && matches!(characters.peek(), Some('h' | 'H')) {
-                characters.next();
+        let characters: Vec<char> = composed.chars().collect();
+        let mut at = 0;
+        while let Some(&character) = characters.get(at) {
+            if let Some((found, length, times)) = self.compound_at(&characters[at..]) {
+                let base = found.letters.chars().next().unwrap_or(character);
+                for _ in 0..times {
+                    out.push(if character.is_uppercase() { base.to_ascii_uppercase() } else { base });
+                    out.push(char::from_u32(MARK + found.rank).unwrap_or(BEFORE));
+                }
+                at += length;
+                continue;
+            }
+            at += 1;
+            if self.has_ch() && matches!(character, 'c' | 'C') && matches!(characters.get(at), Some('h' | 'H')) {
+                at += 1;
                 out.push(if character == 'C' { 'H' } else { 'h' });
                 out.push(char::from_u32(MARK).unwrap_or(BEFORE));
                 continue;
@@ -237,6 +413,7 @@ impl Tailoring {
                 Place::After(rank) => out.push(char::from_u32(MARK + rank).unwrap_or(BEFORE)),
                 Place::BeforeNext => out.push(BEFORE),
                 Place::SameAsBase => {}
+                Place::BaseAndE => out.push('e'),
             }
             if letter.second_level {
                 out.push(SECOND_LEVEL);
@@ -299,6 +476,14 @@ mod tests {
         assert_eq!(sorted(Tailoring::Spanish, &["ñu", "nube", "oso"]), ["nube", "ñu", "oso"]);
         assert_eq!(sorted(Tailoring::Turkish, &["ılık", "iğne", "hoş", "çay", "cep", "dağ"]), ["cep", "çay", "dağ", "hoş", "ılık", "iğne"]);
         assert_eq!(sorted(Tailoring::Czech, &["chata", "hrad", "ihned"]), ["hrad", "chata", "ihned"]);
+        assert_eq!(sorted(Tailoring::GermanPhonebook, &["Ofen", "Öl", "Oder"]), ["Oder", "Öl", "Ofen"]);
+        assert_eq!(sorted(Tailoring::Hungarian, &["cukor", "csak", "dzsem", "dzeta", "dél", "ösz", "ozon"]), ["cukor", "csak", "dél", "dzeta", "dzsem", "ozon", "ösz"]);
+        assert_eq!(sorted(Tailoring::Hungarian, &["kasza", "kassza", "kast"]), ["kast", "kasza", "kassza"]);
+        assert_eq!(sorted(Tailoring::Croatian, &["ljeto", "luk", "ćup", "čas", "cvijet", "džep", "dva", "đak"]), ["cvijet", "čas", "ćup", "dva", "džep", "đak", "luk", "ljeto"]);
+        assert_eq!(sorted(Tailoring::Romanian, &["âne", "ăla", "azi", "țara", "tu"]), ["azi", "ăla", "âne", "tu", "țara"]);
+        assert_eq!(sorted(Tailoring::Icelandic, &["öl", "æfa", "þak", "zeta", "ást", "asni"]), ["asni", "ást", "zeta", "þak", "æfa", "öl"]);
+        assert_eq!(sorted(Tailoring::Estonian, &["tema", "zoo", "šokk", "sai", "ära", "õlu"]), ["sai", "šokk", "zoo", "tema", "õlu", "ära"]);
+        assert_eq!(sorted(Tailoring::Latvian, &["ķēve", "lācis", "kuģis", "čaula", "cita"]), ["cita", "čaula", "kuģis", "ķēve", "lācis"]);
         assert_eq!(sorted(Tailoring::Root, &["öl", "zebra", "apa"]), ["apa", "öl", "zebra"]);
     }
 

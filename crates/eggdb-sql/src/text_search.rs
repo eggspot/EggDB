@@ -56,6 +56,16 @@ fn query_of(value: &str) -> TsQuery {
     TsQuery::plain(DEFAULT_CONFIG, value)
 }
 
+/// The lexemes of the text-search vector `value`.
+pub(crate) fn lexemes_of(value: &Value) -> Vec<String> {
+    text(value).map_or_else(Vec::new, |text| vector_of(&text).lexemes().keys().cloned().collect())
+}
+
+/// The query `value` is on the right of `@@`.
+pub(crate) fn query_in(value: &Value) -> Option<TsQuery> {
+    text(value).map(|text| query_of(&text))
+}
+
 /// `vector @@ query`: a text-search vector (or text, read with the default configuration)
 /// against a query (or text, read as `plainto_tsquery` reads it).
 pub(crate) fn matches(left: &Value, right: &Value) -> SqlResult<Value> {

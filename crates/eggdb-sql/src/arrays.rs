@@ -947,6 +947,18 @@ fn same_item(left: &Value, right: &Value) -> SqlResult<bool> {
     }
 }
 
+/// `outer @> inner` of two arrays: whether every element of `inner` is one of `outer`'s. A
+/// NULL element is in no array.
+pub(crate) fn contains(outer: &ArrayValue, inner: &ArrayValue) -> bool {
+    let have = crate::array_dimensions::leaves(outer);
+    crate::array_dimensions::leaves(inner).into_iter().all(|wanted| {
+        !wanted.is_null()
+            && have
+                .iter()
+                .any(|item| !item.is_null() && crate::types::compare_values(item, wanted) == Ordering::Equal)
+    })
+}
+
 fn array_value(element: ArrayElement, items: Vec<Value>) -> SqlResult<Value> {
     crate::memory::check_value_bytes(items.len().saturating_mul(8))?;
     Ok(Value::Array(Box::new(ArrayValue::new(element, items))))

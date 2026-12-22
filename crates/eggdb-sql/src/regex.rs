@@ -1451,6 +1451,65 @@ pub(crate) fn operator(
     }
 }
 
+/// What every match of a pattern holds, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outline {
+    /// This character, whatever its case.
+    Character(char),
+    /// The start or the end of the text or of a line.
+    TextEdge,
+    /// Anything, or nothing.
+    Unknown,
+    /// What one of these describes.
+    OneOf(Vec<Vec<Outline>>),
+}
+
+const MOST_REPEATS_OUTLINED: u32 = 4;
+
+impl Node {
+    fn outline(&self, out: &mut Vec<Outline>) {
+        match self {
+            Self::Empty => {}
+            Self::Literal(character) => out.push(Outline::Character(*character)),
+            Self::Start
+            | Self::End
+            | Self::Assertion(Assertion::TextStart | Assertion::TextEnd | Assertion::LineStart | Assertion::LineEnd) => {
+                out.push(Outline::TextEdge);
+            }
+            Self::Any | Self::Class(_) | Self::BackReference(_) | Self::Assertion(_) | Self::Look { .. } => {
+                out.push(Outline::Unknown);
+            }
+            Self::Concat(nodes) => nodes.iter().for_each(|node| node.outline(out)),
+            Self::Alternate(nodes) => out.push(Outline::OneOf(
+                nodes
+                    .iter()
+                    .map(|node| {
+                        let mut branch = Vec::new();
+                        node.outline(&mut branch);
+                        branch
+                    })
+                    .collect(),
+            )),
+            Self::Repeat { node, min, max, .. } => {
+                for _ in 0..(*min).min(MOST_REPEATS_OUTLINED) {
+                    node.outline(out);
+                }
+                if *min > MOST_REPEATS_OUTLINED || *max != Some(*min) {
+                    out.push(Outline::Unknown);
+                }
+            }
+            Self::Group { node, .. } => node.outline(out),
+        }
+    }
+}
+
+/// What every match of `pattern` holds, in order.
+pub(crate) fn outline_of(pattern: &str, case: CaseSensitivity) -> SqlResult<Vec<Outline>> {
+    let mut outline = Vec::new();
+    compiled(pattern, case)?.root.outline(&mut outline);
+    Ok(outline)
+}
+
 /// Whether `pattern` matches somewhere in `text`, with the option letters MongoDB's `$regex`
 /// takes: `i` ignores case, `m` makes `^` and `$` match at line breaks, `s` lets `.` match a
 /// newline, `x` ignores whitespace in the pattern. The pattern is read as this crate's regular

@@ -67,6 +67,7 @@ const UNIQUE_INDEX_WITHOUT_CONSTRAINT: u8 = 1;
 const INDEX_BUILDING: u8 = 2;
 const INDEX_NULLS_NOT_DISTINCT: u8 = 4;
 const INDEX_COLLATED: u8 = 8;
+const INDEX_INVERTED: u8 = 16;
 const SEQUENCE_SPACE: u8 = 0x05;
 const REFERENCE_SPACE: u8 = 0x06;
 const NO_PRECISION: u8 = 0xFF;
@@ -437,6 +438,9 @@ pub(crate) struct IndexDefinition {
     pub(crate) building: bool,
     pub(crate) nulls_not_distinct: bool,
     pub(crate) collations: Vec<Option<String>>,
+    /// What each column's entries are when the index is an inverted one; empty when it keeps
+    /// one entry per row.
+    pub(crate) inverted: Vec<crate::inverted_index::InvertedKind>,
 }
 
 impl IndexDefinition {
@@ -512,8 +516,9 @@ impl IndexMethod {
         Self::ALL.into_iter().find(|method| method.code() == code)
     }
 
-    /// Whether queries search the index (D1343): GiST, GIN, SP-GiST and BRIN indexes are
-    /// kept up to date but not searched until their own structures are built.
+    /// Whether queries look values up in the index's one entry per row (D1343). GIN and GiST
+    /// indexes are searched through their inverted entries; the other GiST indexes, SP-GiST
+    /// and BRIN are kept up to date but not searched until their own structures are built.
     pub(crate) fn is_searched(self) -> bool {
         matches!(self, Self::BTree | Self::Hash)
     }
@@ -1123,6 +1128,9 @@ impl TableDefinition {
             if index.has_collations() {
                 flags |= INDEX_COLLATED;
             }
+            if !index.inverted.is_empty() {
+                flags |= INDEX_INVERTED;
+            }
             out.push(flags);
             out.extend_from_slice(&index.sort_options.descending.to_le_bytes());
             out.extend_from_slice(&index.sort_options.nulls_first.to_le_bytes());
@@ -1137,6 +1145,7 @@ impl TableDefinition {
                     }
                 }
             }
+            out.extend(index.inverted.iter().map(|kind| kind.code()));
         }
     }
 
@@ -1617,7 +1626,8 @@ fn decode_options(
     for index in indexes.iter_mut() {
         let method = IndexMethod::of_code(reader.byte()?).ok_or_else(|| reader.damaged())?;
         let flags = reader.byte()?;
-        if flags & !(UNIQUE_INDEX_WITHOUT_CONSTRAINT | INDEX_BUILDING | INDEX_NULLS_NOT_DISTINCT | INDEX_COLLATED) != 0 {
+        let known_flags = UNIQUE_INDEX_WITHOUT_CONSTRAINT | INDEX_BUILDING | INDEX_NULLS_NOT_DISTINCT | INDEX_COLLATED | INDEX_INVERTED;
+        if flags & !known_flags != 0 {
             return Err(reader.damaged());
         }
         let without_constraint = flags & UNIQUE_INDEX_WITHOUT_CONSTRAINT != 0;
@@ -1646,6 +1656,17 @@ fn decode_options(
                 return Err(reader.damaged());
             }
             index.collations = collations;
+        }
+        if flags & INDEX_INVERTED != 0 {
+            if !matches!(method, IndexMethod::Gin | IndexMethod::Gist) {
+                return Err(reader.damaged());
+            }
+            let mut inverted = Vec::with_capacity(index.columns.len());
+            for _ in 0..index.columns.len() {
+                let kind = crate::inverted_index::InvertedKind::of_code(reader.byte()?).ok_or_else(|| reader.damaged())?;
+                inverted.push(kind);
+            }
+            index.inverted = inverted;
         }
         let hash_misused = (method == IndexMethod::Hash
             && (index.unique || index.columns.len() != 1 || !sort_options.is_default()))
@@ -2102,6 +2123,10 @@ pub(crate) fn encode_key_value(out: &mut Vec<u8>, value: &Value) {
     }
 }
 
+/// What ends a key's text and other values of any length: without it, a key is the start of
+/// the keys of every longer value.
+pub(crate) const ESCAPED_END: [u8; 2] = [0x00, 0x01];
+
 fn push_escaped_text(out: &mut Vec<u8>, bytes: &[u8]) {
     for &byte in bytes {
         out.push(byte);
@@ -2109,7 +2134,7 @@ fn push_escaped_text(out: &mut Vec<u8>, bytes: &[u8]) {
             out.push(0xFF);
         }
     }
-    out.extend_from_slice(&[0x00, 0x01]);
+    out.extend_from_slice(&ESCAPED_END);
 }
 
 pub(crate) fn encode_row(values: &[Value]) -> Vec<u8> {

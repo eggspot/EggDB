@@ -2464,6 +2464,7 @@ fn add_constraint(
                     unique: true,
                     nulls_not_distinct: spec.nulls_not_distinct,
                     collations: Vec::new(),
+                    operator_classes: Vec::new(),
                     columns: columns.clone(),
                     position: spec.position,
                     method: IndexMethod::BTree,

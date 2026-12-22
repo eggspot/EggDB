@@ -551,7 +551,8 @@ fn key_order(left: &str, right: &str) -> Ordering {
         .then_with(|| left.as_bytes().cmp(right.as_bytes()))
 }
 
-fn normalized_members(members: &[(String, Node)]) -> Vec<(&str, &Json)> {
+/// An object's members by their keys, the last one of each key, as `jsonb` keeps them.
+pub(crate) fn normalized_members(members: &[(String, Node)]) -> Vec<(&str, &Json)> {
     let mut sorted: Vec<(usize, &str, &Json)> = members
         .iter()
         .enumerate()

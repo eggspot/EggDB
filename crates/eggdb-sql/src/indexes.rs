@@ -1,7 +1,7 @@
 use crate::ast::{CreateIndex, DropIndex, IndexSpec, Name, Reindex, ReindexTarget};
 use crate::dialect::Dialect;
 use crate::encoding::{
-    IndexDefinition, MAX_INDEXES, NAMESPACE, TableDefinition, corrupt, decode_key_values,
+    IndexDefinition, IndexMethod, MAX_INDEXES, NAMESPACE, TableDefinition, corrupt, decode_key_values,
     decode_row, encode_column_key, index_prefix, prefix_end, push_index_prefix, push_rows_prefix,
     rows_prefix, skip_key_values, table_indexes_prefix, table_key,
 };
@@ -21,8 +21,10 @@ pub(crate) fn column_types<'a>(
     table: &'a TableDefinition,
     index: &'a IndexDefinition,
 ) -> impl Iterator<Item = SqlType> + Clone + 'a {
-    index.columns.iter().enumerate().map(|(position, &column)| {
-        if index.collations.get(position).is_some_and(Option::is_some) {
+    let inverted = !index.inverted.is_empty();
+    let kept = if inverted { 1 } else { index.columns.len() };
+    index.columns.iter().enumerate().take(kept).map(move |(position, &column)| {
+        if inverted || index.collations.get(position).is_some_and(Option::is_some) {
             SqlType::Bytea
         } else {
             table.columns[column].sql_type
@@ -54,6 +56,38 @@ pub(crate) fn entry_key(
     let mut key = Vec::with_capacity(ENTRY_KEY_PREFIX_LENGTH + row_key.len() + 16);
     write_entry_key(&mut key, table, index, row, row_key);
     key
+}
+
+/// Every entry `index` keeps for `row`: one, or one for each part of its values when the index
+/// is an inverted one.
+pub(crate) fn entry_keys(
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row: &[Value],
+    row_key: &[u8],
+) -> SqlResult<Vec<Vec<u8>>> {
+    if index.inverted.is_empty() {
+        Ok(vec![entry_key(table, index, row, row_key)])
+    } else {
+        crate::inverted_index::entry_keys(table, index, row, row_key)
+    }
+}
+
+fn put_index_entries(
+    writer: &mut dyn KeyValueWrite,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row: &[Value],
+    row_key: &[u8],
+) -> SqlResult<()> {
+    if index.inverted.is_empty() {
+        writer.put(&entry_key(table, index, row, row_key), &[])?;
+        return Ok(());
+    }
+    for entry in crate::inverted_index::entry_keys(table, index, row, row_key)? {
+        writer.put(&entry, &[])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn write_entry_key(
@@ -169,7 +203,7 @@ pub(crate) fn put_entries(
     row_key: &[u8],
 ) -> SqlResult<()> {
     for index in &table.indexes {
-        writer.put(&entry_key(table, index, row, row_key), &[])?;
+        put_index_entries(writer, table, index, row, row_key)?;
     }
     Ok(())
 }
@@ -181,7 +215,9 @@ pub(crate) fn delete_entries(
     row_key: &[u8],
 ) -> SqlResult<()> {
     for index in &table.indexes {
-        writer.delete(&entry_key(table, index, row, row_key))?;
+        for entry in entry_keys(table, index, row, row_key)? {
+            writer.delete(&entry)?;
+        }
     }
     Ok(())
 }
@@ -421,6 +457,19 @@ pub(crate) fn check_orderable(sql_type: SqlType, position: usize) -> SqlResult<(
     Ok(())
 }
 
+fn check_trigram_class(spec: &IndexSpec, at: usize, sql_type: SqlType, position: usize) -> SqlResult<()> {
+    match spec.operator_classes.get(at).and_then(Option::as_deref) {
+        Some(class) if matches!(class, "gin_trgm_ops" | "gist_trgm_ops") && !sql_type.is_character() && !crate::citext::is_citext_type(sql_type) => {
+            Err(SqlError::new(
+                SqlState::DATATYPE_MISMATCH,
+                format!("operator class \"{class}\" does not accept data type {}", sql_type.name()),
+            )
+            .at(position))
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn define_index(
     tables: &[TableDefinition],
     table: &mut TableDefinition,
@@ -446,8 +495,18 @@ pub(crate) fn define_index(
         if spec.method.is_searched() {
             check_orderable(table.columns[column].sql_type, name.position)?;
         }
+        check_trigram_class(spec, columns.len(), table.columns[column].sql_type, name.position)?;
         columns.push(column);
     }
+    let inverted = columns
+        .iter()
+        .enumerate()
+        .map(|(position, &column)| {
+            let class = spec.operator_classes.get(position).and_then(Option::as_deref);
+            crate::inverted_index::InvertedKind::of(spec.method, class, table.columns[column].sql_type)
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default();
     crate::generated_columns::virtual_index_refused(table, &columns)
         .map_err(|error| error.at(spec.position))?;
     let given = match (&spec.name, dialect) {
@@ -478,11 +537,12 @@ pub(crate) fn define_index(
         backs_unique_constraint: spec.unique && (constraint || dialect == Dialect::MySql),
         building: false,
         nulls_not_distinct: spec.unique && spec.nulls_not_distinct,
-        collations: if spec.collations.iter().any(Option::is_some) {
+        collations: if spec.method == IndexMethod::BTree && spec.collations.iter().any(Option::is_some) {
             spec.collations.iter().cloned().chain(std::iter::repeat(None)).take(spec.columns.len()).collect()
         } else {
             Vec::new()
         },
+        inverted,
     });
     Ok(table.indexes.len() - 1)
 }
@@ -517,7 +577,7 @@ fn backfill(
             if unique_conflict(writer, table, index, row, key)?.is_some() {
                 return Err(duplicate_in_backfill(table, index, row));
             }
-            writer.put(&entry_key(table, index, row, key), &[])?;
+            put_index_entries(writer, table, index, row, key)?;
         }
         memory.release(charged);
         if !full {
@@ -616,7 +676,7 @@ pub(crate) fn backfill_online_step(
         if unique_conflict(writer, &table, &index, row, key)?.is_some() {
             return Err(duplicate_in_backfill(&table, &index, row));
         }
-        writer.put(&entry_key(&table, &index, row, key), &[])?;
+        put_index_entries(writer, &table, &index, row, key)?;
     }
     if let Some((last, _)) = batch.last() {
         build.next_row = last.clone();
@@ -1153,23 +1213,25 @@ pub(crate) fn check_indexes(reader: &dyn KeyValueRead) -> SqlResult<IndexCheck> 
             continue;
         }
         let prefix = rows_prefix(table.id);
-        let mut rows = 0u64;
+        let mut expected = vec![0u64; table.indexes.len()];
         let mut failure = None;
         reader.scan(
             &prefix,
             &prefix_end(&prefix),
             ScanDirection::Forward,
             &mut |key, bytes| {
-                rows += 1;
                 let row = decode_row(bytes, &table.columns)?;
-                for index in &table.indexes {
-                    if reader.get(&entry_key(&table, index, &row, key))?.is_none() {
-                        failure = Some(index_damaged(
-                            &table,
-                            index,
-                            "is missing the entry of a row",
-                        ));
-                        return Ok(false);
+                for (index, expected) in table.indexes.iter().zip(&mut expected) {
+                    for entry in entry_keys(&table, index, &row, key)? {
+                        *expected += 1;
+                        if reader.get(&entry)?.is_none() {
+                            failure = Some(index_damaged(
+                                &table,
+                                index,
+                                "is missing the entry of a row",
+                            ));
+                            return Ok(false);
+                        }
                     }
                 }
                 Ok(true)
@@ -1178,7 +1240,7 @@ pub(crate) fn check_indexes(reader: &dyn KeyValueRead) -> SqlResult<IndexCheck> 
         if let Some(error) = failure {
             return Err(error);
         }
-        for index in &table.indexes {
+        for (index, &expected) in table.indexes.iter().zip(&expected) {
             report.indexes += 1;
             let prefix = index_prefix(table.id, index.id);
             let mut entries = 0u64;
@@ -1212,7 +1274,7 @@ pub(crate) fn check_indexes(reader: &dyn KeyValueRead) -> SqlResult<IndexCheck> 
             if let Some(error) = failure {
                 return Err(error);
             }
-            if entries != rows {
+            if entries != expected {
                 return Err(index_damaged(
                     &table,
                     index,

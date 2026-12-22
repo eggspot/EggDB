@@ -2340,6 +2340,7 @@ impl<'t> Parser<'t> {
             unique: true,
             nulls_not_distinct,
             collations: Vec::new(),
+            operator_classes: Vec::new(),
             columns,
             position,
             method: IndexMethod::BTree,

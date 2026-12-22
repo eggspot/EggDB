@@ -664,10 +664,18 @@ pub(crate) fn index_definition(
                     .and_then(|found| found.collations.get(position).cloned().flatten()),
                 IndexSource::Primary => None,
             };
+            let operator_class = match index {
+                IndexSource::Secondary(at) => owner
+                    .indexes
+                    .get(*at)
+                    .and_then(|found| found.inverted.get(position)?.operator_class(found.method)),
+                IndexSource::Primary => None,
+            };
             Some(format!(
-                "{}{}{}{order}",
+                "{}{}{}{}{order}",
                 quote_ident(&column.name),
                 collation.map_or_else(String::new, |name| format!(" COLLATE \"{}\"", name.replace('"', "\"\""))),
+                operator_class.map_or_else(String::new, |name| format!(" {name}")),
                 if descending { " DESC" } else { "" }
             ))
         })

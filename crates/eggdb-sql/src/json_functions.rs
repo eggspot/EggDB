@@ -732,7 +732,7 @@ fn no_operator(symbol: &str, left: &Value, right: &Value) -> SqlError {
     )
 }
 
-fn keys_of(value: &Value) -> SqlResult<Vec<String>> {
+pub(crate) fn keys_of(value: &Value) -> SqlResult<Vec<String>> {
     path_of(value)
 }
 

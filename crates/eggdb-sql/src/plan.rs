@@ -1,15 +1,17 @@
 use crate::ast::{BinaryOperator, Expr, ExprKind, Literal};
+use crate::collations::Collation;
 use crate::encoding::{
-    Column, NULL_IN_KEY, TableDefinition, decode_row, decode_row_into, encode_column_key,
+    Column, ESCAPED_END, NULL_IN_KEY, TableDefinition, decode_row, decode_row_into, encode_column_key,
     index_prefix, prefix_end, rows_prefix,
 };
 use crate::error::SqlResult;
 use crate::eval::{Evaluator, Scope, check_columns};
 use crate::indexes::{entry_key, row_key_of_entry};
+use crate::inverted_index::InvertedQuery;
 use crate::store::{KeyValueRead, ScanDirection};
 use crate::types::{Conversion, SqlType, Value, compare_values, convert};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 const MOST_RANGES: usize = 256;
 
@@ -27,6 +29,11 @@ pub(crate) enum Path {
         key: KeyChoice,
         ranges: Vec<(Vec<u8>, Vec<u8>)>,
         backward: bool,
+    },
+    /// The rows an inverted index has under the parts a condition asks for.
+    Inverted {
+        index: usize,
+        query: InvertedQuery,
     },
 }
 
@@ -76,6 +83,7 @@ impl Access {
             Path::Scan => None,
             Path::Point(_) => Some(KeyChoice::Primary),
             Path::Ranges { key, .. } => Some(*key),
+            Path::Inverted { index, .. } => Some(KeyChoice::Index(*index)),
         }
     }
 
@@ -100,6 +108,7 @@ enum Bound {
 
 struct Predicate {
     column: usize,
+    collation: Option<Collation>,
     bound: Bound,
 }
 
@@ -114,13 +123,49 @@ fn conjuncts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     }
 }
 
-fn column_of(expr: &Expr, scope: Scope<'_>) -> Option<usize> {
+pub(crate) fn column_of(expr: &Expr, scope: Scope<'_>) -> Option<usize> {
     match &expr.kind {
         ExprKind::Column { qualifier, name } => {
             scope.column(qualifier.as_deref(), name, expr.position).ok()
         }
         _ => None,
     }
+}
+
+/// `expr` without its `COLLATE`, and the linguistic collation that named.
+fn without_collate(expr: &Expr) -> (&Expr, Option<Collation>) {
+    match &expr.kind {
+        ExprKind::Function { name, arguments } if name == "collate" => match arguments.as_slice() {
+            [inner] => (inner, None),
+            [
+                inner,
+                Expr {
+                    kind: ExprKind::Literal(Literal::String(named)),
+                    ..
+                },
+            ] => match crate::collations::named(named) {
+                Some(collation) => (inner, Some(collation)),
+                None => (expr, None),
+            },
+            _ => (expr, None),
+        },
+        _ => (expr, None),
+    }
+}
+
+/// The collation a comparison goes by when its sides name `left` and `right`: `None` when
+/// they name different ones.
+fn agreed(left: Option<Collation>, right: Option<Collation>) -> Option<Option<Collation>> {
+    match (left, right) {
+        (Some(left), Some(right)) if left != right => None,
+        (left, right) => Some(left.or(right)),
+    }
+}
+
+/// The value of `expr` when a key of `column` kept by `collation` can be searched for it.
+fn collated_constant(expr: &Expr, column: &Column, collation: Option<Collation>) -> Option<Value> {
+    let value = constant(expr, column)?;
+    (collation.is_none() || (column.sql_type.is_string() && matches!(value, Value::Text(_)))).then_some(value)
 }
 
 fn same_family(value: &Value, sql_type: SqlType) -> bool {
@@ -238,20 +283,28 @@ fn like_prefix(pattern: &str) -> Option<String> {
 }
 
 fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut Vec<Predicate>) {
-    let found = |column: usize, bound: Bound| Predicate { column, bound };
+    let found = |column: usize, bound: Bound| Predicate {
+        column,
+        collation: None,
+        bound,
+    };
     match &expr.kind {
         ExprKind::Binary(operator, left, right) => {
+            let ((left, left_collation), (right, right_collation)) = (without_collate(left), without_collate(right));
             let (column, value, operator) = match (column_of(left, scope), column_of(right, scope))
             {
                 (Some(column), None) => (column, right, *operator),
                 (None, Some(column)) => (column, left, mirrored(*operator)),
                 _ => return,
             };
-            let Some(value) = constant(value, &table.columns[column]) else {
+            let Some(collation) = agreed(left_collation, right_collation) else {
+                return;
+            };
+            let Some(value) = collated_constant(value, &table.columns[column], collation) else {
                 return;
             };
             if let Some(bound) = comparison(operator, value) {
-                out.push(found(column, bound));
+                out.push(Predicate { column, collation, bound });
             }
         }
         ExprKind::Between {
@@ -260,15 +313,19 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
             high,
             negated: false,
         } => {
+            let (expr, own) = without_collate(expr);
             let Some(column) = column_of(expr, scope) else {
                 return;
             };
             let definition = &table.columns[column];
-            if let Some(low) = constant(low, definition) {
-                out.push(found(column, Bound::Lower(low, true)));
-            }
-            if let Some(high) = constant(high, definition) {
-                out.push(found(column, Bound::Upper(high, true)));
+            for (limit, lower) in [(low, true), (high, false)] {
+                let (limit, named) = without_collate(limit);
+                if let Some(collation) = agreed(own, named)
+                    && let Some(value) = collated_constant(limit, definition, collation)
+                {
+                    let bound = if lower { Bound::Lower(value, true) } else { Bound::Upper(value, true) };
+                    out.push(Predicate { column, collation, bound });
+                }
             }
         }
         ExprKind::InList {
@@ -276,6 +333,7 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
             list,
             negated: false,
         } => {
+            let (expr, own) = without_collate(expr);
             let Some(column) = column_of(expr, scope) else {
                 return;
             };
@@ -284,14 +342,22 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
             }
             let mut values = Vec::with_capacity(list.len());
             for item in list {
-                match constant(item, &table.columns[column]) {
+                let (item, named) = without_collate(item);
+                if named.is_some() && named != own {
+                    return;
+                }
+                match collated_constant(item, &table.columns[column], own) {
                     Some(value) => values.push(value),
                     None if matches!(item.kind, ExprKind::Literal(Literal::Null)) => {}
                     None => return,
                 }
             }
             if !values.is_empty() {
-                out.push(found(column, Bound::Equal(values)));
+                out.push(Predicate {
+                    column,
+                    collation: own,
+                    bound: Bound::Equal(values),
+                });
             }
         }
         ExprKind::IsNull {
@@ -413,15 +479,52 @@ struct ColumnBounds {
     prefix: Option<Vec<u8>>,
 }
 
+type KeyColumn = (usize, Option<Collation>);
+
+fn collated_key(value: &Value, whole: bool, collation: Collation) -> Vec<u8> {
+    let text = value.character_text().unwrap_or_default();
+    if whole {
+        return encoded(&Value::Bytea(crate::collations::index_key(text, collation)), SqlType::Bytea);
+    }
+    let mut key = encoded(&Value::Bytea(crate::collations::sort_key(text, collation)), SqlType::Bytea);
+    key.truncate(key.len().saturating_sub(ESCAPED_END.len()));
+    key
+}
+
+/// The bounds a collated column's keys lie in. A bound is a sort key without its end, so it
+/// takes in every text that sorts like it, and the filter leaves out those that don't match.
+fn add_collated_bound(column: &mut ColumnBounds, bound: Bound, collation: Collation) {
+    match bound {
+        Bound::Equal(values) if column.equal.is_none() => {
+            let mut keys: Vec<Vec<u8>> = values.iter().map(|value| collated_key(value, true, collation)).collect();
+            keys.sort();
+            keys.dedup();
+            column.equal = Some((keys, false));
+        }
+        Bound::Lower(value, _) if column.lower.is_none() => {
+            column.lower = Some((collated_key(&value, false, collation), true));
+        }
+        Bound::Upper(value, _) if column.upper.is_none() => {
+            column.upper = Some((collated_key(&value, false, collation), true));
+        }
+        _ => {}
+    }
+}
+
 fn bounds_by_column(
     found: Vec<Predicate>,
     table: &TableDefinition,
-) -> BTreeMap<usize, ColumnBounds> {
-    let mut bounds: BTreeMap<usize, ColumnBounds> = BTreeMap::new();
+) -> HashMap<KeyColumn, ColumnBounds> {
+    let mut bounds: HashMap<KeyColumn, ColumnBounds> = HashMap::new();
     for predicate in found {
+        if let Some(collation) = predicate.collation {
+            let column = bounds.entry((predicate.column, Some(collation))).or_default();
+            add_collated_bound(column, predicate.bound, collation);
+            continue;
+        }
         let sql_type = table.columns[predicate.column].sql_type;
         let key_of = |value: &Value| encoded(value, sql_type);
-        let column = bounds.entry(predicate.column).or_default();
+        let column = bounds.entry((predicate.column, None)).or_default();
         match predicate.bound {
             Bound::Equal(values) if column.equal.is_none() => {
                 let has_null = values.iter().any(Value::is_null);
@@ -438,7 +541,7 @@ fn bounds_by_column(
             }
             Bound::Prefix(text) if column.prefix.is_none() => {
                 let mut start = key_of(&Value::Text(text));
-                start.truncate(start.len().saturating_sub(2));
+                start.truncate(start.len().saturating_sub(ESCAPED_END.len()));
                 column.prefix = Some(start);
             }
             _ => {}
@@ -450,9 +553,9 @@ fn bounds_by_column(
 fn candidate(
     table: &TableDefinition,
     key: KeyChoice,
-    columns: &[usize],
+    columns: &[KeyColumn],
     unique: bool,
-    bounds: &BTreeMap<usize, ColumnBounds>,
+    bounds: &HashMap<KeyColumn, ColumnBounds>,
 ) -> Option<Candidate> {
     let first = columns.first().and_then(|column| bounds.get(column))?;
     if first.equal.is_none()
@@ -481,7 +584,7 @@ fn candidate(
             .iter()
             .flat_map(|point| keys.iter().map(move |key| with(point, key)))
             .collect();
-        conditions.push((column, "="));
+        conditions.push((column.0, "="));
         equal += 1;
     }
     let mut lower = None;
@@ -489,6 +592,7 @@ fn candidate(
     if let Some(&column) = columns.get(equal)
         && let Some(found) = bounds.get(&column)
     {
+        let (column, _) = column;
         lower = found.lower.clone();
         upper = found.upper.clone();
         if let Some((_, inclusive)) = &lower {
@@ -656,11 +760,21 @@ fn nulls_first_ranges(ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)
     split
 }
 
+const ORDERED_BY_COLLATION: usize = usize::MAX;
+
+/// The columns a key's entries are in order of. A column kept by its collation's sort key is
+/// in no order a query's plain column asks for, so it stands as one no query names.
 fn key_columns(table: &TableDefinition, key: KeyChoice) -> Vec<usize> {
     match key {
         KeyChoice::Primary => table.primary_key.clone(),
         KeyChoice::Index(position) => {
-            let mut columns = table.indexes[position].columns.clone();
+            let index = &table.indexes[position];
+            let mut columns: Vec<usize> = index
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(at, &column)| if index.collation_at(at).is_some() { ORDERED_BY_COLLATION } else { column })
+                .collect();
             columns.extend(table.primary_key.iter().copied());
             columns
         }
@@ -672,6 +786,27 @@ fn key_prefix(table: &TableDefinition, key: KeyChoice) -> Vec<u8> {
         KeyChoice::Primary => rows_prefix(table.id),
         KeyChoice::Index(position) => index_prefix(table.id, table.indexes[position].id),
     }
+}
+
+/// The inverted index that answers the most conditions of `filter`, the first of those that
+/// answer as many.
+fn inverted_access(table: &TableDefinition, scope: Scope<'_>, filter: &Expr) -> Option<Access> {
+    let mut best: Option<(usize, InvertedQuery, Vec<(usize, &'static str)>)> = None;
+    for (position, index) in table.indexes.iter().enumerate() {
+        if let Some((query, conditions)) = crate::inverted_index::planned(table, index, scope, filter)
+            && best.as_ref().is_none_or(|(_, _, known)| conditions.len() > known.len())
+        {
+            best = Some((position, query, conditions));
+        }
+    }
+    let (index, query, conditions) = best?;
+    Some(Access {
+        path: Path::Inverted { index, query },
+        ordered: false,
+        ordered_prefix: 0,
+        used: Use::Range,
+        conditions,
+    })
 }
 
 pub(crate) fn plan(
@@ -688,21 +823,36 @@ pub(crate) fn plan(
             predicates(part, table, scope, &mut found);
         }
     }
-    let mut keys: Vec<(KeyChoice, &[usize], bool)> = Vec::new();
+    let mut keys: Vec<(KeyChoice, Vec<KeyColumn>, bool)> = Vec::new();
     if !table.primary_key.is_empty() {
-        keys.push((KeyChoice::Primary, &table.primary_key, true));
+        keys.push((
+            KeyChoice::Primary,
+            table.primary_key.iter().map(|&column| (column, None)).collect(),
+            true,
+        ));
     }
     for (position, index) in table.indexes.iter().enumerate() {
-        if index.building || !index.method.is_searched() || index.has_collations() {
+        if index.building || !index.method.is_searched() {
             continue;
         }
-        keys.push((KeyChoice::Index(position), &index.columns, index.unique));
+        let columns = index
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(at, &column)| (column, index.collation_at(at)))
+            .collect();
+        keys.push((KeyChoice::Index(position), columns, index.unique));
     }
     let bounds = bounds_by_column(found, table);
     let best = keys
         .iter()
         .filter_map(|(key, columns, unique)| candidate(table, *key, columns, *unique, &bounds))
         .max_by(|left, right| left.score().cmp(&right.score()));
+    if best.as_ref().is_none_or(|best| best.equal == 0)
+        && let Some(access) = filter.and_then(|filter| inverted_access(table, scope, filter))
+    {
+        return access;
+    }
     let whole = order.map_or(0, |order| order.columns.len());
     if let Some(best) = best {
         let direction = order.and_then(|order| {

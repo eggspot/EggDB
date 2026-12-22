@@ -1142,6 +1142,7 @@ pub(crate) struct IndexSpec {
     pub(crate) unique: bool,
     pub(crate) nulls_not_distinct: bool,
     pub(crate) collations: Vec<Option<String>>,
+    pub(crate) operator_classes: Vec<Option<String>>,
     pub(crate) columns: Vec<Name>,
     pub(crate) position: usize,
     pub(crate) method: crate::encoding::IndexMethod,

@@ -110,6 +110,7 @@ mod hstore_functions;
 mod hyperloglog;
 mod hypothetical_set;
 mod indexes;
+mod inverted_index;
 mod online_rebuild;
 mod table_settings;
 #[cfg(test)]

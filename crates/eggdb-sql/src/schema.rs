@@ -33,6 +33,11 @@ pub struct IndexSchema {
     pub method: String,
     /// How each of its columns sorts, in key order.
     pub orders: Vec<IndexColumnOrder>,
+    /// The linguistic collation each of its columns is kept by, in key order.
+    pub collations: Vec<Option<String>>,
+    /// The operator class each of its columns must name, in key order: `None` for the
+    /// default one.
+    pub operator_classes: Vec<Option<String>>,
 }
 
 /// How one column of an [`IndexSchema`] sorts.
@@ -57,6 +62,26 @@ impl IndexColumnOrder {
 }
 
 impl IndexSchema {
+    /// What follows the name of the column at `position` in `CREATE INDEX`: its collation,
+    /// operator class and order.
+    pub(crate) fn column_options(&self, position: usize, dialect: crate::Dialect) -> String {
+        let postgresql = dialect == crate::Dialect::PostgreSql;
+        let written = |names: &[Option<String>]| names.get(position).cloned().flatten().filter(|_| postgresql);
+        let collation = written(&self.collations).map_or_else(String::new, |name| format!(" COLLATE {}", quoted(&name)));
+        let class = written(&self.operator_classes).map_or_else(String::new, |name| format!(" {name}"));
+        let order = self.orders.get(position).copied().unwrap_or_default().written_in(dialect);
+        format!("{collation}{class}{order}")
+    }
+
+    /// The `USING` clause of `CREATE INDEX`, after the table's name.
+    pub(crate) fn method_clause(&self, dialect: crate::Dialect) -> String {
+        if dialect == crate::Dialect::PostgreSql && self.method != "btree" {
+            format!(" USING {}", self.method)
+        } else {
+            String::new()
+        }
+    }
+
     /// The `CREATE INDEX` statement that makes this index on `table` in `dialect`, ended by `;`.
     pub fn create_statement_in(&self, table: &str, dialect: crate::Dialect) -> String {
         let name = |text: &str| match dialect {
@@ -68,26 +93,14 @@ impl IndexSchema {
             .columns
             .iter()
             .enumerate()
-            .map(|(position, column)| {
-                let order = self
-                    .orders
-                    .get(position)
-                    .copied()
-                    .unwrap_or_default()
-                    .written_in(dialect);
-                format!("{}{order}", name(column))
-            })
+            .map(|(position, column)| format!("{}{}", name(column), self.column_options(position, dialect)))
             .collect();
         let on = match dialect {
             crate::Dialect::Oracle => crate::lexer::swap_uniform_case(table),
             crate::Dialect::MySql => name(table),
             _ => quoted(table),
         };
-        let method = if dialect == crate::Dialect::PostgreSql && self.method != "btree" {
-            format!(" USING {}", self.method)
-        } else {
-            String::new()
-        };
+        let method = self.method_clause(dialect);
         format!(
             "CREATE {}INDEX {} ON {on}{method} ({});",
             if self.unique { "UNIQUE " } else { "" },
@@ -416,6 +429,12 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
                         descending: index.sort_options.is_descending(position),
                         nulls_first: index.sort_options.has_nulls_first(position),
                     })
+                    .collect(),
+                collations: index.collations.clone(),
+                operator_classes: index
+                    .inverted
+                    .iter()
+                    .map(|kind| kind.operator_class(index.method).map(str::to_owned))
                     .collect(),
             })
             .collect(),

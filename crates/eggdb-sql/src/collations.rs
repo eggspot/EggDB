@@ -2,8 +2,9 @@
 //! `"de-DE"`, `"unicode"`, `"sv-SE-x-icu"`, ...) ordered by the Unicode Collation Algorithm, for
 //! the languages whose CLDR standard collation is the root one and for those with a tailoring
 //! EggDB has (#360: Swedish, Finnish, Danish, Norwegian, Spanish, Turkish, Azerbaijani, Polish,
-//! Czech, Slovak and Lithuanian). `x COLLATE "de-x-icu"` makes a text value that compares by
-//! it; `-u-ks-level1` and `-u-ks-level2` make the ones that ignore accents and case, or case,
+//! Czech, Slovak, Lithuanian, Hungarian, Croatian, Bosnian, Romanian, Icelandic, Estonian,
+//! Latvian and German's phone book order). `x COLLATE "de-x-icu"` makes a text value that
+//! compares by it; `-u-ks-level1` and `-u-ks-level2` make the ones that ignore accents and case, or case,
 //! nondeterministic as PostgreSQL's are. A collation also decides how `upper` and `lower` map
 //! the Turkish and Azerbaijani i.
 
@@ -34,15 +35,42 @@ pub struct CollatedText {
     pub collation: Collation,
 }
 
+struct Extension {
+    strength: Option<Strength>,
+    phonebook: bool,
+}
+
+fn extension_of(text: &str) -> Option<Extension> {
+    let mut found = Extension {
+        strength: None,
+        phonebook: false,
+    };
+    let mut parts = text.split('-');
+    while let Some(key) = parts.next() {
+        match (key, parts.next()?) {
+            ("ks", "level1") => found.strength = Some(Strength::Primary),
+            ("ks", "level2") => found.strength = Some(Strength::Secondary),
+            ("ks", "level3") | ("co", "standard") => {}
+            ("co", "phonebk") => found.phonebook = true,
+            _ => return None,
+        }
+    }
+    Some(found)
+}
+
 /// The collation named `name`, or `None` when it is no linguistic collation EggDB has.
 pub(crate) fn named(name: &str) -> Option<Collation> {
     let lowered = name.to_ascii_lowercase().replace('_', "-");
-    let (base, strength) = if let Some(base) = lowered.strip_suffix("-u-ks-level1") {
-        (base, Some(Strength::Primary))
-    } else if let Some(base) = lowered.strip_suffix("-u-ks-level2") {
-        (base, Some(Strength::Secondary))
-    } else {
-        (lowered.as_str(), None)
+    let whole = lowered.strip_suffix("-x-icu").unwrap_or(&lowered);
+    let (base, extension) = match whole.split_once("-u-") {
+        Some((base, extension)) => (base, extension_of(extension)?),
+        None => (
+            whole,
+            Extension {
+                strength: None,
+                phonebook: false,
+            },
+        ),
     };
     let base = base
         .strip_suffix("-x-icu")
@@ -53,8 +81,10 @@ pub(crate) fn named(name: &str) -> Option<Collation> {
     let language = parts.next()?;
     let region = parts.next();
     let tailoring = match eggdb_text::Tailoring::of_language(language) {
+        Some(_) if extension.phonebook => return None,
         Some(tailoring) => tailoring,
-        None if ROOT_LANGUAGES.contains(&language) => eggdb_text::Tailoring::Root,
+        None if language == "de" && extension.phonebook => eggdb_text::Tailoring::GermanPhonebook,
+        None if ROOT_LANGUAGES.contains(&language) && !extension.phonebook => eggdb_text::Tailoring::Root,
         None => return None,
     };
     if parts.next().is_some() || (language == "fr" && region == Some("ca")) {
@@ -64,8 +94,8 @@ pub(crate) fn named(name: &str) -> Option<Collation> {
         return None;
     }
     Some(Collation {
-        strength: strength.unwrap_or(Strength::Tertiary),
-        deterministic: strength.is_none(),
+        strength: extension.strength.unwrap_or(Strength::Tertiary),
+        deterministic: extension.strength.is_none(),
         tailoring,
     })
 }
@@ -151,6 +181,10 @@ mod tests {
         assert_eq!(named("und-u-ks-level2").map(|found| found.deterministic), Some(false));
         assert_eq!(named("sv-SE-x-icu").map(|found| found.tailoring), Some(eggdb_text::Tailoring::Swedish));
         assert_eq!(named("tr-TR-x-icu").map(|found| found.tailoring), Some(eggdb_text::Tailoring::Turkish));
+        assert_eq!(named("de-u-co-phonebk-x-icu").map(|found| found.tailoring), Some(eggdb_text::Tailoring::GermanPhonebook));
+        assert_eq!(named("hu-HU-u-ks-level1").map(|found| (found.tailoring, found.deterministic)), Some((eggdb_text::Tailoring::Hungarian, false)));
+        assert!(named("sv-u-co-phonebk").is_none());
+        assert!(named("und-u-ks-level9").is_none());
         assert!(named("ja-JP-x-icu").is_none());
         assert!(named("fr-CA-x-icu").is_none());
         assert!(named("C").is_none());

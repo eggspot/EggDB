@@ -2422,14 +2422,16 @@ hold at most 2^27 elements (`54000`) and counts against the session's value limi
   `expr COLLATE` a linguistic collation in PostgreSQL's ICU or libc spelling (`"und-x-icu"`,
   `"en-US-x-icu"`, `"de_DE.utf8"`, `-u-ks-level1` or `-u-ks-level2` for accent- and
   case-insensitive ones), ordered by the Unicode Collation Algorithm, with the CLDR tailorings
-  of Swedish, Finnish, Danish, Norwegian, Spanish, Turkish, Azerbaijani, Polish, Czech, Slovak
-  and Lithuanian (`"sv-SE-x-icu"` sorts `å`, `ä`, `ö` after `z`, `"cs-CZ-x-icu"` puts `ch` after
-  `h`); `upper` and `lower` of a Turkish or Azerbaijani value map `i` to `İ` and `I` to `ı`;
+  of Swedish, Finnish, Danish, Norwegian, Spanish, Turkish, Azerbaijani, Polish, Czech, Slovak,
+  Lithuanian, Hungarian, Croatian, Bosnian, Romanian, Icelandic, Estonian and Latvian
+  (`"sv-SE-x-icu"` sorts `å`, `ä`, `ö` after `z`, `"cs-CZ-x-icu"` puts `ch` after `h`, `"hu-x-icu"`
+  puts `cs` after `c`), and German's phone book order `"de-u-co-phonebk-x-icu"` (`ä` as `ae`); `upper` and `lower` of a Turkish or Azerbaijani value map `i` to `İ` and `I` to `ı`;
   any other collation is `42704`, a non-text operand `42804`; and type names written
   `pg_catalog.int4` (another schema is `42704`). An index column may name a linguistic
   collation (`CREATE UNIQUE INDEX ON users (email COLLATE "und-u-ks-level2")`): its entries
   are the collation's sort keys, so a unique index treats texts its collation makes equal as
-  duplicates; the planner does not look values up through such an index.
+  duplicates, and a condition that names the same collation (`email COLLATE "und-u-ks-level2" =
+  'Ann@example.com'`, `<`, `BETWEEN`, `IN`) is looked up in it.
 - Comparisons `= <> != < <= > >=`, `BETWEEN`, `IN (list)`, `LIKE` and `ILIKE` with `%`, `_`
   and `\` escapes, `[NOT] LIKE | ILIKE pattern ESCAPE 'c'` in every dialect (D299; `ESCAPE ''`
   means no escape character, a longer one and a pattern ending in its escape character are
@@ -3004,6 +3006,26 @@ as their rows by every `INSERT` (with `IGNORE`, `REPLACE` and upserts), `UPDATE`
 `CREATE INDEX` on a table that has rows fills the index in the same transaction, a thousand rows
 at a time within the statement's 1 GiB work memory; `DROP INDEX` and `DROP TABLE` remove the
 entries.
+
+**GIN and trigram indexes.** An index `USING gin` on an array, a `tsvector` or a `jsonb` column, or
+with `gin_trgm_ops` on a text column, keeps one entry for each distinct element, lexeme, key and
+scalar, or trigram of the value; so do `USING gist` on a `tsvector` and with `gist_trgm_ops`.
+Queries in the PostgreSQL dialect search it for:
+
+| Column | Conditions |
+|---|---|
+| text with `gin_trgm_ops` or `gist_trgm_ops` | `LIKE`, `ILIKE`, `~`, `~*`, `=`, `%`, `<%`, `%>`, `<<%`, `%>>` |
+| an array | `@>`, `<@` with the column on the right, `&&`, `=` |
+| `tsvector` | `@@`, with prefixes and phrases |
+| `jsonb` | `@>`, `?`, `?\|`, `?&` |
+| `jsonb` with `jsonb_path_ops` | `@>` |
+
+`AND` and `OR` of such conditions, on one or more columns of the index, are answered together. The
+rows found are checked against the whole `WHERE`, so the answer is the one a scan gives. A pattern
+that holds no trigram (`'%ab%'`) reads the table, and so does a condition a very large part of the
+rows may match. Indexes `USING gist` on other types, `spgist` and `brin` are kept up to date but
+not searched. An index created before this version keeps working as it did; `REINDEX` doesn't
+change it, so drop it and create it again to have it searched.
 
 **Building and rebuilding while writes go on.** `CREATE INDEX CONCURRENTLY` (outside a transaction
 block) builds the index in commits of 4,096 rows while other sessions keep writing (D1122);
@@ -3581,7 +3603,8 @@ their types, such as `ltree[]`, work like other arrays.
 - **pg_trgm**: `similarity`, `word_similarity`, `strict_word_similarity`, `show_trgm`,
   `set_limit` and `show_limit`, and the operators `%` (similarity at least
   `pg_trgm.similarity_threshold`, 0.3), `<%` and `%>` (word similarity, 0.6), `<<%` and `%>>`
-  (strict word similarity, 0.5), and the distances `<->`, `<<->`, `<->>`, `<<<->` and `<->>>`.
+  (strict word similarity, 0.5), and the distances `<->`, `<<->`, `<->>`, `<<<->` and `<->>>`;
+  the operator classes `gin_trgm_ops` and `gist_trgm_ops` (see "GIN and trigram indexes").
 - **ltree**: the types `ltree`, `lquery` (`*{n,m}`, alternatives `a|b`, the modifiers `@`, `*`
   and `%`, `!` and quantifiers on any level) and `ltxtquery` (`&`, `|`, `!`); the operators
   `@>`, `<@`, `~`, `?` (any of an array of patterns), `@`, `||`, `?@>`, `?<@`, `?~` and `?@`

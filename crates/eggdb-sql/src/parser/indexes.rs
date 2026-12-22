@@ -11,6 +11,7 @@ pub(super) struct IndexColumns {
     pub(super) names: Vec<Name>,
     pub(super) sort_options: SortOptions,
     pub(super) collations: Vec<Option<String>>,
+    pub(super) operator_classes: Vec<Option<String>>,
     order_written: bool,
     nulls_order_written: bool,
 }
@@ -146,6 +147,7 @@ impl Parser<'_> {
                 unique,
                 nulls_not_distinct,
                 collations: columns.collations,
+                operator_classes: columns.operator_classes,
                 columns: columns.names,
                 position,
                 method,
@@ -343,6 +345,7 @@ impl Parser<'_> {
         self.expect(&TokenKind::LeftParen)?;
         let mut columns = Vec::new();
         let mut collations: Vec<Option<String>> = Vec::new();
+        let mut operator_classes: Vec<Option<String>> = Vec::new();
         let mut sort_options = SortOptions::default();
         let mut order_written = false;
         let mut nulls_order_written = false;
@@ -392,19 +395,22 @@ impl Parser<'_> {
                 }
             }
             collations.push(collation_of_column);
+            let mut operator_class = None;
             if postgresql
                 && let TokenKind::Word(word) = self.peek_kind()
                 && (word.to_ascii_lowercase().ends_with("_ops")
                     || (self.postgresql() && !matches!(word.as_ref(), "asc" | "desc" | "nulls" | "collate")))
             {
-                self.at += 1;
+                let mut class = self.label()?;
                 while self.take(&TokenKind::Dot) {
-                    self.label()?;
+                    class = self.label()?;
                 }
+                operator_class = Some(class.to_ascii_lowercase());
                 if self.postgresql() && self.peek_kind() == &TokenKind::LeftParen {
                     self.skip_parenthesized()?;
                 }
             }
+            operator_classes.push(operator_class);
             let descending = self.take_word("desc");
             if descending || self.take_word("asc") {
                 order_written = true;
@@ -447,6 +453,7 @@ impl Parser<'_> {
             names: columns,
             sort_options,
             collations,
+            operator_classes,
             order_written,
             nulls_order_written,
         })

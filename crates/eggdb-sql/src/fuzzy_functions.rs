@@ -425,8 +425,18 @@ fn threshold(setting: &str, default: f64) -> f64 {
     default
 }
 
-fn similarity_threshold() -> f64 {
+/// The similarity from which `%` holds.
+pub(crate) fn similarity_threshold() -> f64 {
     threshold(SIMILARITY_THRESHOLD, 0.3)
+}
+
+/// The word similarity from which `<%` holds, or `<<%` when `strict`.
+pub(crate) fn word_similarity_threshold(strict: bool) -> f64 {
+    if strict {
+        threshold(STRICT_WORD_SIMILARITY_THRESHOLD, 0.5)
+    } else {
+        threshold(WORD_SIMILARITY_THRESHOLD, 0.6)
+    }
 }
 
 fn is_text(value: &Value) -> bool {
@@ -503,20 +513,23 @@ pub(crate) fn trigram_operator(name: &str, values: &[Value]) -> Option<SqlResult
     Some(word_similarity(&needle, &haystack, strict).map(|found| {
         if distance {
             Value::Real((1.0 - found) as f32)
-        } else if strict {
-            Value::Boolean(found >= threshold(STRICT_WORD_SIMILARITY_THRESHOLD, 0.5))
         } else {
-            Value::Boolean(found >= threshold(WORD_SIMILARITY_THRESHOLD, 0.6))
+            Value::Boolean(found >= word_similarity_threshold(strict))
         }
     }))
 }
 
 fn trigram_set(text: &str) -> SqlResult<BTreeSet<String>> {
     checked_length(text)?;
-    Ok(trigram_words(text)
+    Ok(trigrams(text))
+}
+
+/// The distinct trigrams of `text`'s words, in lower case.
+pub(crate) fn trigrams(text: &str) -> BTreeSet<String> {
+    trigram_words(text)
         .iter()
         .flat_map(|word| word_trigrams(word))
-        .collect())
+        .collect()
 }
 
 fn similarity(left: &BTreeSet<String>, right: &BTreeSet<String>) -> f64 {
