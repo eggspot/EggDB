@@ -4,7 +4,7 @@ use crate::copy::CopyIo;
 use crate::dialect::Dialect;
 use crate::dump::sql_string;
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::materialized_views::{MaterializedView, PATHS, REGISTRY, UNPOPULATED};
+use crate::materialized_views::{MaterializedView, PATHS, REGISTRY, UNPOPULATED, describing, maintaining};
 use crate::schemas::{base_name, display, schema_of, sql_name};
 use std::sync::Arc;
 
@@ -186,8 +186,11 @@ impl Session<'_> {
             }
             return Err(SqlError::new(SqlState::DUPLICATE_TABLE, format!("relation \"{shown}\" already exists")));
         }
-        let output = self
-            .run_quietly(&format!("SELECT * FROM ({query}) AS materialized_definition LIMIT 0"))?
+        let described = {
+            let _describing = describing();
+            self.run_quietly(&format!("SELECT * FROM ({query}) AS materialized_definition LIMIT 0"))?
+        };
+        let output = described
             .into_iter()
             .find_map(|result| result.columns)
             .unwrap_or_default();
@@ -224,6 +227,7 @@ impl Session<'_> {
     fn fill_view(&mut self, table: &str, key: &str, query: &str, with_data: bool) -> SqlResult<()> {
         self.forget_in(UNPOPULATED, key)?;
         if with_data {
+            let _maintaining = maintaining(true);
             return self.run_quietly(&format!("INSERT INTO {table} {query}")).map(drop);
         }
         self.internal_sql(&format!("INSERT INTO eggdb_internal.{UNPOPULATED} VALUES ({})", sql_string(key))).map(drop)
@@ -239,7 +243,10 @@ impl Session<'_> {
             if !with_data {
                 session.internal_sql(CREATE_REGISTRY)?;
             }
-            session.run_quietly(&format!("DELETE FROM {table}"))?;
+            {
+                let _maintaining = maintaining(true);
+                session.run_quietly(&format!("DELETE FROM {table}"))?;
+            }
             session.under_creation_path(&view.key, |session| session.fill_view(&table, &view.key, &view.query, with_data))
         })?;
         Ok(QueryResult::command("REFRESH MATERIALIZED VIEW"))

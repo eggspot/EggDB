@@ -956,6 +956,12 @@ impl<'a> Resolver<'a> {
             reference.alias = Some(base_name(&reference.name.text).to_owned());
         }
         let relation = self.tables.relation(self.reader, &reference.name.text)?;
+        if let Some(Relation::Table(table)) = &relation
+            && self.recorded_at.is_none()
+        {
+            crate::materialized_views::check_populated(self.reader, &mut self.tables.view_registries, &table.name)
+                .map_err(|error| error.at_if_unplaced(reference.name.position))?;
+        }
         let item = match &relation {
             Some(found) if self.checks_columns() => {
                 let label = reference

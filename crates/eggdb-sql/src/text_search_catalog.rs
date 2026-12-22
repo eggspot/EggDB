@@ -364,7 +364,7 @@ fn subdictionary(stored: Option<StoredDictionary>, name: &str) -> SqlResult<Dict
     match stored {
         Some(stored) if stored.template == Template::Thesaurus => Err(SqlError::new(
             SqlState::INVALID_PARAMETER_VALUE,
-            format!("text search dictionary "{}" is a thesaurus and cannot be the subdictionary of one", base(name)),
+            format!("text search dictionary \"{}\" is a thesaurus and cannot be the subdictionary of one", base(name)),
         )),
         Some(stored) => stored.dictionary(&|_| Err(missing(TextSearchKind::Dictionary, name))),
         None => built_in_dictionary(name).ok_or_else(|| missing(TextSearchKind::Dictionary, name)),

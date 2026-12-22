@@ -3784,8 +3784,9 @@ protected like one a view reads: dropping it is `2BP01` unless `CASCADE` drops t
 view too, changing a column it needs is refused, and so is renaming it. An incremental view cannot
 be renamed (`0A000`). The catalog shows materialized views as PostgreSQL does: `relkind` `m` and
 `relispopulated` in `pg_class`, `pg_matviews`, `pg_get_viewdef` and `COMMENT ON MATERIALIZED VIEW`.
-Two differences: reading a view that `WITH NO DATA` left empty gives no rows, where PostgreSQL
-answers `55000`, and `INSERT`, `UPDATE` and `DELETE` on a materialized view are not refused.
+Reading a view that `WITH NO DATA` left empty answers `55000` until a `REFRESH` fills it (`EXPLAIN` and
+`CREATE VIEW` may name it), and only a refresh changes a materialized view's rows: `INSERT`, `UPDATE`,
+`DELETE`, `MERGE`, `TRUNCATE` and `COPY ... FROM` answer `42809`.
 
 ### Views kept up to date on every commit
 

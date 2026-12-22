@@ -148,6 +148,7 @@ pub(crate) struct TableCache {
     pub(crate) triggers: crate::triggers::TriggerCache,
     pub(crate) routines: crate::routines::RoutineCache,
     pub(crate) partitions: crate::partitions::PartitionCache,
+    pub(crate) view_registries: crate::materialized_views::RegistriesSeen,
 }
 
 impl TableCache {
@@ -250,6 +251,8 @@ impl TableCache {
                 if let Some(isolation) = self.concurrent_block {
                     crate::table_settings::check_isolation(reader, &table.name, isolation)?;
                 }
+                crate::materialized_views::refuse_change(reader, &mut self.view_registries, &table.name, verb)
+                    .map_err(|error| error.at_if_unplaced(name.position))?;
                 Ok(table)
             }
             Some(Relation::View(_)) => {

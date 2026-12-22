@@ -228,6 +228,7 @@ fn invoke_in(
         applied.take_every_right();
     }
     let _rights = every_right.then(crate::constraints::enter_with_every_right);
+    let _maintaining = crate::materialized_views::maintaining(every_right);
     let type_path = match &clause_settings {
         Some(applied) if sets_search_path(&definition) => {
             crate::schemas::path_under(writer.read(), applied).map(|path| Some(crate::user_types::enter_path(path)))

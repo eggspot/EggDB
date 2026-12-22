@@ -5,7 +5,7 @@
 
 use crate::dialect::Dialect;
 use crate::encoding::{TableDefinition, ViewColumn, ViewDefinition, decode_row, encode_row, is_view_record, table_key};
-use crate::error::{SqlError, SqlResult};
+use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{TableCache, every_row, row_key};
 use crate::incremental_views::{INTERNAL_SCHEMA, word_of};
 use crate::name_resolution;
@@ -14,12 +14,134 @@ use crate::session::materialized_view_key_text;
 use crate::settings::Settings;
 use crate::store::{KeyValueRead, KeyValueWrite};
 use crate::types::Value;
+use std::cell::Cell;
 use std::collections::{HashSet, VecDeque};
+use std::thread::LocalKey;
 
 pub(crate) const REGISTRY: &str = "materialized_views";
 pub(crate) const PATHS: &str = "materialized_view_paths";
 pub(crate) const UNPOPULATED: &str = "unpopulated_materialized_views";
 const INCREMENTAL_REGISTRIES: [(&str, &str); 2] = [("incremental_view_triggers", "view"), ("incremental_views", "name")];
+
+thread_local! {
+    static MAINTAINING: Cell<bool> = const { Cell::new(false) };
+    static DESCRIBING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Puts a mode back as it was when it drops.
+pub(crate) struct ModeGuard {
+    mode: &'static LocalKey<Cell<bool>>,
+    previous: bool,
+}
+
+impl ModeGuard {
+    fn set(mode: &'static LocalKey<Cell<bool>>, on: bool) -> Self {
+        Self { mode, previous: mode.replace(on) }
+    }
+}
+
+impl Drop for ModeGuard {
+    fn drop(&mut self) {
+        self.mode.set(self.previous);
+    }
+}
+
+/// With `on`, lets what follows change the rows of materialized views, as only a refresh and the
+/// functions that keep an incremental view do; without it, takes that right away again, for a
+/// function the user wrote that such a statement calls.
+pub(crate) fn maintaining(on: bool) -> ModeGuard {
+    ModeGuard::set(&MAINTAINING, on)
+}
+
+/// Lets what follows name materialized views that were never filled, for a statement that only
+/// asks for a query's columns or its plan, or keeps the query for later.
+pub(crate) fn describing() -> ModeGuard {
+    ModeGuard::set(&DESCRIBING, true)
+}
+
+type SeenAt = Option<(u64, bool)>;
+
+/// Whether the registries exist, as last seen, so that a database without materialized views
+/// looks once per commit.
+#[derive(Default)]
+pub(crate) struct RegistriesSeen {
+    views: SeenAt,
+    unpopulated: SeenAt,
+}
+
+fn registry_seen(reader: &dyn KeyValueRead, seen: &mut SeenAt, registry: &str) -> SqlResult<bool> {
+    let version = reader.committed_version();
+    if let Some((at, exists)) = *seen
+        && version == Some(at)
+    {
+        return Ok(exists);
+    }
+    let exists = relation_exists(reader, &qualified(INTERNAL_SCHEMA, registry))?;
+    *seen = version.map(|at| (at, exists));
+    Ok(exists)
+}
+
+fn is_target_of_change(verb: &str) -> bool {
+    matches!(verb, "insert into" | "update" | "delete from" | "merge into" | "truncate" | "copy to")
+}
+
+/// Refuses the change `verb` names when `table` holds the rows of a materialized view.
+pub(crate) fn refuse_change(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str, verb: &str) -> SqlResult<()> {
+    if !is_target_of_change(verb)
+        || MAINTAINING.get()
+        || schema_of(table) == INTERNAL_SCHEMA
+        || !registry_seen(reader, &mut seen.views, REGISTRY)?
+        || of(reader, table)?.is_none()
+    {
+        return Ok(());
+    }
+    let name = base_name(table);
+    let message = match verb {
+        "truncate" => format!("\"{name}\" is not a table"),
+        "copy to" => format!("cannot copy to materialized view \"{name}\""),
+        _ => format!("cannot change materialized view \"{name}\""),
+    };
+    Err(SqlError::new(SqlState::WRONG_OBJECT_TYPE, message))
+}
+
+/// Whether the materialized view `view` was filled by its creation or by a refresh since.
+pub(crate) fn is_populated(reader: &dyn KeyValueRead, view: &MaterializedView) -> SqlResult<bool> {
+    Ok(registered_row(reader, UNPOPULATED, &view.key)?.is_none())
+}
+
+fn is_unpopulated(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str) -> SqlResult<bool> {
+    if schema_of(table) == INTERNAL_SCHEMA || !registry_seen(reader, &mut seen.unpopulated, UNPOPULATED)? {
+        return Ok(false);
+    }
+    match of(reader, table)? {
+        Some(view) => is_populated(reader, &view).map(|populated| !populated),
+        None => Ok(false),
+    }
+}
+
+/// Refuses to read `table` when it is a materialized view that was never filled.
+pub(crate) fn check_populated(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str) -> SqlResult<()> {
+    if DESCRIBING.get() || !is_unpopulated(reader, seen, table)? {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!("materialized view \"{}\" has not been populated", base_name(table)),
+    )
+    .with_hint("Use the REFRESH MATERIALIZED VIEW command."))
+}
+
+/// Refuses `COPY ... TO` from a materialized view that was never filled.
+pub(crate) fn check_copied_from(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str) -> SqlResult<()> {
+    if !is_unpopulated(reader, seen, table)? {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        format!("cannot copy from unpopulated materialized view \"{}\"", base_name(table)),
+    )
+    .with_hint("Use the REFRESH MATERIALIZED VIEW command."))
+}
 
 /// A materialized view: the relation that holds its rows, the name it is registered under and
 /// the query it was made from.

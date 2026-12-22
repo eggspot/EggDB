@@ -1674,6 +1674,7 @@ impl<'s> Session<'s> {
             target_privilege: None,
         };
         let binding = &binding;
+        let _describing = crate::materialized_views::describing();
         let columns = match &mut statement {
             Statement::Select(select)
                 if self.sqlite()
@@ -3836,6 +3837,7 @@ impl<'s> Session<'s> {
                 crate::schemas::rename_schema(writer, tables, from, to, dialect)
             }),
             Statement::CreateView(create) => self.write("CREATE VIEW", |writer, tables| {
+                let _describing = crate::materialized_views::describing();
                 let context = crate::views::ViewContext {
                     settings: Some(&settings),
                     dialect,
@@ -3992,6 +3994,7 @@ impl<'s> Session<'s> {
             Statement::Explain(explain) => {
                 let style = explain.style;
                 let costs = explain.costs && dialect == Dialect::PostgreSql;
+                let _describing = crate::materialized_views::describing();
                 self.read(|reader, tables| {
                     binding.statement(reader, tables, &mut explain.statement)?;
                     let mut planned = crate::explain::plan(reader, tables, &explain.statement, style, dialect)?;

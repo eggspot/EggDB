@@ -220,7 +220,16 @@ fn copied_table(
         .relation(reader, &name.text)
         .map_err(|error| error.at_if_unplaced(name.position))?
     {
-        Some(Relation::Table(table)) => Ok(table),
+        Some(Relation::Table(table)) => {
+            let seen = &mut tables.view_registries;
+            if to_client {
+                crate::materialized_views::check_copied_from(reader, seen, &table.name)
+            } else {
+                crate::materialized_views::refuse_change(reader, seen, &table.name, "copy to")
+            }
+            .map_err(|error| error.at_if_unplaced(name.position))?;
+            Ok(table)
+        }
         Some(Relation::View(_)) if to_client => Err(SqlError::new(
             SqlState::WRONG_OBJECT_TYPE,
             format!("cannot copy from view \"{}\"", name.text),

@@ -20,14 +20,6 @@ fn remember(store: usize, empty: bool) {
 }
 
 impl Session<'_> {
-    fn internal_sql(&mut self, text: &str) -> SqlResult<Vec<super::QueryResult>> {
-        let dialect = self.dialect;
-        self.dialect = Dialect::PostgreSql;
-        let outcome = self.run_quietly(text);
-        self.dialect = dialect;
-        outcome
-    }
-
     /// Loads the invisible columns (D1032) for a statement that could expand `*` or an implicit
     /// column list; clears them for any other.
     pub(super) fn prepare_invisible_columns(&mut self, text: &str) {

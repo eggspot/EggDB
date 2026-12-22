@@ -56,9 +56,11 @@ fn materialized_views_hold_results_until_refreshed() {
         &mut session,
         "CREATE MATERIALIZED VIEW empty_until_refreshed AS SELECT region FROM sales WITH NO DATA",
     );
+    assert_eq!(state(&mut session, "SELECT count(*) FROM empty_until_refreshed"), "55000");
+    run(&mut session, "REFRESH MATERIALIZED VIEW empty_until_refreshed");
     assert_eq!(
         run(&mut session, "SELECT count(*) FROM empty_until_refreshed"),
-        run(&mut session, "SELECT 0::bigint AS count")
+        run(&mut session, "SELECT count(*) FROM sales")
     );
     run(
         &mut session,
@@ -101,7 +103,7 @@ fn a_materialized_view_takes_column_names_and_keeps_them_across_a_refresh() {
         run(&mut session, "VALUES ('north', 10::bigint), ('south', 4::bigint)")
             .replace("column1|column2", "area|total")
     );
-    assert_eq!(state(&mut session, "INSERT INTO totals VALUES ('north', 1)"), "23505");
+    assert_eq!(state(&mut session, "INSERT INTO totals VALUES ('north', 1)"), "42809");
     assert_eq!(state(&mut session, "CREATE MATERIALIZED VIEW more (a, b) AS SELECT 1"), "42601");
     assert_eq!(state(&mut session, "REFRESH MATERIALIZED VIEW CONCURRENTLY totals WITH NO DATA"), "42601");
 }
@@ -221,6 +223,65 @@ fn a_view_left_without_data_says_so_until_it_is_refreshed() {
     assert_eq!(run(&mut session, populated), "ispopulated\nf\nSELECT 1");
     run(&mut session, "REFRESH MATERIALIZED VIEW later");
     assert_eq!(run(&mut session, populated), "ispopulated\nt\nSELECT 1");
+}
+
+#[test]
+fn an_unfilled_view_can_be_named_but_not_read() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        "CREATE TABLE sales (amount int); INSERT INTO sales VALUES (3); \
+         CREATE MATERIALIZED VIEW later AS SELECT amount FROM sales WITH NO DATA; \
+         CREATE VIEW over_later AS SELECT amount FROM later; \
+         EXPLAIN SELECT amount FROM later",
+    );
+    for read in [
+        "SELECT amount FROM later",
+        "SELECT amount FROM over_later",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM later)",
+        "INSERT INTO sales SELECT amount FROM later",
+        "CREATE MATERIALIZED VIEW copied AS SELECT amount FROM later",
+        "EXPLAIN ANALYZE SELECT amount FROM later",
+    ] {
+        assert_eq!(state(&mut session, read), "55000", "{read}");
+    }
+    run(&mut session, "REFRESH MATERIALIZED VIEW later");
+    assert_eq!(run(&mut session, "SELECT amount FROM over_later"), "amount\n3\nSELECT 1");
+    run(&mut session, "REFRESH MATERIALIZED VIEW later WITH NO DATA");
+    assert_eq!(state(&mut session, "SELECT amount FROM over_later"), "55000");
+}
+
+#[test]
+fn only_a_refresh_changes_the_rows_of_a_materialized_view() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        "CREATE TABLE sales (id int PRIMARY KEY, amount int); INSERT INTO sales VALUES (1, 3); \
+         CREATE MATERIALIZED VIEW copied AS SELECT id, amount FROM sales; \
+         CREATE INCREMENTAL MATERIALIZED VIEW kept AS SELECT id, amount FROM sales; \
+         CREATE FUNCTION meddle() RETURNS int LANGUAGE plpgsql AS $$ BEGIN DELETE FROM copied; RETURN 1; END $$; \
+         CREATE MATERIALIZED VIEW meddled AS SELECT meddle() AS n WITH NO DATA",
+    );
+    for view in ["copied", "kept"] {
+        for change in [
+            format!("INSERT INTO {view} VALUES (9, 9)"),
+            format!("UPDATE {view} SET amount = 0"),
+            format!("DELETE FROM {view}"),
+            format!("TRUNCATE {view}"),
+            format!("MERGE INTO {view} USING sales ON {view}.id = sales.id WHEN MATCHED THEN DELETE"),
+        ] {
+            assert_eq!(state(&mut session, &change), "42809", "{change}");
+        }
+    }
+    assert_eq!(state(&mut session, "REFRESH MATERIALIZED VIEW meddled"), "42809");
+    run(&mut session, "UPDATE sales SET amount = 5; INSERT INTO sales VALUES (2, 7)");
+    assert_eq!(run(&mut session, "SELECT id, amount FROM copied"), "id|amount\n1|3\nSELECT 1");
+    assert_eq!(
+        run(&mut session, "SELECT id, amount FROM kept ORDER BY id"),
+        "id|amount\n1|5\n2|7\nSELECT 2"
+    );
 }
 
 #[test]

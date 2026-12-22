@@ -254,14 +254,6 @@ impl Session<'_> {
         Ok(())
     }
 
-    fn internal_sql(&mut self, text: &str) -> SqlResult<Vec<QueryResult>> {
-        let dialect = self.dialect;
-        self.dialect = Dialect::PostgreSql;
-        let outcome = self.run_quietly(text);
-        self.dialect = dialect;
-        outcome
-    }
-
     fn event_names(&self, name: &Name) -> (String, String) {
         let schema = crate::schemas::schema_of(&name.text);
         let database = if schema.is_empty() || schema == crate::schemas::DEFAULT_SCHEMA {
