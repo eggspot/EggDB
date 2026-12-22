@@ -211,10 +211,12 @@ pub(crate) enum EventTriggerChange {
 pub(crate) enum MaterializedViewCommand {
     Create {
         name: Name,
+        columns: Vec<Name>,
         query: String,
         with_data: bool,
         if_not_exists: bool,
     },
+    Alter(AlterTable),
     Refresh {
         name: Name,
         with_data: bool,
@@ -222,6 +224,7 @@ pub(crate) enum MaterializedViewCommand {
     Drop {
         names: Vec<Name>,
         if_exists: bool,
+        cascade: bool,
     },
 }
 

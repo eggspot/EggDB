@@ -279,6 +279,7 @@ mod sqlserver_strings;
 mod sqlserver_types;
 mod square_root;
 mod masking;
+mod materialized_views;
 mod math_functions;
 mod mysql_strings;
 mod mysql_json;

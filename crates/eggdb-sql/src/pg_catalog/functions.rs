@@ -462,7 +462,7 @@ fn with_snapshot(name: &str, values: &[Value], first: Option<u32>) -> SqlResult<
         ("pg_get_viewdef", _) => text(snapshot.relation(object).and_then(
             |entry| match &entry.source {
                 RelationSource::View(view) => view.shown_query().map(str::to_owned),
-                _ => None,
+                _ => snapshot.materialized_query(entry).map(str::to_owned),
             },
         )),
         ("obj_description", [_]) => text(description(&snapshot, object, None, 0)?),

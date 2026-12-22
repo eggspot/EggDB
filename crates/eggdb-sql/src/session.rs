@@ -3406,12 +3406,13 @@ impl<'s> Session<'s> {
                 _ => {}
             }
         }
-        if let Statement::DropSchema { names, cascade: true, .. } = statement
-            && self.dialect == Dialect::PostgreSql
-        {
-            let views = self.materialized_views_in(names)?;
+        if self.dialect == Dialect::PostgreSql {
+            let views = self.materialized_views_dropped_by(statement)?;
             if !views.is_empty() {
                 return self.drop_with_materialized_views(&views, statement, io);
+            }
+            if let Statement::AlterTable(alter) = &*statement {
+                self.check_materialized_view_actions(alter)?;
             }
         }
         match statement {
@@ -3419,7 +3420,7 @@ impl<'s> Session<'s> {
                 name,
                 if_not_exists,
             } => return self.install_extension(name, *if_not_exists),
-            Statement::MaterializedView(command) => return self.materialized_view(command),
+            Statement::MaterializedView(command) => return self.materialized_view(command, io),
             Statement::EventTrigger(command) => return self.event_trigger(command),
             Statement::Begin {
                 read_only,

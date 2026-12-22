@@ -246,9 +246,12 @@ pub(crate) fn classify(
         Statement::Update(update) => updated(update, keys),
         Statement::Insert(insert) => inserted(insert, keys),
         Statement::AlterTable(alter) => altered(&alter.name, &alter.actions),
-        Statement::MaterializedView(crate::ast::MaterializedViewCommand::Drop {
-            names, ..
-        }) => dropped(DestructiveKind::DropView, names, false),
+        Statement::MaterializedView(MaterializedViewCommand::Drop { names, cascade, .. }) => {
+            dropped(DestructiveKind::DropView, names, *cascade)
+        }
+        Statement::MaterializedView(MaterializedViewCommand::Alter(alter)) => {
+            altered(&alter.name, &alter.actions)
+        }
         Statement::MaterializedView(MaterializedViewCommand::Create { query, .. }) => {
             match keys.parsed(query) {
                 Some(parsed) => statement_running_code(&parsed, keys),

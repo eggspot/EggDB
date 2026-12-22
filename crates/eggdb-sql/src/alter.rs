@@ -110,13 +110,19 @@ pub(crate) fn alter_table(
         crate::sqlite_schema_text::AlteredTexts::take(writer, &alter.name.text, dialect)?;
     let mut name = alter.name.text.clone();
     for action in &alter.actions {
+        let change = (dialect == Dialect::PostgreSql)
+            .then(|| column_change(action, &name))
+            .flatten();
+        let materialized_readers = match change {
+            Some(_) => crate::materialized_views::readers_of(&*writer, tables, &name)?,
+            None => Vec::new(),
+        };
         if let Some(notice) = apply(writer, tables, &mut name, action, dialect)? {
             result = result.with_notice(notice);
         }
-        if dialect == Dialect::PostgreSql
-            && let Some(change) = column_change(action, &name)
-        {
+        if let Some(change) = change {
             crate::views::check_dependents(writer, tables, &name, &change, None)?;
+            crate::views::check_materialized_readers(&*writer, tables, &materialized_readers, &change)?;
         }
         if let AlterAction::DropColumn { name: column, .. } = action {
             crate::comments::forget_part(writer, &name, CommentKind::Column, &column.text)?;
@@ -1577,6 +1583,7 @@ fn rename_table(
         }
         .at(to.position));
     }
+    crate::materialized_views::rename(writer, &table.name, &to.text)?;
     let children = constraints::referencing_tables(writer, &table.name)?;
     constraints::unregister_references(writer, tables, &table)?;
     let old_name = table.name.clone();
@@ -2060,6 +2067,7 @@ pub(crate) fn stepwise_change(
         || crate::temporary::is_temporary_name(&table.name)
         || crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some()
         || widens_in_place(writer, tables, &table, index, sql_type, domain)?
+        || crate::views::first_dependent(&*writer, &table.name)?.is_some()
     {
         return Ok(StepwiseChange::AtOnce);
     }

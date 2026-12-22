@@ -1143,6 +1143,13 @@ impl<'t> Parser<'t> {
                 self.at += 1;
                 self.alter_schema()
             }
+            "alter"
+                if self.postgresql()
+                    && self.is_word_at(1, "materialized")
+                    && self.is_word_at(2, "view") =>
+            {
+                self.alter_materialized_view()
+            }
             "alter" if self.postgresql() && self.is_word_at(1, "view") => {
                 self.at += 1;
                 self.alter_view()
@@ -3073,8 +3080,20 @@ impl<'t> Parser<'t> {
         self.at += 2;
         let if_not_exists = self.if_not_exists()?;
         let name = self.table_name()?;
-        if self.peek_kind() == &TokenKind::LeftParen {
-            return Err(self.not_supported("column names in CREATE MATERIALIZED VIEW"));
+        let columns = if self.peek_kind() == &TokenKind::LeftParen {
+            self.name_list()?
+        } else {
+            Vec::new()
+        };
+        if self.take_word("using") {
+            let method = self.name()?;
+            if method.text != "heap" {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("access method \"{}\" does not exist", method.text),
+                )
+                .at(method.position));
+            }
         }
         if self.is_word("with") && self.peek_kind_at(1) == &TokenKind::LeftParen {
             self.at += 2;
@@ -3088,6 +3107,10 @@ impl<'t> Parser<'t> {
                 }
                 self.at += 1;
             }
+        }
+        if self.take_word("tablespace") {
+            let space = self.name()?;
+            self.check_tablespace(&space)?;
         }
         self.expect_word("as")?;
         let start = self.peek().start;
@@ -3103,6 +3126,7 @@ impl<'t> Parser<'t> {
         Ok(Statement::MaterializedView(
             crate::ast::MaterializedViewCommand::Create {
                 name,
+                columns,
                 query,
                 with_data,
                 if_not_exists,
@@ -3114,7 +3138,7 @@ impl<'t> Parser<'t> {
         self.at += 1;
         self.expect_word("materialized")?;
         self.expect_word("view")?;
-        self.take_word("concurrently");
+        let concurrently = self.take_word("concurrently");
         let name = self.table_name()?;
         let with_data = if self.take_word("with") {
             let no = self.take_word("no");
@@ -3123,6 +3147,12 @@ impl<'t> Parser<'t> {
         } else {
             true
         };
+        if concurrently && !with_data {
+            return Err(SqlError::new(
+                SqlState::SYNTAX_ERROR,
+                "REFRESH options CONCURRENTLY and WITH NO DATA cannot be used together",
+            ));
+        }
         Ok(Statement::MaterializedView(
             crate::ast::MaterializedViewCommand::Refresh { name, with_data },
         ))
@@ -3167,9 +3197,12 @@ impl<'t> Parser<'t> {
             while self.take(&TokenKind::Comma) {
                 names.push(self.table_name()?);
             }
-            let _ = self.take_word("cascade") || self.take_word("restrict");
+            let cascade = self.take_word("cascade");
+            if !cascade {
+                self.take_word("restrict");
+            }
             return Ok(Statement::MaterializedView(
-                crate::ast::MaterializedViewCommand::Drop { names, if_exists },
+                crate::ast::MaterializedViewCommand::Drop { names, if_exists, cascade },
             ));
         }
         if (self.postgresql() || self.mysql()) && self.is_word("sequence") {

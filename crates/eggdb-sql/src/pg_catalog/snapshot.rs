@@ -392,6 +392,23 @@ pub(crate) struct RelationEntry {
     pub(crate) source: RelationSource,
 }
 
+impl CatalogSnapshot {
+    /// The query of the materialized view `entry` is, if it is one.
+    pub(crate) fn materialized_query(&self, entry: &RelationEntry) -> Option<&str> {
+        entry.table()?;
+        self.materialized_views
+            .get(&crate::session::materialized_view_key_text(&entry.internal))
+            .map(String::as_str)
+    }
+
+    pub(crate) fn is_populated(&self, entry: &RelationEntry) -> bool {
+        self.unpopulated_views.is_empty()
+            || !self
+                .unpopulated_views
+                .contains(&crate::session::materialized_view_key_text(&entry.internal))
+    }
+}
+
 impl RelationEntry {
     pub(crate) fn table(&self) -> Option<&TableDefinition> {
         match &self.source {
@@ -488,7 +505,8 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) row_counts: std::collections::HashMap<String, u64>,
     pub(crate) column_statistics: crate::column_statistics::EveryColumnStatistics,
     pub(crate) extended_statistics: HashMap<String, Vec<crate::extended_statistics::ExtendedObject>>,
-    pub(crate) materialized_views: std::collections::HashSet<String>,
+    pub(crate) materialized_views: HashMap<String, String>,
+    pub(crate) unpopulated_views: std::collections::HashSet<String>,
     pub(crate) mysql_events: Vec<Vec<(String, Value)>>,
     pub(crate) event_triggers: Vec<Vec<(String, Value)>>,
     pub(crate) oracle_scheduler_jobs: Vec<Vec<(String, Value)>>,
@@ -847,7 +865,8 @@ impl CatalogSnapshot {
             })
             .collect();
         let row_types = row_type_oids(&relations, &user_types);
-        let materialized_views = materialized_view_keys(reader, &relations)?;
+        let materialized_views = materialized_view_queries(reader, &relations)?;
+        let unpopulated_views = unpopulated_view_keys(reader, &relations)?;
         let mysql_events = internal_rows(reader, &relations, "mysql_events")?;
         let event_triggers = internal_rows(reader, &relations, "pg_event_triggers")?;
         let oracle_scheduler_jobs = internal_rows(reader, &relations, "oracle_scheduler_jobs")?;
@@ -878,6 +897,7 @@ impl CatalogSnapshot {
             column_statistics: crate::statistics::every_column_statistics(reader)?,
             extended_statistics: crate::extended_statistics::every(reader)?,
             materialized_views,
+            unpopulated_views,
             mysql_events,
             event_triggers,
             oracle_scheduler_jobs,
@@ -1682,11 +1702,27 @@ fn internal_rows(
         .collect())
 }
 
-fn materialized_view_keys(
+fn materialized_view_queries(
+    reader: &dyn KeyValueRead,
+    relations: &[RelationEntry],
+) -> SqlResult<HashMap<String, String>> {
+    Ok(internal_rows(reader, relations, crate::materialized_views::REGISTRY)?
+        .into_iter()
+        .filter_map(|row| {
+            let mut values = row.into_iter().map(|(_, value)| value);
+            match (values.next(), values.next()) {
+                (Some(Value::Text(name)), Some(Value::Text(query))) => Some((name, query)),
+                _ => None,
+            }
+        })
+        .collect())
+}
+
+fn unpopulated_view_keys(
     reader: &dyn KeyValueRead,
     relations: &[RelationEntry],
 ) -> SqlResult<std::collections::HashSet<String>> {
-    Ok(internal_rows(reader, relations, "materialized_views")?
+    Ok(internal_rows(reader, relations, crate::materialized_views::UNPOPULATED)?
         .into_iter()
         .filter_map(|row| match row.into_iter().next() {
             Some((_, Value::Text(name))) => Some(name),

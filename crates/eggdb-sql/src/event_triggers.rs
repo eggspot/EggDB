@@ -142,6 +142,9 @@ pub(crate) fn ddl_tag(statement: &Statement) -> Option<&'static str> {
         Statement::MaterializedView(MaterializedViewCommand::Create { .. }) => {
             "CREATE MATERIALIZED VIEW"
         }
+        Statement::MaterializedView(MaterializedViewCommand::Alter(_)) => {
+            "ALTER MATERIALIZED VIEW"
+        }
         Statement::MaterializedView(MaterializedViewCommand::Refresh { .. }) => {
             "REFRESH MATERIALIZED VIEW"
         }
@@ -395,6 +398,9 @@ pub(crate) fn object_of(statement: &Statement) -> Option<(&'static str, String, 
         ),
         Statement::MaterializedView(MaterializedViewCommand::Create { name, .. }) => {
             named("materialized view", name)
+        }
+        Statement::MaterializedView(MaterializedViewCommand::Alter(alter)) => {
+            named("materialized view", &alter.name)
         }
         Statement::CreateSchema { name, .. } => ("schema", name.text.clone(), None),
         Statement::RenameSchema { to, .. } => ("schema", to.text.clone(), None),

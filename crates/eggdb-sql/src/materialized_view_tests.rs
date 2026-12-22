@@ -77,6 +77,152 @@ fn materialized_views_hold_results_until_refreshed() {
     run(&mut session, "DROP MATERIALIZED VIEW IF EXISTS totals");
 }
 
+fn state(session: &mut Session<'_>, sql: &str) -> String {
+    match session.execute(sql, &mut |_| {}) {
+        Ok(()) => panic!("{sql} was not refused"),
+        Err(error) => error.state().code().to_owned(),
+    }
+}
+
+#[test]
+fn a_materialized_view_takes_column_names_and_keeps_them_across_a_refresh() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        "CREATE TABLE sales (region text, amount int); INSERT INTO sales VALUES ('north', 10); \
+         CREATE MATERIALIZED VIEW totals (area) AS SELECT region, sum(amount) AS total FROM sales GROUP BY region; \
+         CREATE UNIQUE INDEX totals_area ON totals (area); \
+         INSERT INTO sales VALUES ('south', 4); \
+         REFRESH MATERIALIZED VIEW CONCURRENTLY totals",
+    );
+    assert_eq!(
+        run(&mut session, "SELECT area, total FROM totals ORDER BY area"),
+        run(&mut session, "VALUES ('north', 10::bigint), ('south', 4::bigint)")
+            .replace("column1|column2", "area|total")
+    );
+    assert_eq!(state(&mut session, "INSERT INTO totals VALUES ('north', 1)"), "23505");
+    assert_eq!(state(&mut session, "CREATE MATERIALIZED VIEW more (a, b) AS SELECT 1"), "42601");
+    assert_eq!(state(&mut session, "REFRESH MATERIALIZED VIEW CONCURRENTLY totals WITH NO DATA"), "42601");
+}
+
+#[test]
+fn a_renamed_materialized_view_still_refreshes() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        "CREATE SCHEMA reports; CREATE SCHEMA archive_of; CREATE TABLE sales (amount int); \
+         CREATE MATERIALIZED VIEW totals AS SELECT sum(amount) AS total FROM sales; \
+         ALTER MATERIALIZED VIEW totals RENAME TO sums; \
+         ALTER MATERIALIZED VIEW sums RENAME COLUMN total TO amount; \
+         ALTER MATERIALIZED VIEW sums SET SCHEMA reports; \
+         INSERT INTO sales VALUES (3), (4); \
+         REFRESH MATERIALIZED VIEW reports.sums",
+    );
+    assert_eq!(
+        run(&mut session, "SELECT amount FROM reports.sums"),
+        run(&mut session, "SELECT 7::bigint AS amount")
+    );
+    run(&mut session, "ALTER SCHEMA reports RENAME TO yearly; INSERT INTO sales VALUES (1); REFRESH MATERIALIZED VIEW yearly.sums");
+    assert_eq!(
+        run(&mut session, "SELECT amount FROM yearly.sums"),
+        run(&mut session, "SELECT 8::bigint AS amount")
+    );
+    assert_eq!(
+        run(&mut session, "SELECT matviewname, ispopulated FROM pg_matviews WHERE schemaname = 'yearly'"),
+        "matviewname|ispopulated\nsums|t\nSELECT 1"
+    );
+    assert_eq!(state(&mut session, "ALTER MATERIALIZED VIEW yearly.sums ADD COLUMN x int"), "42809");
+    assert_eq!(state(&mut session, "ALTER TABLE yearly.sums ADD COLUMN x int"), "42809");
+    assert_eq!(state(&mut session, "ALTER MATERIALIZED VIEW sales RENAME TO other"), "42809");
+    assert_eq!(state(&mut session, "ALTER MATERIALIZED VIEW missing RENAME TO other"), "42P01");
+    run(&mut session, "ALTER MATERIALIZED VIEW IF EXISTS missing RENAME TO other");
+}
+
+#[test]
+fn an_incremental_view_is_not_renamed() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        "CREATE TABLE sales (id int PRIMARY KEY, amount int)",
+    );
+    run(&mut session, "CREATE INCREMENTAL MATERIALIZED VIEW big AS SELECT id, amount FROM sales WHERE amount > 5");
+    assert_eq!(state(&mut session, "ALTER MATERIALIZED VIEW big RENAME TO huge"), "0A000");
+    run(&mut session, "INSERT INTO sales VALUES (1, 9)");
+    assert_eq!(
+        run(&mut session, "SELECT id, amount FROM big"),
+        run(&mut session, "SELECT 1 AS id, 9 AS amount")
+    );
+}
+
+#[test]
+fn what_a_materialized_view_reads_is_protected() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        "CREATE TABLE sales (region text, amount int, note text); \
+         CREATE VIEW big_sales AS SELECT region, amount FROM sales WHERE amount > 1; \
+         CREATE MATERIALIZED VIEW totals AS SELECT region, sum(amount) AS total FROM big_sales GROUP BY region; \
+         CREATE MATERIALIZED VIEW regions AS SELECT region FROM totals; \
+         CREATE MATERIALIZED VIEW direct AS SELECT amount FROM sales",
+    );
+    for refused in [
+        "DROP TABLE totals",
+        "DROP VIEW totals",
+        "DROP TABLE IF EXISTS totals CASCADE",
+    ] {
+        assert_eq!(state(&mut session, refused), "42809", "{refused}");
+    }
+    for refused in [
+        "DROP TABLE sales",
+        "DROP VIEW big_sales",
+        "DROP MATERIALIZED VIEW totals",
+        "ALTER TABLE sales DROP COLUMN amount",
+        "ALTER TABLE sales ALTER COLUMN amount TYPE text",
+    ] {
+        assert_eq!(state(&mut session, refused), "2BP01", "{refused}");
+    }
+    assert_eq!(state(&mut session, "ALTER TABLE sales RENAME TO sold"), "0A000");
+    run(&mut session, "ALTER TABLE sales DROP COLUMN note; ALTER TABLE sales ADD COLUMN day date");
+    run(&mut session, "REFRESH MATERIALIZED VIEW totals; REFRESH MATERIALIZED VIEW regions");
+    run(&mut session, "DROP VIEW big_sales CASCADE");
+    assert_eq!(state(&mut session, "SELECT * FROM regions"), "42P01");
+    assert_eq!(
+        run(&mut session, "SELECT matviewname FROM pg_matviews"),
+        "matviewname\ndirect\nSELECT 1"
+    );
+    run(&mut session, "DROP TABLE sales CASCADE");
+    assert_eq!(state(&mut session, "REFRESH MATERIALIZED VIEW direct"), "42809");
+}
+
+#[test]
+fn materialized_views_that_read_each_other_are_dropped_together() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    let made = "CREATE MATERIALIZED VIEW first AS SELECT 1 AS n; CREATE MATERIALIZED VIEW second AS SELECT n FROM first";
+    run(&mut session, made);
+    run(&mut session, "DROP MATERIALIZED VIEW first, second");
+    run(&mut session, made);
+    run(&mut session, "DROP MATERIALIZED VIEW first CASCADE");
+    assert_eq!(state(&mut session, "DROP MATERIALIZED VIEW second"), "42P01");
+}
+
+#[test]
+fn a_view_left_without_data_says_so_until_it_is_refreshed() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(&mut session, "CREATE MATERIALIZED VIEW later AS SELECT 1 AS n WITH NO DATA");
+    let populated = "SELECT ispopulated FROM pg_matviews WHERE matviewname = 'later'";
+    assert_eq!(run(&mut session, populated), "ispopulated\nf\nSELECT 1");
+    run(&mut session, "ALTER MATERIALIZED VIEW later RENAME TO sooner; ALTER MATERIALIZED VIEW sooner RENAME TO later");
+    assert_eq!(run(&mut session, populated), "ispopulated\nf\nSELECT 1");
+    run(&mut session, "REFRESH MATERIALIZED VIEW later");
+    assert_eq!(run(&mut session, populated), "ispopulated\nt\nSELECT 1");
+}
+
 #[test]
 fn the_first_materialized_view_is_created_inside_a_transaction_block() {
     let store = MemoryStore::default();

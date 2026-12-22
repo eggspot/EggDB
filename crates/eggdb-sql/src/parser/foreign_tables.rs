@@ -121,9 +121,9 @@ impl Parser<'_> {
         let remote = self.name()?.text;
         let limit = if self.take_word("limit") {
             self.expect_word("to")?;
-            Some((false, self.name_list()?))
+            Some((false, self.column_texts()?))
         } else if self.take_word("except") {
-            Some((true, self.name_list()?))
+            Some((true, self.column_texts()?))
         } else {
             None
         };
@@ -142,7 +142,7 @@ impl Parser<'_> {
         })))
     }
 
-    fn name_list(&mut self) -> SqlResult<Vec<String>> {
+    fn column_texts(&mut self) -> SqlResult<Vec<String>> {
         self.expect(&TokenKind::LeftParen)?;
         let mut names = vec![self.name()?.text];
         while self.take(&TokenKind::Comma) {

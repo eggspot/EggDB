@@ -3745,19 +3745,30 @@ partitions, retention policies and continuous aggregates.
 
 ## Materialized views
 
-`CREATE MATERIALIZED VIEW [IF NOT EXISTS] name AS query [WITH [NO] DATA]` stores the query's
-rows in a table of that name, `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`
+`CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [(columns)] AS query [WITH [NO] DATA]` stores the
+query's rows in a table of that name, under the column names given or, for the rest, the query's
+own; `REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA]`
 replaces them with the query's current rows in one transaction, and `DROP MATERIALIZED VIEW [IF
-EXISTS] name[, ...]` removes it. The defining queries are kept in
+EXISTS] name[, ...] [CASCADE | RESTRICT]` removes it. The defining queries are kept in
 `eggdb_internal.materialized_views`. Reads of a materialized view are reads of its table, so
 they are as fast as any table and see the rows of the last refresh. A materialized view may be
 named in any schema (`CREATE MATERIALIZED VIEW reports.daily AS ...`), takes indexes like a
 table, and is created, refreshed and dropped inside a transaction block like any other statement:
 the first one in a database leaves the block usable (D308). It is made in, and found along, the
 session's `search_path` as a table is, and `REFRESH` runs its query under the `search_path` it was
-created with. `DROP SCHEMA ... CASCADE` drops the materialized views in the schema too. Not yet: column name lists, indexes on the view being kept
-across a refresh, and `pg_class` showing it as a materialized view (`relkind` `m`) rather than a
-table.
+created with. `DROP SCHEMA ... CASCADE` drops the materialized views in the schema too.
+
+`ALTER MATERIALIZED VIEW [IF EXISTS] name` takes `RENAME TO`, `RENAME [COLUMN] a TO b`, `SET
+SCHEMA`, `OWNER TO`, `SET (...)`, `RESET (...)` and the storage clauses PostgreSQL has; the same
+actions work through `ALTER TABLE`, which refuses every other one on a materialized view with
+`42809`. Its indexes, unique ones included, stay across every refresh. `DROP TABLE` and `DROP VIEW` do
+not remove a materialized view (`42809`). A table or view a materialized view reads is
+protected like one a view reads: dropping it is `2BP01` unless `CASCADE` drops the materialized
+view too, changing a column it needs is refused, and so is renaming it. An incremental view cannot
+be renamed (`0A000`). The catalog shows materialized views as PostgreSQL does: `relkind` `m` and
+`relispopulated` in `pg_class`, `pg_matviews`, `pg_get_viewdef` and `COMMENT ON MATERIALIZED VIEW`.
+Two differences: reading a view that `WITH NO DATA` left empty gives no rows, where PostgreSQL
+answers `55000`, and `INSERT`, `UPDATE` and `DELETE` on a materialized view are not refused.
 
 ### Views kept up to date on every commit
 
@@ -5131,7 +5142,7 @@ STATISTICS` object, with `stxkeys` and `stxkind`), and the empty `pg_inherits`, 
 `pg_auth_members`, `pg_opclass`, `pg_enum` and `pg_range`, `pg_proc` with the array
 functions `array_in`, `array_out`, `array_recv` and `array_send` (D135) and every user function
 and procedure (D158), and `pg_language` (`internal`, `c`, `sql`, `plpgsql`), the views `pg_tables`, `pg_views` and
-`pg_matviews` (empty: no materialized views are listed yet), each with PostgreSQL 16's columns
+`pg_matviews`, each with PostgreSQL 16's columns
 and column types. An identity column shows its implicit sequence, `<table>_<column>_seq`, in
 `pg_class` and `pg_sequence` and through `pg_get_serial_sequence`, so SQLAlchemy and other ORMs
 reflect it as an identity. `setval` on that name succeeds when it leaves the column's next
@@ -5613,7 +5624,7 @@ table's primary key and indexes, but a view with grouping, aggregates, `DISTINCT
 window or a computed column used by the condition, or one on the NULL side of an outer join, is
 still computed in full before the condition filters it; a view that is not automatically
 updatable has no rules to make it so (its `INSTEAD OF` triggers make it writable),
-there are no materialized views, renaming a table
+renaming a table
 or view that a view uses is `0A000` (PostgreSQL follows the rename), a view resolves its names
 with the search path it was created with when it is used, where PostgreSQL binds them once, a
 column `DEFAULT nextval('s')` finds an unqualified `s` through the search path when it runs, and

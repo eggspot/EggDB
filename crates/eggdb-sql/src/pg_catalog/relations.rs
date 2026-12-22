@@ -464,10 +464,7 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     file_node = 0;
                     has_subclass = !snapshot.partitions.children_of(&table.name).is_empty();
                 }
-                if snapshot
-                    .materialized_views
-                    .contains(&crate::session::materialized_view_key_text(&entry.internal))
-                {
+                if snapshot.materialized_query(entry).is_some() {
                     kind = "m";
                 }
                 partition_bound = snapshot.partition_bound_definition(table);
@@ -550,7 +547,7 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("relhassubclass", flag(has_subclass))
                 .set("relrowsecurity", flag(row_security.enabled))
                 .set("relforcerowsecurity", flag(row_security.forced))
-                .set("relispopulated", flag(true))
+                .set("relispopulated", flag(snapshot.is_populated(entry)))
                 .set("relreplident", text(replident))
                 .set(
                     "relispartition",

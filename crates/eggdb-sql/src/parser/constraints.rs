@@ -660,6 +660,40 @@ impl Parser<'_> {
         }))
     }
 
+    pub(super) fn alter_materialized_view(&mut self) -> SqlResult<Statement> {
+        self.at += 3;
+        let if_exists = self.is_word("if") && self.is_word_at(1, "exists");
+        if if_exists {
+            self.at += 2;
+        }
+        let name = self.table_name()?;
+        let mut actions = Vec::new();
+        loop {
+            check_action_count(&actions)?;
+            let depends = self.is_word("depends") || (self.is_word("no") && self.is_word_at(1, "depends"));
+            if depends {
+                self.take_word("no");
+                self.expect_word("depends")?;
+                self.expect_word("on")?;
+                self.expect_word("extension")?;
+                self.name()?;
+                actions.push(AlterAction::Accepted);
+            } else {
+                self.alter_action(&mut actions)?;
+            }
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(Statement::MaterializedView(
+            crate::ast::MaterializedViewCommand::Alter(AlterTable {
+                name,
+                if_exists,
+                actions,
+            }),
+        ))
+    }
+
     fn sqlserver_alter_actions(&mut self, actions: &mut Vec<AlterAction>) -> SqlResult<()> {
         let checking = self.take_word("with");
         if checking && !self.take_word("check") {

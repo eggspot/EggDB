@@ -845,6 +845,7 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
         MonitoringRelation::EventTrigger => event_trigger_rows(snapshot),
         MonitoringRelation::Stats => statistics_rows(snapshot),
         MonitoringRelation::Views => view_rows(snapshot),
+        MonitoringRelation::Matviews => materialized_view_rows(snapshot),
         MonitoringRelation::Sequences => sequence_rows(snapshot),
         MonitoringRelation::StatStatements => statement_rows(snapshot),
         MonitoringRelation::StatStatementsInfo => {
@@ -1239,6 +1240,9 @@ fn table_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .enumerate()
         .filter_map(|(at, entry)| {
             let table = entry.table()?;
+            if snapshot.materialized_query(entry).is_some() {
+                return None;
+            }
             let has_indexes = !table.primary_key.is_empty() || !table.indexes.is_empty();
             let has_triggers = snapshot
                 .triggers
@@ -1413,6 +1417,27 @@ fn view_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     .done(),
             ),
             _ => None,
+        })
+        .collect()
+}
+
+fn materialized_view_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    snapshot
+        .relations
+        .iter()
+        .filter_map(|entry| {
+            let query = snapshot.materialized_query(entry)?;
+            let table = entry.table()?;
+            Some(
+                CatalogRow::new(&MATVIEWS)
+                    .set("schemaname", Value::Text(entry.schema.clone()))
+                    .set("matviewname", Value::Text(entry.name.clone()))
+                    .set("matviewowner", Value::Text(session_user_name()))
+                    .set("hasindexes", Value::Boolean(!table.indexes.is_empty()))
+                    .set("ispopulated", Value::Boolean(snapshot.is_populated(entry)))
+                    .set("definition", Value::Text(query.to_owned()))
+                    .done(),
+            )
         })
         .collect()
 }

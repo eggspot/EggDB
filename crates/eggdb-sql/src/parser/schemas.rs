@@ -439,6 +439,13 @@ impl<'t> Parser<'t> {
                 CommentTarget::Constraint { table, name }
             }
             "extension" if self.postgresql() => CommentTarget::Extension(self.name()?),
+            "materialized" if self.postgresql() => {
+                self.expect_word("view")?;
+                CommentTarget::Relation {
+                    kind: RelationKind::Table,
+                    name: self.table_name()?,
+                }
+            }
             "materialized" if self.oracle() => {
                 return Err(SqlError::not_supported(
                     "COMMENT ON MATERIALIZED VIEW is not supported yet",

@@ -727,9 +727,8 @@ pub(crate) fn rename_schema(
         for object in found.relations.iter().chain(&found.sequences) {
             if let Some(view) = crate::views::first_dependent(writer, object)? {
                 return Err(SqlError::not_supported(format!(
-                    "cannot rename schema {} because view {} depends on {}",
+                    "cannot rename schema {} because {view} depends on {}",
                     from.text,
-                    display(&view),
                     display(object)
                 ))
                 .with_hint("Drop the view, rename the schema, then create the view again.")

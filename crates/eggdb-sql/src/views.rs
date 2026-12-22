@@ -472,14 +472,62 @@ pub(crate) fn dependents(
     }
 }
 
+/// A view or materialized view that reads another relation, shown the way messages name it.
+pub(crate) struct Dependent {
+    kind: &'static str,
+    name: String,
+}
+
+impl std::fmt::Display for Dependent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{} {}", self.kind, display(&self.name))
+    }
+}
+
 pub(crate) fn first_dependent(
     reader: &dyn KeyValueRead,
     referenced: &str,
-) -> SqlResult<Option<String>> {
-    Ok(dependents(reader, referenced, 1)?.into_iter().next())
+) -> SqlResult<Option<Dependent>> {
+    first_dependent_except(reader, &mut TableCache::default(), referenced, &[])
 }
 
-pub(crate) fn dependent_objects_error(kind: &str, name: &str, view: &str) -> SqlError {
+/// The first view or materialized view that reads `referenced` and is not one of `dropped`.
+pub(crate) fn first_dependent_except(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    referenced: &str,
+    dropped: &[String],
+) -> SqlResult<Option<Dependent>> {
+    let view = dependents(reader, referenced, dropped.len() + 1)?
+        .into_iter()
+        .find(|view| !dropped.contains(view));
+    if let Some(name) = view {
+        return Ok(Some(Dependent { kind: "view", name }));
+    }
+    Ok(crate::materialized_views::dependents(reader, tables, referenced)?
+        .into_iter()
+        .map(|view| view.internal)
+        .find(|view| !dropped.contains(view))
+        .map(|name| Dependent { kind: "materialized view", name }))
+}
+
+fn refuse_with_materialized_reader(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    referenced: &str,
+    kind: &str,
+) -> SqlResult<()> {
+    match crate::materialized_views::dependents(reader, tables, referenced)?.into_iter().next() {
+        Some(view) => Err(dependent_objects_error(
+            kind,
+            referenced,
+            &Dependent { kind: "materialized view", name: view.internal },
+        )),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn dependent_objects_error(kind: &str, name: &str, dependent: &Dependent) -> SqlError {
     SqlError::new(
         SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
         format!(
@@ -488,8 +536,7 @@ pub(crate) fn dependent_objects_error(kind: &str, name: &str, view: &str) -> Sql
         ),
     )
     .with_detail(format!(
-        "view {} depends on {kind} {}",
-        display(view),
+        "{dependent} depends on {kind} {}",
         display(name)
     ))
     .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
@@ -504,12 +551,11 @@ pub(crate) fn drop_dependent_views(
     result: &mut QueryResult,
 ) -> SqlResult<()> {
     let mut queue = dependents(writer, referenced, CASCADE_BATCH)?;
-    if queue.is_empty() {
-        return Ok(());
+    if !cascade && let Some(view) = queue.first() {
+        let dependent = Dependent { kind: "view", name: view.clone() };
+        return Err(dependent_objects_error(kind, referenced, &dependent));
     }
-    if !cascade {
-        return Err(dependent_objects_error(kind, referenced, &queue[0]));
-    }
+    refuse_with_materialized_reader(writer, tables, referenced, kind)?;
     let mut seen: HashSet<String> = HashSet::new();
     while let Some(view) = queue.pop() {
         if !seen.insert(view.clone()) {
@@ -522,6 +568,7 @@ pub(crate) fn drop_dependent_views(
         for dependent in dependents(writer, &view, usize::MAX)? {
             queue.push(dependent);
         }
+        refuse_with_materialized_reader(writer, tables, &view, "view")?;
         remove_view(writer, &definition, true)?;
         result
             .notices
@@ -661,11 +708,10 @@ pub(crate) fn alter_view(
     Ok(result)
 }
 
-pub(crate) fn rename_refused(kind: &str, name: &str, view: &str) -> SqlError {
+pub(crate) fn rename_refused(kind: &str, name: &str, dependent: &Dependent) -> SqlError {
     SqlError::not_supported(format!(
-        "cannot rename {kind} {} because view {} depends on it",
-        display(name),
-        display(view)
+        "cannot rename {kind} {} because {dependent} depends on it",
+        display(name)
     ))
     .with_hint("Drop the view, rename, then create the view again; views keep the names they were written with in this release.")
 }
@@ -682,15 +728,34 @@ pub(crate) fn check_dependents(
             continue;
         };
         if let Err(reason) = still_valid(writer, tables, &view, settings) {
-            return Err(SqlError::new(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!(
-                    "cannot {change} because view {} depends on it",
-                    display(&view.name)
-                ),
-            )
-            .with_detail(reason)
-            .with_hint("Drop the view first, make the change, then create the view again."));
+            let dependent = Dependent { kind: "view", name: view.name.clone() };
+            return Err(change_refused(change, &dependent, reason));
+        }
+    }
+    Ok(())
+}
+
+fn change_refused(change: &str, dependent: &Dependent, reason: String) -> SqlError {
+    SqlError::new(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        format!("cannot {change} because {dependent} depends on it"),
+    )
+    .with_detail(reason)
+    .with_hint("Drop the view first, make the change, then create the view again.")
+}
+
+/// Refuses `change` when a materialized view in `readers`, described before it, no longer runs
+/// or would give other types.
+pub(crate) fn check_materialized_readers(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    readers: &[ViewDefinition],
+    change: &str,
+) -> SqlResult<()> {
+    for view in readers {
+        if let Err(reason) = still_valid(reader, tables, view, None) {
+            let dependent = Dependent { kind: "materialized view", name: view.name.clone() };
+            return Err(change_refused(change, &dependent, reason));
         }
     }
     Ok(())
