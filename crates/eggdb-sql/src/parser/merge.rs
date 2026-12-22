@@ -1,7 +1,7 @@
 use super::{Parser, sqlserver, sqlserver_functions};
 use crate::ast::{
-    Expr, ExprKind, FromClause, Literal, MergeInsert, MergeStatement, MergeUpdate, Name, Select,
-    SelectItem, Statement, TableReference,
+    Expr, ExprKind, FromClause, InsertValue, Literal, MergeInsert, MergeInsertAction, MergeStatement, MergeUpdate,
+    Name, Overriding, Select, SelectItem, Statement, TableReference,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
@@ -27,6 +27,23 @@ impl MergeRules {
     }
 }
 
+fn is_merge_action(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Function { name, .. } if name == crate::merge::MERGE_ACTION)
+}
+
+fn read_merge_action(expr: &mut Expr) {
+    if is_merge_action(expr) {
+        expr.kind = ExprKind::Column {
+            qualifier: Some(crate::merge::ACTION_SOURCE.to_owned()),
+            name: crate::merge::ACTION_COLUMN.to_owned(),
+        };
+        return;
+    }
+    for child in crate::eval::children_mut(expr) {
+        read_merge_action(child);
+    }
+}
+
 fn missing_clause(position: usize) -> SqlError {
     SqlError::new(SqlState::SYNTAX_ERROR, "missing keyword")
         .with_oracle_code(905)
@@ -47,11 +64,18 @@ impl Parser<'_> {
         self.expect_word("set")?;
         let mut assignments = Vec::new();
         loop {
+            if self.postgresql() && self.peek_kind() == &TokenKind::LeftParen {
+                assignments.extend(self.column_list_assignment()?);
+                if self.take(&TokenKind::Comma) {
+                    continue;
+                }
+                break;
+            }
             let column = self.merge_column()?;
             if !self.take_operator("=") {
                 return Err(self.unexpected());
             }
-            assignments.push((column, self.expression()?));
+            assignments.push((column, self.insert_value()?));
             if !self.take(&TokenKind::Comma) {
                 break;
             }
@@ -74,7 +98,7 @@ impl Parser<'_> {
         })
     }
 
-    fn merge_insert_values(&mut self) -> SqlResult<(Option<Vec<Name>>, Vec<Expr>)> {
+    fn merge_insert_values(&mut self) -> SqlResult<MergeInsertAction> {
         self.expect_word("insert")?;
         let columns = if self.take(&TokenKind::LeftParen) {
             let mut columns = Vec::new();
@@ -89,39 +113,56 @@ impl Parser<'_> {
         } else {
             None
         };
+        let overriding = if self.postgresql() && self.take_word("overriding") {
+            let overriding = if self.take_word("system") {
+                Overriding::SystemValue
+            } else {
+                self.expect_word("user")?;
+                Overriding::UserValue
+            };
+            self.expect_word("value")?;
+            Some(overriding)
+        } else {
+            None
+        };
+        if !self.oracle() && columns.is_none() && overriding.is_none() && self.take_word("default") {
+            self.expect_word("values")?;
+            return Ok(MergeInsertAction::DefaultValues);
+        }
         self.expect_word("values")?;
         self.expect(&TokenKind::LeftParen)?;
-        let mut values = Vec::new();
+        let mut values: Vec<InsertValue> = Vec::new();
         loop {
-            if self.is_word("default") {
-                return Err(self.not_supported("DEFAULT in MERGE ... VALUES"));
-            }
-            values.push(self.expression()?);
+            values.push(self.insert_value()?);
             if !self.take(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RightParen)?;
-        Ok((columns, values))
+        Ok(MergeInsertAction::Values {
+            columns,
+            values,
+            overriding,
+        })
     }
 
     fn merge_insert(&mut self) -> SqlResult<MergeInsert> {
-        let (columns, values) = self.merge_insert_values()?;
+        let action = self.merge_insert_values()?;
         let condition = if self.take_word("where") {
             Some(self.expression()?)
         } else {
             None
         };
-        Ok(MergeInsert {
-            columns,
-            values,
-            condition,
-        })
+        Ok(MergeInsert { action, condition })
     }
 
     fn merge_source(&mut self) -> SqlResult<(TableReference, Option<String>)> {
         self.expect_word("using")?;
-        let source = self.table_reference()?;
+        let source = if self.postgresql() {
+            self.table_or_function()?
+        } else {
+            self.table_reference()?
+        };
         let source_label = source.alias.clone().or_else(|| {
             source
                 .derived
@@ -170,10 +211,11 @@ impl Parser<'_> {
             source_label,
             on,
             matched,
-            insert,
+            inserts: insert.into_iter().collect(),
             by_source: Vec::new(),
             output: None,
             top: None,
+            row_security: None,
         })))
     }
 
@@ -229,12 +271,8 @@ impl Parser<'_> {
                 check_second_clause("WHEN MATCHED", &matched, &clause, clause_position)?;
                 matched.push(clause);
             } else if insert.is_none() {
-                let (columns, values) = self.merge_insert_values()?;
-                insert = Some(MergeInsert {
-                    columns,
-                    values,
-                    condition,
-                });
+                let action = self.merge_insert_values()?;
+                insert = Some(MergeInsert { action, condition });
             } else {
                 return Err(second_insert_clause(clause_position));
             }
@@ -256,10 +294,11 @@ impl Parser<'_> {
             source_label,
             on,
             matched,
-            insert,
+            inserts: insert.into_iter().collect(),
             by_source,
             output,
             top,
+            row_security: None,
         }));
         Ok(sqlserver_functions::with_output_into(statement, into))
     }
@@ -268,20 +307,21 @@ impl Parser<'_> {
         let position = self.position();
         self.at += 1;
         self.expect_word("into")?;
-        let name = self.table_name()?;
+        let (name, only) = self.only_table_name()?;
         let alias = if !self.is_word("using") && (self.take_word("as") || self.at_bare_alias()) {
             Some(self.name()?.text)
         } else {
             None
         };
-        let target = TableReference::named(name, alias);
+        let mut target = TableReference::named(name, alias);
+        target.only = only;
         let (source, source_label) = self.merge_source()?;
         self.expect_word("on")?;
         let on = self.expression()?;
         let mut matched: Vec<MergeUpdate> = Vec::new();
-        let mut insert = None;
+        let mut inserts: Vec<MergeInsert> = Vec::new();
         let mut by_source: Vec<MergeUpdate> = Vec::new();
-        let mut nothing_after = [false; 3];
+        let mut unconditional = [false; 3];
         while self.take_word("when") {
             let clause_position = self.position();
             let when_matched = !self.take_word("not");
@@ -293,43 +333,62 @@ impl Parser<'_> {
                     self.expect_word("target")?;
                 }
             }
-            let condition = if self.take_word("and") { Some(self.expression()?) } else { None };
+            let condition = if self.take_word("and") {
+                Some(self.expression()?)
+            } else {
+                None
+            };
             self.expect_word("then")?;
-            let group = if source_side { 2 } else if when_matched { 0 } else { 1 };
-            if nothing_after[group] {
-                return Err(self.not_supported("a MERGE clause after a DO NOTHING clause of the same kind"));
+            let kind = match (when_matched, source_side) {
+                (true, _) => 0,
+                (false, false) => 1,
+                (false, true) => 2,
+            };
+            if std::mem::replace(&mut unconditional[kind], condition.is_none()) {
+                return Err(SqlError::syntax(
+                    "unreachable WHEN clause specified after unconditional WHEN clause",
+                    clause_position,
+                ));
             }
-            if self.is_word("do") && self.is_word_at(1, "nothing") {
+            let does_nothing = self.is_word("do") && self.is_word_at(1, "nothing");
+            if does_nothing {
                 self.at += 2;
-                nothing_after[group] = true;
+            }
+            if kind == 1 {
+                let action = if does_nothing {
+                    MergeInsertAction::Nothing
+                } else {
+                    self.merge_insert_values()?
+                };
+                inserts.push(MergeInsert { action, condition });
                 continue;
             }
-            if group == 1 {
-                if insert.is_some() {
-                    return Err(self.not_supported("more than one WHEN NOT MATCHED ... INSERT clause"));
+            let clause = if does_nothing {
+                MergeUpdate {
+                    assignments: Vec::new(),
+                    condition,
+                    delete_condition: None,
                 }
-                if self.is_word("insert") && self.is_word_at(1, "default") {
-                    return Err(self.not_supported("INSERT DEFAULT VALUES in MERGE"));
+            } else {
+                self.sqlserver_merge_matched(condition)?
+            };
+            if kind == 0 {
+                matched.push(clause);
+            } else {
+                by_source.push(clause);
+            }
+        }
+        if matched.is_empty() && inserts.is_empty() && by_source.is_empty() {
+            return Err(self.unexpected());
+        }
+        let mut output = self.returning()?;
+        for item in output.iter_mut().flatten() {
+            if let SelectItem::Expr { expr, alias } = item {
+                if alias.is_none() && is_merge_action(expr) {
+                    *alias = Some("merge_action".to_owned());
                 }
-                let (columns, values) = self.merge_insert_values()?;
-                insert = Some(MergeInsert { columns, values, condition });
-                continue;
+                read_merge_action(expr);
             }
-            let clause = self.sqlserver_merge_matched(condition)?;
-            let clauses = if group == 0 { &mut matched } else { &mut by_source };
-            if clauses.len() == 2 || clauses.first().is_some_and(|first| first.condition.is_none()) {
-                return Err(SqlError::not_supported(
-                    "more than two WHEN MATCHED clauses of one kind, or one after a clause without a condition, in MERGE",
-                )
-                .at(clause_position));
-            }
-            clauses.push(clause);
-        }
-        if self.is_word("returning") {
-            return Err(self.not_supported("MERGE ... RETURNING"));
-        }
-        if matched.is_empty() && insert.is_none() && by_source.is_empty() {
-            return Err(SqlError::syntax("MERGE needs at least one WHEN clause that acts", self.position()));
         }
         Ok(Statement::Merge(Box::new(MergeStatement {
             target,
@@ -337,10 +396,11 @@ impl Parser<'_> {
             source_label,
             on,
             matched,
-            insert,
+            inserts,
             by_source,
-            output: None,
+            output,
             top: None,
+            row_security: None,
         })))
     }
 

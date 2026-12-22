@@ -2006,6 +2006,20 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   row moved, so `UPDATE t SET id = id + 1` succeeds (PostgreSQL may refuse it, depending on the
   order it visits rows).
 - `DELETE FROM name [[AS] alias] [USING from_list] [WHERE expr] [RETURNING items]`.
+- `MERGE INTO [ONLY] name [[AS] alias] USING from_item ON condition when_clause ... [RETURNING items]`,
+  each `when_clause` one of `WHEN MATCHED [AND condition] THEN {UPDATE SET ... | DELETE | DO NOTHING}`,
+  `WHEN NOT MATCHED [BY TARGET] [AND condition] THEN {INSERT [(columns)] [OVERRIDING {SYSTEM | USER}
+  VALUE] {VALUES (expr | DEFAULT, ...) | DEFAULT VALUES} | DO NOTHING}` and `WHEN NOT MATCHED BY SOURCE
+  [AND condition] THEN {UPDATE SET ... | DELETE | DO NOTHING}`. Any number of clauses of each kind may
+  be written, and the first one whose condition holds acts; one after a clause without a condition is
+  `42601`. A target row that two source rows would change is `21000`. Every value is computed from the
+  rows as they were before the statement, subqueries included; then the deletes run, the updates and
+  the inserts, and each kind fires its statement triggers once. `RETURNING *` gives the source's
+  columns and then the target's (the old row for a `DELETE`), and `merge_action()` is `INSERT`,
+  `UPDATE` or `DELETE`. The target may be partitioned (an updated row moves to its partition) or have
+  tables that inherit from it. Under row security, rows the role may not see count as not matched, a
+  row its `UPDATE` or `DELETE` policies refuse is `42501`, and so is a new row that fails their `WITH
+  CHECK`.
 - **Joined `UPDATE` and `DELETE`** (D297): `FROM` and `USING` take any `FROM` list (joins,
   subqueries, `VALUES`, functions); `WHERE` joins it to the target, and a target row is changed
   or deleted when at least one combination of rows matches. A target row that matches several
@@ -2826,8 +2840,7 @@ writes must pass the role's `WITH CHECK` conditions (a policy's `USING` when it 
 policy for table "notes"` and writes nothing (D285); with `RETURNING`, the new rows must also be
 ones the role may see. Under row
 security, `COPY ... FROM` is refused as in PostgreSQL ("use INSERT statements instead"), and so
-are `INSERT ... ON CONFLICT DO UPDATE`, `REPLACE` and `MERGE`, which would reach rows the
-policies hide. `COPY ... FROM` into a table with enabled `INSERT` triggers is refused too, since
+are `INSERT ... ON CONFLICT DO UPDATE` and `REPLACE`, which would reach rows the policies hide. `COPY ... FROM` into a table with enabled `INSERT` triggers is refused too, since
 COPY does not fire them yet.
 
 `ALTER TABLE [ONLY] t FORCE ROW LEVEL SECURITY` and `NO FORCE ROW LEVEL SECURITY` (D326) make the
@@ -6291,8 +6304,7 @@ Transact-SQL reference, never SQL Server's software) and D122 list these:
   function a statement calls sees the database as that statement started.
 - Not yet: `deleted.` in `UPDATE`, global `##temporary` tables (`##name` is the session's own
   table, like `#name`), and `OUTPUT ... INTO` refusing a target with triggers, checks or foreign
-  keys, as SQL Server does (EggDB fires and checks them). A `MERGE`'s deletes do not fire `DELETE`
-  triggers, and `SELECT ... INTO` does not keep an identity column's identity property: the new
+  keys, as SQL Server does (EggDB fires and checks them). `SELECT ... INTO` does not keep an identity column's identity property: the new
   column is a plain `NOT NULL` one, so an `INSERT` without a column list takes a value for it where
   SQL Server answers error 8101, and one that leaves it out is error 515 (D342).
 - An identity column outside the primary key. The next identity number

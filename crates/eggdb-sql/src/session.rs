@@ -1717,6 +1717,10 @@ impl<'s> Session<'s> {
                 binding.delete(reader, tables, delete)?;
                 crate::joined_dml::delete_columns(reader, tables, delete)
             }),
+            Statement::Merge(merge) if self.dialect == Dialect::PostgreSql => self.read(|reader, tables| {
+                binding.merge(reader, tables, merge)?;
+                crate::merge::returned_columns(reader, tables, merge)
+            }),
             Statement::With(with) => self.read(|reader, tables| {
                 crate::with_statement::describe(reader, tables, with, binding)
             }),
@@ -4092,6 +4096,9 @@ impl<'s> Session<'s> {
             Statement::Merge(merge) => self.write_firing_triggers("MERGE", |writer, tables| {
                 binding.merge(writer, tables, merge)?;
                 read_only::refuse_permanent_target(refuses_writes, "MERGE", &merge.target)?;
+                if dialect == Dialect::PostgreSql {
+                    crate::routines::prepare_merge(writer, tables, &settings, merge)?;
+                }
                 crate::merge::merge(writer, tables, merge)
             }),
             Statement::CreateTrigger(create) => self.write("CREATE TRIGGER", |writer, tables| {

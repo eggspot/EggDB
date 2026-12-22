@@ -440,6 +440,49 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
+    fn merge_row_security(
+        &mut self,
+        merge: &MergeStatement,
+        checks_new_rows: bool,
+    ) -> SqlResult<Option<crate::ast::MergeRowSecurity>> {
+        use crate::row_security::PolicyCommand;
+        let table = merge.target.name.text.as_str();
+        let mut found = crate::ast::MergeRowSecurity {
+            visible: self.row_security_filter(table, PolicyCommand::Select)?,
+            updatable: self.row_security_filter(table, PolicyCommand::Update)?,
+            deletable: self.row_security_filter(table, PolicyCommand::Delete)?,
+            updated: None,
+            inserted: None,
+        };
+        if checks_new_rows
+            && self.stack.is_empty()
+            && let Some(settings) = self.settings
+        {
+            let condition = |command, returns_rows| {
+                crate::row_security::new_row_condition(self.reader, settings, table, command, returns_rows)?
+                    .map(|text| crate::row_security::condition_expression(&text, settings))
+                    .transpose()
+            };
+            found.updated = condition(PolicyCommand::Update, true)?;
+            found.inserted = condition(PolicyCommand::Insert, merge.output.is_some())?;
+        }
+        let mut limited = false;
+        for condition in [
+            &mut found.visible,
+            &mut found.updatable,
+            &mut found.deletable,
+            &mut found.updated,
+            &mut found.inserted,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            limited = true;
+            self.walk_policy_expr(condition)?;
+        }
+        Ok(limited.then_some(found))
+    }
+
     fn check_conflict_action(&self, table: &str, action: &OnDuplicate) -> SqlResult<()> {
         if self.target_privilege.is_none() {
             return Ok(());
@@ -1893,29 +1936,15 @@ pub(crate) fn resolve_view_body(
 
 fn merge_privileges(merge: &MergeStatement) -> Vec<crate::roles::Privilege> {
     let mut privileges = Vec::new();
-    for update in &merge.matched {
-        if !update.assignments.is_empty() && !privileges.contains(&crate::roles::Privilege::Update)
-        {
-            privileges.push(crate::roles::Privilege::Update);
-        }
-        if update.delete_condition.is_some()
-            && !privileges.contains(&crate::roles::Privilege::Delete)
-        {
-            privileges.push(crate::roles::Privilege::Delete);
-        }
+    let clauses = || merge.matched.iter().chain(&merge.by_source);
+    if clauses().any(|clause| !clause.assignments.is_empty()) {
+        privileges.push(crate::roles::Privilege::Update);
     }
-    if merge.insert.is_some() {
+    if clauses().any(|clause| clause.delete_condition.is_some()) {
+        privileges.push(crate::roles::Privilege::Delete);
+    }
+    if merge.inserts_rows() {
         privileges.push(crate::roles::Privilege::Insert);
-    }
-    for clause in &merge.by_source {
-        let privilege = if clause.delete_condition.is_some() {
-            crate::roles::Privilege::Delete
-        } else {
-            crate::roles::Privilege::Update
-        };
-        if !privileges.contains(&privilege) {
-            privileges.push(privilege);
-        }
     }
     privileges
 }
@@ -2146,7 +2175,6 @@ impl Binding<'_> {
         if checked.is_some() {
             for privilege in merge_privileges(merge) {
                 resolver.check_privilege(&merge.target.name.text, privilege)?;
-                resolver.check_new_rows(&merge.target.name.text, privilege)?;
             }
         }
         resolver.target_privilege = checked;
@@ -2159,36 +2187,12 @@ impl Binding<'_> {
                     .with_hint("MERGE reads the target's columns: it needs SELECT on the whole target table."));
             }
         }
-        if resolver
-            .row_security_filter(
-                &merge.target.name.text,
-                crate::row_security::PolicyCommand::Update,
-            )?
-            .is_some()
-        {
-            return Err(SqlError::not_supported(
-                "MERGE into a table with row-level security for this role",
-            ));
-        }
+        merge.row_security = resolver.merge_row_security(merge, checked.is_some())?.map(Box::new);
         if !self.walk_expressions {
             return Ok(());
         }
-        let mut exprs: Vec<&mut Expr> = vec![&mut merge.on];
-        for update in &mut merge.matched {
-            exprs.extend(update.assignments.iter_mut().map(|(_, expr)| expr));
-            exprs.extend(update.condition.iter_mut());
-            exprs.extend(update.delete_condition.iter_mut());
-        }
-        if let Some(insert) = &mut merge.insert {
-            exprs.extend(insert.values.iter_mut());
-            exprs.extend(insert.condition.iter_mut());
-        }
-        for clause in &mut merge.by_source {
-            exprs.extend(clause.assignments.iter_mut().map(|(_, expr)| expr));
-            exprs.extend(clause.condition.iter_mut());
-        }
-        exprs.extend(returning_exprs(&mut merge.output));
-        resolver.expressions(exprs)
+        resolver.expressions(merge.clause_exprs_mut())?;
+        resolver.expressions(returning_exprs(&mut merge.output).collect())
     }
 
     pub(crate) fn delete(

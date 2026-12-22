@@ -668,6 +668,26 @@ pub(crate) fn prepare_update(
     Ok(())
 }
 
+pub(crate) fn prepare_merge(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    settings: &Settings,
+    merge: &mut crate::ast::MergeStatement,
+) -> SqlResult<()> {
+    prepare_select(writer, tables, settings, &mut merge.source, Prefetch::NonVolatile)?;
+    prepare_exprs(writer, tables, settings, merge.clause_exprs_mut(), Prefetch::NonVolatile)?;
+    let returned = merge
+        .output
+        .iter_mut()
+        .flatten()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expr, .. } => Some(expr),
+            SelectItem::Wildcard { .. } => None,
+        })
+        .collect();
+    prepare_exprs(writer, tables, settings, returned, Prefetch::NonVolatile)
+}
+
 pub(crate) fn prepare_delete(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,

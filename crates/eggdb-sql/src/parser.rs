@@ -390,7 +390,8 @@ fn time_ordered_pick(name: Name, arguments: Vec<Expr>) -> Expr {
     }
 }
 
-const INTERNAL_FUNCTIONS: [&str; 42] = [
+const INTERNAL_FUNCTIONS: [&str; 43] = [
+    crate::merge::MERGE_ACTION,
     crate::assigned_rows::ASSIGNED_FIELD,
     crate::assigned_rows::ROW_OF_VALUES,
     crate::grouping_sets::EVERY_PLAIN_ITEM,
@@ -6124,6 +6125,20 @@ impl<'t> Parser<'t> {
         }
         if let Some(expr) = self.grouping_operation(&name)? {
             return Ok(expr);
+        }
+        if self.postgresql()
+            && name.text == "merge_action"
+            && self.peek_kind() == &TokenKind::LeftParen
+            && self.peek_kind_at(1) == &TokenKind::RightParen
+        {
+            self.at += 2;
+            return Ok(Expr {
+                kind: ExprKind::Function {
+                    name: crate::merge::MERGE_ACTION.to_owned(),
+                    arguments: Vec::new(),
+                },
+                position: name.position,
+            });
         }
         if self.postgresql() && matches!(name.text.as_str(), "first" | "last") {
             return self.first_or_last_by_time(name);

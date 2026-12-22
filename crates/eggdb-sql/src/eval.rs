@@ -1557,6 +1557,12 @@ impl Evaluator<'_> {
                 }
                 return crate::records::construct(self.arguments(arguments)?);
             }
+            crate::merge::MERGE_ACTION => {
+                return Err(SqlError::new(
+                    SqlState::SYNTAX_ERROR,
+                    "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command",
+                ));
+            }
             crate::assigned_rows::ROW_OF_VALUES => {
                 return crate::records::construct(self.arguments(arguments)?);
             }

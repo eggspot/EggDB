@@ -81,6 +81,21 @@ pub(crate) fn members_of(
 }
 
 impl Members {
+    pub(crate) fn references(&self, written: &TableReference) -> Vec<TableReference> {
+        self.names
+            .iter()
+            .map(|member| self.reference(member, written))
+            .collect()
+    }
+
+    pub(crate) fn every_name(&self) -> &[String] {
+        &self.every
+    }
+
+    pub(crate) fn are_partitions(&self) -> bool {
+        self.partitioned.is_some()
+    }
+
     fn reference(&self, member: &str, written: &TableReference) -> TableReference {
         TableReference {
             only: self.partitioned.is_none(),
@@ -212,7 +227,7 @@ fn constant(value: Value) -> Expr {
     }
 }
 
-fn affected(tag: &str) -> u64 {
+pub(crate) fn affected(tag: &str) -> u64 {
     tag.rsplit(' ')
         .next()
         .and_then(|count| count.parse().ok())
@@ -937,19 +952,8 @@ pub(crate) fn update(
         };
         merged.add(execute::update_rows(writer, tables, &part, moving)?);
     }
-    if routes_moves && let Some(partitioned) = &members.partitioned {
-        if !own_moves.is_empty() {
-            refuse_disabled_row_movement(writer, tables, partitioned)?;
-        }
-        let mut target = TableReference::named(
-            Name {
-                text: partitioned.table.clone(),
-                position: update.table.name.position,
-            },
-            None,
-        );
-        target.partition_selection = update.table.partition_selection.clone();
-        insert_moved_rows(writer, tables, target, own_moves)?;
+    if routes_moves {
+        store_moved_rows(writer, tables, members, &update.table, own_moves)?;
     }
     routed.finish();
     merged.finish("UPDATE 0", || {
@@ -960,6 +964,30 @@ pub(crate) fn update(
         };
         crate::joined_dml::update_columns(&*writer, tables, &described)
     })
+}
+
+pub(crate) fn store_moved_rows(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    members: &Members,
+    written: &TableReference,
+    moved: Vec<MovedRow>,
+) -> SqlResult<()> {
+    let Some(partitioned) = &members.partitioned else {
+        return Ok(());
+    };
+    if !moved.is_empty() {
+        refuse_disabled_row_movement(writer, tables, partitioned)?;
+    }
+    let mut target = TableReference::named(
+        Name {
+            text: partitioned.table.clone(),
+            position: written.name.position,
+        },
+        None,
+    );
+    target.partition_selection = written.partition_selection.clone();
+    insert_moved_rows(writer, tables, target, moved)
 }
 
 fn refuse_disabled_row_movement(

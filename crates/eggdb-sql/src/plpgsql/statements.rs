@@ -108,6 +108,9 @@ fn run_statement(
         Statement::Do(block) => routines::run_do(writer, tables, settings, &block.code),
         Statement::Merge(mut merge) => {
             binding.merge(&*writer, tables, &mut merge)?;
+            if dialect == crate::Dialect::PostgreSql {
+                routines::prepare_merge(writer, tables, settings, &mut merge)?;
+            }
             crate::merge::merge(writer, tables, &merge)
         }
         Statement::CreateTableAs(mut create) => {

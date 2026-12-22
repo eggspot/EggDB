@@ -549,7 +549,7 @@ pub(crate) fn visible_rows(
         .map(|policies| combined(&policies, |policy| policy.using.clone())))
 }
 
-/// Refuses a `MERGE` (and any write that does not evaluate its new rows) under row security
+/// Refuses a write that does not evaluate its new rows under row security
 /// unless the role's policies let every new row through (`WITH CHECK (true)`).
 pub(crate) fn check_new_rows(
     reader: &dyn KeyValueRead,
@@ -572,11 +572,21 @@ pub(crate) fn check_new_rows(
         return Ok(());
     }
     Err(new_row_violation(table).with_hint(
-        "MERGE checks new rows only against policies WITH CHECK (true) so far; use INSERT and UPDATE, which evaluate each policy.",
+        "This statement checks new rows only against policies WITH CHECK (true) so far; use INSERT and UPDATE of one table, which evaluate each policy.",
     ))
 }
 
-fn new_row_violation(table: &str) -> SqlError {
+pub(crate) fn target_row_violation(table: &str) -> SqlError {
+    SqlError::new(
+        SqlState::INSUFFICIENT_PRIVILEGE,
+        format!(
+            "target row violates row-level security policy (USING expression) for table \"{}\"",
+            crate::schemas::display(table)
+        ),
+    )
+}
+
+pub(crate) fn new_row_violation(table: &str) -> SqlError {
     SqlError::new(
         SqlState::INSUFFICIENT_PRIVILEGE,
         format!(

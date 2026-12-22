@@ -497,15 +497,87 @@ pub(crate) struct MergeStatement {
     pub(crate) source_label: Option<String>,
     pub(crate) on: Expr,
     pub(crate) matched: Vec<MergeUpdate>,
-    pub(crate) insert: Option<MergeInsert>,
+    pub(crate) inserts: Vec<MergeInsert>,
     pub(crate) by_source: Vec<MergeUpdate>,
     pub(crate) output: Option<Vec<SelectItem>>,
     pub(crate) top: Option<Expr>,
+    pub(crate) row_security: Option<Box<MergeRowSecurity>>,
+}
+
+/// The conditions row security sets for a `MERGE`: which rows of the target it sees, which of
+/// them it may update or delete, and what the rows it writes must meet.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct MergeRowSecurity {
+    pub(crate) visible: Option<Expr>,
+    pub(crate) updatable: Option<Expr>,
+    pub(crate) deletable: Option<Expr>,
+    pub(crate) updated: Option<Expr>,
+    pub(crate) inserted: Option<Expr>,
+}
+
+fn written_values(values: &[InsertValue]) -> impl Iterator<Item = &Expr> {
+    values.iter().filter_map(|value| match value {
+        InsertValue::Expr(expr) => Some(expr),
+        InsertValue::Default => None,
+    })
+}
+
+impl MergeStatement {
+    pub(crate) fn clause_exprs(&self) -> Vec<&Expr> {
+        let mut exprs = vec![&self.on];
+        for clause in self.matched.iter().chain(&self.by_source) {
+            exprs.extend(clause.assignments.iter().filter_map(|(_, value)| match value {
+                InsertValue::Expr(expr) => Some(expr),
+                InsertValue::Default => None,
+            }));
+            exprs.extend(&clause.condition);
+            exprs.extend(&clause.delete_condition);
+        }
+        for insert in &self.inserts {
+            if let MergeInsertAction::Values { values, .. } = &insert.action {
+                exprs.extend(written_values(values));
+            }
+            exprs.extend(&insert.condition);
+        }
+        exprs
+    }
+
+    pub(crate) fn clause_exprs_mut(&mut self) -> Vec<&mut Expr> {
+        let mut exprs = vec![&mut self.on];
+        for clause in self.matched.iter_mut().chain(&mut self.by_source) {
+            exprs.extend(clause.assignments.iter_mut().filter_map(|(_, value)| match value {
+                InsertValue::Expr(expr) => Some(expr),
+                InsertValue::Default => None,
+            }));
+            exprs.extend(&mut clause.condition);
+            exprs.extend(&mut clause.delete_condition);
+        }
+        for insert in &mut self.inserts {
+            if let MergeInsertAction::Values { values, .. } = &mut insert.action {
+                exprs.extend(values.iter_mut().filter_map(|value| match value {
+                    InsertValue::Expr(expr) => Some(expr),
+                    InsertValue::Default => None,
+                }));
+            }
+            exprs.extend(&mut insert.condition);
+        }
+        exprs
+    }
+
+    pub(crate) fn inserts_rows(&self) -> bool {
+        self.inserts
+            .iter()
+            .any(|insert| insert.action != MergeInsertAction::Nothing)
+    }
 }
 
 impl MergeUpdate {
     pub(crate) fn only_deletes(&self) -> bool {
         self.assignments.is_empty() && self.delete_condition.is_some()
+    }
+
+    pub(crate) fn does_nothing(&self) -> bool {
+        self.assignments.is_empty() && self.delete_condition.is_none()
     }
 }
 
@@ -645,16 +717,26 @@ pub(crate) enum OutputTarget {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MergeUpdate {
-    pub(crate) assignments: Vec<(Name, Expr)>,
+    pub(crate) assignments: Vec<(Name, InsertValue)>,
     pub(crate) condition: Option<Expr>,
     pub(crate) delete_condition: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MergeInsert {
-    pub(crate) columns: Option<Vec<Name>>,
-    pub(crate) values: Vec<Expr>,
+    pub(crate) action: MergeInsertAction,
     pub(crate) condition: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum MergeInsertAction {
+    Nothing,
+    DefaultValues,
+    Values {
+        columns: Option<Vec<Name>>,
+        values: Vec<InsertValue>,
+        overriding: Option<Overriding>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]

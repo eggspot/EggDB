@@ -1022,8 +1022,13 @@ fn merged(merge: &MergeStatement, keys: &mut CatalogLookup<'_>) -> Option<Destru
         .iter()
         .chain(&merge.by_source)
         .any(|clause| clause.delete_condition.is_some());
-    let found = match merge.matched.first().or(merge.by_source.first()) {
-        Some(_) => {
+    let changes_rows = merge
+        .matched
+        .iter()
+        .chain(&merge.by_source)
+        .any(|clause| !clause.does_nothing());
+    let found = match changes_rows {
+        true => {
             let kind = if deletes {
                 DestructiveKind::DeleteOfManyRows
             } else {
@@ -1035,30 +1040,13 @@ fn merged(merge: &MergeStatement, keys: &mut CatalogLookup<'_>) -> Option<Destru
                 false,
             ))
         }
-        None if merge.insert.is_some() => insert_runs_code(&merge.target.name, keys),
-        None => None,
+        false if merge.inserts_rows() => insert_runs_code(&merge.target.name, keys),
+        false => None,
     };
     let mut functions = CalledFunctions::default();
     select_user_functions(&merge.source, keys, &mut functions);
-    user_functions(&merge.on, keys, &mut functions);
-    for update in &merge.matched {
-        for (_, expr) in &update.assignments {
-            user_functions(expr, keys, &mut functions);
-        }
-        optional_user_functions(update.condition.as_ref(), keys, &mut functions);
-        optional_user_functions(update.delete_condition.as_ref(), keys, &mut functions);
-    }
-    if let Some(insert) = &merge.insert {
-        for expr in &insert.values {
-            user_functions(expr, keys, &mut functions);
-        }
-        optional_user_functions(insert.condition.as_ref(), keys, &mut functions);
-    }
-    for clause in &merge.by_source {
-        for (_, expr) in &clause.assignments {
-            user_functions(expr, keys, &mut functions);
-        }
-        optional_user_functions(clause.condition.as_ref(), keys, &mut functions);
+    for expr in merge.clause_exprs() {
+        user_functions(expr, keys, &mut functions);
     }
     returning_user_functions(merge.output.as_deref(), keys, &mut functions);
     DestructiveStatement::combined(found, running(functions.user))
