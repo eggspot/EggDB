@@ -1,6 +1,8 @@
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::triggers::StatementTriggerCall;
 use crate::types::Value;
 use std::cell::RefCell;
+use std::collections::HashSet;
 
 const MAX_PENDING: usize = 1 << 22;
 
@@ -17,14 +19,20 @@ pub(crate) enum PendingCheck {
         constraint: String,
         values: Vec<Value>,
     },
+    Trigger(Box<StatementTriggerCall>),
 }
 
 impl PendingCheck {
+    pub(crate) fn is_trigger(&self) -> bool {
+        matches!(self, Self::Trigger(_))
+    }
+
     pub(crate) fn constraint(&self) -> &str {
         match self {
             Self::ParentOfChild { constraint, .. } | Self::ChildrenOfParent { constraint, .. } => {
                 constraint
             }
+            Self::Trigger(call) => &call.trigger.name,
         }
     }
 }
@@ -74,6 +82,20 @@ impl DeferredState {
         self.pending.clear();
     }
 
+    pub(crate) fn fires_triggers(&self) -> bool {
+        self.pending.iter().any(PendingCheck::is_trigger)
+    }
+
+    pub(crate) fn tables_with_pending_triggers(&self) -> HashSet<String> {
+        self.pending
+            .iter()
+            .filter_map(|check| match check {
+                PendingCheck::Trigger(call) => Some(call.table.to_string()),
+                PendingCheck::ParentOfChild { .. } | PendingCheck::ChildrenOfParent { .. } => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn add(&mut self, checks: Vec<PendingCheck>) -> SqlResult<()> {
         if self.pending.len().saturating_add(checks.len()) > MAX_PENDING {
             return Err(too_many());
@@ -94,10 +116,28 @@ impl DeferredState {
     }
 }
 
+/// Refuses to change a table whose deferred constraint triggers have not fired yet.
+pub(crate) fn refuse_pending_triggers(
+    command: &str,
+    table: &str,
+    waiting: &HashSet<String>,
+) -> SqlResult<()> {
+    if !waiting.contains(table) {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        SqlState::OBJECT_IN_USE,
+        format!(
+            "cannot {command} \"{}\" because it has pending trigger events",
+            crate::schemas::base_name(table)
+        ),
+    ))
+}
+
 fn too_many() -> SqlError {
     SqlError::new(
         SqlState::PROGRAM_LIMIT_EXCEEDED,
-        format!("a transaction may defer at most {MAX_PENDING} foreign key checks"),
+        format!("a transaction may defer at most {MAX_PENDING} foreign key checks and constraint triggers"),
     )
     .with_hint("Commit sooner, or run SET CONSTRAINTS ALL IMMEDIATE to check what is pending.")
 }
@@ -145,6 +185,28 @@ pub(crate) fn take_statement_pending() -> Vec<PendingCheck> {
             })
             .unwrap_or_default()
     })
+}
+
+/// Where the running statement's deferred work stands, for [`rewind_statement`].
+pub(crate) fn statement_mark() -> usize {
+    FRAMES.with(|frames| {
+        frames
+            .try_borrow()
+            .ok()
+            .and_then(|frames| frames.last().map(|frame| frame.pending.len()))
+            .unwrap_or(0)
+    })
+}
+
+/// Forgets what was deferred since `mark`: a block whose changes were undone defers nothing.
+pub(crate) fn rewind_statement(mark: usize) {
+    FRAMES.with(|frames| {
+        if let Ok(mut frames) = frames.try_borrow_mut()
+            && let Some(frame) = frames.last_mut()
+        {
+            frame.pending.truncate(mark);
+        }
+    });
 }
 
 pub(crate) fn is_deferred(constraint: &str, initially_deferred: bool) -> bool {

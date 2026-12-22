@@ -367,12 +367,14 @@ struct Run<'r> {
     depth: usize,
 }
 
-pub(super) fn statement_condition_holds(
+pub(super) fn condition_holds(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     settings: &Settings,
     trigger: &TriggerDefinition,
     columns: &Arc<Vec<OutputColumn>>,
+    old: Option<&[Value]>,
+    new: Option<&[Value]>,
 ) -> SqlResult<bool> {
     let mut run = Run {
         writer,
@@ -382,8 +384,8 @@ pub(super) fn statement_condition_holds(
         timing: trigger.timing,
         frame: TriggerFrame {
             columns: Arc::clone(columns),
-            old: None,
-            new: None,
+            old: old.map(<[Value]>::to_vec),
+            new: new.map(<[Value]>::to_vec),
             locals: Vec::new(),
             dialect: trigger.dialect,
         },

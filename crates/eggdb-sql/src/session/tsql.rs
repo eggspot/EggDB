@@ -695,14 +695,14 @@ impl<'s> Session<'s> {
         if let Some(call) = call {
             let context = Arc::make_mut(&mut self.batch_context);
             context.transition_tables = vec![INSERTED_TABLE.to_owned(), DELETED_TABLE.to_owned()];
-            context.updated_columns = Some(call.updated.clone());
+            context.updated_columns = Some(call.updated.as_ref().clone());
             let columns = call.columns.as_ref().clone();
             let tables = Arc::make_mut(&mut self.table_variables);
             tables.insert(
                 INSERTED_TABLE.to_owned(),
                 TableVariable {
                     columns: columns.clone(),
-                    rows: call.new_rows.clone(),
+                    rows: call.new_rows.as_ref().clone(),
                     rules: TableVariableRules::default(),
                 },
             );
@@ -710,7 +710,7 @@ impl<'s> Session<'s> {
                 DELETED_TABLE.to_owned(),
                 TableVariable {
                     columns,
-                    rows: call.old_rows.clone(),
+                    rows: call.old_rows.as_ref().clone(),
                     rules: TableVariableRules::default(),
                 },
             );

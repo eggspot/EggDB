@@ -1700,6 +1700,15 @@ pub(crate) fn check_pending(
     use crate::deferred_checks::PendingCheck;
     for check in pending {
         match check {
+            PendingCheck::Trigger(call) => {
+                return Err(SqlError::new(
+                    SqlState::INTERNAL_ERROR,
+                    format!(
+                        "the deferred trigger \"{}\" was left to a foreign key check",
+                        call.trigger.name
+                    ),
+                ));
+            }
             PendingCheck::ParentOfChild {
                 child,
                 constraint,
@@ -1794,6 +1803,18 @@ pub(crate) fn deferrable_constraint(
             found = Some(false);
         } else if table.constraint_name_taken(name) {
             found = found.or(Some(false));
+        }
+    }
+    for listed in crate::triggers::every_trigger(reader)? {
+        for trigger in &listed.triggers {
+            let Some(constraint) = trigger.constraint.as_ref().filter(|_| trigger.name == name)
+            else {
+                continue;
+            };
+            if constraint.deferrable {
+                return Ok(Some(true));
+            }
+            found = Some(false);
         }
     }
     Ok(found)

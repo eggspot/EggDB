@@ -22,18 +22,21 @@ mod body;
 mod errors;
 mod functions;
 mod oracle;
+mod timing;
 mod transition;
 mod views;
 
 pub(crate) use body::{
     BodyStep, ConditionalBranch, HandlerCondition, SignalStep, StepTarget, TriggerFrame,
 };
-pub(crate) use functions::run_statement_function;
+pub(crate) use timing::{SettleUntil, run_queued_functions, settle_deferred};
 pub(crate) use transition::replace_transition_tables;
 pub(crate) use views::{delete_instead_of_view, insert_instead_of_view, update_instead_of_view};
 
 #[cfg(test)]
 mod cascade_tests;
+#[cfg(test)]
+mod constraint_tests;
 #[cfg(test)]
 mod function_tests;
 #[cfg(test)]
@@ -148,6 +151,15 @@ impl TriggerAction {
     }
 }
 
+/// What `CREATE CONSTRAINT TRIGGER` adds to an `AFTER ... FOR EACH ROW` trigger: when it may
+/// fire, and the other table its constraint is about.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct ConstraintTrigger {
+    pub(crate) referenced: Option<String>,
+    pub(crate) deferrable: bool,
+    pub(crate) initially_deferred: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TriggerDefinition {
     pub(crate) name: String,
@@ -159,12 +171,17 @@ pub(crate) struct TriggerDefinition {
     pub(crate) condition: Option<String>,
     pub(crate) old_table: Option<String>,
     pub(crate) new_table: Option<String>,
+    pub(crate) constraint: Option<ConstraintTrigger>,
     pub(crate) action: TriggerAction,
     pub(crate) enabled: bool,
     pub(crate) text: String,
 }
 
 impl TriggerDefinition {
+    pub(crate) fn has_transition_tables(&self) -> bool {
+        self.old_table.is_some() || self.new_table.is_some()
+    }
+
     /// The `CREATE TRIGGER` statement that makes this trigger on `table`, by its internal name;
     /// for another dialect's trigger, the statement as it was written.
     pub(crate) fn statement(&self, table: &str) -> String {
@@ -191,12 +208,28 @@ impl TriggerDefinition {
             })
             .collect();
         let mut text = format!(
-            "CREATE TRIGGER {} {timing} {} ON {}",
+            "CREATE {}TRIGGER {} {timing} {} ON {}",
+            if self.constraint.is_some() { "CONSTRAINT " } else { "" },
             quote_ident(&self.name),
             events.join(" OR "),
             crate::schemas::sql_name(table)
         );
-        if self.old_table.is_some() || self.new_table.is_some() {
+        if let Some(constraint) = &self.constraint {
+            if let Some(referenced) = &constraint.referenced {
+                text.push_str(&format!(" FROM {}", crate::schemas::sql_name(referenced)));
+            }
+            text.push_str(if constraint.deferrable {
+                " DEFERRABLE INITIALLY "
+            } else {
+                " NOT DEFERRABLE INITIALLY "
+            });
+            text.push_str(if constraint.initially_deferred {
+                "DEFERRED"
+            } else {
+                "IMMEDIATE"
+            });
+        }
+        if self.has_transition_tables() {
             text.push_str(" REFERENCING");
             for (rows, transition) in [("OLD", &self.old_table), ("NEW", &self.new_table)] {
                 if let Some(transition) = transition {
@@ -244,11 +277,19 @@ impl TriggerDefinition {
                     && (self.condition.is_none() || self.level == TriggerLevel::Row)
             }
         };
-        let transition_tables_fit = (self.old_table.is_none() && self.new_table.is_none())
-            || self.timing == TriggerTiming::After;
+        let transition_tables_fit =
+            !self.has_transition_tables() || self.timing == TriggerTiming::After;
+        let constraint_fits = self.constraint.as_ref().is_none_or(|constraint| {
+            self.dialect == Dialect::PostgreSql
+                && self.timing == TriggerTiming::After
+                && self.level == TriggerLevel::Row
+                && !self.has_transition_tables()
+                && (constraint.deferrable || !constraint.initially_deferred)
+        });
         action_fits
             && level_fits
             && transition_tables_fit
+            && constraint_fits
             && !self.events.is_empty()
             && (self.columns.is_empty() || self.events.contains(TriggerEvent::Update))
             && (!self.events.contains(TriggerEvent::Truncate)
@@ -477,13 +518,47 @@ pub(crate) fn move_table_triggers(
     from: &str,
     to: &str,
 ) -> SqlResult<()> {
-    let Some(bytes) = writer.get(&trigger_key(from))? else {
-        return Ok(());
-    };
-    let mut triggers = decode_triggers(from, &bytes)?;
-    writer.delete(&trigger_key(from))?;
-    triggers.table = to.to_owned();
-    save(writer, &triggers)
+    if let Some(bytes) = writer.get(&trigger_key(from))? {
+        let mut triggers = decode_triggers(from, &bytes)?;
+        writer.delete(&trigger_key(from))?;
+        triggers.table = to.to_owned();
+        save(writer, &triggers)?;
+    }
+    for mut listed in every_trigger(&*writer)? {
+        let mut renamed = false;
+        for constraint in listed.triggers.iter_mut().filter_map(|trigger| trigger.constraint.as_mut()) {
+            if constraint.referenced.as_deref() == Some(from) {
+                constraint.referenced = Some(to.to_owned());
+                renamed = true;
+            }
+        }
+        if renamed {
+            save(writer, &listed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Removes the constraint triggers whose `FROM` names one of the dropped `tables`: they go with
+/// it, as PostgreSQL's do.
+pub(crate) fn remove_triggers_from(
+    writer: &mut dyn KeyValueWrite,
+    tables: &[Name],
+) -> SqlResult<()> {
+    for mut listed in every_trigger(&*writer)? {
+        let before = listed.triggers.len();
+        listed.triggers.retain(|trigger| {
+            let referenced = trigger
+                .constraint
+                .as_ref()
+                .and_then(|constraint| constraint.referenced.as_deref());
+            referenced.is_none_or(|referenced| !tables.iter().any(|table| table.text == referenced))
+        });
+        if listed.triggers.len() != before {
+            save(writer, &listed)?;
+        }
+    }
+    Ok(())
 }
 
 fn relation_columns(relation: &Relation) -> Vec<OutputColumn> {
@@ -675,12 +750,56 @@ fn placed(
     Ok(())
 }
 
+fn check_row_transition_tables(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    definition: &TriggerDefinition,
+    table: &Name,
+) -> SqlResult<()> {
+    if definition.level != TriggerLevel::Row || !definition.has_transition_tables() {
+        return Ok(());
+    }
+    let refused = |place: &str| {
+        SqlError::not_supported(format!(
+            "ROW triggers with transition tables are not supported on {place}"
+        ))
+        .at(table.position)
+    };
+    let partitions = crate::partitions::catalog(reader, tables)?;
+    if partitions.key_of(&table.text).is_some() {
+        return Err(refused("partitioned tables"));
+    }
+    if partitions.parent_of(&table.text).is_some() {
+        return Err(refused("partitions"));
+    }
+    let inheritance = crate::inheritance::catalog(reader, tables)?;
+    if !inheritance.parents_of(&table.text).is_empty() {
+        return Err(refused("inheritance children"));
+    }
+    Ok(())
+}
+
+fn with_referenced_table(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    create: &CreateTrigger,
+) -> SqlResult<TriggerDefinition> {
+    let mut definition = create.definition.clone();
+    if let (Some(constraint), Some(referenced)) = (&mut definition.constraint, &create.referenced) {
+        if tables.table(reader, &referenced.text)?.is_none() {
+            return Err(errors::missing_table(referenced, definition.dialect));
+        }
+        constraint.referenced = Some(referenced.text.clone());
+    }
+    Ok(definition)
+}
+
 pub(crate) fn create_trigger(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     create: &CreateTrigger,
 ) -> SqlResult<QueryResult> {
-    let definition = &create.definition;
+    let definition = &with_referenced_table(&*writer, tables, create)?;
     let dialect = definition.dialect;
     let relation = tables
         .relation(&*writer, &create.table.text)
@@ -690,6 +809,7 @@ pub(crate) fn create_trigger(
     };
     check_target(&relation, definition, &create.table)?;
     check_update_columns(&relation, definition, &create.table)?;
+    check_row_transition_tables(&*writer, tables, definition, &create.table)?;
     match &definition.action {
         TriggerAction::Function { name, .. } => {
             functions::check_trigger_function(&*writer, tables, name)
@@ -737,6 +857,19 @@ pub(crate) fn create_trigger(
         .triggers
         .iter()
         .position(|trigger| trigger.name.eq_ignore_ascii_case(&definition.name));
+    if let Some(at) = replaced
+        && triggers.triggers[at].constraint.is_some()
+    {
+        return Err(SqlError::new(
+            SqlState::DUPLICATE_OBJECT,
+            format!(
+                "trigger \"{}\" for relation \"{}\" is a constraint trigger",
+                definition.name,
+                base_name(&create.table.text)
+            ),
+        )
+        .at(create.name.position));
+    }
     match replaced {
         Some(at) => triggers.triggers[at] = definition.clone(),
         None => {
@@ -888,15 +1021,25 @@ pub(crate) fn alter_trigger(
     Ok(QueryResult::command("ALTER TRIGGER"))
 }
 
+/// A trigger that fires once its statement has written everything: a statement-level one, or a
+/// PostgreSQL `AFTER ... FOR EACH ROW` one, which then carries the `row` it fires for.
+/// `old_rows` and `new_rows` are the rows of the whole statement, for its transition tables.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StatementTriggerCall {
-    pub(crate) trigger: TriggerDefinition,
-    pub(crate) table: String,
+    pub(crate) trigger: Arc<TriggerDefinition>,
+    pub(crate) table: Arc<str>,
     pub(crate) columns: Arc<Vec<OutputColumn>>,
     pub(crate) event: TriggerEvent,
-    pub(crate) updated: Vec<String>,
-    pub(crate) old_rows: Vec<Vec<Value>>,
-    pub(crate) new_rows: Vec<Vec<Value>>,
+    pub(crate) updated: Arc<Vec<String>>,
+    pub(crate) row: Option<Arc<ChangedRow>>,
+    pub(crate) old_rows: Arc<Vec<Vec<Value>>>,
+    pub(crate) new_rows: Arc<Vec<Vec<Value>>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ChangedRow {
+    old: Option<Vec<Value>>,
+    new: Option<Vec<Value>>,
 }
 
 struct StatementFrame {
@@ -931,6 +1074,7 @@ struct Route {
     replaces_writes: bool,
     old_rows: Vec<Vec<Value>>,
     new_rows: Vec<Vec<Value>>,
+    row_calls: Vec<StatementTriggerCall>,
 }
 
 struct RoutedMember {
@@ -992,6 +1136,16 @@ fn record_in_route(
     });
 }
 
+fn queue_in_route(member: &RoutedMember, calls: Vec<StatementTriggerCall>) {
+    ROUTES.with(|routes| {
+        if let Ok(mut routes) = routes.try_borrow_mut()
+            && let Some(route) = routes.get_mut(member.route)
+        {
+            route.row_calls.extend(calls);
+        }
+    });
+}
+
 /// Gives the statement triggers of the table an `UPDATE` names the row it takes out of the
 /// partition `table` and puts, as `new`, into another.
 pub(crate) fn record_moved_row(table: &TableDefinition, old: &[Value], new: &[Value]) {
@@ -1034,6 +1188,11 @@ impl RoutedStatement {
             trigger.level == TriggerLevel::Statement
         })?;
         let firing = Firing::fire_before_statement(writer, tables, firing)?;
+        let rows_have_transition_tables =
+            Firing::chosen_for_table(writer, tables, table, event, updated, &|trigger| {
+                trigger.level == TriggerLevel::Row && trigger.has_transition_tables()
+            })?
+            .is_some();
         let route = Route {
             frame: statement_depth(),
             event,
@@ -1043,14 +1202,16 @@ impl RoutedStatement {
                 .map(|column| column.name.clone())
                 .collect(),
             members: members.iter().cloned().collect(),
-            records: firing
-                .as_ref()
-                .is_some_and(|firing| !firing.calls.is_empty()),
+            records: rows_have_transition_tables
+                || firing
+                    .as_ref()
+                    .is_some_and(|firing| !firing.calls.is_empty()),
             replaces_writes: firing
                 .as_ref()
                 .is_some_and(|firing| firing.replaces_writes),
             old_rows: Vec::new(),
             new_rows: Vec::new(),
+            row_calls: Vec::new(),
         };
         let position = ROUTES.with(|routes| {
             let mut routes = routes.try_borrow_mut().map_err(|_| {
@@ -1083,16 +1244,19 @@ impl RoutedStatement {
         let Some(route) = self.close() else {
             return;
         };
-        let Some(mut firing) = self.firing.take() else {
-            return;
-        };
-        for call in &mut firing.calls {
+        let old_rows = Arc::new(route.old_rows);
+        let new_rows = Arc::new(route.new_rows);
+        let mut calls = route.row_calls;
+        if let Some(firing) = self.firing.take() {
+            calls.extend(firing.calls);
+        }
+        for call in &mut calls {
             if call.trigger.timing != TriggerTiming::Before {
-                call.old_rows.clone_from(&route.old_rows);
-                call.new_rows.clone_from(&route.new_rows);
+                call.old_rows = Arc::clone(&old_rows);
+                call.new_rows = Arc::clone(&new_rows);
             }
         }
-        firing.finish();
+        queue_statement_calls(calls);
     }
 
     fn close(&mut self) -> Option<Route> {
@@ -1210,10 +1374,22 @@ pub(crate) fn finish_nested_statement(
         .into_iter()
         .partition(|call| call.trigger.action.uses_routine_interpreter());
     queue_statement_calls(others);
-    for call in &calls {
-        functions::run_statement_function(writer, tables, settings, call)?;
-    }
-    Ok(())
+    timing::run_functions(writer, tables, settings, calls)
+}
+
+fn take_queued_calls() -> Vec<StatementTriggerCall> {
+    STATE.with(|state| {
+        state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut state| {
+                state
+                    .frames
+                    .last_mut()
+                    .map(|frame| std::mem::take(&mut frame.pending))
+            })
+            .unwrap_or_default()
+    })
 }
 
 pub(crate) fn statement_triggers_pending() -> bool {
@@ -1326,18 +1502,47 @@ pub(crate) enum RowOutcome {
 }
 
 pub(crate) struct Firing {
-    table: String,
+    table: Arc<str>,
     columns: Arc<Vec<OutputColumn>>,
-    updated: Vec<String>,
+    event: TriggerEvent,
+    updated: Arc<Vec<String>>,
     before: Vec<TriggerDefinition>,
-    after: Vec<TriggerDefinition>,
+    after: Vec<Arc<TriggerDefinition>>,
     instead: Vec<TriggerDefinition>,
     calls: Vec<StatementTriggerCall>,
+    row_calls: Vec<StatementTriggerCall>,
+    old_rows: Arc<Vec<Vec<Value>>>,
+    new_rows: Arc<Vec<Vec<Value>>>,
+    queued_memory: crate::memory::WorkMemory,
     replaces_writes: bool,
     routed: Option<RoutedMember>,
 }
 
 impl Firing {
+    fn without_triggers(
+        table: &str,
+        columns: Arc<Vec<OutputColumn>>,
+        event: TriggerEvent,
+        updated: &[&str],
+    ) -> Self {
+        Self {
+            table: Arc::from(table),
+            columns,
+            event,
+            updated: Arc::new(updated.iter().map(|name| (*name).to_owned()).collect()),
+            before: Vec::new(),
+            after: Vec::new(),
+            instead: Vec::new(),
+            calls: Vec::new(),
+            row_calls: Vec::new(),
+            old_rows: Arc::default(),
+            new_rows: Arc::default(),
+            queued_memory: crate::memory::WorkMemory::new(),
+            replaces_writes: false,
+            routed: None,
+        }
+    }
+
     pub(crate) fn for_table(
         writer: &mut dyn KeyValueWrite,
         tables: &mut TableCache,
@@ -1354,16 +1559,8 @@ impl Firing {
         let Some(routed) = routed.filter(|routed| routed.records) else {
             return Self::fire_before_statement(writer, tables, firing);
         };
-        let mut firing = firing.unwrap_or_else(|| Self {
-            table: table.name.clone(),
-            columns: Arc::new(table_columns(table)),
-            updated: Vec::new(),
-            before: Vec::new(),
-            after: Vec::new(),
-            instead: Vec::new(),
-            calls: Vec::new(),
-            replaces_writes: false,
-            routed: None,
+        let mut firing = firing.unwrap_or_else(|| {
+            Self::without_triggers(&table.name, Arc::new(table_columns(table)), event, &[])
         });
         firing.replaces_writes |= routed.replaces_writes;
         firing.routed = Some(routed);
@@ -1480,10 +1677,7 @@ impl Firing {
             });
         firing.calls = rest;
         if !before.is_empty() {
-            let settings = current_settings();
-            for call in &before {
-                functions::run_statement_function(writer, tables, &settings, call)?;
-            }
+            timing::run_functions(writer, tables, &current_settings(), before)?;
         }
         Ok(Some(firing))
     }
@@ -1518,39 +1712,33 @@ impl Firing {
             ordered.sort_by(|left, right| left.name.cmp(&right.name));
         }
         let columns = Arc::new(columns());
-        let mut built = Self {
-            table: table.to_owned(),
-            columns: Arc::clone(&columns),
-            updated: updated.iter().map(|name| (*name).to_owned()).collect(),
-            before: Vec::new(),
-            after: Vec::new(),
-            instead: Vec::new(),
-            calls: Vec::new(),
-            replaces_writes: false,
-            routed: None,
+        let mut built = Self::without_triggers(table, Arc::clone(&columns), event, updated);
+        let changed = match event {
+            TriggerEvent::Insert => {
+                Arc::new(columns.iter().map(|column| column.name.clone()).collect())
+            }
+            _ => Arc::clone(&built.updated),
         };
         for trigger in ordered {
             match (trigger.level, trigger.timing) {
                 (TriggerLevel::Row, TriggerTiming::Before) => built.before.push(trigger.clone()),
-                (TriggerLevel::Row, TriggerTiming::After) => built.after.push(trigger.clone()),
+                (TriggerLevel::Row, TriggerTiming::After) => {
+                    built.after.push(Arc::new(trigger.clone()));
+                }
                 (TriggerLevel::Row, TriggerTiming::InsteadOf) => {
                     built.instead.push(trigger.clone());
                 }
                 (TriggerLevel::Statement, timing) => {
                     built.replaces_writes |= timing == TriggerTiming::InsteadOf;
                     built.calls.push(StatementTriggerCall {
-                        trigger: trigger.clone(),
-                        table: table.to_owned(),
+                        trigger: Arc::new(trigger.clone()),
+                        table: Arc::clone(&built.table),
                         columns: Arc::clone(&columns),
                         event,
-                        updated: match event {
-                            TriggerEvent::Insert => {
-                                columns.iter().map(|column| column.name.clone()).collect()
-                            }
-                            _ => updated.iter().map(|name| (*name).to_owned()).collect(),
-                        },
-                        old_rows: Vec::new(),
-                        new_rows: Vec::new(),
+                        updated: Arc::clone(&changed),
+                        row: None,
+                        old_rows: Arc::default(),
+                        new_rows: Arc::default(),
                     });
                 }
             }
@@ -1584,6 +1772,9 @@ impl Firing {
     fn record(&mut self, timing: TriggerTiming, old: Option<&[Value]>, new: Option<&[Value]>) {
         if let Some(member) = &self.routed {
             record_in_route(member, old, new);
+        } else if self.after.iter().any(|trigger| trigger.has_transition_tables()) {
+            Arc::make_mut(&mut self.old_rows).extend(old.map(<[Value]>::to_vec));
+            Arc::make_mut(&mut self.new_rows).extend(new.map(<[Value]>::to_vec));
         }
         for call in &mut self.calls {
             let records = match timing {
@@ -1594,10 +1785,10 @@ impl Firing {
                 continue;
             }
             if let Some(old) = old {
-                call.old_rows.push(old.to_vec());
+                Arc::make_mut(&mut call.old_rows).push(old.to_vec());
             }
             if let Some(new) = new {
-                call.new_rows.push(new.to_vec());
+                Arc::make_mut(&mut call.new_rows).push(new.to_vec());
             }
         }
     }
@@ -1664,7 +1855,12 @@ impl Firing {
     ) -> SqlResult<()> {
         self.record(TriggerTiming::After, old, new);
         let mut scratch = new.map(<[Value]>::to_vec);
-        for trigger in &self.after {
+        let mut queued = None;
+        for trigger in &self.after.clone() {
+            if trigger.dialect == Dialect::PostgreSql {
+                self.queue_row(writer, tables, trigger, old, new, &mut queued)?;
+                continue;
+            }
             let end = body::run_row_trigger(
                 writer,
                 tables,
@@ -1680,8 +1876,81 @@ impl Firing {
         Ok(())
     }
 
-    pub(crate) fn finish(self) {
-        queue_statement_calls(self.calls);
+    /// PostgreSQL fires `AFTER ... FOR EACH ROW` triggers when the statement is over, in the
+    /// order its rows changed; only the `WHEN` condition is decided as each row is written.
+    fn queue_row(
+        &mut self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        trigger: &Arc<TriggerDefinition>,
+        old: Option<&[Value]>,
+        new: Option<&[Value]>,
+        queued: &mut Option<Arc<ChangedRow>>,
+    ) -> SqlResult<()> {
+        if trigger.condition.is_some() {
+            let _dialect = crate::constraints::enter_with_dialect(Dialect::PostgreSql);
+            let settings = current_settings();
+            let holds =
+                body::condition_holds(writer, tables, &settings, trigger, &self.columns, old, new)?;
+            if !holds {
+                return Ok(());
+            }
+        }
+        let row = match queued {
+            Some(row) => Arc::clone(row),
+            None => {
+                for row in [old, new].into_iter().flatten() {
+                    self.queued_memory.charge_row(row)?;
+                }
+                let row = Arc::new(ChangedRow {
+                    old: old.map(<[Value]>::to_vec),
+                    new: new.map(<[Value]>::to_vec),
+                });
+                *queued = Some(Arc::clone(&row));
+                row
+            }
+        };
+        let call = StatementTriggerCall {
+            trigger: Arc::clone(trigger),
+            table: Arc::clone(&self.table),
+            columns: Arc::clone(&self.columns),
+            event: self.event,
+            updated: Arc::clone(&self.updated),
+            row: Some(row),
+            old_rows: Arc::default(),
+            new_rows: Arc::default(),
+        };
+        let deferred = trigger.constraint.as_ref().is_some_and(|constraint| {
+            constraint.deferrable
+                && crate::deferred_checks::is_deferred(&trigger.name, constraint.initially_deferred)
+        });
+        if deferred {
+            return crate::deferred_checks::defer(crate::deferred_checks::PendingCheck::Trigger(
+                Box::new(call),
+            ));
+        }
+        self.row_calls.push(call);
+        Ok(())
+    }
+
+    pub(crate) fn finish(mut self) {
+        let mut calls = std::mem::take(&mut self.row_calls);
+        if let Some(member) = &self.routed {
+            let (whole_statement, own): (Vec<_>, Vec<_>) = calls
+                .into_iter()
+                .partition(|call| call.trigger.has_transition_tables());
+            queue_in_route(member, whole_statement);
+            calls = own;
+        } else {
+            for call in &mut calls {
+                if call.trigger.has_transition_tables() {
+                    call.old_rows = Arc::clone(&self.old_rows);
+                    call.new_rows = Arc::clone(&self.new_rows);
+                }
+            }
+        }
+        calls.extend(self.calls);
+        queue_statement_calls(calls);
     }
 }
 

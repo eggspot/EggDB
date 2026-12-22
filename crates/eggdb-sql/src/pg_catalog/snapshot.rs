@@ -467,6 +467,7 @@ pub(crate) struct SchemaEntry {
 pub(crate) struct TriggerEntry {
     pub(crate) oid: u32,
     pub(crate) relation: usize,
+    pub(crate) table: String,
     pub(crate) definition: crate::triggers::TriggerDefinition,
 }
 
@@ -1036,6 +1037,7 @@ impl CatalogSnapshot {
             .map(|((relation, definition), oid)| TriggerEntry {
                 oid,
                 relation,
+                table: self.relations[relation].internal.clone(),
                 definition,
             })
             .collect();

@@ -163,6 +163,9 @@ fn run_statement(
         }
         Statement::CreateTrigger(mut create) => {
             binding.names(&*writer, tables, std::slice::from_mut(&mut create.table))?;
+            if let Some(referenced) = &mut create.referenced {
+                binding.names(&*writer, tables, std::slice::from_mut(referenced))?;
+            }
             crate::triggers::create_trigger(writer, tables, &create)
         }
         Statement::RowSecurity(mut statement) => {

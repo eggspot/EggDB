@@ -474,7 +474,7 @@ fn create(tokens: &[Token]) -> Action {
         "aggregate" => named("aggregate", routine_name(tokens, &mut at)),
         "trigger" => Action::Run(Effect::OtherDdl),
         "constraint" if tokens.get(at).is_some_and(|token| token.is_word("trigger")) => {
-            on_table(tokens, at + 1, "trigger", "on")
+            Action::Run(Effect::OtherDdl)
         }
         "event" if tokens.get(at).is_some_and(|token| token.is_word("trigger")) => {
             Action::Run(Effect::OtherDdl)

@@ -188,6 +188,7 @@ pub(crate) fn build(
         CatalogRelation::Constraint => {
             let mut rows = constraint_rows(snapshot);
             rows.extend(domain_constraint_rows(snapshot));
+            rows.extend(trigger_constraint_rows(snapshot));
             rows
         }
         CatalogRelation::AttrDef => attrdef_rows(snapshot),
@@ -1511,13 +1512,90 @@ fn trigger_arguments(definition: &TriggerDefinition) -> Vec<String> {
     }
 }
 
+fn trigger_constraints(snapshot: &CatalogSnapshot) -> Vec<(u32, &super::snapshot::TriggerEntry)> {
+    let triggers: Vec<&super::snapshot::TriggerEntry> = snapshot
+        .triggers
+        .iter()
+        .filter(|trigger| trigger.definition.constraint.is_some())
+        .collect();
+    let requests: Vec<oids::OidRequest> = triggers
+        .iter()
+        .map(|trigger| oids::OidRequest {
+            kind: b't',
+            owner: trigger.table.clone(),
+            name: trigger.definition.name.clone(),
+        })
+        .collect();
+    oids::assign(oids::Space::Constraint, &requests)
+        .into_iter()
+        .zip(triggers)
+        .collect()
+}
+
+pub(crate) fn is_trigger_constraint(snapshot: &CatalogSnapshot, oid: u32) -> bool {
+    trigger_constraints(snapshot)
+        .iter()
+        .any(|(constraint, _)| *constraint == oid)
+}
+
+fn trigger_constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    for (constraint_oid, trigger) in trigger_constraints(snapshot) {
+        let (Some(owner), Some(constraint)) = (
+            snapshot.relations.get(trigger.relation),
+            &trigger.definition.constraint,
+        ) else {
+            continue;
+        };
+        rows.push(
+            Row::new(CatalogRelation::Constraint)
+                .set("oid", oid(constraint_oid))
+                .set("conname", text(&trigger.definition.name))
+                .set("connamespace", oid(owner.namespace))
+                .set("contype", text("t"))
+                .set("condeferrable", flag(constraint.deferrable))
+                .set("condeferred", flag(constraint.initially_deferred))
+                .set("convalidated", flag(true))
+                .set("conrelid", oid(owner.oid))
+                .set("contypid", oid(0))
+                .set("conindid", oid(0))
+                .set("conparentid", oid(0))
+                .set("confrelid", oid(0))
+                .set("confupdtype", text(" "))
+                .set("confdeltype", text(" "))
+                .set("confmatchtype", text(" "))
+                .set("conislocal", flag(true))
+                .set("coninhcount", small(0))
+                .set("connoinherit", flag(true))
+                .done(),
+        );
+    }
+    rows
+}
+
 fn trigger_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
+    let constraints = trigger_constraints(snapshot);
     for trigger in &snapshot.triggers {
         let Some(owner) = snapshot.relations.get(trigger.relation) else {
             continue;
         };
         let definition = &trigger.definition;
+        let constraint = definition.constraint.as_ref();
+        let constraint_oid = constraints
+            .iter()
+            .find(|(_, constrained)| constrained.oid == trigger.oid)
+            .map_or(0, |(constraint, _)| *constraint);
+        let referenced = constraint
+            .and_then(|constraint| constraint.referenced.as_deref())
+            .and_then(|table| {
+                snapshot.find_relation(
+                    Some(crate::schemas::schema_of(table)),
+                    crate::schemas::base_name(table),
+                )
+            })
+            .and_then(|at| snapshot.relations.get(at))
+            .map_or(0, |entry| entry.oid);
         let column_numbers: Vec<Value> = owner
             .table()
             .map(|table| {
@@ -1553,11 +1631,17 @@ fn trigger_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     text(if definition.enabled { "O" } else { "D" }),
                 )
                 .set("tgisinternal", flag(false))
-                .set("tgconstrrelid", oid(0))
+                .set("tgconstrrelid", oid(referenced))
                 .set("tgconstrindid", oid(0))
-                .set("tgconstraint", oid(0))
-                .set("tgdeferrable", flag(false))
-                .set("tginitdeferred", flag(false))
+                .set("tgconstraint", oid(constraint_oid))
+                .set(
+                    "tgdeferrable",
+                    flag(constraint.is_some_and(|constraint| constraint.deferrable)),
+                )
+                .set(
+                    "tginitdeferred",
+                    flag(constraint.is_some_and(|constraint| constraint.initially_deferred)),
+                )
                 .set("tgnargs", small(arguments.len() as i64))
                 .set("tgattr", vector(ArrayElement::Int2Vector, column_numbers))
                 .set("tgargs", Value::Bytea(packed))

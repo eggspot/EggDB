@@ -1,5 +1,6 @@
 use super::body::{self, BodyEnd};
-use super::{StatementTriggerCall, TriggerAction, TriggerDefinition, TriggerTiming, errors};
+use super::transition::PreparedTransitionTables;
+use super::{ChangedRow, StatementTriggerCall, TriggerAction, TriggerDefinition, TriggerTiming, errors};
 use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
@@ -25,13 +26,6 @@ fn must_return_trigger(name: &str) -> SqlError {
         SqlState::INVALID_OBJECT_DEFINITION,
         format!("function {name} must return type trigger"),
     )
-}
-
-fn transition_tables_not_supported() -> SqlError {
-    SqlError::not_supported(
-        "transition tables (REFERENCING OLD TABLE or NEW TABLE) in a PostgreSQL row-level trigger",
-    )
-    .with_hint("Use FOR EACH STATEMENT to read the transition tables.")
 }
 
 fn mismatched_row(returned: usize, expected: usize) -> SqlError {
@@ -148,9 +142,6 @@ pub(super) fn run_row_function(
     fired: FiredRow<'_>,
     new: Option<&mut Vec<Value>>,
 ) -> SqlResult<BodyEnd> {
-    if fired.trigger.old_table.is_some() || fired.trigger.new_table.is_some() {
-        return Err(transition_tables_not_supported());
-    }
     let (definition, arguments) = trigger_function(&*writer, tables, fired.trigger)?;
     let names: Vec<String> = fired
         .columns
@@ -195,11 +186,31 @@ pub(super) fn run_row_function(
     }
 }
 
-pub(crate) fn run_statement_function(
+fn run_changed_row(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     settings: &Settings,
     call: &StatementTriggerCall,
+    row: &ChangedRow,
+    transitions: &mut PreparedTransitionTables,
+) -> SqlResult<()> {
+    let fired = FiredRow {
+        table: &call.table,
+        trigger: &call.trigger,
+        columns: call.columns.as_slice(),
+        old: row.old.as_deref(),
+    };
+    let mut new = row.new.clone();
+    let _transition = super::transition::enter(call, transitions);
+    run_row_function(writer, tables, settings, fired, new.as_mut()).map(drop)
+}
+
+pub(super) fn run_statement_function(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    settings: &Settings,
+    call: &StatementTriggerCall,
+    transitions: &mut PreparedTransitionTables,
 ) -> SqlResult<()> {
     let trigger = &call.trigger;
     if let TriggerAction::PlSql { .. } = &trigger.action {
@@ -208,7 +219,10 @@ pub(crate) fn run_statement_function(
     let _active = super::enter_active(&call.table, trigger)?;
     let _dialect = crate::constraints::enter_with_dialect(Dialect::PostgreSql);
     crate::cancel::check()?;
-    if !body::statement_condition_holds(writer, tables, settings, trigger, &call.columns)? {
+    if let Some(row) = &call.row {
+        return run_changed_row(writer, tables, settings, call, row, transitions);
+    }
+    if !body::condition_holds(writer, tables, settings, trigger, &call.columns, None, None)? {
         return Ok(());
     }
     let (definition, arguments) = trigger_function(&*writer, tables, trigger)?;
@@ -224,7 +238,7 @@ pub(crate) fn run_statement_function(
         table_schema: schema_of(&call.table).to_owned(),
         arguments,
     };
-    let _transition = super::transition::enter(call);
+    let _transition = super::transition::enter(call, transitions);
     plpgsql::invoke(
         writer,
         tables,

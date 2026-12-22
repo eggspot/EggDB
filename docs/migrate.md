@@ -116,7 +116,7 @@ ok: every table and row of the dump is in app.db; 2 objects skipped and 1 conseq
   servers and tables, extended statistics and the extensions EggDB has.
 - **Skipped**: what EggDB cannot create yet, each with its line in the dump (`sed -n '23p'
   app.sql` shows it) and the reason: functions and procedures in other languages (C, Python,
-  Perl), constraint triggers, base and shell types (`CREATE TYPE name` and
+  Perl), base and shell types (`CREATE TYPE name` and
   `CREATE TYPE ... (INPUT = ...)`), typed tables (and their rows),
   subscriptions, extensions EggDB does not have, and any other object built on something that is
   not there, such as an aggregate over a C function or a policy for a role that was not restored.

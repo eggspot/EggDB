@@ -59,6 +59,7 @@ fn sample_trigger(name: &str, dialect: Dialect) -> TriggerDefinition {
         condition: Some("NEW.n > 1".to_owned()),
         old_table: None,
         new_table: None,
+        constraint: None,
         action: TriggerAction::Statements("BEGIN INSERT INTO log VALUES (NEW.n); END".to_owned()),
         enabled: true,
         text: format!("CREATE TRIGGER {name} AFTER UPDATE OF n ON t BEGIN SELECT 1; END"),

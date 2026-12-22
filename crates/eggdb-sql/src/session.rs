@@ -63,6 +63,7 @@ use crate::ast::{
 use crate::bulk_load::BulkRows;
 use crate::conflict_resolution::conflict_resolution_applies;
 use crate::copy::{CopyChannel, CopyIo, NoCopyChannel};
+use crate::deferred_checks::refuse_pending_triggers;
 use crate::destructive::DestructiveStatement;
 use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -1358,6 +1359,12 @@ impl<'s> Session<'s> {
             }
             return Ok(());
         }
+        let fired = if commit {
+            self.fire_deferred_triggers_between_statements()
+        } else {
+            Ok(())
+        };
+        let commit = commit && fired.is_ok();
         let pending = std::mem::take(&mut self.deferred.pending);
         self.deferred.clear();
         let ended = match std::mem::replace(&mut self.block, Block::None) {
@@ -1388,7 +1395,7 @@ impl<'s> Session<'s> {
         }
         self.sync_transaction_read_only();
         let settled = self.settle_sequences();
-        ended.and(settled)
+        fired.and(ended).and(settled)
     }
 
     fn commit_writes(
@@ -2672,11 +2679,22 @@ impl<'s> Session<'s> {
         }
         self.deferred.modes.set(shown.as_deref(), deferred);
         if !deferred {
+            if self.savepoints.is_active() {
+                self.savepoints.keep_deferred(&self.deferred.pending);
+            }
             let pending = self.deferred.take_for(shown.as_deref());
             if !pending.is_empty() {
-                let checked = self.read(|reader, tables| {
-                    crate::constraints::check_pending(reader, tables, &pending)
-                });
+                let checked = if pending.iter().any(crate::deferred_checks::PendingCheck::is_trigger)
+                {
+                    self.settle_deferred(
+                        pending.clone(),
+                        crate::triggers::SettleUntil::TheseAreDone,
+                    )
+                } else {
+                    self.read(|reader, tables| {
+                        crate::constraints::check_pending(reader, tables, &pending)
+                    })
+                };
                 if let Err(error) = checked {
                     self.deferred.add(pending)?;
                     return Err(error);
@@ -3648,9 +3666,11 @@ impl<'s> Session<'s> {
             }
             Statement::Truncate(truncate) => {
                 let dialect = self.dialect;
+                let waiting = self.deferred.tables_with_pending_triggers();
                 self.write_firing_triggers("TRUNCATE TABLE", |writer, tables| {
                     for table in &mut truncate.tables {
                         binding.target(writer, tables, table)?;
+                        refuse_pending_triggers("TRUNCATE", &table.name.text, &waiting)?;
                     }
                     crate::truncate::truncate(writer, tables, truncate, dialect)
                 })
@@ -3769,6 +3789,7 @@ impl<'s> Session<'s> {
                 let mut widened = false;
                 let mut stepwise = None;
                 let outside_block = matches!(self.block, Block::None);
+                let waiting = self.deferred.tables_with_pending_triggers();
                 let altered = self.write("ALTER TABLE", |writer, tables| {
                     if let Some(mut renamed_view) = view_renamed_by(writer, tables, alter, dialect)? {
                         binding.names(writer, tables, std::slice::from_mut(&mut renamed_view.name))?;
@@ -3776,6 +3797,7 @@ impl<'s> Session<'s> {
                             .map(|_| QueryResult::command("ALTER TABLE"));
                     }
                     binding.alter_table(writer, tables, alter)?;
+                    refuse_pending_triggers("ALTER TABLE", &alter.name.text, &waiting)?;
                     if outside_block {
                         match crate::alter::stepwise_change(writer, tables, alter)? {
                             crate::alter::StepwiseChange::Start(table, new) => {
@@ -4012,10 +4034,16 @@ impl<'s> Session<'s> {
                 names,
                 if_exists,
                 cascade,
-            } => self.write("DROP TABLE", |writer, tables| {
-                binding.names(writer, tables, names)?;
-                execute::drop_tables(writer, tables, names, *if_exists, *cascade, dialect)
-            }),
+            } => {
+                let waiting = self.deferred.tables_with_pending_triggers();
+                self.write("DROP TABLE", |writer, tables| {
+                    binding.names(writer, tables, names)?;
+                    for name in names.iter() {
+                        refuse_pending_triggers("DROP TABLE", &name.text, &waiting)?;
+                    }
+                    execute::drop_tables(writer, tables, names, *if_exists, *cascade, dialect)
+                })
+            }
             Statement::Insert(insert) => self.write_firing_triggers("INSERT", |writer, tables| {
                 binding.insert(writer, tables, insert)?;
                 read_only::refuse_permanent_target(refuses_writes, "INSERT", &insert.table)?;
@@ -4071,6 +4099,9 @@ impl<'s> Session<'s> {
             }),
             Statement::CreateTrigger(create) => self.write("CREATE TRIGGER", |writer, tables| {
                 binding.names(writer, tables, std::slice::from_mut(&mut create.table))?;
+                if let Some(referenced) = &mut create.referenced {
+                    binding.names(writer, tables, std::slice::from_mut(referenced))?;
+                }
                 crate::triggers::create_trigger(writer, tables, create)
             }),
             Statement::DropTrigger(drop)
@@ -4086,12 +4117,16 @@ impl<'s> Session<'s> {
             {
                 self.alter_system_trigger(&alter)
             }
-            Statement::DropTrigger(drop) => self.write("DROP TRIGGER", |writer, tables| {
-                if let Some(table) = &mut drop.table {
-                    binding.names(writer, tables, std::slice::from_mut(table))?;
-                }
-                crate::triggers::drop_triggers(writer, tables, drop, dialect)
-            }),
+            Statement::DropTrigger(drop) => {
+                let waiting = self.deferred.tables_with_pending_triggers();
+                self.write("DROP TRIGGER", |writer, tables| {
+                    if let Some(table) = &mut drop.table {
+                        binding.names(writer, tables, std::slice::from_mut(table))?;
+                        refuse_pending_triggers("DROP TRIGGER", &table.text, &waiting)?;
+                    }
+                    crate::triggers::drop_triggers(writer, tables, drop, dialect)
+                })
+            }
             Statement::EnableTrigger(enable) => {
                 let tag = if enable.enable {
                     "ENABLE TRIGGER"
@@ -4956,7 +4991,11 @@ impl<'s> Session<'s> {
         &mut self,
         writer: Box<dyn crate::store::BoxedWrite + 's>,
     ) -> SqlResult<()> {
-        let pending = crate::deferred_checks::take_statement_pending();
+        let mut writer = writer;
+        let mut pending = crate::deferred_checks::take_statement_pending();
+        if pending.iter().any(crate::deferred_checks::PendingCheck::is_trigger) {
+            writer = self.settle_statement(writer, std::mem::take(&mut pending))?;
+        }
         if !pending.is_empty() {
             let checked = crate::constraints::check_pending(
                 &crate::temporary::TemporaryRead {
@@ -5208,6 +5247,14 @@ impl<'s> Session<'s> {
         self.writer_snapshot = None;
         self.save_points.clear();
         self.savepoints.clear();
+        let pending = std::mem::take(&mut self.deferred.pending);
+        if !pending.is_empty()
+            && let Err(error) =
+                self.settle_deferred(pending, crate::triggers::SettleUntil::NothingIsPending)
+        {
+            self.rollback()?;
+            return Err(error);
+        }
         self.advisory_locks.release_transaction_locks();
         self.deferred.clear();
         let Block::Writing(writer) = std::mem::replace(&mut self.block, Block::None) else {
@@ -5229,6 +5276,10 @@ impl<'s> Session<'s> {
             return self.rollback();
         }
         self.savepoints.clear();
+        if let Err(error) = self.fire_deferred_triggers() {
+            self.rollback()?;
+            return Err(error);
+        }
         self.advisory_locks.release_transaction_locks();
         let implicit = std::mem::take(&mut self.block_is_implicit);
         let failed = matches!(self.block, Block::Failed);

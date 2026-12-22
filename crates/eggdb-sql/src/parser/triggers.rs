@@ -7,7 +7,7 @@ use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
 use crate::triggers::{
-    BodyStep, ConditionalBranch, HandlerCondition, RAISE_FUNCTION, SignalStep, StepTarget,
+    BodyStep, ConditionalBranch, ConstraintTrigger, HandlerCondition, RAISE_FUNCTION, SignalStep, StepTarget,
     TriggerAction,
     TriggerDefinition, TriggerEvent, TriggerEvents, TriggerFrame, TriggerLevel, TriggerTiming,
 };
@@ -242,8 +242,9 @@ impl<'t> Parser<'t> {
             self.at += 1;
             true
         };
-        if self.is_word("constraint") {
-            return Err(self.not_supported("CREATE CONSTRAINT TRIGGER"));
+        let constraint = self.postgresql() && self.take_word("constraint");
+        if constraint && replace {
+            return Err(self.not_supported("CREATE OR REPLACE CONSTRAINT TRIGGER"));
         }
         if self.take_word("definer") {
             while !self.is_word("trigger") && self.peek_kind() != &TokenKind::End {
@@ -261,7 +262,7 @@ impl<'t> Parser<'t> {
         let (_, name) = self.trigger_name()?;
         let parts = match self.dialect {
             Dialect::SqlServer => self.sqlserver_trigger()?,
-            Dialect::PostgreSql => self.postgresql_trigger()?,
+            Dialect::PostgreSql => self.postgresql_trigger(constraint)?,
             Dialect::Sqlite | Dialect::MySql => self.row_trigger()?,
             Dialect::Oracle => return Err(self.not_supported("CREATE TRIGGER")),
         };
@@ -275,6 +276,7 @@ impl<'t> Parser<'t> {
             condition: parts.condition,
             old_table: parts.old_table,
             new_table: parts.new_table,
+            constraint: parts.constraint,
             action: parts.action,
             enabled: true,
             text: self.slice(start, self.previous_end()),
@@ -285,6 +287,7 @@ impl<'t> Parser<'t> {
         Ok(Statement::CreateTrigger(Box::new(CreateTrigger {
             name,
             table: parts.table,
+            referenced: parts.referenced,
             temporary,
             replace,
             if_not_exists,
@@ -381,12 +384,49 @@ impl<'t> Parser<'t> {
             condition,
             old_table: None,
             new_table: None,
+            constraint: None,
+            referenced: None,
             action: TriggerAction::Statements(self.slice(body_start, self.previous_end())),
             placement,
         })
     }
 
-    fn postgresql_trigger(&mut self) -> SqlResult<TriggerParts> {
+    fn constraint_trigger(&mut self) -> SqlResult<ConstraintTrigger> {
+        let mut deferrable = None;
+        let mut initially_deferred = false;
+        loop {
+            let position = self.position();
+            if self.is_word("not") && self.is_word_at(1, "deferrable") {
+                self.at += 2;
+                deferrable = Some(false);
+            } else if self.take_word("deferrable") {
+                deferrable = Some(true);
+            } else if self.take_word("initially") {
+                initially_deferred = self.take_word("deferred");
+                if !initially_deferred {
+                    self.expect_word("immediate")?;
+                }
+            } else {
+                return Ok(ConstraintTrigger {
+                    referenced: None,
+                    deferrable: deferrable.unwrap_or(initially_deferred),
+                    initially_deferred,
+                });
+            }
+            if initially_deferred && deferrable == Some(false) {
+                return Err(SqlError::new(
+                    SqlState::SYNTAX_ERROR,
+                    "constraint declared INITIALLY DEFERRED must be DEFERRABLE",
+                )
+                .at(position));
+            }
+        }
+    }
+
+    fn postgresql_trigger(&mut self, is_constraint: bool) -> SqlResult<TriggerParts> {
+        if is_constraint && !self.is_word("after") {
+            return Err(self.unexpected());
+        }
         let Some(timing) = self.trigger_timing()? else {
             return Err(self.unexpected());
         };
@@ -397,14 +437,16 @@ impl<'t> Parser<'t> {
         }
         self.expect_word("on")?;
         let table = self.table_name()?;
-        if self.is_word("from") {
-            return Err(self.not_supported("CREATE TRIGGER ... FROM"));
-        }
-        if self.take_word("not") {
-            self.expect_word("deferrable")?;
-        }
-        if self.is_word("deferrable") || self.is_word("initially") {
-            return Err(self.not_supported("deferrable triggers"));
+        let mut referenced = None;
+        let mut constraint = None;
+        if is_constraint {
+            if self.take_word("from") {
+                referenced = Some(self.table_name()?);
+            }
+            constraint = Some(self.constraint_trigger()?);
+            if !self.is_word("for") {
+                return Err(self.unexpected());
+            }
         }
         let mut old_table = None;
         let mut new_table = None;
@@ -438,6 +480,8 @@ impl<'t> Parser<'t> {
             self.take_word("each");
             if self.take_word("row") {
                 level = TriggerLevel::Row;
+            } else if is_constraint {
+                return Err(self.unexpected());
             } else {
                 self.expect_word("statement")?;
             }
@@ -487,6 +531,8 @@ impl<'t> Parser<'t> {
             condition,
             old_table,
             new_table,
+            constraint,
+            referenced,
             action: TriggerAction::Function { name, arguments },
             placement: None,
         })
@@ -540,6 +586,8 @@ impl<'t> Parser<'t> {
             condition: None,
             old_table: None,
             new_table: None,
+            constraint: None,
+            referenced: None,
             action: TriggerAction::Batch(self.slice(body_start, self.previous_end())),
             placement: None,
         })
@@ -1198,6 +1246,8 @@ struct TriggerParts {
     condition: Option<String>,
     old_table: Option<String>,
     new_table: Option<String>,
+    constraint: Option<ConstraintTrigger>,
+    referenced: Option<Name>,
     action: TriggerAction,
     placement: Option<TriggerPlacement>,
 }

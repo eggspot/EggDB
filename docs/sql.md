@@ -3198,10 +3198,11 @@ included, through a queue charged to the statement's 1 GiB work memory. Foreign 
 checked when the statement ends, so a multi-row `INSERT` may insert a child before its parent.
 A foreign key declared `DEFERRABLE INITIALLY DEFERRED`, or `DEFERRABLE` and deferred with `SET
 CONSTRAINTS {name, ... | ALL} DEFERRED`, is checked at `COMMIT` instead (`23503` there rolls the
-transaction back), or when `SET CONSTRAINTS ... IMMEDIATE` names it; in autocommit it is checked
+transaction back), or when `SET CONSTRAINTS ... IMMEDIATE` names it (constraint triggers too, see
+[Triggers](#triggers)); in autocommit it is checked
 when the statement ends. `SET CONSTRAINTS` naming a missing constraint is `42704`, one that is
 not deferrable `42809`, and outside a transaction block it warns and does nothing. A transaction
-holds at most 4,194,304 deferred checks (`54000`). `DEFERRABLE` unique keys and primary keys are
+holds at most 4,194,304 deferred checks and triggers (`54000`). `DEFERRABLE` unique keys and primary keys are
 recorded and checked immediately. A child is found
 through an index on its key columns when there is one: create one on large children, as in
 PostgreSQL. `TRUNCATE` of a referenced table is `0A000`. At most 1,024 checks and 1,024 foreign
@@ -3366,7 +3367,18 @@ it, and a statement that fails in a trigger leaves nothing behind.
   [Functions, procedures and DO blocks](#functions-procedures-and-do-blocks)) with `NEW`, `OLD`
   and the `TG_*` variables: a `BEFORE` row trigger returning `NULL` skips the row and one
   returning a record changes it, and `CREATE TRIGGER` checks that the function exists (`42883`)
-  and returns `trigger` (`42P17`).
+  and returns `trigger` (`42P17`). `AFTER ... FOR EACH ROW` triggers fire when the statement has
+  written all its rows, in the order the rows changed, and see all of them; their `WHEN` is decided
+  as each row is written. `REFERENCING` gives them the whole statement's rows too (`0A000` on a
+  partitioned table, a partition or a table that inherits).
+  `CREATE CONSTRAINT TRIGGER name AFTER event [OR ...] ON table [FROM other] [[NOT] DEFERRABLE]
+  [INITIALLY {IMMEDIATE | DEFERRED}] FOR EACH ROW [WHEN (condition)] EXECUTE FUNCTION
+  name(arguments)` makes one that can wait: deferred by its declaration or by `SET CONSTRAINTS`, it
+  fires at `COMMIT` or `PREPARE TRANSACTION`, in the order the rows changed among the deferred
+  foreign key checks, and an error there rolls the transaction back. What it writes may defer more,
+  which fires before the transaction ends. Rolling back to a savepoint forgets what was deferred
+  after it. A table with triggers still waiting can't be altered, truncated or dropped (`55006`),
+  and dropping the `FROM` table drops the trigger.
   `pg_trigger`, `pg_get_triggerdef` and `information_schema.triggers` list triggers of every
   dialect.
 - **Oracle:** `CREATE [OR REPLACE] [EDITIONABLE | NONEDITIONABLE] TRIGGER name {BEFORE | AFTER |

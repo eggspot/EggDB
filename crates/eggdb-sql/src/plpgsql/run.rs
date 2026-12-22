@@ -1618,6 +1618,7 @@ impl<'r> Run<'r> {
         self.close_ended_cursors();
         let mark = self.undo.begin();
         let settings_mark = crate::routine_settings::mark();
+        let deferred_mark = crate::deferred_checks::statement_mark();
         let cursors = self.cursors.len();
         let error = match self.steps(&block.steps) {
             Ok(flow) => {
@@ -1638,6 +1639,7 @@ impl<'r> Run<'r> {
         };
         crate::routine_settings::undo_since(settings_mark);
         self.undo.roll_back(self.writer.get(), mark)?;
+        crate::deferred_checks::rewind_statement(deferred_mark);
         self.cursors.truncate(cursors);
         self.failure = None;
         self.handle(handler, error)

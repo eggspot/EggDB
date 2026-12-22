@@ -564,7 +564,11 @@ pub(crate) fn constraint_definition(
         return super::relations::domain_constraints(snapshot)
             .into_iter()
             .find(|constraint| constraint.oid == oid)
-            .map(|constraint| constraint.definition());
+            .map(|constraint| constraint.definition())
+            .or_else(|| {
+                super::relations::is_trigger_constraint(snapshot, oid)
+                    .then(|| "TRIGGER".to_owned())
+            });
     };
     let table = snapshot.relations.get(constraint.table)?.table()?;
     Some(match constraint.source {

@@ -7,10 +7,13 @@ use crate::notifications::Notifications;
 use crate::plpgsql::{TransactionControl, TransactionEnd};
 use crate::sequences;
 use crate::session::QueryResult;
+use crate::settings::Settings;
 use crate::store::{
     BoxedWrite, EntryVisitor, ErasedStore, KeyValueRead, KeyValueWrite, ScanDirection,
 };
 use crate::temporary::{TemporaryObjects, TemporaryRead, TemporaryWrite};
+use crate::triggers::SettleUntil;
+use std::sync::Arc;
 
 pub(super) struct NonatomicWrite<'a, 's> {
     store: &'s dyn ErasedStore,
@@ -18,6 +21,7 @@ pub(super) struct NonatomicWrite<'a, 's> {
     objects: &'a mut TemporaryObjects,
     notifications: &'a mut Notifications,
     read_only_command: Option<&'a str>,
+    settings: Arc<Settings>,
 }
 
 fn no_transaction() -> SqlError {
@@ -68,23 +72,24 @@ impl NonatomicWrite<'_, '_> {
     }
 
     fn commit_current(&mut self, tables: &mut TableCache) -> SqlResult<()> {
-        self.save_sequences()?;
-        let writer = self.writer.take().ok_or_else(no_transaction)?;
         let pending = crate::deferred_checks::take_statement_pending();
         if !pending.is_empty() {
-            let checked = crate::constraints::check_pending(
-                &TemporaryRead {
-                    inner: &writer,
-                    objects: &*self.objects,
-                },
+            let settings = Arc::clone(&self.settings);
+            let settled = crate::triggers::settle_deferred(
+                &mut *self,
                 tables,
-                &pending,
+                &settings,
+                pending,
+                SettleUntil::NothingIsPending,
             );
-            if let Err(error) = checked {
+            if let Err(error) = settled {
+                let writer = self.writer.take().ok_or_else(no_transaction)?;
                 self.discard(writer);
                 return Err(error);
             }
         }
+        self.save_sequences()?;
+        let writer = self.writer.take().ok_or_else(no_transaction)?;
         if let Err(error) = writer.commit() {
             self.objects.rollback();
             self.notifications.rollback();
@@ -225,6 +230,7 @@ impl<'s> Session<'s> {
             objects: &mut self.temporary,
             notifications: &mut self.notifications,
             read_only_command,
+            settings: Arc::clone(&self.settings),
         };
         let outcome = run_nonatomic(&mut control, &mut self.tables, body);
         let Some(writer) = control.writer.take() else {

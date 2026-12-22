@@ -102,6 +102,7 @@ impl<'t> Parser<'t> {
             condition: heading.condition,
             old_table: None,
             new_table: None,
+            constraint: None,
             action: TriggerAction::PlSql { body, new, old },
             enabled: heading.enabled,
             text: self.slice(start, self.previous_end()),
@@ -112,6 +113,7 @@ impl<'t> Parser<'t> {
         Ok(Statement::CreateTrigger(Box::new(CreateTrigger {
             name,
             table: heading.table,
+            referenced: None,
             temporary: false,
             replace,
             if_not_exists: false,

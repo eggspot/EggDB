@@ -1,9 +1,10 @@
 use super::{Block, QueryResult, Session};
+use crate::deferred_checks::PendingCheck;
 use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
 use crate::store::KeyValueWrite;
-use crate::triggers::{StatementTriggerCall, TriggerAction};
+use crate::triggers::{SettleUntil, StatementTriggerCall, TriggerAction};
 use std::sync::Arc;
 
 fn transaction_ended_in_trigger() -> SqlError {
@@ -35,7 +36,12 @@ impl<'s> Session<'s> {
             self.set_savepoint(&mark)?;
         }
         let scope = crate::triggers::enter_statement(Arc::clone(&self.settings));
-        let written = self.write(command, body);
+        let settings = Arc::clone(&self.settings);
+        let written = self.write(command, |writer, tables| {
+            let result = body(writer, tables)?;
+            crate::triggers::run_queued_functions(writer, tables, &settings)?;
+            Ok(result)
+        });
         let pending = scope.take_pending();
         drop(scope);
         let opened = std::mem::take(&mut self.trigger_transaction);
@@ -70,10 +76,9 @@ impl<'s> Session<'s> {
         for call in calls {
             match &call.trigger.action {
                 TriggerAction::Batch(_) => self.run_tsql_trigger(call)?,
-                TriggerAction::Function { .. } | TriggerAction::PlSql { .. } => {
-                    self.run_function_trigger(&call)?;
-                }
-                TriggerAction::Statements(_) => return Err(statement_level_statements()),
+                TriggerAction::Function { .. }
+                | TriggerAction::PlSql { .. }
+                | TriggerAction::Statements(_) => return Err(statement_level_statements()),
             }
             if was_in_block && !self.in_block() {
                 return Err(transaction_ended_in_trigger());
@@ -82,14 +87,72 @@ impl<'s> Session<'s> {
         Ok(())
     }
 
-    fn run_function_trigger(&mut self, call: &StatementTriggerCall) -> SqlResult<()> {
+    /// Does deferred work in the open transaction. An error leaves the transaction open: the
+    /// caller rolls it back.
+    pub(super) fn settle_deferred(
+        &mut self,
+        mut pending: Vec<PendingCheck>,
+        until: SettleUntil,
+    ) -> SqlResult<()> {
+        const COMMAND: &str = "SET CONSTRAINTS";
+        loop {
+            let settings = Arc::clone(&self.settings);
+            crate::deferred_checks::enter(&self.deferred.modes);
+            let settled = self.write_firing_triggers(COMMAND, |writer, tables| {
+                crate::triggers::settle_deferred(writer, tables, &settings, pending, until)?;
+                Ok(QueryResult::command(COMMAND))
+            });
+            let deferred_meanwhile = crate::deferred_checks::leave();
+            settled?;
+            if until == SettleUntil::TheseAreDone {
+                return self.deferred.add(deferred_meanwhile);
+            }
+            if deferred_meanwhile.is_empty() {
+                return Ok(());
+            }
+            pending = deferred_meanwhile;
+        }
+    }
+
+    /// Does everything the transaction deferred, before it ends, when some of it is a trigger:
+    /// a trigger may write, so it needs the transaction still open.
+    pub(super) fn fire_deferred_triggers(&mut self) -> SqlResult<()> {
+        if !matches!(self.block, Block::Writing(_)) || !self.deferred.fires_triggers() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.deferred.pending);
+        self.settle_deferred(pending, SettleUntil::NothingIsPending)
+    }
+
+    /// [`Self::fire_deferred_triggers`] for a commit that no statement asked for, such as the
+    /// end of a request: the triggers get the surroundings a statement gives them.
+    pub(super) fn fire_deferred_triggers_between_statements(&mut self) -> SqlResult<()> {
+        if !self.deferred.fires_triggers() {
+            return Ok(());
+        }
         let settings = Arc::clone(&self.settings);
-        let tag = call.event.keyword();
-        self.write_firing_triggers(tag, |writer, tables| {
-            crate::triggers::run_statement_function(writer, tables, &settings, call)?;
-            Ok(QueryResult::command(tag))
-        })?;
-        Ok(())
+        let _cancel = crate::cancel::enter(&self.cancel);
+        let _deadline = crate::cancel::enter_deadline(self.statement_timeout(), self.deadline);
+        let _advisory = crate::advisory_locks::enter(&self.advisory_locks, true);
+        let _clock = crate::datetime::enter_statement(settings.time_zone);
+        let _regex = crate::regex::enter_statement();
+        let _notify = crate::notifications::enter_statement();
+        let _bytes = crate::bytea::enter_dialect(self.dialect);
+        let _values = crate::memory::enter_value_limit(self.max_value_bytes);
+        let _rows = crate::memory::enter_row_limit(self.max_row_bytes);
+        let _path = self.enter_search_path(&settings);
+        let _types = crate::user_types::enter(None);
+        let _constraints = self.enter_constraints();
+        let _catalog = crate::pg_catalog::enter_statement(false, &settings);
+        self.enter_sequences(true);
+        let fired = self.fire_deferred_triggers();
+        self.leave_sequences();
+        if fired.is_ok() {
+            for notification in crate::notifications::take_raised() {
+                self.notifications.queue(notification, true)?;
+            }
+        }
+        fired
     }
 
     fn finish_trigger_transaction(&mut self, commit: bool) -> SqlResult<()> {
@@ -100,29 +163,31 @@ impl<'s> Session<'s> {
             self.temporary.rollback();
             return writer.rollback();
         }
-        let pending = crate::deferred_checks::take_statement_pending();
-        if !pending.is_empty() {
-            let checked = crate::constraints::check_pending(
-                &crate::temporary::TemporaryRead {
-                    inner: &writer,
-                    objects: &self.temporary,
-                },
-                &mut self.tables,
-                &pending,
-            );
-            if let Err(error) = checked {
+        self.commit_statement(writer)
+    }
+
+    /// Fires the triggers a statement of its own transaction deferred, on its `writer`, which
+    /// comes back unless it was rolled back.
+    pub(super) fn settle_statement(
+        &mut self,
+        writer: Box<dyn crate::store::BoxedWrite + 's>,
+        pending: Vec<PendingCheck>,
+    ) -> SqlResult<Box<dyn crate::store::BoxedWrite + 's>> {
+        let outer = std::mem::replace(&mut self.block, Block::Writing(writer));
+        let settled = self.settle_deferred(pending, SettleUntil::NothingIsPending);
+        let ended = std::mem::replace(&mut self.block, outer);
+        let Block::Writing(writer) = ended else {
+            return Err(settled.err().unwrap_or_else(transaction_ended_in_trigger));
+        };
+        match settled {
+            Ok(()) => Ok(writer),
+            Err(error) => {
                 let _ = writer.rollback();
                 self.temporary.rollback();
-                return Err(error);
+                crate::activity::rolled_back();
+                Err(error)
             }
         }
-        if let Err(error) = writer.commit() {
-            self.temporary.rollback();
-            return Err(error);
-        }
-        self.temporary.commit();
-        crate::sequences::mark_changes_committed();
-        Ok(())
     }
 
     pub(super) fn in_trigger_dialect<T>(

@@ -749,6 +749,7 @@ pub(crate) fn erase_tables(
     let with_partitions = crate::partitions::with_descendants(writer, tables, names)?;
     let names = with_partitions.as_deref().unwrap_or(names);
     let partitions = crate::partitions::catalog(writer, tables)?;
+    crate::triggers::remove_triggers_from(writer, names)?;
     for name in names {
         let Some(dropped) = tables.table(writer, &name.text)? else {
             continue;

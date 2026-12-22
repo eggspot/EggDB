@@ -758,11 +758,6 @@ fn every_kind_eggdb_cannot_create_yet_is_reported_with_its_name() {
             "public.total(…)",
         ),
         (
-            "CREATE CONSTRAINT TRIGGER c AFTER INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION f();",
-            "trigger",
-            "c on public.t",
-        ),
-        (
             "CREATE RULE r AS ON INSERT TO public.t DO INSTEAD NOTHING;",
             "rule",
             "r on public.t",

@@ -1,17 +1,23 @@
 use super::{NAMESPACE, Reader, dialect_code, dialect_of, put_bytes, put_varint};
 use crate::error::SqlResult;
 use crate::triggers::{
-    MAX_TRIGGER_TEXT, MAX_TRIGGERS_PER_TABLE, TableTriggers, TriggerAction, TriggerDefinition,
-    TriggerEvents, TriggerLevel, TriggerTiming,
+    ConstraintTrigger, MAX_TRIGGER_TEXT, MAX_TRIGGERS_PER_TABLE, TableTriggers, TriggerAction,
+    TriggerDefinition, TriggerEvents, TriggerLevel, TriggerTiming,
 };
 
 pub(super) const TRIGGER_SPACE: u8 = 0x0B;
 const RECORD_VERSION: u8 = 1;
+const CONSTRAINT_TRIGGER_VERSION: u8 = 2;
 const ENABLED_FLAG: u8 = 1;
 const CONDITION_FLAG: u8 = 2;
 const OLD_TABLE_FLAG: u8 = 4;
 const NEW_TABLE_FLAG: u8 = 8;
-const KNOWN_FLAGS: u8 = ENABLED_FLAG | CONDITION_FLAG | OLD_TABLE_FLAG | NEW_TABLE_FLAG;
+const CONSTRAINT_FLAG: u8 = 16;
+const DEFERRABLE_FLAG: u8 = 32;
+const INITIALLY_DEFERRED_FLAG: u8 = 64;
+const REFERENCED_FLAG: u8 = 128;
+const VERSION_1_FLAGS: u8 = ENABLED_FLAG | CONDITION_FLAG | OLD_TABLE_FLAG | NEW_TABLE_FLAG;
+const CONSTRAINT_ONLY_FLAGS: u8 = DEFERRABLE_FLAG | INITIALLY_DEFERRED_FLAG | REFERENCED_FLAG;
 const STATEMENTS_ACTION: u8 = 1;
 const BATCH_ACTION: u8 = 2;
 const FUNCTION_ACTION: u8 = 3;
@@ -66,7 +72,15 @@ fn put_text(out: &mut Vec<u8>, text: &str) {
 }
 
 pub(crate) fn encode_triggers(triggers: &TableTriggers) -> Vec<u8> {
-    let mut out = vec![RECORD_VERSION];
+    let has_constraint_trigger = triggers
+        .triggers
+        .iter()
+        .any(|trigger| trigger.constraint.is_some());
+    let mut out = vec![if has_constraint_trigger {
+        CONSTRAINT_TRIGGER_VERSION
+    } else {
+        RECORD_VERSION
+    }];
     put_varint(&mut out, triggers.triggers.len() as u64);
     for trigger in &triggers.triggers {
         encode_trigger(&mut out, trigger);
@@ -93,6 +107,18 @@ fn encode_trigger(out: &mut Vec<u8>, trigger: &TriggerDefinition) {
     if trigger.new_table.is_some() {
         flags |= NEW_TABLE_FLAG;
     }
+    if let Some(constraint) = &trigger.constraint {
+        flags |= CONSTRAINT_FLAG;
+        if constraint.deferrable {
+            flags |= DEFERRABLE_FLAG;
+        }
+        if constraint.initially_deferred {
+            flags |= INITIALLY_DEFERRED_FLAG;
+        }
+        if constraint.referenced.is_some() {
+            flags |= REFERENCED_FLAG;
+        }
+    }
     out.push(flags);
     put_varint(out, trigger.columns.len() as u64);
     for column in &trigger.columns {
@@ -103,6 +129,13 @@ fn encode_trigger(out: &mut Vec<u8>, trigger: &TriggerDefinition) {
         .flatten()
     {
         put_text(out, text);
+    }
+    if let Some(referenced) = trigger
+        .constraint
+        .as_ref()
+        .and_then(|constraint| constraint.referenced.as_ref())
+    {
+        put_text(out, referenced);
     }
     match &trigger.action {
         TriggerAction::Statements(text) => {
@@ -139,14 +172,17 @@ fn bounded_text(reader: &mut Reader<'_>) -> SqlResult<String> {
     Ok(text)
 }
 
-fn decode_trigger(reader: &mut Reader<'_>) -> SqlResult<TriggerDefinition> {
+fn decode_trigger(reader: &mut Reader<'_>, version: u8) -> SqlResult<TriggerDefinition> {
     let name = reader.plain_name()?;
     let dialect = dialect_of(reader.byte()?).ok_or_else(|| reader.damaged())?;
     let timing = timing_of(reader.byte()?).ok_or_else(|| reader.damaged())?;
     let events = TriggerEvents::from_bits(reader.byte()?).ok_or_else(|| reader.damaged())?;
     let level = level_of(reader.byte()?).ok_or_else(|| reader.damaged())?;
     let flags = reader.byte()?;
-    if flags & !KNOWN_FLAGS != 0 {
+    if version < CONSTRAINT_TRIGGER_VERSION && flags & !VERSION_1_FLAGS != 0 {
+        return Err(reader.damaged());
+    }
+    if flags & CONSTRAINT_FLAG == 0 && flags & CONSTRAINT_ONLY_FLAGS != 0 {
         return Err(reader.damaged());
     }
     let column_count = reader.count()?;
@@ -169,6 +205,19 @@ fn decode_trigger(reader: &mut Reader<'_>) -> SqlResult<TriggerDefinition> {
     };
     let new_table = if flags & NEW_TABLE_FLAG != 0 {
         Some(reader.plain_name()?)
+    } else {
+        None
+    };
+    let constraint = if flags & CONSTRAINT_FLAG != 0 {
+        Some(ConstraintTrigger {
+            referenced: if flags & REFERENCED_FLAG != 0 {
+                Some(reader.name()?)
+            } else {
+                None
+            },
+            deferrable: flags & DEFERRABLE_FLAG != 0,
+            initially_deferred: flags & INITIALLY_DEFERRED_FLAG != 0,
+        })
     } else {
         None
     };
@@ -205,6 +254,7 @@ fn decode_trigger(reader: &mut Reader<'_>) -> SqlResult<TriggerDefinition> {
         condition,
         old_table,
         new_table,
+        constraint,
         action,
         enabled: flags & ENABLED_FLAG != 0,
         text,
@@ -217,7 +267,7 @@ fn decode_trigger(reader: &mut Reader<'_>) -> SqlResult<TriggerDefinition> {
 
 pub(crate) fn decode_triggers(table: &str, bytes: &[u8]) -> SqlResult<TableTriggers> {
     let mut reader = Reader::new(bytes, "trigger definitions");
-    reader.version()?;
+    let version = reader.version_up_to(CONSTRAINT_TRIGGER_VERSION)?;
     if table.is_empty() || !crate::schemas::is_well_formed(table) {
         return Err(reader.damaged());
     }
@@ -227,7 +277,7 @@ pub(crate) fn decode_triggers(table: &str, bytes: &[u8]) -> SqlResult<TableTrigg
     }
     let mut triggers: Vec<TriggerDefinition> = Vec::with_capacity(count);
     for _ in 0..count {
-        let trigger = decode_trigger(&mut reader)?;
+        let trigger = decode_trigger(&mut reader, version)?;
         if triggers.iter().any(|known| known.name == trigger.name) {
             return Err(reader.damaged());
         }

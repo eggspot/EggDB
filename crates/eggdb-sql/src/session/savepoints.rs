@@ -1,11 +1,13 @@
 use super::{Block, Session};
 use crate::ast::{Name, SavepointCommand};
+use crate::deferred_checks::{DeferralModes, PendingCheck};
 use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::session::QueryResult;
 use crate::settings::SavedSettings;
 use crate::store::{EntryVisitor, KeyValueRead, KeyValueWrite, ScanDirection};
 
+use std::sync::Arc;
 use std::time::Duration;
 
 const MOST_SAVEPOINTS: usize = 4096;
@@ -91,6 +93,20 @@ struct Mark {
     name: String,
     undo_at: usize,
     settings: Option<SavedSettings>,
+    deferral: DeferralModes,
+    deferred_count: usize,
+    deferred_before_settling: Option<Arc<Vec<PendingCheck>>>,
+}
+
+impl Mark {
+    fn deferred(&self, now: Vec<PendingCheck>) -> Vec<PendingCheck> {
+        let mut pending = match &self.deferred_before_settling {
+            Some(before) => before.as_ref().clone(),
+            None => now,
+        };
+        pending.truncate(self.deferred_count);
+        pending
+    }
 }
 
 #[derive(Debug, Default)]
@@ -102,6 +118,18 @@ pub(super) struct Savepoints {
 }
 
 impl Savepoints {
+    /// Keeps `pending`, the work deferred so far, for the savepoints set before `SET CONSTRAINTS
+    /// ... IMMEDIATE` does some of it: rolling back to one of them puts that work back.
+    pub(super) fn keep_deferred(&mut self, pending: &[PendingCheck]) {
+        let mut kept = None;
+        for mark in &mut self.marks {
+            if mark.deferred_before_settling.is_none() {
+                let kept = kept.get_or_insert_with(|| Arc::new(pending.to_vec()));
+                mark.deferred_before_settling = Some(Arc::clone(kept));
+            }
+        }
+    }
+
     pub(super) fn is_active(&self) -> bool {
         !self.marks.is_empty()
     }
@@ -518,6 +546,9 @@ impl Session<'_> {
             name: name.text.clone(),
             undo_at,
             settings,
+            deferral: self.deferred.modes.clone(),
+            deferred_count: self.deferred.pending.len(),
+            deferred_before_settling: None,
         });
         Ok(QueryResult::command("SAVEPOINT"))
     }
@@ -541,6 +572,8 @@ impl Session<'_> {
             let settings = std::sync::Arc::make_mut(&mut self.settings);
             self.transaction_settings.restore(settings, saved);
         }
+        self.deferred.modes = mark.deferral.clone();
+        self.deferred.pending = mark.deferred(std::mem::take(&mut self.deferred.pending));
         match &mut self.block {
             Block::Writing(writer) => {
                 let mut routed = crate::temporary::TemporaryWrite {

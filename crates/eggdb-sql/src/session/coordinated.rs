@@ -44,10 +44,19 @@ impl Session<'_> {
                 Err(aborted_block())
             }
             Block::Writing(_) if !self.block_is_implicit => {
+                self.settle_before_coordinated_end()?;
                 self.prepare_transaction(gid).map(|_| true)
             }
             _ => self.commit().map(|_| false),
         }
+    }
+
+    fn settle_before_coordinated_end(&mut self) -> SqlResult<()> {
+        if let Err(error) = self.fire_deferred_triggers_between_statements() {
+            self.rollback()?;
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Ends the open transaction block as a coordinator decided in one phase: commits it when
@@ -62,6 +71,7 @@ impl Session<'_> {
             _ => {}
         }
         if commit {
+            self.settle_before_coordinated_end()?;
             self.commit().map(drop)
         } else {
             self.rollback().map(drop)

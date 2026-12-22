@@ -397,9 +397,8 @@ fn transition_tables_are_checked_when_the_trigger_is_created() {
         "CREATE TRIGGER per_row AFTER INSERT ON items REFERENCING NEW TABLE AS added \
          FOR EACH ROW EXECUTE FUNCTION summary()",
     );
-    let error = refusal(&mut session, "INSERT INTO items VALUES (1, 'pen', 2)");
-    assert_eq!(error.state().code(), "0A000");
-    assert!(rows(&mut session, "SELECT id FROM items").is_empty());
+    answer(&mut session, "INSERT INTO items VALUES (1, 'pen', 2)");
+    assert_eq!(rows(&mut session, "SELECT id FROM items"), vec!["1"]);
 }
 
 #[test]

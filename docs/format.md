@@ -749,7 +749,9 @@ Stored values are kept exactly as the key space stores them, a time to live incl
   one record per table or view (catalog prefix, `0x0B`, the table's internal name) holding all
   its triggers in firing order, with record version 1 (D157); an Oracle trigger's action is
   its PL/SQL block as written plus the names `REFERENCING` gives the new and old rows (action
-  code 4). Functions and procedures are one
+  code 4). Record version 2 is written only for a table with a constraint trigger: the trigger's
+  flags byte then also has 16 (it is one), 32 (`DEFERRABLE`), 64 (`INITIALLY DEFERRED`) and 128
+  (the internal name of the table its `FROM` names follows the transition tables' names). Functions and procedures are one
   record per name (catalog prefix, `0x0C`, the routine's internal name) holding every overload's
   dialect, kind, identity and `CREATE` text, with record version 1 (D158); Transact-SQL
   procedures and functions are the same records with SQL Server's dialect code, one per name
