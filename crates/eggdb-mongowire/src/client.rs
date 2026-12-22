@@ -402,6 +402,7 @@ impl MongoClient {
             .filter(|count| *count >= 4096)
             .ok_or_else(|| protocol("no acceptable iteration count in the server-first message"))?;
         let mut salted = [0u8; 32];
+        let password = eggdb_auth::scram::prepared_password(password);
         eggdb_crypto::pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations, &mut salted);
         let client_key = eggdb_crypto::hmac_sha256(&salted, b"Client Key");
         let server_key = eggdb_crypto::hmac_sha256(&salted, b"Server Key");

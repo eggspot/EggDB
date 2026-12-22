@@ -8,6 +8,9 @@ The tables in this crate are generated from the Unicode Consortium's data files:
 | `src/ducet.bin` | the Default Unicode Collation Element Table 16.0.0 (`allkeys.txt`) | `scripts/unicode/generate_collation.py` |
 | `src/east_asian.bin` | CLDR 46's Chinese, Japanese and Korean collation rules | `scripts/unicode/generate_east_asian.py` |
 
+`src/stringprep_tables.rs` holds the tables of RFC 3454, as Python's `stringprep` module carries
+them, written by `scripts/unicode/generate_stringprep.py`.
+
 The language tailorings in `src/tailoring.rs` follow CLDR's collation rules. The code is our own.
 The data is used under the Unicode License:
 

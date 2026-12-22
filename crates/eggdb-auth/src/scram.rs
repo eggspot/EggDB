@@ -29,6 +29,12 @@ pub struct ScramVerifier {
     server_key: [u8; SHA256_DIGEST_BYTES],
 }
 
+/// The form of `password` that SCRAM-SHA-256 derives its keys from, on both ends: SASLprep's, or
+/// the password itself when SASLprep refuses it.
+pub fn prepared_password(password: &str) -> std::borrow::Cow<'_, str> {
+    eggdb_text::saslprep(password)
+}
+
 impl fmt::Debug for ScramVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ScramVerifier")
@@ -38,6 +44,11 @@ impl fmt::Debug for ScramVerifier {
 }
 
 impl ScramVerifier {
+    /// Derives the verifier of the text `password`, which SASLprep prepares first, as RFC 5802 asks.
+    pub fn of_password(password: &str, salt: &[u8], iterations: u32) -> Self {
+        Self::derive(prepared_password(password).as_bytes(), salt, iterations)
+    }
+
     /// Derives the verifier of `password` with `salt` over `iterations` rounds of PBKDF2, at
     /// least [`MIN_SCRAM_ITERATIONS`].
     pub fn derive(password: &[u8], salt: &[u8], iterations: u32) -> Self {

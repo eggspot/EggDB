@@ -381,6 +381,9 @@ impl<'t> Lexer<'t> {
                 let bits = crate::bit_strings::digits(&digits, matches!(byte, b'x' | b'X'))?;
                 Ok(TokenKind::Binary(bits.into()))
             }
+            b'u' | b'U' if self.peek(1) == Some(b'&') && matches!(self.peek(2), Some(b'\'' | b'"')) => {
+                self.unicode_constant()
+            }
             _ if is_identifier_start(byte) => Ok(self.word()),
             _ if is_operator_char(byte) => Ok(self.operator()),
             _ => {
@@ -642,79 +645,188 @@ impl<'t> Lexer<'t> {
         {
             let value = &self.text[self.at..self.at + length];
             self.at += length + 1;
+            if self.continues_string() {
+                return self.string_from(value.as_bytes().to_vec(), start, escapes);
+            }
             return Ok(TokenKind::String(Cow::Borrowed(value)));
         }
-        let mut value = String::new();
+        self.string_from(Vec::new(), start, escapes)
+    }
+
+    /// Reads a string to its end after the opening quote, `value` being what came before.
+    fn string_from(&mut self, mut value: Vec<u8>, start: usize, escapes: bool) -> SqlResult<TokenKind<'t>> {
         loop {
-            let Some(rest) = self.text.get(self.at..) else {
+            let Some(byte) = self.peek(0) else {
                 return Err(unterminated(self.text, start, "quoted string"));
             };
-            let mut chars = rest.chars();
-            let Some(character) = chars.next() else {
-                return Err(unterminated(self.text, start, "quoted string"));
-            };
-            self.at += character.len_utf8();
-            match character {
-                '\'' if self.peek(0) == Some(b'\'') => {
+            self.at += 1;
+            match byte {
+                b'\'' if self.peek(0) == Some(b'\'') => {
                     self.at += 1;
-                    value.push('\'');
+                    value.push(b'\'');
                 }
-                '\'' => return Ok(TokenKind::String(Cow::Owned(value))),
-                '\\' if escapes => self.escape(&mut value, start)?,
-                _ => value.push(character),
+                b'\'' => {
+                    if !self.continues_string() {
+                        return Ok(TokenKind::String(Cow::Owned(utf8_text(value, start)?)));
+                    }
+                }
+                b'\\' if escapes => self.escape(&mut value, start)?,
+                _ => value.push(byte),
             }
         }
     }
 
-    fn escape(&mut self, value: &mut String, start: usize) -> SqlResult<()> {
+    /// Moves into the next part of the same string: PostgreSQL joins constants when only white
+    /// space with a line break stands between them.
+    fn continues_string(&mut self) -> bool {
+        if self.dialect != Dialect::PostgreSql {
+            return false;
+        }
+        let end = self.at;
+        let mut breaks_line = false;
+        loop {
+            match self.peek(0) {
+                Some(b'\n' | b'\r') => {
+                    breaks_line = true;
+                    self.at += 1;
+                }
+                Some(byte) if byte.is_ascii_whitespace() => self.at += 1,
+                Some(b'-') if self.peek(1) == Some(b'-') => self.skip_line(),
+                Some(b'\'') if breaks_line => {
+                    self.at += 1;
+                    return true;
+                }
+                _ => {
+                    self.at = end;
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Reads up to `most` digits of `radix`, and gives their value and how many there were.
+    fn escape_digits(&mut self, radix: u32, most: usize) -> (u32, usize) {
+        let mut code = 0u32;
+        let mut count = 0;
+        while count < most
+            && let Some(digit) = self.peek(0).and_then(|byte| char::from(byte).to_digit(radix))
+        {
+            code = code * radix + digit;
+            count += 1;
+            self.at += 1;
+        }
+        (code, count)
+    }
+
+    fn unicode_escape(&mut self, letter: u8, start: usize) -> SqlResult<u32> {
+        let length = if letter == b'u' { 4 } else { 8 };
+        let (code, count) = self.escape_digits(16, length);
+        if count < length {
+            return Err(SqlError::new(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode escape")
+                .with_hint("Unicode escapes must be \\uXXXX or \\UXXXXXXXX.")
+                .at(start));
+        }
+        Ok(code)
+    }
+
+    fn escape(&mut self, value: &mut Vec<u8>, start: usize) -> SqlResult<()> {
         let Some(byte) = self.peek(0) else {
             return Err(unterminated(self.text, start, "quoted string"));
         };
         self.at += 1;
-        let character = match byte {
-            b'b' => '\u{8}',
-            b'f' => '\u{c}',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
-            b'x' => {
-                let mut code = 0u32;
-                let mut count = 0;
-                while count < 2 {
-                    let Some(digit) = self.peek(0).and_then(|byte| (byte as char).to_digit(16))
-                    else {
-                        break;
-                    };
-                    code = code * 16 + digit;
-                    count += 1;
-                    self.at += 1;
-                }
-                if count == 0 {
-                    'x'
-                } else {
-                    escaped_byte(code, start)?
-                }
-            }
-            b'0'..=b'7' | b'u' | b'U' => {
-                return Err(SqlError::not_supported(
-                    "octal and Unicode escapes in E'' strings are not supported yet",
-                )
-                .at(start));
-            }
-            _ => {
+        match byte {
+            b'b' => value.push(0x08),
+            b'f' => value.push(0x0C),
+            b'n' => value.push(b'\n'),
+            b'r' => value.push(b'\r'),
+            b't' => value.push(b'\t'),
+            b'x' => match self.escape_digits(16, 2) {
+                (_, 0) => value.push(b'x'),
+                (code, _) => value.push(escaped_byte(code, start)?),
+            },
+            b'0'..=b'7' => {
                 self.at -= 1;
-                let Some(character) = self.text[self.at..].chars().next() else {
-                    return Err(unterminated(self.text, start, "quoted string"));
-                };
-                self.at += character.len_utf8();
-                character
+                let (code, _) = self.escape_digits(8, 3);
+                value.push(escaped_byte(code, start)?);
             }
-        };
-        value.push(character);
+            b'u' | b'U' => {
+                let mut code = self.unicode_escape(byte, start)?;
+                if is_high_surrogate(code) {
+                    let next = self.peek(1).filter(|_| self.peek(0) == Some(b'\\'));
+                    let Some(letter @ (b'u' | b'U')) = next else {
+                        return Err(broken_surrogate_pair(start));
+                    };
+                    self.at += 2;
+                    let low = self.unicode_escape(letter, start)?;
+                    code = joined_surrogates(code, low).ok_or_else(|| broken_surrogate_pair(start))?;
+                }
+                push_character(value, escaped_character(code, start)?);
+            }
+            _ => value.push(byte),
+        }
         Ok(())
     }
 
+    /// `U&'...'` or `U&"..."`, with the `UESCAPE` that may follow.
+    fn unicode_constant(&mut self) -> SqlResult<TokenKind<'t>> {
+        let start = self.at;
+        self.at += 2;
+        let quoted_name = self.peek(0) == Some(b'"');
+        let written = if quoted_name {
+            self.delimited_name()?
+        } else {
+            match self.string(false)? {
+                TokenKind::String(text) => text.into_owned(),
+                _ => return Err(SqlError::syntax("syntax error in a Unicode string", start)),
+            }
+        };
+        let escape = self.unicode_escape_character()?;
+        let text = without_unicode_escapes(&written, escape, start)?;
+        Ok(if quoted_name {
+            TokenKind::QuotedIdentifier(truncated_identifier(text))
+        } else {
+            TokenKind::String(Cow::Owned(text))
+        })
+    }
+
+    fn unicode_escape_character(&mut self) -> SqlResult<char> {
+        const CLAUSE: &str = "uescape";
+        let end = self.at;
+        self.skip_space_and_comments()?;
+        let written = self.text.get(self.at..self.at + CLAUSE.len());
+        let named = written.is_some_and(|word| word.eq_ignore_ascii_case(CLAUSE))
+            && !self.peek(CLAUSE.len()).is_some_and(is_identifier_part);
+        if !named {
+            self.at = end;
+            return Ok('\\');
+        }
+        self.at += CLAUSE.len();
+        self.skip_space_and_comments()?;
+        let start = self.at;
+        if self.peek(0) != Some(b'\'') {
+            return Err(SqlError::syntax("UESCAPE must be followed by a simple string literal", start));
+        }
+        let TokenKind::String(text) = self.string(false)? else {
+            return Err(SqlError::syntax("UESCAPE must be followed by a simple string literal", start));
+        };
+        let mut characters = text.chars();
+        match (characters.next(), characters.next()) {
+            (Some(escape), None)
+                if !escape.is_ascii_hexdigit()
+                    && !escape.is_ascii_whitespace()
+                    && !matches!(escape, '+' | '\'' | '"') =>
+            {
+                Ok(escape)
+            }
+            _ => Err(SqlError::syntax("invalid Unicode escape character", start)),
+        }
+    }
+
     fn quoted_identifier(&mut self) -> SqlResult<TokenKind<'t>> {
+        Ok(TokenKind::QuotedIdentifier(truncated_identifier(self.delimited_name()?)))
+    }
+
+    fn delimited_name(&mut self) -> SqlResult<String> {
         let start = self.at;
         self.at += 1;
         let mut name = String::new();
@@ -744,7 +856,7 @@ impl<'t> Lexer<'t> {
                 start,
             ));
         }
-        Ok(TokenKind::QuotedIdentifier(truncated_identifier(name)))
+        Ok(name)
     }
 
     fn dollar(&mut self) -> SqlResult<TokenKind<'t>> {
@@ -801,15 +913,99 @@ impl<'t> Lexer<'t> {
     }
 }
 
-fn escaped_byte(code: u32, start: usize) -> SqlResult<char> {
-    match char::from_u32(code) {
-        Some(character) if code != 0 && code < 0x80 => Ok(character),
-        _ => Err(SqlError::new(
-            SqlState::INVALID_ESCAPE_SEQUENCE,
-            format!("invalid byte sequence for encoding \"UTF8\": 0x{code:02x}"),
-        )
-        .at(start)),
+fn escaped_byte(code: u32, start: usize) -> SqlResult<u8> {
+    let byte = (code & 0xFF) as u8;
+    if byte == 0 {
+        return Err(invalid_utf8(&[0]).at(start));
     }
+    Ok(byte)
+}
+
+fn invalid_utf8(bytes: &[u8]) -> SqlError {
+    let shown: Vec<String> = bytes.iter().map(|byte| format!("0x{byte:02x}")).collect();
+    SqlError::new(
+        SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+        format!("invalid byte sequence for encoding \"UTF8\": {}", shown.join(" ")),
+    )
+}
+
+fn utf8_text(bytes: Vec<u8>, start: usize) -> SqlResult<String> {
+    String::from_utf8(bytes).map_err(|error| {
+        let rest = error.as_bytes().get(error.utf8_error().valid_up_to()..).unwrap_or_default();
+        let length = match rest.first() {
+            Some(0xC0..=0xDF) => 2,
+            Some(0xE0..=0xEF) => 3,
+            Some(0xF0..=0xF7) => 4,
+            _ => 1,
+        };
+        invalid_utf8(&rest[..length.min(rest.len())]).at(start)
+    })
+}
+
+fn push_character(value: &mut Vec<u8>, character: char) {
+    value.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
+fn is_high_surrogate(code: u32) -> bool {
+    (0xD800..0xDC00).contains(&code)
+}
+
+fn joined_surrogates(high: u32, low: u32) -> Option<u32> {
+    (0xDC00..0xE000)
+        .contains(&low)
+        .then(|| 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+}
+
+fn broken_surrogate_pair(start: usize) -> SqlError {
+    SqlError::syntax("invalid Unicode surrogate pair", start)
+}
+
+fn escaped_character(code: u32, start: usize) -> SqlResult<char> {
+    if (0xD800..0xE000).contains(&code) {
+        return Err(broken_surrogate_pair(start));
+    }
+    char::from_u32(code)
+        .filter(|&character| character != '\0')
+        .ok_or_else(|| SqlError::syntax("invalid Unicode escape value", start))
+}
+
+/// `text` of a `U&` constant with `\XXXX` and `\+XXXXXX`, written with `escape`, replaced by the
+/// characters they name.
+fn without_unicode_escapes(text: &str, escape: char, start: usize) -> SqlResult<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    let mut high = None;
+    while let Some(character) = characters.next() {
+        let escaped = character == escape && characters.next_if_eq(&escape).is_none();
+        if !escaped {
+            if high.is_some() {
+                return Err(broken_surrogate_pair(start));
+            }
+            out.push(character);
+            continue;
+        }
+        let length = if characters.next_if_eq(&'+').is_some() { 6 } else { 4 };
+        let mut code = 0;
+        for _ in 0..length {
+            let digit = characters.next().and_then(|digit| digit.to_digit(16)).ok_or_else(|| {
+                SqlError::syntax("invalid Unicode escape", start)
+                    .with_hint("Unicode escapes must be \\XXXX or \\+XXXXXX.")
+            })?;
+            code = code * 16 + digit;
+        }
+        match high.take() {
+            Some(first) => {
+                let joined = joined_surrogates(first, code).ok_or_else(|| broken_surrogate_pair(start))?;
+                out.push(escaped_character(joined, start)?);
+            }
+            None if is_high_surrogate(code) => high = Some(code),
+            None => out.push(escaped_character(code, start)?),
+        }
+    }
+    if high.is_some() {
+        return Err(broken_surrogate_pair(start));
+    }
+    Ok(out)
 }
 
 fn unterminated(text: &str, start: usize, what: &str) -> SqlError {
@@ -917,6 +1113,53 @@ mod tests {
                 TokenKind::String("a\nbA".into()),
                 TokenKind::String("x'y".into()),
                 TokenKind::String("q".into()),
+                TokenKind::End,
+            ]
+        );
+    }
+
+    #[test]
+    fn escapes_name_bytes_and_characters() {
+        assert_eq!(
+            kinds(
+                "E'\\303\\251\\xC3\\xA9\\u00e9\\U0001F95A\\uD83E\\uDD5A\\q' U&'d\\0061t\\+000061\\\\' \
+                 U&'d!0061t!!' UESCAPE '!' U&\"\\0431b\" u & 1"
+            ),
+            vec![
+                TokenKind::String("ééé🥚🥚q".into()),
+                TokenKind::String("data\\".into()),
+                TokenKind::String("dat!".into()),
+                TokenKind::QuotedIdentifier("бb".into()),
+                TokenKind::Word("u".into()),
+                TokenKind::Operator("&"),
+                TokenKind::Integer("1"),
+                TokenKind::End,
+            ]
+        );
+        for (text, state) in [
+            ("E'\\xC3'", "22021"),
+            ("E'\\0'", "22021"),
+            ("E'\\u12'", "22025"),
+            ("E'\\uD83Ex'", "42601"),
+            ("E'\\uDD5A'", "42601"),
+            ("U&'\\00'", "42601"),
+            ("U&'\\D83E'", "42601"),
+            ("U&'a' UESCAPE '+'", "42601"),
+            ("U&'a' UESCAPE b", "42601"),
+        ] {
+            assert_eq!(tokenize(text).expect_err(text).state().code(), state, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_string_goes_on_after_a_line_break() {
+        assert_eq!(
+            kinds("'one'  -- note\n  ' two' E'\\n'\n'\\t' 'a' 'b'"),
+            vec![
+                TokenKind::String("one two".into()),
+                TokenKind::String("\n\t".into()),
+                TokenKind::String("a".into()),
+                TokenKind::String("b".into()),
                 TokenKind::End,
             ]
         );

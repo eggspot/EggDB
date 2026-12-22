@@ -1,6 +1,6 @@
 use crate::{
     Form, case_fold, compare_accent_insensitive, compare_case_insensitive, is_normalized,
-    normalize, primary_key,
+    normalize, primary_key, saslprep,
 };
 use std::cmp::Ordering;
 
@@ -17,6 +17,20 @@ fn the_four_forms_match_known_strings() {
     assert_eq!(normalize("\u{212B}", Form::Nfc), "Å");
     assert!(is_normalized("Å", Form::Nfc) && !is_normalized("A\u{30A}", Form::Nfc));
     assert_eq!(Form::named("nfkd"), Some(Form::Nfkd));
+}
+
+#[test]
+fn saslprep_gives_the_examples_of_rfc_4013_and_keeps_what_it_refuses() {
+    assert_eq!(saslprep("I\u{AD}X"), "IX");
+    assert_eq!(saslprep("user"), "user");
+    assert_eq!(saslprep("USER"), "USER");
+    assert_eq!(saslprep("\u{AA}"), "a");
+    assert_eq!(saslprep("\u{2168}"), "IX");
+    assert_eq!(saslprep("mật\u{A0}khẩu"), "mật khẩu");
+    assert_eq!(saslprep("ma\u{323}\u{302}t"), saslprep("mật"));
+    for refused in ["\u{7}", "\u{627}1", "a\u{627}", "\u{AD}", "\u{221}é"] {
+        assert_eq!(saslprep(refused), refused);
+    }
 }
 
 #[test]

@@ -142,11 +142,6 @@ impl Session<'_> {
                 .or(options.memory_limit.map(connection_share))
                 .map_or_else(MemoryBudget::default, MemoryBudget::new),
         );
-        if !password.is_ascii() {
-            return Err(usage(
-                "the password must be ASCII in this release: SASLprep, which normalizes other characters for SCRAM, is not implemented yet".to_owned(),
-            ));
-        }
         let address = options.listen.unwrap_or(SocketAddr::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             DEFAULT_PORT,
@@ -913,7 +908,7 @@ impl Session<'_> {
                 Exit::DatabaseError,
             )
         })?;
-        let verifier = ScramVerifier::derive(password.as_bytes(), &salt, MIN_SCRAM_ITERATIONS);
+        let verifier = ScramVerifier::of_password(&password, &salt, MIN_SCRAM_ITERATIONS);
         let mysql_credentials = mysql_listener
             .as_ref()
             .map(|_| eggdb_mysqlwire::MySqlCredentials::derive(password.as_bytes()));

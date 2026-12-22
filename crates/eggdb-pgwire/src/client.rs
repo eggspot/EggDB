@@ -710,7 +710,7 @@ impl PgClient {
         }
         let mut salted = [0u8; SHA256_DIGEST_BYTES];
         pbkdf2_hmac_sha256(
-            Self::password(options)?.as_bytes(),
+            eggdb_auth::scram::prepared_password(Self::password(options)?).as_bytes(),
             &salt,
             iterations,
             &mut salted,

@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 eggdb-crypto = { path = "../eggdb-crypto" }
+eggdb-text = { path = "../eggdb-text" }
 eggdb-tls = { path = "../eggdb-tls" }

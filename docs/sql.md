@@ -108,7 +108,7 @@ forms, `\df`, `\dT`, `\dD`, `\dp`, `\dx`, `\dd`, `\db`, `\dC`, `\dy`, `\dRp` and
 EggDB's catalog: see [The PostgreSQL catalog](#the-postgresql-catalog).
 
 Not yet (each fails readably or is ignored harmlessly): the catalog queries of GUI tools beyond
-psql's, and non-ASCII passwords. TLS, `LISTEN`/`NOTIFY` and stored roles have their own sections.
+psql's. TLS, `LISTEN`/`NOTIFY` and stored roles have their own sections.
 
 ## The MySQL dialect
 
@@ -933,7 +933,7 @@ What the server does:
 - **Authentication is always required**: `caching_sha2_password` (MySQL 8's default; its fast
   path) or `mysql_native_password` (MariaDB's clients use it), one user per server, and error
   1045 `Access denied for user ...` for a wrong password, answered more slowly after repeated
-  failures. Passwords must be ASCII, as for the PostgreSQL listener.
+  failures.
 - **Loopback only, without TLS (D102)**: the handshake does not offer TLS, so `mysql` and
   drivers with TLS preferred (the default) connect without it on loopback, and those requiring
   it fail. `--mysql-listen` refuses addresses that are not loopback.
@@ -5969,8 +5969,7 @@ The other differences:
 - `LIKE` and `ILIKE` match with backtracking, which takes time proportional to the text's length
   times the pattern's in the worst case (as PostgreSQL's does).
 - Some syntax PostgreSQL accepts still answers with a syntax or type error instead of `0A000`:
-  adjacent string literals on separate lines, `U&'...'` strings, octal and Unicode escapes in
-  `E'...'` strings, `CASE` branches of different types; `lower` and `upper` change case by
+  `CASE` branches of different types; `lower` and `upper` change case by
   Unicode rules, where PostgreSQL's `C` collation changes only ASCII letters.
 - Speed: a point `SELECT` by primary key takes about 1.2 times SQLite's time on an
   Apple-silicon Mac (about 0.91 on CI's Linux runners, D100), and multi-row `INSERT`s of constants about 0.9

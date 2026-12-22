@@ -3,14 +3,18 @@
 //! ([`normalize`]), full case folding ([`case_fold`]), and comparisons that ignore case
 //! ([`compare_case_insensitive`]) or case and accents ([`compare_accent_insensitive`]), with
 //! [`primary_key`] for indexing what the latter treats as equal; and the Unicode Collation
-//! Algorithm over the default table ([`compare_collated`], [`sort_key`], D1345).
+//! Algorithm over the default table ([`compare_collated`], [`sort_key`], D1345). [`saslprep`]
+//! prepares passwords for SCRAM.
 
 mod collation;
 mod east_asian;
+mod saslprep;
+mod stringprep_tables;
 mod tailoring;
 mod tables;
 
 pub use collation::{Strength, compare_collated, sort_key};
+pub use saslprep::saslprep;
 pub use tailoring::Tailoring;
 
 use std::cmp::Ordering;

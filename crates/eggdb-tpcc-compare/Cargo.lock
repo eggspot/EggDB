@@ -23,6 +23,7 @@ name = "eggdb-auth"
 version = "0.5.0"
 dependencies = [
  "eggdb-crypto",
+ "eggdb-text",
  "eggdb-tls",
 ]
 

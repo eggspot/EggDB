@@ -14,7 +14,7 @@ pub(super) fn config(
     eggdb_platform::secure_random::fill(&mut unknown_user_secret)?;
     Ok(eggdb_mongowire::ServerConfig {
         user: user.to_owned(),
-        verifier: ScramVerifier::derive(password.as_bytes(), &salt, MONGO_SCRAM_ITERATIONS),
+        verifier: ScramVerifier::of_password(password, &salt, MONGO_SCRAM_ITERATIONS),
         sha1_verifier: Some(eggdb_auth::scram_sha1::ScramSha1Verifier::for_mongodb(
             user,
             password,

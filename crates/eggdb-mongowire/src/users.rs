@@ -161,7 +161,7 @@ fn credentials(shared: &Shared<'_>, user: &str, password: &str, mechanisms: &[St
     let wants = |name: &str| mechanisms.is_empty() || mechanisms.iter().any(|mechanism| mechanism == name);
     if wants("SCRAM-SHA-256") {
         (shared.config.random)(&mut salt).map_err(|_| failure(1, "InternalError", "could not generate a salt"))?;
-        let verifier = ScramVerifier::derive(password.as_bytes(), &salt, SHA256_ITERATIONS);
+        let verifier = ScramVerifier::of_password(password, &salt, SHA256_ITERATIONS);
         credentials.insert("SCRAM-SHA-256", text(&verifier.to_stored()));
     }
     if wants("SCRAM-SHA-1") {

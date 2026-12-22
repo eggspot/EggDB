@@ -572,14 +572,10 @@ pub(crate) fn scram_verifier_text(password: &str) -> SqlResult<String> {
         })?;
         return Ok(password.to_owned());
     }
-    if !password.is_ascii() {
-        return Err(SqlError::not_supported(
-            "passwords outside ASCII need SASLprep, which is not implemented yet",
-        ));
-    }
     let mut salt = [0u8; SCRAM_SALT_BYTES];
     crate::random::fill(&mut salt)?;
     let mut salted = [0u8; 32];
+    let password = eggdb_text::saslprep(password);
     pbkdf2_hmac_sha256(password.as_bytes(), &salt, SCRAM_ITERATIONS, &mut salted);
     let stored_key = sha256(&hmac_sha256(&salted, b"Client Key"));
     let server_key = hmac_sha256(&salted, b"Server Key");
