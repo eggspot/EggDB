@@ -187,6 +187,7 @@ impl<'t> Parser<'t> {
                 self.mysql_drop_routine()?
             }
             "call" => self.call_routine()?,
+            "optimize" if self.at_mysql_optimize() => self.mysql_optimize()?,
             "load" if self.is_word_at(1, "data") || self.is_word_at(1, "xml") => {
                 self.mysql_load_data()?
             }

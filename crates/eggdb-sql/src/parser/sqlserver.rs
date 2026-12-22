@@ -877,6 +877,7 @@ impl<'t> Parser<'t> {
             "insert" if self.is_word_at(1, "bulk") => self.sqlserver_insert_bulk()?,
             "bulk" if self.is_word_at(1, "insert") => self.sqlserver_bulk_insert()?,
             "merge" => self.sqlserver_merge()?,
+            "dbcc" if self.at_sqlserver_shrink() => self.sqlserver_shrink()?,
             word if NOT_SUPPORTED_STATEMENTS.contains(&word) => {
                 return Err(not_supported(&self.keyword_text()).at(position));
             }

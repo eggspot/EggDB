@@ -33,6 +33,7 @@ mod bivariate_aggregates;
 mod bulk_load;
 mod bytea;
 mod cancel;
+mod capture_history;
 mod catalog;
 pub mod cdc;
 pub mod mfa;
@@ -220,6 +221,7 @@ mod plan_cache;
 mod plpgsql;
 mod plsql;
 mod portals;
+mod incremental_joins;
 mod incremental_views;
 mod invisible_columns;
 mod privacy;
@@ -543,7 +545,7 @@ pub use session::shard_move::{set_database_move_hook, set_shard_move_hook, set_t
 pub use attached::{AttachReader, set_attach_reader};
 pub use store::{
     ConcurrentIsolation, ConcurrentWrite, PreparedTransactionInfo, EntryVisitor, KeyValueRead, KeyValueStore, KeyValueWrite, PageLookups, CacheSummary, ScanDirection,
-    SnapshotHandle, StoreBackup, StoreFailure,
+    SnapshotHandle, StoreBackup, StoreCompaction, StoreFailure,
 };
 pub use time_zones::TimeZone;
 pub use type_affinity::TypeAffinity;

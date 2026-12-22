@@ -10,6 +10,7 @@ use eggdb::{Database, Error, ErrorKind, Options};
 use eggdb_storage::{BTree, PageSize, StorageError};
 use std::io::Read;
 use std::ops::Bound;
+use std::path::PathBuf;
 
 mod archive;
 mod audit;
@@ -844,6 +845,14 @@ impl<'a> Session<'a> {
         cache_for_command: Option<usize>,
     ) -> Result<Database, Error> {
         let options = self.database_options(access, cache_for_command);
+        let options = match (access, self.archive_changes_bucket()) {
+            (Access::Write { .. }, Some(url)) => {
+                let objects = archive::page_store_objects(url)
+                    .map_err(|message| Error::new(eggdb::ErrorKind::InvalidOption, format!("--archive-changes {url}: {message}")))?;
+                options.ship_changes_to(std::sync::Arc::new(objects))
+            }
+            _ => options,
+        };
         if let Some(url) = &self.request.serve.edge_of {
             let copy = archive::edge_copy_for(url, self.request.serve.region.as_deref())
                 .map_err(|message| Error::new(eggdb::ErrorKind::InvalidOption, format!("--edge-of {url}: {message}")))?;
@@ -918,10 +927,30 @@ impl<'a> Session<'a> {
         if let Some(key) = &self.request.encryption_key {
             options = options.encryption_key(key.0);
         }
-        if let (Access::Write { .. }, Some(directory)) = (access, &self.request.archive_changes) {
-            options = options.archive_changes_to(directory.clone());
+        if let (Access::Write { .. }, Some(directory)) = (access, self.change_archive_directory()) {
+            options = options.archive_changes_to(directory);
         }
         options
+    }
+
+    fn archive_changes_bucket(&self) -> Option<&str> {
+        self.request
+            .archive_changes
+            .as_ref()
+            .and_then(|directory| directory.to_str())
+            .filter(|text| text.starts_with(archive::BUCKET_SCHEME))
+    }
+
+    /// The directory the change archive is written to: `--archive-changes`'s, or, when it names
+    /// an `s3://` bucket, `<file>.changes` beside the database, shipped to the bucket (#316).
+    fn change_archive_directory(&self) -> Option<PathBuf> {
+        let directory = self.request.archive_changes.as_ref()?;
+        if self.archive_changes_bucket().is_some() {
+            let mut local = self.request.file.clone().into_os_string();
+            local.push(".changes");
+            return Some(PathBuf::from(local));
+        }
+        Some(directory.clone())
     }
 
     fn close(&self, db: Opened<'_>) -> Result<(), Failure> {

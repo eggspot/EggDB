@@ -126,6 +126,12 @@ pub(crate) fn table_key(name: &str) -> Vec<u8> {
     key
 }
 
+pub(crate) fn is_table_key(key: &[u8]) -> bool {
+    key.strip_prefix(NAMESPACE)
+        .and_then(|rest| rest.first())
+        .is_some_and(|space| *space == TABLE_SPACE)
+}
+
 const TYPICAL_KEY_BYTES: usize = 48;
 
 pub(crate) fn push_rows_prefix(key: &mut Vec<u8>, table_id: u32) {

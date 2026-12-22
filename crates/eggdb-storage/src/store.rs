@@ -233,6 +233,14 @@ impl<F: File> Store<F> {
     /// [`StorageError::SnapshotTooOld`] while a read transaction is, since both read the cache
     /// being replaced.
     pub fn replace_cache(&self, cache: PageCache<F>) -> Result<(), StorageError> {
+        self.replace_cache_with(|| Ok(cache))
+    }
+
+    /// Puts the store over the cache `make` returns, as [`Store::replace_cache`] does, calling
+    /// `make` only once nothing reads or writes the present cache, and holding the store until
+    /// it returns: what must happen together with the change, such as renaming a compacted file
+    /// over the present one (#317), belongs in it. When it fails, the store keeps its cache.
+    pub fn replace_cache_with(&self, make: impl FnOnce() -> Result<PageCache<F>, StorageError>) -> Result<(), StorageError> {
         let mut state = self.lock()?;
         if state.writer_active {
             return Err(StorageError::WriterActive);
@@ -240,6 +248,7 @@ impl<F: File> Store<F> {
         if state.cache.has_open_snapshots() {
             return Err(StorageError::SnapshotTooOld);
         }
+        let cache = make()?;
         let high_water = cache.superblock().clock_high_water;
         state.clock.observe(CommitStamp::from_bits(high_water));
         state.last_commit = CommitStamp::from_bits(high_water);

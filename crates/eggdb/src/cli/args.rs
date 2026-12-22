@@ -277,7 +277,7 @@ impl CommandName {
             OptionName::PageSize => matches!(self, Self::Create | Self::Import),
             OptionName::LockDays => self == Self::Backup,
             OptionName::ForRelease => self == Self::Backup,
-            OptionName::Differential | OptionName::Keep | OptionName::Clone => self == Self::Backup,
+            OptionName::Differential | OptionName::Keep | OptionName::KeepDays | OptionName::Clone => self == Self::Backup,
             OptionName::BackupKeyFile => matches!(self, Self::Backup | Self::Restore),
             OptionName::NewKeyFile => self == Self::Compact,
             OptionName::ArchiveChanges => matches!(
@@ -730,6 +730,7 @@ enum OptionName {
     ArchiveChanges,
     Differential,
     Keep,
+    KeepDays,
     BackupKeyFile,
     NewKeyFile,
     Clone,
@@ -777,6 +778,7 @@ impl OptionName {
             b"differential" => Self::Differential,
             b"clone" => Self::Clone,
             b"keep" => Self::Keep,
+            b"keep-days" => Self::KeepDays,
             b"backup-key-file" => Self::BackupKeyFile,
             b"new-key-file" => Self::NewKeyFile,
             b"compress" => Self::Compress,
@@ -1118,6 +1120,7 @@ pub(crate) struct Request {
     pub(crate) differential: bool,
     pub(crate) clone_copy: bool,
     pub(crate) keep_copies: Option<u32>,
+    pub(crate) keep_days: Option<u32>,
     pub(crate) backup_key: Option<EncryptionKey>,
     pub(crate) new_key: Option<EncryptionKey>,
 }
@@ -1658,6 +1661,7 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
         differential: false,
         clone_copy: false,
         keep_copies: None,
+        keep_days: None,
         backup_key: None,
         new_key: None,
     };
@@ -1715,6 +1719,14 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                         .filter(|count| (1..=100_000).contains(count))
                         .and_then(|count| u32::try_from(count).ok())
                         .ok_or_else(|| usage(format!("{} takes how many full copies to keep, 1 to 100000", option.spelled)))?,
+                );
+            }
+            OptionName::KeepDays => {
+                request.keep_days = Some(
+                    parse_whole_number(value.as_encoded_bytes())
+                        .filter(|days| (1..=MOST_LOCK_DAYS).contains(days))
+                        .and_then(|days| u32::try_from(days).ok())
+                        .ok_or_else(|| usage(format!("{} takes how many days of copies to keep, 1 to {MOST_LOCK_DAYS}", option.spelled)))?,
                 );
             }
             OptionName::NewKeyFile => {

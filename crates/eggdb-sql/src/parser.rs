@@ -1,6 +1,7 @@
 mod asof;
 mod pg_objects;
 mod two_phase;
+mod vacuum;
 mod extended_statistics;
 mod match_recognize;
 mod foreign_tables;
@@ -1212,6 +1213,7 @@ impl<'t> Parser<'t> {
                 Ok(Statement::Notify { channel, payload })
             }
             "analyze" | "analyse" => self.analyze(),
+            "vacuum" if self.postgresql() => self.postgresql_vacuum(),
             "savepoint" => {
                 self.at += 1;
                 let name = self.name()?;

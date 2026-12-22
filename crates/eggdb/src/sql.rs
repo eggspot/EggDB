@@ -606,6 +606,23 @@ impl KeyValueStore for Store<'_> {
         let report = self.0.backup_to(path).map_err(failed)?;
         Ok(Some(eggdb_sql::StoreBackup { stamp: report.stamp.bits(), entries: report.entries, instant: false }))
     }
+
+    fn compact(&self) -> SqlResult<Option<eggdb_sql::StoreCompaction>> {
+        match self.0.compact_in_place() {
+            Ok(report) => Ok(Some(eggdb_sql::StoreCompaction {
+                entries: report.entries,
+                bytes_before: report.bytes_before,
+                bytes_after: report.bytes_after,
+            })),
+            Err(error) => match error.kind() {
+                ErrorKind::InvalidOption => Ok(None),
+                ErrorKind::Locked => Err(SqlError::new(SqlState::OBJECT_IN_USE, error.to_string())
+                    .with_hint("Try again when no other session has a transaction open.")),
+                ErrorKind::WriterActive | ErrorKind::ReadOnly => Err(store_error(error)),
+                _ => Err(SqlError::new(SqlState::IO_ERROR, error.to_string())),
+            },
+        }
+    }
 }
 
 fn concurrent_writer(

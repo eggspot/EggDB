@@ -1,3 +1,7 @@
+mod online_compaction;
+
+pub use online_compaction::OnlineCompactReport;
+
 use crate::error::{Error, ErrorKind, Result};
 use crate::expiry::Moment;
 use crate::options::Options;
@@ -11,7 +15,7 @@ use eggdb_storage::{
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 const FIRST_BUSY_PAUSE: Duration = Duration::from_millis(1);
@@ -72,6 +76,8 @@ const COMPACTION_STAGING_SUFFIX: &str = ".compacting";
 pub struct Database {
     store: Store<DatabaseFile>,
     tree: OnceLock<BTree>,
+    moved_tree: RwLock<Option<BTree>>,
+    file_options: Option<Options>,
     writer: WriterSlot,
     path: PathBuf,
     page_size: PageSize,
@@ -327,7 +333,9 @@ impl Database {
         let new_file_page_size = options.new_file_page_size()?;
         options.check_cache_holds(new_file_page_size)?;
         let file = open_waiting_while_busy(path, options, new_file_page_size)?;
-        Self::with_page_file(file, path, options)
+        let mut database = Self::with_page_file(file, path, options)?;
+        database.file_options = Some(options.clone());
+        Ok(database)
     }
 
     /// Opens the database whose pages live in `objects` (an S3 bucket's prefix, say), with the
@@ -458,11 +466,11 @@ impl Database {
         self.store.image().map_err(Error::storage)
     }
 
-    fn with_page_file(
+    fn page_cache_over(
         mut file: PageFile<DatabaseFile>,
         path: &Path,
         options: &Options,
-    ) -> Result<Self> {
+    ) -> Result<PageCache<DatabaseFile>> {
         match &options.encryption_key {
             Some(key) => file.use_page_key(&key.0).map_err(Error::storage)?,
             None if file.is_encrypted() => {
@@ -512,6 +520,16 @@ impl Database {
                     .map_err(Into::into)
             }));
         }
+        Ok(cache)
+    }
+
+    fn with_page_file(
+        file: PageFile<DatabaseFile>,
+        path: &Path,
+        options: &Options,
+    ) -> Result<Self> {
+        let page_size = file.page_size();
+        let cache = Self::page_cache_over(file, path, options)?;
         let clock = options.clock.clock();
         let store = Store::new(cache, Arc::clone(&clock));
         let features = store.superblock().map_err(Error::storage)?.features;
@@ -525,13 +543,15 @@ impl Database {
         let change_archive = match &options.change_archive {
             Some(directory) if !options.read_only => {
                 let last_commit = store.last_commit().map_err(Error::storage)?;
-                Some(crate::change_archive::ChangeArchive::open(directory, last_commit)?)
+                Some(crate::change_archive::ChangeArchive::open_shipped(directory, last_commit, options.change_shipping.0.clone())?)
             }
             _ => None,
         };
         Ok(Self {
             store,
             tree: OnceLock::new(),
+            moved_tree: RwLock::new(None),
+            file_options: None,
             writer: WriterSlot::default(),
             path: path.to_path_buf(),
             page_size,
@@ -1364,13 +1384,19 @@ impl Database {
         if let Some(tree) = self.tree.get().filter(|tree| tree.root() == root) {
             return Ok(Some(*tree));
         }
+        let moved = *self.moved_tree.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tree) = moved.filter(|tree| tree.root() == root) {
+            return Ok(Some(tree));
+        }
         let tree = open(root).map_err(Error::storage)?;
         self.remember_tree(tree);
         Ok(Some(tree))
     }
 
     pub(crate) fn remember_tree(&self, tree: BTree) {
-        let _ = self.tree.set(tree);
+        if self.tree.set(tree).is_err() {
+            *self.moved_tree.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tree);
+        }
     }
 
     fn lsm_root_range(&self) -> Option<(Vec<u8>, Vec<u8>)> {

@@ -3692,10 +3692,50 @@ EXISTS] name[, ...]` removes it. The defining queries are kept in
 they are as fast as any table and see the rows of the last refresh. A materialized view may be
 named in any schema (`CREATE MATERIALIZED VIEW reports.daily AS ...`), takes indexes like a
 table, and is created, refreshed and dropped inside a transaction block like any other statement:
-the first one in a database leaves the block usable (D308). Not yet: keeping the rows up to date
-on every commit (incremental maintenance), column name lists, indexes on the view being kept
+the first one in a database leaves the block usable (D308). Not yet: column name lists, indexes on the view being kept
 across a refresh, and `pg_class` showing it as a materialized view (`relkind` `m`) rather than a
 table.
+
+### Views kept up to date on every commit
+
+`CREATE INCREMENTAL MATERIALIZED VIEW name AS query` makes a materialized view that every change
+to its tables updates in the same transaction, recomputing only the rows the change touches
+(D1033, #320), and `LISTEN <name>_changes` tells a client each time it changes:
+
+```sql
+CREATE INCREMENTAL MATERIALIZED VIEW spending AS
+    SELECT c.name, count(*) AS orders, sum(o.total) AS spent
+    FROM orders o JOIN customers c ON c.id = o.customer_id
+    WHERE o.status = 'paid'
+    GROUP BY c.name;
+```
+
+The query reads one table or joins several with commas, `[INNER] JOIN`, `CROSS JOIN`, `NATURAL
+JOIN` and `LEFT JOIN`, the same table twice under two aliases included, with an optional `WHERE`
+and `GROUP BY`. Every table needs a primary key. Without a `GROUP BY` the select list names the
+key columns of every table, or, with a `LEFT JOIN`, those of the first table; with one, it names
+the group expressions. A view with a `GROUP BY` over a join, or with a `LEFT JOIN`, also keeps the
+joined rows' keys and groups in a table of its own in `eggdb_internal`. Refused with `0A000`:
+subqueries, `RIGHT` and `FULL` joins, `DISTINCT`, `HAVING`, set operations, window functions,
+`ORDER BY` and `LIMIT`. `DROP MATERIALIZED VIEW` removes the view with everything that kept it.
+
+## Compacting the file
+
+EggDB reuses the pages that deleted rows free, so a plain `VACUUM` has nothing to do (it checks
+that the tables it names exist, and `VACUUM ANALYZE` refreshes their statistics). To give the space
+back to the file system, a superuser rewrites the file while the database keeps serving (#317):
+
+- PostgreSQL: `VACUUM FULL [table, ...]` or `VACUUM (FULL, VERBOSE)`, which reports the size
+  before and after;
+- SQLite: `VACUUM`;
+- MySQL: `OPTIMIZE TABLE table[, ...]`, with MySQL's result set;
+- SQL Server: `DBCC SHRINKDATABASE (...)` and `DBCC SHRINKFILE (...)`, with their result set.
+
+Each rewrites the whole file, not only the tables it names, and is refused inside a transaction
+block. Writers wait until it ends and readers go on. Putting the rewritten file in place needs a
+moment without an open transaction; when none comes within the write timeout, the statement fails
+with `55006` and the file stays as it was. A database in memory accepts the statements and changes
+nothing.
 
 ## Change streams (eggdb_cdc)
 
@@ -5841,8 +5881,9 @@ And more, not in the suite yet:
   `json_each(X [, P])` and `json_tree(X [, P])` with SQLite's columns `key`, `value`, `type`,
   `atom`, `id`, `parent`, `fullkey` and `path` (D382). `CREATE TEMP TRIGGER` defines a trigger,
   on a temporary or a main table, that only its session sees and that ends with it (D383).
-  `VACUUM [schema]` and `REINDEX [name]` are accepted and change nothing: EggDB's file reuses
-  freed pages, `eggdb compact` shrinks it, and its indexes are kept exact (D384). `VACUUM
+  `VACUUM [schema]` rewrites the file without its free pages while it stays open
+  ([Compacting the file](#compacting-the-file)); `REINDEX [name]` is accepted and changes nothing,
+  since indexes are kept exact (D384). `VACUUM
   [schema] INTO 'file'` writes the database as a new SQLite file (its tables, rows, indexes,
   views and triggers) in embedded use (`eggdb sql`, `eggdb shell`, the `libsqlite3` library, and
   sessions given `eggdb::sql::LOCAL_FILES`); a server refuses it with `0A000`, as it does inside

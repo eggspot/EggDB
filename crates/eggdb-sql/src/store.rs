@@ -460,6 +460,24 @@ pub trait KeyValueStore {
         let _ = (path, clone);
         Ok(None)
     }
+
+    /// Rewrites the store's file without its free pages while the store stays open, for SQL's
+    /// `VACUUM FULL`, `OPTIMIZE TABLE` and `DBCC SHRINKDATABASE` (#317). `None` when the store
+    /// keeps no file, the default.
+    fn compact(&self) -> SqlResult<Option<StoreCompaction>> {
+        Ok(None)
+    }
+}
+
+/// What [`KeyValueStore::compact`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoreCompaction {
+    /// The entries the file holds.
+    pub entries: u64,
+    /// The file's size before, in bytes.
+    pub bytes_before: u64,
+    /// The file's size now, in bytes.
+    pub bytes_after: u64,
 }
 
 /// What [`KeyValueStore::backup_to`] wrote.
@@ -569,6 +587,10 @@ impl<S: KeyValueStore> KeyValueStore for &S {
     fn backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>> {
         (**self).backup_to(path, clone)
     }
+
+    fn compact(&self) -> SqlResult<Option<StoreCompaction>> {
+        (**self).compact()
+    }
 }
 
 impl<S: KeyValueStore> KeyValueStore for std::sync::Arc<S> {
@@ -630,6 +652,10 @@ impl<S: KeyValueStore> KeyValueStore for std::sync::Arc<S> {
 
     fn backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>> {
         (**self).backup_to(path, clone)
+    }
+
+    fn compact(&self) -> SqlResult<Option<StoreCompaction>> {
+        (**self).compact()
     }
 }
 
@@ -974,6 +1000,8 @@ pub(crate) trait ErasedStore {
     fn erased_prepared_transactions(&self) -> SqlResult<Vec<PreparedTransactionInfo>>;
 
     fn erased_backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>>;
+
+    fn erased_compact(&self) -> SqlResult<Option<StoreCompaction>>;
 }
 
 impl<S: KeyValueStore> ErasedStore for S {
@@ -988,6 +1016,10 @@ impl<S: KeyValueStore> ErasedStore for S {
 
     fn erased_backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>> {
         self.backup_to(path, clone)
+    }
+
+    fn erased_compact(&self) -> SqlResult<Option<StoreCompaction>> {
+        self.compact()
     }
 
     fn begin_boxed_read(&self) -> SqlResult<Box<dyn KeyValueRead + '_>> {

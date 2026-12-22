@@ -582,6 +582,13 @@ mod tests {
 /// on (D1030): this prefix and the capture's sequence, big-endian.
 pub const CAPTURE_PREFIX: &[u8] = b"\xffCOL\x00\x7fcapture\x00";
 
+/// The keys whose first 8 bytes of value, little-endian, say which capture sequence a consumer
+/// has passed: each of these keys and every key that begins with it. A new record's sequence
+/// lies above all of them, or its consumer would never see it.
+pub const CAPTURE_CONSUMER_PREFIXES: [&[u8]; 2] = [crate::logical_decoding::CDC_POSITION_KEY, crate::logical_decoding::SLOT_PREFIX];
+
+pub use crate::capture_history::{definition_history, is_captured_key, is_definition_key};
+
 /// One captured key: its stored bytes before the commit and after it, `None` when absent.
 pub type CapturedKey = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
 
@@ -615,8 +622,7 @@ pub(crate) fn mark_truncated(writer: &mut dyn crate::store::KeyValueWrite, table
 /// Whether `key` holds a row of a SQL table, or a table's truncate mark: the keys capture
 /// without triggers records.
 pub fn is_row_key(key: &[u8]) -> bool {
-    (key.len() > crate::encoding::NAMESPACE.len() + 4 && key.starts_with(&crate::encoding::rows_prefix(0)[..crate::encoding::NAMESPACE.len() + 1]))
-        || truncate_mark_table(key).is_some()
+    (key.len() > crate::encoding::NAMESPACE.len() + 4 && crate::encoding::is_row_key(key)) || truncate_mark_table(key).is_some()
 }
 
 /// The capture record of one commit's row changes.
@@ -695,8 +701,7 @@ pub(crate) fn decode_capture_parts(bytes: &[u8]) -> Option<(Vec<CapturedKey>, Op
     (at + 9 + length == bytes.len()).then(|| (keys, Some(String::from_utf8_lossy(gid).into_owned())))
 }
 
-fn row_json(definition: &crate::encoding::TableDefinition, stored: &[u8]) -> SqlResult<String> {
-    let values = crate::encoding::decode_row(stored, &definition.columns)?;
+fn row_json(definition: &crate::encoding::TableDefinition, values: &[Value]) -> SqlResult<String> {
     let mut out = String::from("{");
     for (index, (column, value)) in definition.columns.iter().zip(values.iter()).enumerate() {
         if index > 0 {
@@ -737,44 +742,46 @@ fn with_transaction(event: String, transaction: &str, total_order: u64, collecti
     )
 }
 
+fn schema_name(definition: &crate::encoding::TableDefinition) -> &str {
+    let schema = crate::schemas::schema_of(&definition.name);
+    if schema.is_empty() { crate::schemas::DEFAULT_SCHEMA } else { schema }
+}
+
+fn is_delivery_schema(schema: &str) -> bool {
+    schema == "eggdb_cdc" || schema == "eggdb_internal"
+}
+
 fn captured_events(
-    tables: &std::collections::HashMap<u32, crate::encoding::TableDefinition>,
+    tables: &crate::capture_history::CapturedTables,
     database: &str,
-    transaction: &str,
+    sequence: u64,
     keys: &[CapturedKey],
     now_ms: i64,
 ) -> SqlResult<Vec<String>> {
-    let id_at = crate::encoding::NAMESPACE.len() + 1;
+    let transaction = sequence.to_string();
     let mut events = Vec::new();
     let mut per_table: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
-    for (key, before, after) in keys {
-        if truncate_mark_table(key).is_some() {
-            continue;
-        }
-        let Some(id) = key.get(id_at..id_at + 4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes) else {
+    for captured in keys {
+        let Some(row) = tables.row(sequence, captured)? else {
             continue;
         };
-        let Some(definition) = tables.get(&id) else {
-            continue;
-        };
-        let schema = crate::schemas::schema_of(&definition.name);
-        let schema = if schema.is_empty() { crate::schemas::DEFAULT_SCHEMA } else { schema };
-        if schema == "eggdb_cdc" {
+        let schema = schema_name(row.definition);
+        if is_delivery_schema(schema) {
             continue;
         }
-        let table = crate::schemas::base_name(&definition.name);
-        let op = match (before, after) {
+        let op = match (&row.before, &row.after) {
             (None, Some(_)) => "c",
             (Some(_), Some(_)) => "u",
             (Some(_), None) => "d",
             (None, None) => continue,
         };
-        let before = before.as_deref().map(|stored| row_json(definition, stored)).transpose()?;
-        let after = after.as_deref().map(|stored| row_json(definition, stored)).transpose()?;
-        let collection_order = per_table.entry(id).or_insert(0);
+        let table = crate::schemas::base_name(&row.definition.name);
+        let before = row.before.as_deref().map(|values| row_json(row.definition, values)).transpose()?;
+        let after = row.after.as_deref().map(|values| row_json(row.definition, values)).transpose()?;
+        let collection_order = per_table.entry(row.definition.id).or_insert(0);
         *collection_order += 1;
         let event = debezium_event(database, schema, table, op, before.as_deref(), after.as_deref(), now_ms);
-        events.push(with_transaction(event, transaction, events.len() as u64 + 1, *collection_order));
+        events.push(with_transaction(event, &transaction, events.len() as u64 + 1, *collection_order));
     }
     Ok(events)
 }
@@ -840,28 +847,20 @@ pub fn captured_changes_after<S: KeyValueStore>(
     let Some(&(last, _)) = records.last() else {
         return Ok((after_sequence, Vec::new()));
     };
-    let tables = table_definitions(&read)?;
+    let tables = crate::capture_history::CapturedTables::load(&read)?;
     drop(read);
-    let id_at = crate::encoding::NAMESPACE.len() + 1;
     let mut changes = Vec::new();
     for (sequence, value) in records {
         let keys = decode_capture_record(&value).ok_or_else(|| crate::encoding::corrupt("captured changes"))?;
-        for (key, before, after) in &keys {
-            if truncate_mark_table(key).is_some() {
-                continue;
-            }
-            let Some(id) = key.get(id_at..id_at + 4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes) else {
+        for captured in &keys {
+            let Some(row) = tables.row(sequence, captured)? else {
                 continue;
             };
-            let Some(definition) = tables.get(&id) else {
-                continue;
-            };
-            let schema = crate::schemas::schema_of(&definition.name);
-            let schema = if schema.is_empty() { crate::schemas::DEFAULT_SCHEMA } else { schema };
-            if schema == "eggdb_cdc" {
+            let schema = schema_name(row.definition);
+            if is_delivery_schema(schema) {
                 continue;
             }
-            let kind = match (before, after) {
+            let kind = match (&row.before, &row.after) {
                 (None, Some(_)) => "INSERT",
                 (Some(_), Some(_)) => "UPDATE",
                 (Some(_), None) => "DELETE",
@@ -870,57 +869,127 @@ pub fn captured_changes_after<S: KeyValueStore>(
             changes.push(CapturedChange {
                 sequence,
                 schema: schema.to_owned(),
-                table: crate::schemas::base_name(&definition.name).to_owned(),
+                table: crate::schemas::base_name(&row.definition.name).to_owned(),
                 kind,
-                before: before.as_deref().map(|stored| row_json(definition, stored)).transpose()?,
-                after: after.as_deref().map(|stored| row_json(definition, stored)).transpose()?,
+                before: row.before.as_deref().map(|values| row_json(row.definition, values)).transpose()?,
+                after: row.after.as_deref().map(|values| row_json(row.definition, values)).transpose()?,
             });
         }
     }
     Ok((last, changes))
 }
 
+const RETRY_PREFIX: &[u8] = b"\xffCOL\x00\x7fcdc-retry\x00";
+const CAPTURE_DEAD_LETTERS: &str = "CREATE SCHEMA IF NOT EXISTS eggdb_internal; CREATE TABLE IF NOT EXISTS eggdb_internal.capture_dead_letters (target text NOT NULL, commit_sequence bigint NOT NULL, event_number bigint NOT NULL, event text NOT NULL, failures integer NOT NULL, failed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (target, commit_sequence, event_number))";
+
+/// Where the delivery of captured changes to one target stands inside a commit it was refused
+/// in: the commit, how many of its events are done with, the refusals in a row and when to try
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CaptureRetry {
+    sequence: u64,
+    events_done: u64,
+    failures: i64,
+    retry_at: i64,
+}
+
+impl CaptureRetry {
+    fn key(target: &str) -> Vec<u8> {
+        let mut key = RETRY_PREFIX.to_vec();
+        key.extend_from_slice(target.as_bytes());
+        key
+    }
+
+    fn load(reader: &dyn crate::store::KeyValueRead, target: &str) -> SqlResult<Self> {
+        let stored = reader.get(&Self::key(target))?.unwrap_or_default();
+        let field = |at: usize| stored.get(at * 8..at * 8 + 8).and_then(|bytes| bytes.try_into().ok()).unwrap_or([0u8; 8]);
+        Ok(Self {
+            sequence: u64::from_le_bytes(field(0)),
+            events_done: u64::from_le_bytes(field(1)),
+            failures: i64::from_le_bytes(field(2)),
+            retry_at: i64::from_le_bytes(field(3)),
+        })
+    }
+
+    fn encode(self) -> Vec<u8> {
+        [self.sequence.to_le_bytes(), self.events_done.to_le_bytes(), self.failures.to_le_bytes(), self.retry_at.to_le_bytes()].concat()
+    }
+}
+
+fn keep_dead_letter<S: KeyValueStore>(store: &S, target: &str, sequence: u64, event_number: u64, event: &str, failures: i64) -> SqlResult<()> {
+    let mut session = Session::with_dialect(store, Dialect::PostgreSql);
+    session.execute(CAPTURE_DEAD_LETTERS, &mut |_| {})?;
+    session.execute(
+        &format!(
+            "INSERT INTO eggdb_internal.capture_dead_letters (target, commit_sequence, event_number, event, failures) VALUES ({}, {sequence}, {event_number}, {}, {failures}) ON CONFLICT (target, commit_sequence, event_number) DO NOTHING",
+            sql_text(target),
+            sql_text(event)
+        ),
+        &mut |_| {},
+    )?;
+    session.close().map(|_| ())
+}
+
 /// Hands the row changes the engine captured without triggers (D1030), commit by commit and
 /// in commit order, to `deliver` as Debezium-style JSON events with full `before` and `after`
-/// rows, and moves its position past each commit once every event of it was accepted, removing
-/// the records every consumer (it and the replication slots, D1031) has passed; stops at the
-/// first refusal, so delivery is at least once and in order. Returns how many commits were
-/// delivered.
+/// rows, each described by the table as it was at that commit (#319), and moves its position
+/// past each commit once every event of it is done with, removing the records every consumer (it
+/// and the replication slots, D1031) has passed. After a refusal `target` waits as
+/// [`retry_delay_ms`] says and goes on with the refused event; an event refused
+/// [`MAX_DELIVERY_ATTEMPTS`] times in a row moves to `eggdb_internal.capture_dead_letters`, so
+/// the changes after it flow again. Returns how many commits were delivered.
 pub fn deliver_captured_changes<S: KeyValueStore>(
     store: &S,
     database: &str,
+    target: &str,
     limit: u64,
     now_ms: i64,
     deliver: &mut dyn FnMut(&str) -> bool,
 ) -> SqlResult<u64> {
     let read = store.begin_read()?;
-    let tables = table_definitions(&read)?;
+    let retry = CaptureRetry::load(&read, target)?;
+    if now_ms < retry.retry_at {
+        return Ok(0);
+    }
+    let tables = crate::capture_history::CapturedTables::load(&read)?;
     let position = crate::logical_decoding::cdc_position(&read)?;
     let mut start = CAPTURE_PREFIX.to_vec();
     start.extend_from_slice(&position.saturating_add(1).to_be_bytes());
     let end = crate::encoding::prefix_end(CAPTURE_PREFIX);
-    let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut records: Vec<(u64, Vec<u8>)> = Vec::new();
     read.scan(&start, &end, crate::store::ScanDirection::Forward, &mut |key, value| {
-        records.push((key.to_vec(), value.to_vec()));
+        let sequence = key.get(CAPTURE_PREFIX.len()..).and_then(|bytes| bytes.try_into().ok()).map(u64::from_be_bytes).unwrap_or_default();
+        records.push((sequence, value.to_vec()));
         Ok((records.len() as u64) < limit)
     })?;
     drop(read);
     let mut delivered = 0;
-    for (key, value) in records {
+    for (sequence, value) in records {
         let keys = decode_capture_record(&value).ok_or_else(|| crate::encoding::corrupt("captured changes"))?;
-        let transaction = key
-            .get(CAPTURE_PREFIX.len()..)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(u64::from_be_bytes)
-            .unwrap_or_default()
-            .to_string();
-        let events = captured_events(&tables, database, &transaction, &keys, now_ms)?;
-        if !events.iter().all(|event| deliver(event)) {
-            break;
+        let events = captured_events(&tables, database, sequence, &keys, now_ms)?;
+        let earlier = if retry.sequence == sequence { retry } else { CaptureRetry { sequence, ..CaptureRetry::default() } };
+        let done_before = usize::try_from(earlier.events_done).unwrap_or(usize::MAX);
+        let refused = events.iter().enumerate().skip(done_before).find(|(_, event)| !deliver(event));
+        let mut write: Box<dyn crate::store::BoxedWrite + '_>;
+        if let Some((index, event)) = refused {
+            let events_done = index as u64;
+            let failures = if events_done == earlier.events_done { earlier.failures + 1 } else { 1 };
+            let next = if failures >= MAX_DELIVERY_ATTEMPTS {
+                keep_dead_letter(store, target, sequence, events_done + 1, event, failures)?;
+                CaptureRetry { sequence, events_done: events_done + 1, failures: 0, retry_at: 0 }
+            } else {
+                CaptureRetry { sequence, events_done, failures, retry_at: now_ms.saturating_add(retry_delay_ms(failures)) }
+            };
+            write = Box::new(store.begin_write()?);
+            write.put(&CaptureRetry::key(target), &next.encode())?;
+            write.commit_boxed()?;
+            return Ok(delivered);
         }
-        let sequence = key.get(CAPTURE_PREFIX.len()..).and_then(|bytes| bytes.try_into().ok()).map(u64::from_be_bytes).unwrap_or(0);
-        let mut write: Box<dyn crate::store::BoxedWrite + '_> = Box::new(store.begin_write()?);
+        write = Box::new(store.begin_write()?);
         crate::logical_decoding::set_cdc_position(write.as_mut(), sequence)?;
+        if earlier.events_done > 0 || earlier.failures > 0 {
+            write.delete(&CaptureRetry::key(target))?;
+        }
         crate::logical_decoding::prune(write.as_mut(), 1_000)?;
         write.commit_boxed()?;
         delivered += 1;
@@ -941,5 +1010,64 @@ mod capture_tests {
         assert_eq!(decode_capture_parts(&prepared), Some((keys.clone(), Some("order-7".to_owned()))));
         assert_eq!(decode_capture_record(&prepared), Some(keys.clone()));
         assert!(decode_capture_parts(&prepared[..prepared.len() - 1]).is_none());
+    }
+
+    #[test]
+    fn refused_captured_events_wait_and_then_go_to_the_dead_letters() {
+        let store = crate::memory_store::MemoryStore::default();
+        let mut session = Session::new(&store);
+        session
+            .execute("CREATE TABLE notes (id int PRIMARY KEY); INSERT INTO notes VALUES (1), (2), (3)", &mut |_| {})
+            .unwrap();
+        let mut rows: Vec<CapturedKey> = Vec::new();
+        let read = store.begin_read().unwrap();
+        crate::store::KeyValueRead::scan(
+            &read,
+            crate::encoding::NAMESPACE,
+            &crate::encoding::prefix_end(crate::encoding::NAMESPACE),
+            crate::store::ScanDirection::Forward,
+            &mut |key, value| {
+                if is_row_key(key) {
+                    rows.push((key.to_vec(), None, Some(value.to_vec())));
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        drop(read);
+        let mut key = CAPTURE_PREFIX.to_vec();
+        key.extend_from_slice(&1u64.to_be_bytes());
+        let mut write: Box<dyn crate::store::BoxedWrite + '_> = Box::new(store.begin_write().unwrap());
+        write.put(&key, &encode_capture(&rows)).unwrap();
+        write.commit_boxed().unwrap();
+        let mut now = 0;
+        let mut accepted = 0;
+        let mut refusals = 0;
+        for _ in 0..MAX_DELIVERY_ATTEMPTS {
+            let mut deliver = |event: &str| {
+                let refused = event.contains("\"id\":2") || event.contains("\"id\": 2");
+                accepted += i64::from(!refused);
+                refusals += i64::from(refused);
+                !refused
+            };
+            assert_eq!(deliver_captured_changes(&store, "app", "hook", 10, now, &mut deliver).unwrap(), 0);
+            if refusals < MAX_DELIVERY_ATTEMPTS {
+                assert_eq!(deliver_captured_changes(&store, "app", "hook", 10, now, &mut |_| true).unwrap(), 0);
+            }
+            now += 400_000;
+        }
+        assert_eq!((accepted, refusals), (1, MAX_DELIVERY_ATTEMPTS));
+        let mut seen = Vec::new();
+        let delivered = deliver_captured_changes(&store, "app", "hook", 10, now, &mut |event| {
+            seen.push(event.to_owned());
+            true
+        });
+        assert_eq!(delivered.unwrap(), 1);
+        assert_eq!(seen.len(), 1);
+        let mut dead = Vec::new();
+        session
+            .execute("SELECT event_number FROM eggdb_internal.capture_dead_letters", &mut |result| dead = result.rows)
+            .unwrap();
+        assert_eq!(dead, [[Value::BigInt(2)]]);
     }
 }

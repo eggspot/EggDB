@@ -33,14 +33,14 @@ pub(crate) struct IncrementalPlan {
     pub(crate) shape: IncrementalShape,
 }
 
-fn not_incremental(reason: &str) -> SqlError {
+pub(crate) fn not_incremental(reason: &str) -> SqlError {
     SqlError::new(
         SqlState::FEATURE_NOT_SUPPORTED,
-        format!("an incremental materialized view reads one table, with an optional WHERE and GROUP BY: {reason}"),
+        format!("an incremental materialized view reads tables, joined or one alone, with an optional WHERE and GROUP BY: {reason}"),
     )
 }
 
-fn word_of(token: &Token<'_>) -> Option<String> {
+pub(crate) fn word_of(token: &Token<'_>) -> Option<String> {
     match &token.kind {
         TokenKind::Word(word) => Some(word.to_ascii_lowercase()),
         TokenKind::QuotedIdentifier(name) => Some(name.clone()),
@@ -48,7 +48,7 @@ fn word_of(token: &Token<'_>) -> Option<String> {
     }
 }
 
-fn split_top_level(text: &str) -> Vec<String> {
+pub(crate) fn split_top_level(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut quoted = false;
@@ -73,7 +73,7 @@ fn split_top_level(text: &str) -> Vec<String> {
     parts
 }
 
-fn output_name(item: &str) -> String {
+pub(crate) fn output_name(item: &str) -> String {
     let lowered = item.to_ascii_lowercase();
     if let Some(at) = lowered.rfind(" as ") {
         return item[at + 4..].trim().trim_matches('"').to_ascii_lowercase();
@@ -82,7 +82,7 @@ fn output_name(item: &str) -> String {
     last.trim().trim_matches('"').to_ascii_lowercase()
 }
 
-fn bare_column(expression: &str, alias: &str) -> Option<String> {
+pub(crate) fn bare_column(expression: &str, alias: &str) -> Option<String> {
     let expression = expression.trim();
     let column = match expression.split_once('.') {
         Some((qualifier, column)) if qualifier.trim().eq_ignore_ascii_case(alias) => column,
@@ -176,8 +176,23 @@ pub(crate) fn plan(query: &str, key_columns_of: &mut dyn FnMut(&str) -> SqlResul
     Ok(IncrementalPlan { base_table, alias, select_list, filter, group_by_text, shape })
 }
 
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     crate::schema::quoted(name)
+}
+
+/// The notification channel, as an SQL string, that every change to `view` is announced on.
+pub(crate) fn changes_channel(view: &str) -> String {
+    crate::dump::sql_string(&format!("{}_changes", view.rsplit('.').next().unwrap_or(view).trim_matches('"')))
+}
+
+/// The trigger function body that computes `view` again from `query` after a base table was
+/// truncated, first running `before`.
+pub(crate) fn truncate_body(view: &str, query: &str, before: &str) -> String {
+    format!(
+        "BEGIN {before}DELETE FROM {view}; INSERT INTO {view} {}; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
+        query.trim().trim_end_matches(';').trim_end(),
+        changes_channel(view)
+    )
 }
 
 /// The trigger function body that keeps `view` up to date with `plan`'s base table.
@@ -234,7 +249,7 @@ pub(crate) fn trigger_body(view: &str, plan: &IncrementalPlan) -> String {
         "BEGIN IF TG_OP <> 'INSERT' THEN {} END IF; IF TG_OP <> 'DELETE' THEN {} END IF; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
         refresh("OLD"),
         refresh("NEW"),
-        crate::dump::sql_string(&format!("{}_changes", view.rsplit('.').next().unwrap_or(view).trim_matches('"')))
+        changes_channel(view)
     )
 }
 

@@ -117,7 +117,7 @@ impl Session<'_> {
         if let Some(url) = &options.restore_from
             && std::fs::symlink_metadata(&self.request.file).is_err()
         {
-            let (file, _) = super::archive::restore_from_bucket_into(url, None, &self.request.file)
+            let (file, _, _) = super::archive::restore_from_bucket_into(url, None, &self.request.file)
                 .map_err(|message| {
                     Failure::database(
                         format!("--restore-from {url}: {message}"),
@@ -1369,7 +1369,7 @@ impl Session<'_> {
             return Err(usage("--cdc-capture engine captures every change for a sink: give --cdc-webhook, --cdc-topic or --cdc-queue too".to_owned()));
         }
         if options.cdc_capture_engine || options.pg_replication {
-            db.capture_rows(eggdb_sql::cdc::is_row_key).map_err(|error| {
+            db.capture_rows(eggdb_sql::cdc::is_captured_key).map_err(|error| {
                 Failure::database(format!("cannot capture changes in {}: {error}", self.file), Exit::DatabaseError)
             })?;
         }

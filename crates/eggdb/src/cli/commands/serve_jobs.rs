@@ -185,7 +185,7 @@ pub(super) fn deliver_changes(
         };
         let _ = eggdb_sql::cdc::deliver_changes_with_retries(store, database, "webhook", EVENTS_PER_ROUND, now_ms(), &mut send);
         if engine_capture {
-            let _ = eggdb_sql::cdc::deliver_captured_changes(store, database, EVENTS_PER_ROUND, now_ms(), &mut send);
+            let _ = eggdb_sql::cdc::deliver_captured_changes(store, database, "webhook", EVENTS_PER_ROUND, now_ms(), &mut send);
         }
     }
 }
@@ -212,7 +212,7 @@ pub(super) fn deliver_changes_to_queue(
         let mut send = |event: &str| queues.send(queue, event.as_bytes(), 0, now).is_ok();
         let _ = eggdb_sql::cdc::deliver_changes_with_retries(store, database, "queue", EVENTS_PER_ROUND, now_ms(), &mut send);
         if engine_capture {
-            let _ = eggdb_sql::cdc::deliver_captured_changes(store, database, EVENTS_PER_ROUND, now_ms(), &mut send);
+            let _ = eggdb_sql::cdc::deliver_captured_changes(store, database, "queue", EVENTS_PER_ROUND, now_ms(), &mut send);
         }
     }
 }
@@ -230,7 +230,7 @@ pub(super) fn deliver_changes_to_topic(
         let mut send = |event: &str| eggdb_kafka::publish(keyspace, topic, event.as_bytes()).is_ok();
         let _ = eggdb_sql::cdc::deliver_changes_with_retries(store, database, "topic", EVENTS_PER_ROUND, now_ms(), &mut send);
         if engine_capture {
-            let _ = eggdb_sql::cdc::deliver_captured_changes(store, database, EVENTS_PER_ROUND, now_ms(), &mut send);
+            let _ = eggdb_sql::cdc::deliver_captured_changes(store, database, "topic", EVENTS_PER_ROUND, now_ms(), &mut send);
         }
     }
 }

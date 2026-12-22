@@ -2,14 +2,15 @@
 //! file, the capture position as a WAL-style LSN, and each captured transaction decoded into
 //! row changes with their table's columns, for a PostgreSQL walsender to send as `pgoutput`.
 
+use crate::capture_history::CapturedTables;
 use crate::cdc::CAPTURE_PREFIX;
-use crate::encoding::{TableDefinition, decode_row, prefix_end};
+use crate::encoding::{TableDefinition, prefix_end};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::store::{KeyValueRead, ScanDirection};
 use crate::types::{SqlType, Value};
 
 pub(crate) const SLOT_PREFIX: &[u8] = b"\xffCOL\x00\x7fslot\x00";
-const CDC_POSITION_KEY: &[u8] = b"\xffCOL\x00\x7fcdc-position";
+pub(crate) const CDC_POSITION_KEY: &[u8] = b"\xffCOL\x00\x7fcdc-position";
 const MOST_SLOT_NAME_BYTES: usize = 63;
 
 /// What a decoded change did to its row.
@@ -123,32 +124,54 @@ pub(crate) fn set_cdc_position(write: &mut dyn crate::store::BoxedWrite, sequenc
     write.put(CDC_POSITION_KEY, &sequence.to_le_bytes())
 }
 
-/// Removes the capture records every consumer has passed, at most `limit` of them.
+/// Removes the capture records every consumer has passed, at most `limit` of them, but never the
+/// newest one, whose sequence the next record counts on from, and the table definitions only
+/// they needed.
 pub(crate) fn prune(write: &mut dyn crate::store::BoxedWrite, limit: usize) -> SqlResult<usize> {
     let read: &dyn KeyValueRead = &*write;
     let Some(passed) = passed_by_all(read)? else {
         return Ok(0);
     };
+    let newest = capture_lsn(read)?;
     let mut stale = Vec::new();
+    let mut through = 0;
     read.scan(CAPTURE_PREFIX, &prefix_end(CAPTURE_PREFIX), ScanDirection::Forward, &mut |key, _| {
-        if capture_sequence(key).is_none_or(|sequence| sequence > passed) || stale.len() >= limit {
+        let Some(sequence) = capture_sequence(key).filter(|sequence| *sequence <= passed && *sequence < newest) else {
+            return Ok(false);
+        };
+        if stale.len() >= limit {
             return Ok(false);
         }
+        through = sequence;
         stale.push(key.to_vec());
         Ok(true)
     })?;
     for key in &stale {
         write.delete(key)?;
     }
+    if !stale.is_empty() {
+        crate::capture_history::prune(write, through)?;
+    }
     Ok(stale.len())
 }
 
-fn decoded(definition: &TableDefinition, stored: Option<&[u8]>) -> SqlResult<Option<Vec<Value>>> {
-    stored.map(|bytes| decode_row(bytes, &definition.columns)).transpose()
+fn change_of(definition: &TableDefinition, operation: DecodedOperation, before: Option<Vec<Value>>, after: Option<Vec<Value>>) -> DecodedChange {
+    let schema = crate::schemas::schema_of(&definition.name);
+    let schema = if schema.is_empty() { crate::schemas::DEFAULT_SCHEMA } else { schema };
+    DecodedChange {
+        table_id: definition.id,
+        schema: schema.to_owned(),
+        table: crate::schemas::base_name(&definition.name).to_owned(),
+        columns: definition.columns.iter().map(|column| (column.name.clone(), column.sql_type)).collect(),
+        key_columns: definition.primary_key.clone(),
+        operation,
+        before,
+        after,
+    }
 }
 
-/// The captured transactions after `after`, at most `limit`, decoded with the tables' current
-/// definitions; changes to tables that no longer exist are left out.
+/// The captured transactions after `after`, at most `limit`, each row decoded with
+/// the definition its table had at that commit (#319).
 pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlResult<Vec<DecodedTransaction>> {
     let mut start = CAPTURE_PREFIX.to_vec();
     start.extend_from_slice(&after.saturating_add(1).to_be_bytes());
@@ -160,66 +183,33 @@ pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlR
     if records.is_empty() {
         return Ok(Vec::new());
     }
-    let tables = crate::cdc::table_definitions(reader)?;
-    let id_at = crate::encoding::NAMESPACE.len() + 1;
+    let tables = CapturedTables::load(reader)?;
     let mut transactions = Vec::with_capacity(records.len());
     for (lsn, value) in records {
         let (keys, gid) = crate::cdc::decode_capture_parts(&value).ok_or_else(|| crate::encoding::corrupt("captured changes"))?;
-        let mut changes = Vec::new();
         let truncated: Vec<u32> = keys
             .iter()
             .filter(|(_, _, after)| after.is_some())
             .filter_map(|(key, _, _)| crate::cdc::truncate_mark_table(key))
             .collect();
-        for &id in &truncated {
-            let Some(definition) = tables.get(&id) else {
-                continue;
-            };
-            let schema = crate::schemas::schema_of(&definition.name);
-            let schema = if schema.is_empty() { crate::schemas::DEFAULT_SCHEMA } else { schema };
-            changes.push(DecodedChange {
-                table_id: id,
-                schema: schema.to_owned(),
-                table: crate::schemas::base_name(&definition.name).to_owned(),
-                columns: definition.columns.iter().map(|column| (column.name.clone(), column.sql_type)).collect(),
-                key_columns: definition.primary_key.clone(),
-                operation: DecodedOperation::Truncate,
-                before: None,
-                after: None,
-            });
-        }
+        let mut changes: Vec<DecodedChange> = truncated
+            .iter()
+            .filter_map(|id| tables.after(*id, lsn))
+            .map(|definition| change_of(definition, DecodedOperation::Truncate, None, None))
+            .collect();
         for (key, before, after) in keys {
-            if crate::cdc::truncate_mark_table(&key).is_some() {
-                continue;
-            }
-            let Some(id) = key.get(id_at..id_at + 4).and_then(|bytes| bytes.try_into().ok()).map(u32::from_be_bytes) else {
-                continue;
-            };
-            let Some(definition) = tables.get(&id) else {
+            let emptied = crate::capture_history::row_table(&key).is_some_and(|id| truncated.contains(&id));
+            let captured = (key, before.filter(|_| !emptied), after);
+            let Some(row) = tables.row(lsn, &captured)? else {
                 continue;
             };
-            let schema = crate::schemas::schema_of(&definition.name);
-            let schema = if schema.is_empty() { crate::schemas::DEFAULT_SCHEMA } else { schema };
-            let emptied = truncated.contains(&id);
-            let operation = match (&before, &after) {
-                (_, Some(_)) if emptied => DecodedOperation::Insert,
+            let operation = match (&row.before, &row.after) {
                 (None, Some(_)) => DecodedOperation::Insert,
                 (Some(_), Some(_)) => DecodedOperation::Update,
-                (Some(_), None) if emptied => continue,
                 (Some(_), None) => DecodedOperation::Delete,
                 (None, None) => continue,
             };
-            let before = if emptied { None } else { before };
-            changes.push(DecodedChange {
-                table_id: id,
-                schema: schema.to_owned(),
-                table: crate::schemas::base_name(&definition.name).to_owned(),
-                columns: definition.columns.iter().map(|column| (column.name.clone(), column.sql_type)).collect(),
-                key_columns: definition.primary_key.clone(),
-                operation,
-                before: decoded(definition, before.as_deref())?,
-                after: decoded(definition, after.as_deref())?,
-            });
+            changes.push(change_of(row.definition, operation, row.before, row.after));
         }
         transactions.push(DecodedTransaction { lsn, changes, gid });
     }

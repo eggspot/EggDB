@@ -381,6 +381,7 @@ pub(crate) fn classify(
         | Statement::MySql(_)
         | Statement::Pragma(_)
         | Statement::VacuumInto(_)
+        | Statement::Vacuum(_)
         | Statement::CreateIndex(_)
         | Statement::Reindex(_)
         | Statement::Explain(_)

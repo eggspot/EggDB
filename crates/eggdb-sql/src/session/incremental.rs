@@ -2,17 +2,74 @@ use super::{QueryResult, Session};
 use crate::dialect::Dialect;
 use crate::dump::sql_string;
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::incremental_views::{plan, trigger_body};
+use crate::incremental_joins::{joins_tables, plan_join};
+use crate::incremental_views::{plan, trigger_body, truncate_body};
 
-const REGISTRY: &str = "eggdb_internal.incremental_views";
-const CREATE_REGISTRY: &str = "CREATE SCHEMA IF NOT EXISTS eggdb_internal; CREATE TABLE IF NOT EXISTS eggdb_internal.incremental_views (name text PRIMARY KEY, base_table text NOT NULL, trigger_name text NOT NULL, function_name text NOT NULL)";
+const ONE_TABLE_REGISTRY: &str = "incremental_views";
+const REGISTRY: &str = "incremental_view_triggers";
+const CREATE_REGISTRY: &str = "CREATE SCHEMA IF NOT EXISTS eggdb_internal; CREATE TABLE IF NOT EXISTS eggdb_internal.incremental_view_triggers (view text NOT NULL, base_table text NOT NULL, trigger_name text NOT NULL, function_name text NOT NULL, PRIMARY KEY (view, trigger_name, base_table))";
 const CREATE_PREFIX: &str = "create incremental materialized view ";
 
 fn object_suffix(name: &str) -> String {
     name.chars().map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_lowercase() } else { '_' }).collect()
 }
 
+/// A row trigger's base table and function body, one per joined table, and what goes with them.
+struct IncrementalParts {
+    row_triggers: Vec<(String, String)>,
+    truncate_body: String,
+    tables_and_indexes: Vec<String>,
+}
+
+fn joined_rows_table(suffix: &str) -> String {
+    format!("eggdb_internal.ivm_rows_{suffix}")
+}
+
 impl Session<'_> {
+    fn incremental_parts(&mut self, name: &str, query: &str, suffix: &str) -> SqlResult<IncrementalParts> {
+        if !joins_tables(query)? {
+            let incremental = plan(query, &mut |table| self.primary_key_columns(table))?;
+            return Ok(IncrementalParts {
+                row_triggers: vec![(incremental.base_table.clone(), trigger_body(name, &incremental))],
+                truncate_body: truncate_body(name, query, ""),
+                tables_and_indexes: Vec::new(),
+            });
+        }
+        let joined = plan_join(query, &mut |table| self.primary_key_columns(table))?;
+        let joined_rows = joined_rows_table(suffix);
+        let mut tables_and_indexes = joined.view_index_statements(name, suffix);
+        if joined.keeps_joined_rows() {
+            tables_and_indexes.extend(joined.joined_rows_statements(&joined_rows));
+        }
+        Ok(IncrementalParts {
+            row_triggers: joined
+                .tables
+                .iter()
+                .enumerate()
+                .map(|(at, table)| (table.table.clone(), joined.trigger_body(name, &joined_rows, at)))
+                .collect(),
+            truncate_body: truncate_body(name, query, &joined.recomputed_joined_rows(&joined_rows)),
+            tables_and_indexes,
+        })
+    }
+
+    fn create_incremental_trigger(&mut self, view: &str, base: &str, trigger: &str, function: &str, events: &str) -> SqlResult<()> {
+        self.incremental_sql(&format!("CREATE TRIGGER {trigger} AFTER {events} EXECUTE FUNCTION {function}()"))?;
+        self.incremental_sql(&format!(
+            "INSERT INTO eggdb_internal.{REGISTRY} VALUES ({}, {}, {}, {})",
+            sql_string(&view.to_ascii_lowercase()),
+            sql_string(base),
+            sql_string(trigger),
+            sql_string(function)
+        ))?;
+        Ok(())
+    }
+
+    fn internal_table_exists(&mut self, name: &str) -> SqlResult<bool> {
+        let internal = crate::schemas::qualified("eggdb_internal", name);
+        self.read(|reader, _| Ok(reader.get(&crate::encoding::table_key(&internal))?.is_some()))
+    }
+
     fn incremental_sql(&mut self, text: &str) -> SqlResult<Vec<QueryResult>> {
         let dialect = self.dialect;
         self.dialect = Dialect::PostgreSql;
@@ -67,24 +124,39 @@ impl Session<'_> {
             .ok_or_else(|| SqlError::new(SqlState::SYNTAX_ERROR, "CREATE INCREMENTAL MATERIALIZED VIEW name AS query"))?;
         let name = rest[..as_at].trim().to_owned();
         let query = rest[as_at + 4..].trim().to_owned();
-        let incremental = plan(&query, &mut |table| self.primary_key_columns(table))?;
         let suffix = object_suffix(&name);
-        let function = format!("eggdb_internal.ivm_{suffix}");
-        let trigger = format!("eggdb_ivm_{suffix}");
-        let body = trigger_body(&name, &incremental);
-        let base = incremental.base_table.clone();
+        let parts = self.incremental_parts(&name, &query, &suffix)?;
         self.atomically(|session| {
             session.incremental_sql(&format!("CREATE MATERIALIZED VIEW {name} AS {query}"))?;
             session.incremental_sql(CREATE_REGISTRY)?;
-            session.incremental_sql(&format!("CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $eggdb_ivm$ {body} $eggdb_ivm$"))?;
-            session.incremental_sql(&format!("CREATE TRIGGER {trigger} AFTER INSERT OR UPDATE OR DELETE ON {base} FOR EACH ROW EXECUTE FUNCTION {function}()"))?;
-            session.incremental_sql(&format!(
-                "INSERT INTO {REGISTRY} VALUES ({}, {}, {}, {})",
-                sql_string(&name.to_ascii_lowercase()),
-                sql_string(&base),
-                sql_string(&trigger),
-                sql_string(&function)
-            ))?;
+            for statement in &parts.tables_and_indexes {
+                session.incremental_sql(statement)?;
+            }
+            let define = |function: &str, body: &str| format!("CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $eggdb_ivm$ {body} $eggdb_ivm$");
+            let truncate = format!("eggdb_internal.ivm_{suffix}_truncate");
+            session.incremental_sql(&define(&truncate, &parts.truncate_body))?;
+            let mut truncated: Vec<&str> = Vec::new();
+            for (at, (base, body)) in parts.row_triggers.iter().enumerate() {
+                let function = format!("eggdb_internal.ivm_{suffix}_{at}");
+                session.incremental_sql(&define(&function, body))?;
+                session.create_incremental_trigger(
+                    &name,
+                    base,
+                    &format!("eggdb_ivm_{suffix}_{at}"),
+                    &function,
+                    &format!("INSERT OR UPDATE OR DELETE ON {base} FOR EACH ROW"),
+                )?;
+                if !truncated.contains(&base.as_str()) {
+                    truncated.push(base);
+                    session.create_incremental_trigger(
+                        &name,
+                        base,
+                        &format!("eggdb_ivm_{suffix}_truncate"),
+                        &truncate,
+                        &format!("TRUNCATE ON {base} FOR EACH STATEMENT"),
+                    )?;
+                }
+            }
             Ok(())
         })?;
         on_result(QueryResult::command("CREATE MATERIALIZED VIEW"));
@@ -95,17 +167,30 @@ impl Session<'_> {
         let names = names.trim().strip_prefix("if exists ").unwrap_or(names).trim();
         let names = names.trim_end_matches(" cascade").trim_end_matches(" restrict");
         for name in names.split(',').map(str::trim).filter(|name| !name.is_empty()) {
-            let rows = self.incremental_rows(&format!(
-                "SELECT base_table, trigger_name, function_name FROM {REGISTRY} WHERE name = {}",
-                sql_string(name)
-            ));
-            let Some([base, trigger, function]) = rows.first().map(Vec::as_slice) else {
-                continue;
-            };
-            let (base, trigger, function) = (base.clone(), trigger.clone(), function.clone());
-            self.incremental_sql(&format!("DROP TRIGGER IF EXISTS {trigger} ON {base}"))?;
-            self.incremental_sql(&format!("DROP FUNCTION IF EXISTS {function}()"))?;
-            self.incremental_sql(&format!("DELETE FROM {REGISTRY} WHERE name = {}", sql_string(name)))?;
+            let mut triggers = Vec::new();
+            for (registry, column) in [(ONE_TABLE_REGISTRY, "name"), (REGISTRY, "view")] {
+                if !self.internal_table_exists(registry)? {
+                    continue;
+                }
+                let kept_as = sql_string(name);
+                triggers.extend(self.incremental_rows(&format!(
+                    "SELECT base_table, trigger_name, function_name FROM eggdb_internal.{registry} WHERE {column} = {kept_as}"
+                )));
+                self.incremental_sql(&format!("DELETE FROM eggdb_internal.{registry} WHERE {column} = {kept_as}"))?;
+            }
+            for row in &triggers {
+                if let [base, trigger, _] = row.as_slice() {
+                    self.incremental_sql(&format!("DROP TRIGGER IF EXISTS {trigger} ON {base}"))?;
+                }
+            }
+            for row in &triggers {
+                if let [_, _, function] = row.as_slice() {
+                    self.incremental_sql(&format!("DROP FUNCTION IF EXISTS {function}()"))?;
+                }
+            }
+            if !triggers.is_empty() {
+                self.incremental_sql(&format!("DROP TABLE IF EXISTS {}", joined_rows_table(&object_suffix(name))))?;
+            }
         }
         Ok(())
     }

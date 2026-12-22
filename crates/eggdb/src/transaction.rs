@@ -642,16 +642,29 @@ impl<'db> WriteTransaction<'db> {
             return Ok(());
         };
         let mut keys = Vec::with_capacity(captured.len());
+        let mut definitions = Vec::new();
         for (key, before) in captured {
             let after = self.get_raw(&key)?;
-            if before != after {
+            if before == after {
+                continue;
+            }
+            if eggdb_sql::cdc::is_definition_key(&key) {
+                definitions.push((key, before, after));
+            } else {
                 keys.push((key, before, after));
             }
         }
-        if keys.is_empty() {
+        if keys.is_empty() && definitions.is_empty() {
             return Ok(());
         }
         let sequence = self.next_capture_sequence()?;
+        let history = eggdb_sql::cdc::definition_history(sequence, &definitions);
+        if keys.is_empty() && history.is_empty() {
+            return Ok(());
+        }
+        for (key, value) in &history {
+            self.put_raw(key, value)?;
+        }
         let mut record_key = eggdb_sql::cdc::CAPTURE_PREFIX.to_vec();
         record_key.extend_from_slice(&sequence.to_be_bytes());
         let record = match &self.prepared_gid {
@@ -668,7 +681,19 @@ impl<'db> WriteTransaction<'db> {
             .next_back()
             .transpose()?
             .and_then(|(key, _)| key.get(eggdb_sql::cdc::CAPTURE_PREFIX.len()..).and_then(|bytes| bytes.try_into().ok()).map(u64::from_be_bytes));
-        Ok(last.map_or(1, |last| last + 1))
+        if let Some(last) = last {
+            return Ok(last + 1);
+        }
+        let mut passed = 0;
+        for prefix in eggdb_sql::cdc::CAPTURE_CONSUMER_PREFIXES {
+            let mut end = prefix.to_vec();
+            end.push(0xFF);
+            for entry in Scan::within_between(self.reader(), self.tree(), b"", &(prefix.to_vec()..end)) {
+                let (_, position) = entry?;
+                passed = position.get(..8).and_then(|bytes| bytes.try_into().ok()).map_or(passed, |bytes| passed.max(u64::from_le_bytes(bytes)));
+            }
+        }
+        Ok(passed + 1)
     }
 
     fn note_archived(&mut self, key: &[u8]) {

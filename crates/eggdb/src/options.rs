@@ -82,6 +82,28 @@ pub struct Options {
     pub(crate) value_compression: eggdb_storage::ValueCompression,
     pub(crate) encryption_key: Option<EncryptionKey>,
     pub(crate) change_archive: Option<std::path::PathBuf>,
+    pub(crate) change_shipping: ShippingChoice,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ShippingChoice(pub(crate) Option<Arc<dyn crate::page_store::ObjectStore>>);
+
+impl PartialEq for ShippingChoice {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ShippingChoice {}
+
+impl std::fmt::Debug for ShippingChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "Shipped" } else { "Local" })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -150,6 +172,7 @@ impl Options {
             value_compression: eggdb_storage::ValueCompression::Off,
             encryption_key: None,
             change_archive: None,
+            change_shipping: ShippingChoice::default(),
         }
     }
 
@@ -284,6 +307,19 @@ impl Options {
     /// replay crosses. A read-only open keeps nothing.
     pub fn archive_changes_to(mut self, directory: impl Into<std::path::PathBuf>) -> Self {
         self.change_archive = Some(directory.into());
+        self
+    }
+
+    /// Ships the change archive (see [`Options::archive_changes_to`]) to `objects` as it grows
+    /// (#316): every second, the bytes appended since the last shipment go up as a piece named
+    /// `changes/<segment>.<offset>`, and a finished segment goes up whole as
+    /// `changes/<segment>`, replacing its pieces, so object storage holds every commit within
+    /// about a second. A failed shipment is tried again on the next tick; the local archive
+    /// keeps everything meanwhile. [`assemble_shipped_changes`](crate::assemble_shipped_changes)
+    /// turns the objects back into an archive directory for
+    /// [`replay_changes`](crate::replay_changes).
+    pub fn ship_changes_to(mut self, objects: Arc<dyn crate::page_store::ObjectStore>) -> Self {
+        self.change_shipping = ShippingChoice(Some(objects));
         self
     }
 

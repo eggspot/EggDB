@@ -378,6 +378,7 @@ impl<'t> Parser<'t> {
                 } else {
                     "REINDEX"
                 };
+                let started_at = self.position();
                 self.at += 1;
                 if tag == "VACUUM" {
                     if matches!(self.peek_kind(), TokenKind::Word(_) | TokenKind::QuotedIdentifier(_))
@@ -398,6 +399,7 @@ impl<'t> Parser<'t> {
                             position,
                         })));
                     }
+                    return Ok(Some(self.sqlite_vacuum(started_at)));
                 } else if matches!(self.peek_kind(), TokenKind::Word(_) | TokenKind::QuotedIdentifier(_)) {
                     self.table_name()?;
                 }

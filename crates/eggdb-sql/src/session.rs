@@ -29,6 +29,7 @@ mod sqlserver_ddl_triggers;
 mod sqlserver_partitions;
 mod oracle_system_triggers;
 mod backup;
+mod vacuum;
 mod incremental;
 mod dynamic_policies;
 mod full_text_tables;
@@ -3686,6 +3687,7 @@ impl<'s> Session<'s> {
             Statement::MySql(statement) => self.run_mysql(statement),
             Statement::Pragma(pragma) => self.run_pragma(pragma),
             Statement::VacuumInto(vacuum) => self.vacuum_into(vacuum),
+            Statement::Vacuum(vacuum) => self.vacuum(vacuum, binding),
             Statement::Select(select)
                 if self.sqlite()
                     && select
@@ -4434,6 +4436,7 @@ impl<'s> Session<'s> {
                     | Statement::CreateTableLike(_)
                     | Statement::DropTable { .. }
                     | Statement::Truncate(_)
+                    | Statement::Vacuum(_)
                     | Statement::CreateIndex(_)
                     | Statement::DropIndex(_)
                     | Statement::CreateSequence(_)

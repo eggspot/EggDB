@@ -57,14 +57,14 @@ pub(super) fn archive_open_database(db: &eggdb::Database, url: &str, file: &Path
     let shown = file.display().to_string();
     let in_memory = db.stats().is_ok_and(|stats| stats.file_bytes <= IN_MEMORY_UPLOAD_BYTES);
     if in_memory {
-        let (bytes, _) = db.backup_to_bytes().map_err(|error| format!("cannot copy {shown} for {url}: {error}"))?;
-        upload_copy(&location, UploadedCopy::InMemory(bytes), &name, taken_at_ms, &shown, None)?;
+        let (bytes, report) = db.backup_to_bytes().map_err(|error| format!("cannot copy {shown} for {url}: {error}"))?;
+        upload_copy(&location, UploadedCopy::InMemory(bytes), &name, taken_at_ms, report.stamp.bits(), &shown, None)?;
     } else {
         let mut staging = file.to_path_buf().into_os_string();
         staging.push(format!(".{stamp}{UPLOAD_SUFFIX}"));
         let staging = PathBuf::from(staging);
-        db.backup_to(&staging).map_err(|error| format!("cannot copy {shown} for {url}: {error}"))?;
-        let outcome = upload_copy(&location, UploadedCopy::Staged(&staging), &name, taken_at_ms, &shown, None);
+        let report = db.backup_to(&staging).map_err(|error| format!("cannot copy {shown} for {url}: {error}"))?;
+        let outcome = upload_copy(&location, UploadedCopy::Staged(&staging), &name, taken_at_ms, report.stamp.bits(), &shown, None);
         let _ = std::fs::remove_file(&staging);
         outcome?;
     }
@@ -316,8 +316,46 @@ pub(super) fn restore_from_bucket_into(
     url: &str,
     at: Option<&str>,
     target: &Path,
-) -> Result<(String, i64), String> {
-    restore_from_objects(&bucket(url)?, url, at, target)
+) -> Result<(String, i64, u64), String> {
+    let location = bucket(url)?;
+    let (file, taken_at_ms, stamp) = restore_from_objects(&location, url, at, target)?;
+    match replay_shipped_changes(&location, target, stamp, at) {
+        Ok(report) => Ok((file, taken_at_ms, report.map_or(0, |report| report.commits))),
+        Err(message) => {
+            let _ = std::fs::remove_file(target);
+            Err(message)
+        }
+    }
+}
+
+/// Replays the change archive shipped beside a bucket's copies (`--archive-changes s3://...`,
+/// #316) onto the restored copy at `target`, from the copy's stamp up to `at`. `None` when the
+/// bucket holds no shipped changes or the copy's manifest line predates stamps.
+fn replay_shipped_changes(location: &impl ArchiveObjects, target: &Path, stamp: Option<u64>, at: Option<&str>) -> Result<Option<eggdb::ReplayReport>, String> {
+    let Some(stamp) = stamp else {
+        return Ok(None);
+    };
+    let keys = location.keys_under(eggdb::SHIPPED_CHANGES_PREFIX)?;
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let mut objects = Vec::with_capacity(keys.len());
+    for key in keys {
+        if let Some(bytes) = location.object_at(&key)? {
+            objects.push((key, bytes));
+        }
+    }
+    let mut assembled = target.to_path_buf().into_os_string();
+    assembled.push(".changes.restoring");
+    let assembled = PathBuf::from(assembled);
+    if std::fs::symlink_metadata(&assembled).is_ok() {
+        return Err(format!("{} exists from an earlier restore; remove it first", assembled.display()));
+    }
+    let outcome = eggdb::assemble_shipped_changes(objects, &assembled)
+        .map_err(|error| format!("cannot gather the shipped change archive: {error}"))
+        .and_then(|_| replay_from(target, &assembled, stamp, at));
+    let _ = std::fs::remove_dir_all(&assembled);
+    outcome.map(Some)
 }
 
 fn restore_from_objects(
@@ -325,7 +363,7 @@ fn restore_from_objects(
     url: &str,
     at: Option<&str>,
     target: &Path,
-) -> Result<(String, i64), String> {
+) -> Result<(String, i64, Option<u64>), String> {
     let chosen = choose(&bucket_entries(location, url)?, at, url)?;
     let bytes = location
         .object(&chosen.file)?
@@ -354,7 +392,7 @@ fn restore_from_objects(
         .map_err(|error| format!("cannot write {}: {error}", chosen.file))?;
     std::fs::rename(&staging, target)
         .map_err(|error| format!("cannot move the restored copy into place: {error}"))?;
-    Ok((chosen.file, chosen.taken_at_ms))
+    Ok((chosen.file, chosen.taken_at_ms, chosen.stamp))
 }
 
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -539,11 +577,17 @@ fn replay_into(path: &Path, directory: &Path, stamp: Option<u64>, at: Option<&st
     let Some(stamp) = stamp.filter(|_| changes.is_dir()) else {
         return Ok(None);
     };
+    replay_from(path, &changes, stamp, at).map(Some)
+}
+
+/// Replays the change archive directory `changes` onto the copy at `path`, which holds the
+/// commit stamped `stamp`, up to the last commit at or before `at` (every commit without it).
+fn replay_from(path: &Path, changes: &Path, stamp: u64, at: Option<&str>) -> Result<eggdb::ReplayReport, String> {
     let up_to = match at {
         Some(text) => {
             let at_ms = parse_time(text).ok_or_else(|| format!("--at {text} is not a time"))?;
             let micros = u64::try_from(at_ms).unwrap_or(0).saturating_mul(1000).saturating_add(999);
-            let last = eggdb::read_change_archive(&changes)
+            let last = eggdb::read_change_archive(changes)
                 .map_err(|error| format!("cannot read the change archive: {error}"))?
                 .into_iter()
                 .filter_map(|event| match event {
@@ -556,12 +600,12 @@ fn replay_into(path: &Path, directory: &Path, stamp: Option<u64>, at: Option<&st
         None => None,
     };
     let db = eggdb::Database::open(path).map_err(|error| format!("cannot open the restored copy: {error}"))?;
-    let report = eggdb::replay_changes(&db, &changes, eggdb::CommitStamp::from_bits(stamp), up_to)
+    let report = eggdb::replay_changes(&db, changes, eggdb::CommitStamp::from_bits(stamp), up_to)
         .map_err(|error| format!("cannot replay the change archive: {error}"));
     let closed = db.close().map_err(|error| format!("cannot close the restored copy: {error}"));
     let report = report?;
     closed?;
-    Ok(Some(report))
+    Ok(report)
 }
 
 /// The archived copy in `directory` taken at or before `at` (the newest without it), after
@@ -604,6 +648,7 @@ fn upload_copy(
     copy: UploadedCopy<'_>,
     name: &str,
     taken_at_ms: i64,
+    stamp: u64,
     shown: &str,
     locked_until_ms: Option<i64>,
 ) -> Result<(String, u64), String> {
@@ -654,7 +699,8 @@ fn upload_copy(
         .number("bytes", size)
         .number("entries", verified.entries)
         .string("sha256", &sha256)
-        .boolean("verified", true);
+        .boolean("verified", true)
+        .number("stamp", stamp);
     if let Some(until) = locked_until_ms {
         line = line.string("locked_until", &rfc3339(until));
     }
@@ -688,9 +734,13 @@ impl Session<'_> {
             clone: self.request.clone_copy,
             lock_days: self.request.lock_days,
             key: self.request.backup_key.as_ref().map(|key| key.0),
-            keep: self.request.keep_copies,
+            retention: self.retention(),
             options: self.database_options(Access::ReadOnly, None),
         }
+    }
+
+    fn retention(&self) -> Retention {
+        Retention { count: self.request.keep_copies, days: self.request.keep_days }
     }
 
     fn print_archived(&mut self, file: &str, directory: &Path, outcome: &ArchiveOutcome) {
@@ -799,24 +849,35 @@ impl Session<'_> {
         let outcome = if in_memory {
             let copied = db.backup_to_bytes();
             drop(db);
-            let (bytes, _) = copied.map_err(|error| failed(format!("cannot copy {} for {url}: {error}", self.file)))?;
-            upload_copy(&location, UploadedCopy::InMemory(bytes), &name, taken_at_ms, &self.file, locked_until_ms)
+            let (bytes, report) = copied.map_err(|error| failed(format!("cannot copy {} for {url}: {error}", self.file)))?;
+            upload_copy(&location, UploadedCopy::InMemory(bytes), &name, taken_at_ms, report.stamp.bits(), &self.file, locked_until_ms)
         } else {
             let copied = db.backup_to(&staging);
             drop(db);
-            copied.map_err(|error| failed(format!("cannot copy {} for {url}: {error}", self.file)))?;
-            let outcome = upload_copy(&location, UploadedCopy::Staged(&staging), &name, taken_at_ms, &self.file, locked_until_ms);
+            let report = copied.map_err(|error| failed(format!("cannot copy {} for {url}: {error}", self.file)))?;
+            let outcome = upload_copy(&location, UploadedCopy::Staged(&staging), &name, taken_at_ms, report.stamp.bits(), &self.file, locked_until_ms);
             let _ = std::fs::remove_file(&staging);
             outcome
         };
         let (line, entries) = outcome.map_err(failed)?;
+        let retention = self.retention();
+        let pruned = if retention.prunes() {
+            prune_bucket(&location, &retention, url).map_err(failed)?
+        } else {
+            Vec::new()
+        };
         match self.format {
             Format::Json => self.out.text(&line),
-            _ => self.out.text(&format!(
-                "archived {} into {url} as {name} ({} entries, verified)\n",
-                self.file,
-                render::count(entries)
-            )),
+            _ => {
+                self.out.text(&format!(
+                    "archived {} into {url} as {name} ({} entries, verified)\n",
+                    self.file,
+                    render::count(entries)
+                ));
+                for pruned in &pruned {
+                    self.out.text(&format!("pruned {pruned}\n"));
+                }
+            }
         }
         Ok(Exit::Done)
     }
@@ -827,7 +888,7 @@ impl Session<'_> {
         at: Option<&str>,
     ) -> Result<Exit, Failure> {
         let target = self.request.file.clone();
-        let (file, taken_at_ms) = restore_from_bucket_into(url, at, &target)
+        let (file, taken_at_ms, replayed_commits) = restore_from_bucket_into(url, at, &target)
             .map_err(|message| Failure::database(message, Exit::DatabaseError))?;
         match self.format {
             Format::Json => self.out.text(
@@ -835,12 +896,14 @@ impl Session<'_> {
                     .string("restored", &file)
                     .string("taken_at", &rfc3339(taken_at_ms))
                     .string("into", &self.file_display)
+                    .number("replayed_commits", replayed_commits)
                     .line(),
             ),
             _ => self.out.text(&format!(
-                "restored {file} (taken {}) from {url} into {}\n",
+                "restored {file} (taken {}) from {url} into {}{}\n",
                 rfc3339(taken_at_ms),
-                self.file
+                self.file,
+                if replayed_commits > 0 { format!(", then replayed {} archived commits", render::count(replayed_commits)) } else { String::new() }
             )),
         }
         Ok(Exit::Done)
@@ -944,8 +1007,41 @@ struct ArchiveSettings {
     clone: bool,
     lock_days: Option<u32>,
     key: Option<[u8; 32]>,
-    keep: Option<u32>,
+    retention: Retention,
     options: eggdb::Options,
+}
+
+/// Which archived full copies `eggdb backup` keeps (#316): the newest `count`, and every copy
+/// taken in the last `days` days with the newest one taken before them, so a restore with the
+/// change archive reaches any time in those days. A copy either rule keeps stays.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Retention {
+    count: Option<u32>,
+    days: Option<u32>,
+}
+
+impl Retention {
+    fn prunes(&self) -> bool {
+        self.count.is_some() || self.days.is_some()
+    }
+
+    /// The files of the full copies in `entries` this retention keeps at `now_ms`.
+    fn kept(&self, entries: &[Archived], now_ms: i64) -> Vec<String> {
+        let mut fulls: Vec<&Archived> = entries.iter().filter(|entry| !entry.differential).collect();
+        fulls.sort_by_key(|entry| std::cmp::Reverse(entry.taken_at_ms));
+        let cutoff = self.days.map(|days| now_ms.saturating_sub(i64::from(days).saturating_mul(MS_PER_DAY)));
+        let newest_before = cutoff.and_then(|cutoff| fulls.iter().position(|entry| entry.taken_at_ms < cutoff));
+        fulls
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| {
+                self.count.is_some_and(|count| *index < count as usize)
+                    || cutoff.is_some_and(|cutoff| entry.taken_at_ms >= cutoff)
+                    || newest_before == Some(*index)
+            })
+            .map(|(_, entry)| entry.file.clone())
+            .collect()
+    }
 }
 
 /// What [`archive_database`] archived.
@@ -1038,9 +1134,10 @@ fn archive_database(source: &Path, directory: &Path, settings: &ArchiveSettings)
     }
     let line = line.line();
     append_manifest(directory, &line).map_err(|error| format!("cannot record {name} in {shown}/{MANIFEST}: {error}"))?;
-    let pruned = match settings.keep {
-        Some(keep) => prune(directory, keep).map_err(|error| format!("cannot prune {shown}: {error}"))?,
-        None => Vec::new(),
+    let pruned = if settings.retention.prunes() {
+        prune(directory, &settings.retention).map_err(|error| format!("cannot prune {shown}: {error}"))?
+    } else {
+        Vec::new()
     };
     Ok(ArchiveOutcome { line, name, entries, differential: base.is_some(), encrypted: settings.key.is_some(), pruned })
 }
@@ -1128,16 +1225,15 @@ fn append_manifest(directory: &Path, line: &str) -> std::io::Result<()> {
     manifest.sync_all()
 }
 
-/// Keeps the newest `keep` full copies in `directory` and the differential backups taken
-/// against them; removes the rest and records each removal in the manifest. Returns the files
-/// removed.
-fn prune(directory: &Path, keep: u32) -> std::io::Result<Vec<String>> {
+/// Keeps the full copies in `directory` that `retention` keeps and the differential backups
+/// taken against them; removes the rest and records each removal in the manifest, then the
+/// change archive's segments the oldest kept copy no longer needs. Returns the files removed.
+fn prune(directory: &Path, retention: &Retention) -> std::io::Result<Vec<String>> {
     let entries = manifest(directory)?;
-    let mut fulls: Vec<&Archived> = entries.iter().filter(|entry| !entry.differential).collect();
-    fulls.sort_by_key(|entry| std::cmp::Reverse(entry.taken_at_ms));
-    let kept: Vec<&str> = fulls.iter().take(keep as usize).map(|entry| entry.file.as_str()).collect();
-    let mut pruned = Vec::new();
     let now = now_ms();
+    let kept_files = retention.kept(&entries, now);
+    let kept: Vec<&str> = kept_files.iter().map(String::as_str).collect();
+    let mut pruned = Vec::new();
     for entry in &entries {
         if entry.locked_until_ms.is_some_and(|until| until > now) {
             continue;
@@ -1165,7 +1261,7 @@ fn prune(directory: &Path, keep: u32) -> std::io::Result<Vec<String>> {
         append_manifest(directory, &JsonObject::new().string("pruned", &entry.file).line())?;
         pruned.push(entry.file.clone());
     }
-    let oldest_kept = fulls.iter().take(keep as usize).filter_map(|entry| entry.stamp).min();
+    let oldest_kept = entries.iter().filter(|entry| kept.contains(&entry.file.as_str())).filter_map(|entry| entry.stamp).min();
     if let Some(oldest_kept) = oldest_kept {
         pruned.extend(prune_change_segments(&directory.join(CHANGES), oldest_kept)?);
     }
@@ -1173,13 +1269,74 @@ fn prune(directory: &Path, keep: u32) -> std::io::Result<Vec<String>> {
 }
 
 fn segment_latest_stamp(path: &Path) -> Option<u64> {
-    eggdb::read_change_file(path)
-        .ok()?
+    std::fs::read(path).ok().and_then(|bytes| eggdb::segment_latest_stamp(&bytes))
+}
+
+/// Which segments of a change archive, given by name in order with their newest stamps, only
+/// hold commits the copy stamped `oldest_kept` already has, leaving the newest of them, which
+/// shows where the archive reaches back to.
+fn covered_segments(segments: &[(String, Option<u64>)], oldest_kept: u64) -> Vec<String> {
+    let covered: Vec<bool> = segments.iter().map(|(_, latest)| latest.is_some_and(|latest| latest <= oldest_kept)).collect();
+    let Some(last_covered) = covered.iter().rposition(|covered| *covered) else {
+        return Vec::new();
+    };
+    segments
         .iter()
-        .map(|event| match event {
-            eggdb::ArchivedEvent::Base(stamp) | eggdb::ArchivedEvent::Gap(stamp) | eggdb::ArchivedEvent::Commit(stamp, _) => stamp.bits(),
-        })
-        .max()
+        .enumerate()
+        .take(last_covered)
+        .filter(|(index, _)| covered[*index])
+        .map(|(_, (name, _))| name.clone())
+        .collect()
+}
+
+/// Prunes the copies in the bucket at `location` that `retention` does not keep (never one
+/// still under Object Lock), recording each in the manifest, then the shipped change archive
+/// segments the oldest kept copy no longer needs (#316). Returns the objects removed.
+fn prune_bucket(location: &eggdb_s3::client::Location, retention: &Retention, url: &str) -> Result<Vec<String>, String> {
+    let entries = bucket_entries(location, url)?;
+    let now = now_ms();
+    let kept = retention.kept(&entries, now);
+    let mut removed = Vec::new();
+    let mut manifest_lines = String::new();
+    for entry in &entries {
+        let keeps = if entry.differential {
+            entry.base.as_ref().is_some_and(|base| kept.contains(base))
+        } else {
+            kept.contains(&entry.file)
+        };
+        if keeps || entry.locked_until_ms.is_some_and(|until| until > now) {
+            continue;
+        }
+        location.bucket.delete(&location.key(&entry.file))?;
+        manifest_lines.push_str(&JsonObject::new().string("pruned", &entry.file).line());
+        removed.push(entry.file.clone());
+    }
+    if !manifest_lines.is_empty() {
+        let mut manifest_text = location.bucket.get(&location.key(MANIFEST))?.unwrap_or_default();
+        manifest_text.extend_from_slice(manifest_lines.as_bytes());
+        location.bucket.put(&location.key(MANIFEST), &manifest_text)?;
+    }
+    let Some(oldest_kept) = entries.iter().filter(|entry| kept.contains(&entry.file)).filter_map(|entry| entry.stamp).min() else {
+        return Ok(removed);
+    };
+    let prefix = location.key(eggdb::SHIPPED_CHANGES_PREFIX);
+    let mut whole: Vec<String> = location
+        .bucket
+        .list(&prefix)?
+        .into_iter()
+        .filter(|key| key.ends_with(".eggcl"))
+        .collect();
+    whole.sort();
+    let mut segments = Vec::with_capacity(whole.len());
+    for key in whole {
+        let latest = location.bucket.get(&key)?.and_then(|bytes| eggdb::segment_latest_stamp(&bytes));
+        segments.push((key, latest));
+    }
+    for key in covered_segments(&segments, oldest_kept) {
+        location.bucket.delete(&key)?;
+        removed.push(key.strip_prefix(&format!("{}/", location.prefix)).unwrap_or(&key).to_owned());
+    }
+    Ok(removed)
 }
 
 /// Removes the change archive's segments that only hold commits the oldest kept copy already
@@ -1196,19 +1353,14 @@ fn prune_change_segments(changes: &Path, oldest_kept: u64) -> std::io::Result<Ve
         .filter(|name| name.starts_with("changes-") && name.ends_with(".eggcl"))
         .collect();
     segments.sort();
-    let covered: Vec<bool> = segments
-        .iter()
-        .map(|name| segment_latest_stamp(&changes.join(name)).is_some_and(|latest| latest <= oldest_kept))
-        .collect();
-    let Some(last_covered) = covered.iter().rposition(|covered| *covered) else {
-        return Ok(Vec::new());
-    };
+    let stamped: Vec<(String, Option<u64>)> = segments.into_iter().map(|name| {
+        let latest = segment_latest_stamp(&changes.join(&name));
+        (name, latest)
+    }).collect();
     let mut removed = Vec::new();
-    for (index, name) in segments.iter().enumerate().take(last_covered) {
-        if covered[index] {
-            std::fs::remove_file(changes.join(name))?;
-            removed.push(format!("{CHANGES}/{name}"));
-        }
+    for name in covered_segments(&stamped, oldest_kept) {
+        std::fs::remove_file(changes.join(&name))?;
+        removed.push(format!("{CHANGES}/{name}"));
     }
     Ok(removed)
 }
@@ -1298,7 +1450,7 @@ mod restore_under_failures {
             let faulty = FaultyObjects { objects: objects.clone(), state: Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1) };
             let target = directory.join(format!("restored-{seed}.eggdb"));
             match restore_from_objects(&faulty, "s3://test/archive", None, &target) {
-                Ok((file, taken_at_ms)) => {
+                Ok((file, taken_at_ms, _)) => {
                     assert_eq!((file.as_str(), taken_at_ms), ("db-1.eggdb", 1000));
                     assert_eq!(std::fs::read(&target).unwrap(), bytes, "seed {seed}");
                     let copy = eggdb::Database::open_with(&target, eggdb::Options::new().read_only(true)).unwrap();

@@ -43,9 +43,9 @@ impl Session<'_> {
         if copy.is_dir() {
             return self.backup_into_directory(&copy);
         }
-        if self.request.differential || self.request.keep_copies.is_some() || self.request.backup_key.is_some() {
+        if self.request.differential || self.request.keep_copies.is_some() || self.request.keep_days.is_some() || self.request.backup_key.is_some() {
             return Err(Failure::usage(
-                "--differential, --keep and --backup-key-file archive into a directory; give one as the copy",
+                "--differential and --backup-key-file archive into a directory, and --keep and --keep-days prune a directory or an s3:// archive; give one as the copy",
                 Some(crate::cli::args::CommandName::Backup),
             ));
         }

@@ -55,6 +55,7 @@ pub(crate) enum Statement {
     MySql(MySqlStatement),
     Pragma(Pragma),
     VacuumInto(VacuumInto),
+    Vacuum(Vacuum),
     Truncate(TableReference),
     CreateIndex(CreateIndex),
     Reindex(Reindex),
@@ -1219,6 +1220,24 @@ pub(crate) enum ShowplanKind {
     Text,
     All,
     StatisticsProfile,
+}
+
+/// How a statement that compacts the file answers its client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VacuumReply {
+    Command,
+    ShrunkFiles,
+    OptimizedTables,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Vacuum {
+    pub(crate) full: bool,
+    pub(crate) analyze: bool,
+    pub(crate) verbose: bool,
+    pub(crate) tables: Vec<Name>,
+    pub(crate) reply: VacuumReply,
+    pub(crate) position: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
