@@ -37,8 +37,8 @@ EggDB never reads the archive formats themselves: they have no public specificat
 compressed with `pg_dump -Z` is refused the same way, with the command that decompresses it
 (`gzip -dc app.sql.gz | eggdb restore --create app.db`).
 
-Dumps must be UTF-8 (`pg_dump` writes the database's encoding; use `--encoding=UTF8` for any
-other).
+A dump in another encoding than UTF-8 is read in the one its `SET client_encoding` line names:
+`pg_dump` writes that line, and writes the database's encoding unless `--encoding` says otherwise.
 
 ### 2. Restore into EggDB
 
@@ -163,7 +163,7 @@ yet; [sql.md](sql.md#the-postgresql-catalog) has the details.
   restore of the same dump: its `DROP` statements and `ALTER TABLE ... DROP CONSTRAINT` run, one
   naming an object that is not there is ignored as "nothing to drop", and `DROP SCHEMA public`,
   `DROP EXTENSION plpgsql`, `DROP DATABASE` and `DROP ROLE` are ignored.
-- Large objects (`lo_*`), and dumps in encodings other than UTF-8, are not restored.
+- Large objects (`lo_*`) are not restored.
 
 ### Moving with no downtime: `eggdb follow`
 
@@ -567,6 +567,10 @@ the dump makes run in EggDB's MySQL dialect; `LOCK TABLES`, `ALTER TABLE ... DIS
 `CREATE DATABASE` and `USE` (one database per file), `GRANT`, and the replication settings of
 a GTID dump (`SET @@GLOBAL.GTID_PURGED`, `SQL_LOG_BIN`) are counted as ignored. `--dialect
 mariadb` reads the same format. The report lists tables, rows per table and anything left out.
+
+A dump is read in the character set its `SET NAMES` line names, so `--default-character-set=latin1`
+works too. Take one with binary columns with `--hex-blob`, or in the default `utf8mb4`: raw binary
+strings between text of another character set are refused.
 
 Dump with `--skip-extended-insert` only if you need a failing row to name itself; the default
 multi-row `INSERT` is faster to restore. `mysqldump` writes tables in name order, and EggDB does

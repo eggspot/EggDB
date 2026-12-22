@@ -1,4 +1,5 @@
 use super::words::is_word_byte;
+use crate::copy::ClientEncoding;
 use crate::error::{SqlError, SqlResult, SqlState};
 use std::io::BufRead;
 
@@ -7,6 +8,17 @@ const MAX_STATEMENT_BYTES: usize = 1 << 30;
 const COPY_PIECE_BYTES: usize = 64 * 1024;
 const REUSED_LINE_BYTES: usize = 1 << 20;
 const BYTE_ORDER_MARK: &[u8] = b"\xEF\xBB\xBF";
+
+fn client_encoding_set_by(statement: &str) -> Option<Option<ClientEncoding>> {
+    let mut words = statement
+        .split(|character: char| character.is_ascii_whitespace() || matches!(character, '=' | ';' | '\''))
+        .filter(|word| !word.is_empty());
+    if !words.next()?.eq_ignore_ascii_case("set") || !words.next()?.eq_ignore_ascii_case("client_encoding") {
+        return None;
+    }
+    let name = words.find(|word| !word.eq_ignore_ascii_case("to"))?;
+    Some(ClientEncoding::named(name))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DumpStatement {
@@ -109,6 +121,7 @@ pub(crate) struct DumpReader<'r> {
     copy: Copy,
     copy_lines: u64,
     copy_line: u64,
+    encoding: Option<ClientEncoding>,
     first_line: bool,
     max_line: usize,
     max_statement: usize,
@@ -145,6 +158,7 @@ impl<'r> DumpReader<'r> {
             copy: Copy::None,
             copy_lines: 0,
             copy_line: 0,
+            encoding: None,
             first_line: true,
             max_line: MAX_LINE_BYTES,
             max_statement: MAX_STATEMENT_BYTES,
@@ -224,6 +238,14 @@ impl<'r> DumpReader<'r> {
             }
         }
         let number = self.line_number;
+        if let Some(encoding) = self.encoding {
+            return encoding.decode(&line).map(Some).map_err(|error| {
+                SqlError::new(
+                    error.state(),
+                    format!("line {number} of the dump is not {} text: {}", encoding.name(), error.message()),
+                )
+            });
+        }
         String::from_utf8(line).map(Some).map_err(|error| {
             SqlError::new(
                 SqlState::CHARACTER_NOT_IN_REPERTOIRE,
@@ -280,6 +302,9 @@ impl<'r> DumpReader<'r> {
         let text = std::mem::take(&mut self.statement);
         if !started {
             return None;
+        }
+        if let Some(encoding) = client_encoding_set_by(&text) {
+            self.encoding = encoding;
         }
         let copy_from_stdin = is_copy_from_stdin(&text);
         if copy_from_stdin {

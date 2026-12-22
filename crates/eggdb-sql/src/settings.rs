@@ -609,7 +609,7 @@ impl Settings {
                         encoding.name().to_owned()
                     } else {
                         return Err(SqlError::not_supported(format!(
-                            "client_encoding {value} is not supported; EggDB speaks UTF8 and PostgreSQL's single-byte encodings"
+                            "client_encoding {value} is not supported; EggDB speaks UTF8 and PostgreSQL's other client encodings except MULE_INTERNAL"
                         )));
                     }
                 }

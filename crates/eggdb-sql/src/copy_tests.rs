@@ -692,7 +692,7 @@ fn options_are_checked_as_postgresql_checks_them() {
         ("COPY t FROM STDIN (HEADER maybe)", "22023"),
         ("COPY t FROM STDIN (FORMAT csv, FORMAT text)", "42601"),
         ("COPY t FROM STDIN (SPEED fast)", "42601"),
-        ("COPY t FROM STDIN (ENCODING 'EUC_JP')", "0A000"),
+        ("COPY t FROM STDIN (ENCODING 'MULE_INTERNAL')", "0A000"),
         ("COPY t FROM STDIN (ENCODING 'klingon')", "22023"),
         ("COPY t FROM STDIN (ON_ERROR skip)", "22023"),
         ("COPY t FROM STDIN (LOG_VERBOSITY loud)", "22023"),
@@ -1679,6 +1679,18 @@ fn encodings_other_than_utf8_are_converted_in_and_out() {
         )
         .unwrap(),
         b"caf\xe9\n\x93quoted\x94 \x80\n"
+    );
+    rows(&mut session, "CREATE TABLE cities (name text)");
+    assert_eq!(
+        copy_in_bytes(&mut session, "COPY cities FROM STDIN (ENCODING 'SJIS')", b"\x93\x8c\x8b\x9e\n\x94\x5c\n", 3)
+            .unwrap()
+            .tag,
+        "COPY 2"
+    );
+    assert_eq!(rows(&mut session, "SELECT name FROM cities"), "name\n東京\n能\nSELECT 2");
+    assert_eq!(
+        copy_out_bytes(&mut session, "COPY cities TO STDOUT (ENCODING 'EUC_JP')").unwrap(),
+        b"\xc5\xec\xb5\xfe\n\xc7\xbd\n"
     );
     let untranslatable =
         copy_out_bytes(&mut session, "COPY words TO STDOUT (ENCODING 'LATIN1')").unwrap_err();

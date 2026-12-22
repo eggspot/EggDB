@@ -115,7 +115,7 @@ fn parsers_and_password_checks_never_panic_on_mutated_payloads() {
     for _ in 0..cases {
         let mut command = seeds[rng.below(seeds.len())].clone();
         mutate(&mut rng, &mut command);
-        let _ = parse_command(&command);
+        let _ = parse_command(&command, None);
         let count = rng.below(70);
         let _ = parse_execute(command.get(5..).unwrap_or(&[]), count, &[], &[]);
         let _ = parse_execute(

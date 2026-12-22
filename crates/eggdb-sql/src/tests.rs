@@ -2279,8 +2279,11 @@ fn set_show_and_reset_remember_run_time_parameters() {
     assert_eq!(last(&mut session, "SET TIME ZONE 'Europe/Paris'"), "SET");
     assert_eq!(session.parameter("timezone").unwrap(), "Europe/Paris");
     assert_eq!(last(&mut session, "SET client_encoding = 'utf-8'"), "SET");
+    assert_eq!(last(&mut session, "SET client_encoding = 'euc-jp'"), "SET");
+    assert_eq!(session.parameter("client_encoding").unwrap(), "EUC_JP");
+    assert_eq!(last(&mut session, "RESET client_encoding"), "RESET");
     assert_eq!(
-        state(&mut session, "SET client_encoding = 'LATIN1'"),
+        state(&mut session, "SET client_encoding = 'MULE_INTERNAL'"),
         "0A000"
     );
     assert_eq!(state(&mut session, "SET server_version = '1'"), "55P02");

@@ -240,3 +240,25 @@ fn a_mysqldump_file_restores_tables_rows_and_keys() {
         query(&store, "SELECT 4")
     );
 }
+
+#[test]
+fn a_mysqldump_file_is_read_in_the_character_set_it_names() {
+    let restored = |rest: &[u8]| {
+        let store = MemoryStore::default();
+        let mut script = b"/*!50503 SET NAMES gbk */;\n/*!40101 SET @saved_cs_client = @@character_set_client */;\n".to_vec();
+        script.extend_from_slice("/*!50503 SET character_set_client = utf8mb4 */;\n".as_bytes());
+        script.extend_from_slice("CREATE TABLE cities (name varchar(20) COMMENT '名');\n".as_bytes());
+        script.extend_from_slice(b"/*!40101 SET character_set_client = @saved_cs_client */;\n");
+        script.extend_from_slice(rest);
+        let mut session = Session::with_dialect(&store, Dialect::MySql);
+        let mut input = script.as_slice();
+        let report = restore_dump(&mut session, &mut input, RestoreOptions::default(), &mut |_| {});
+        let _ = session.close();
+        match report.error {
+            None => Ok(query(&store, "SELECT name FROM cities")),
+            Some(error) => Err(error.line),
+        }
+    };
+    assert_eq!(restored(b"INSERT INTO cities VALUES ('\x81\x5c');\n"), Ok("乗\nSELECT 1".to_owned()));
+    assert_eq!(restored(b"INSERT INTO cities VALUES (_binary '\xd6\xd0');\n"), Err(6));
+}

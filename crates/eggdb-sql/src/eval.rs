@@ -1888,6 +1888,9 @@ impl Evaluator<'_> {
         if let Some(result) = crate::sqlserver_hierarchy::function(name, &values) {
             return result;
         }
+        if let Some(result) = crate::encoding_functions::function(name, &values) {
+            return result;
+        }
         if let Some(result) = crate::bytea::function(name, &values) {
             return result;
         }
@@ -2071,7 +2074,11 @@ fn declared_argument_types(name: &str) -> Option<&'static [Option<SqlType>]> {
     const TIMESTAMP: Option<SqlType> = Some(SqlType::Timestamp(None));
     const INTERVAL: Option<SqlType> = Some(SqlType::INTERVAL);
     Some(match name {
-        "encode" => &[Some(SqlType::Bytea), Some(SqlType::Text)],
+        "encode" | "convert_from" => &[Some(SqlType::Bytea), Some(SqlType::Text)],
+        "convert" => &[Some(SqlType::Bytea), Some(SqlType::Text), Some(SqlType::Text)],
+        "convert_to" => &[Some(SqlType::Text), Some(SqlType::Text)],
+        "pg_char_to_encoding" => &[Some(SqlType::Text)],
+        "pg_encoding_max_length" => &[Some(SqlType::Integer)],
         "sha256" | "sha512" | "sha224" | "sha384" => &[None],
         "decode" => &[Some(SqlType::Text), Some(SqlType::Text)],
         "get_byte" => &[Some(SqlType::Bytea), Some(SqlType::Integer)],

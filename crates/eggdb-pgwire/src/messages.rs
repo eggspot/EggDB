@@ -95,7 +95,7 @@ impl<'b> Fields<'b> {
         Ok(text)
     }
 
-    /// A NUL-terminated string in the client's encoding: UTF-8, or the single-byte
+    /// A NUL-terminated string in the client's encoding: UTF-8, or the
     /// `client_encoding` it chose, decoded to UTF-8.
     pub fn text(&mut self, encoding: Option<eggdb_sql::ClientEncoding>) -> Result<String, MalformedMessage> {
         let Some(encoding) = encoding else {

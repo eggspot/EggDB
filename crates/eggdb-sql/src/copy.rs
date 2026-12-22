@@ -1,9 +1,12 @@
 mod binary;
+mod dialect_encodings;
 mod encodings;
+mod multi_byte;
 mod single_byte;
 mod format;
 
 pub use encodings::ClientEncoding;
+pub use dialect_encodings::MySqlCharacterSet;
 pub(crate) use encodings::{CopyEncoding, EncodingName};
 #[cfg(test)]
 pub(crate) use format::FieldKind;

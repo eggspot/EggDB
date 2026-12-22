@@ -205,7 +205,10 @@ fn is_plain_literal(kind: &TokenKind<'_>) -> bool {
     ) || matches!(kind, TokenKind::Word(word) if word == "null" || word == "true" || word == "false")
 }
 
-const POSTGRESQL_ONLY_FUNCTIONS: [&str; 42] = [
+const POSTGRESQL_ONLY_FUNCTIONS: [&str; 45] = [
+    "convert_from",
+    "convert_to",
+    "pg_char_to_encoding",
     "set_config",
     "current_schemas",
     "nextval",
@@ -1834,6 +1837,7 @@ impl<'t> Parser<'t> {
             "current_setting" => "current_setting",
             "current_schemas" if self.postgresql() => "current_schemas",
             "set_config" if self.postgresql() => "set_config",
+            "pg_client_encoding" if self.postgresql() => "pg_client_encoding",
             _ => return Ok(None),
         };
         self.expect(&TokenKind::LeftParen)?;
@@ -1853,6 +1857,17 @@ impl<'t> Parser<'t> {
                 kind: ExprKind::SessionValue {
                     name: "current_schemas",
                     value: implicit.to_owned(),
+                },
+                position: name.position,
+            }));
+        }
+        if known == "pg_client_encoding" {
+            self.expect(&TokenKind::RightParen)?;
+            let value = self.setting_value_now("client_encoding", false)?.unwrap_or_default();
+            return Ok(Some(Expr {
+                kind: ExprKind::SessionValue {
+                    name: "pg_client_encoding",
+                    value,
                 },
                 position: name.position,
             }));

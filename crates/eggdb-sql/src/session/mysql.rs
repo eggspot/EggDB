@@ -726,6 +726,11 @@ impl<'s> Session<'s> {
                             format!("Variable '{name}' is a read only variable"),
                         )
                         .with_vendor_code(1238),
+                        SetRefused::UnknownCharacterSet => SqlError::new(
+                            SqlState::MYSQL_SYNTAX_OR_ACCESS,
+                            format!("Unknown character set: '{shown}'"),
+                        )
+                        .with_vendor_code(1115),
                         SetRefused::WrongValue => SqlError::new(
                             SqlState::MYSQL_SYNTAX_OR_ACCESS,
                             format!("Variable '{name}' can't be set to the value of '{shown}'"),

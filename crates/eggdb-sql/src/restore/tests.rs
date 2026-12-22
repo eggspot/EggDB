@@ -848,7 +848,7 @@ fn unknown_set_parameters_are_ignored_and_bad_values_of_known_ones_are_errors() 
     let store = MemoryStore::default();
     let report = restore(
         &store,
-        "SET default_toast_compression = 'pglz';\nSET my.setting = 1;\nSET SESSION AUTHORIZATION 'postgres';\nSET client_encoding = 'LATIN1';\n",
+        "SET default_toast_compression = 'pglz';\nSET my.setting = 1;\nSET SESSION AUTHORIZATION 'postgres';\nSET client_encoding = 'MULE_INTERNAL';\n",
         false,
     );
     assert_eq!(
@@ -859,7 +859,7 @@ fn unknown_set_parameters_are_ignored_and_bad_values_of_known_ones_are_errors() 
         report.ignored.other,
         [("SET SESSION AUTHORIZATION".to_owned(), 1)]
     );
-    assert_eq!(report.error.expect("LATIN1 is refused").line, 4);
+    assert_eq!(report.error.expect("MULE_INTERNAL is refused").line, 4);
 }
 
 #[test]
@@ -1313,4 +1313,20 @@ fn roles_and_grants_run_when_asked_and_are_passed_over_otherwise() {
     let mut input = script.as_bytes();
     restore_dump(&mut other, &mut input, RestoreOptions::default(), &mut |_| {});
     assert!(other.execute("SELECT has_table_privilege('reader', 't', 'SELECT')", &mut |_| {}).is_err());
+}
+
+#[test]
+fn a_dump_is_read_in_the_encoding_it_names() {
+    let store = MemoryStore::default();
+    let mut dump = b"SET client_encoding = 'SJIS';\nCREATE TABLE cities (name text);\n".to_vec();
+    dump.extend_from_slice(b"INSERT INTO cities VALUES ('\x94\x5c');\nCOPY cities (name) FROM stdin;\n\x93\x8c\n\\.\n");
+    dump.extend_from_slice(b"SET client_encoding = 'UTF8';\nINSERT INTO cities VALUES ('\xe4\xba\xac');\n");
+    let mut session = Session::new(&store);
+    let mut input = dump.as_slice();
+    let report = restore_dump(&mut session, &mut input, RestoreOptions::default(), &mut |_| {});
+    assert!(report.error.is_none(), "{:?}", report.error);
+    assert_eq!(session.close(), Ok(false));
+    assert_eq!(query(&store, "SELECT name FROM cities"), "name\n能\n東\n京\nSELECT 3");
+    let broken = items_of(b"SET client_encoding TO 'EUC_KR';\nSELECT '\xc7a';\n").unwrap_err();
+    assert_eq!(broken.state().code(), "22021");
 }

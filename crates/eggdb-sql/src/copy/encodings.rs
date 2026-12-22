@@ -1,3 +1,4 @@
+use super::multi_byte::{Decoded, MultiByteEncoding};
 use super::{CopyChannel, CopyStart};
 use crate::error::{SqlError, SqlResult, SqlState};
 
@@ -12,6 +13,7 @@ pub(crate) enum CopyEncoding {
     Utf16Le,
     Utf16Be,
     SingleByte(&'static super::single_byte::SingleByteEncoding),
+    MultiByte(MultiByteEncoding),
 }
 
 pub(crate) enum EncodingName {
@@ -20,36 +22,7 @@ pub(crate) enum EncodingName {
     Unknown,
 }
 
-const POSTGRESQL_ONLY_ENCODINGS: &[&str] = &[
-    "big5",
-    "cp1252",
-    "cp932",
-    "cp936",
-    "cp949",
-    "cp950",
-    "euccn",
-    "eucjis2004",
-    "eucjp",
-    "euckr",
-    "euctw",
-    "gb18030",
-    "gbk",
-    "johab",
-    "mskanji",
-    "muleinternal",
-    "shiftjis",
-    "shiftjis2004",
-    "sjis",
-    "uhc",
-    "win932",
-    "win936",
-    "win949",
-    "win950",
-    "windows932",
-    "windows936",
-    "windows949",
-    "windows950",
-];
+const ENCODING_WITHOUT_CONVERSION: &str = "muleinternal";
 
 const WIN1252_HIGH: [u16; 32] = [
     0x20AC, 0, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039,
@@ -86,17 +59,18 @@ impl CopyEncoding {
         {
             return EncodingName::Supported(Self::SingleByte(table));
         }
+        if let Some(encoding) = MultiByteEncoding::named(&normalized) {
+            return EncodingName::Supported(Self::MultiByte(encoding));
+        }
         let encoding = match normalized.as_str() {
             "utf8" | "unicode" | "sqlascii" => Self::Utf8,
             "latin1" | "iso88591" => Self::Latin1,
             "latin9" | "iso885915" => Self::Latin9,
-            "win1252" | "windows1252" => Self::Win1252,
+            "win1252" | "windows1252" | "cp1252" => Self::Win1252,
             "utf16" => Self::Utf16,
             "utf16le" => Self::Utf16Le,
             "utf16be" => Self::Utf16Be,
-            other if POSTGRESQL_ONLY_ENCODINGS.contains(&other) => {
-                return EncodingName::NotSupported;
-            }
+            ENCODING_WITHOUT_CONVERSION => return EncodingName::NotSupported,
             _ => return EncodingName::Unknown,
         };
         EncodingName::Supported(encoding)
@@ -112,10 +86,11 @@ impl CopyEncoding {
             Self::Utf16Le => "UTF16LE",
             Self::Utf16Be => "UTF16BE",
             Self::SingleByte(table) => table.name,
+            Self::MultiByte(encoding) => encoding.name(),
         }
     }
 
-    fn is_utf16(self) -> bool {
+    pub(crate) fn is_utf16(self) -> bool {
         matches!(self, Self::Utf16 | Self::Utf16Le | Self::Utf16Be)
     }
 
@@ -165,6 +140,134 @@ impl CopyEncoding {
             _ => u8::try_from(code).ok(),
         }
     }
+
+    fn decoded_start(self, bytes: &[u8]) -> Decoded {
+        match (bytes.first(), self) {
+            (None, _) => Decoded::Incomplete,
+            (Some(0), _) => Decoded::Invalid(1),
+            (Some(_), Self::MultiByte(encoding)) => encoding.decode(bytes),
+            (Some(&byte), _) => match self.decoded_byte(byte) {
+                Some(first) => Decoded::Character {
+                    first,
+                    second: None,
+                    width: 1,
+                },
+                None => Decoded::Unmapped(1),
+            },
+        }
+    }
+
+    /// Adds the characters of `bytes` to `text` and returns how many bytes they took: fewer
+    /// than all when the last character is cut off.
+    fn decode_whole_characters(self, bytes: &[u8], text: &mut String) -> SqlResult<usize> {
+        let mut at = 0;
+        while at < bytes.len() {
+            match self.decoded_start(&bytes[at..]) {
+                Decoded::Character { first, second, width } => {
+                    text.push(first);
+                    text.extend(second);
+                    at += width;
+                }
+                Decoded::Incomplete => break,
+                Decoded::Invalid(width) => return Err(invalid_sequence(self, &bytes[at..at + width])),
+                Decoded::Unmapped(width) => {
+                    return Err(no_equivalent(&bytes[at..at + width], self.name(), "UTF8"));
+                }
+            }
+        }
+        Ok(at)
+    }
+
+    /// `bytes` as text; a byte sequence the encoding does not have is `22021`, one without a
+    /// character `22P05`.
+    pub(crate) fn decode(self, bytes: &[u8]) -> SqlResult<String> {
+        if self == Self::Utf8 {
+            return match std::str::from_utf8(bytes) {
+                Ok(text) if !text.contains('\0') => Ok(text.to_owned()),
+                Ok(_) => Err(invalid_sequence(self, &[0])),
+                Err(error) => {
+                    let rest = &bytes[error.valid_up_to()..];
+                    let width = error.error_len().unwrap_or(rest.len());
+                    Err(invalid_sequence(self, &rest[..width]))
+                }
+            };
+        }
+        let mut text = String::with_capacity(bytes.len());
+        let read = self.decode_whole_characters(bytes, &mut text)?;
+        if read < bytes.len() {
+            return Err(invalid_sequence(self, &bytes[read..]));
+        }
+        Ok(text)
+    }
+
+    fn decode_lossy(self, bytes: &[u8]) -> String {
+        let mut text = String::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            at += match self.decoded_start(&bytes[at..]) {
+                Decoded::Character { first, second, width } => {
+                    text.push(first);
+                    text.extend(second);
+                    width
+                }
+                Decoded::Incomplete => {
+                    text.push(char::REPLACEMENT_CHARACTER);
+                    bytes.len() - at
+                }
+                Decoded::Invalid(_) if bytes[at] == 0 => {
+                    text.push('\0');
+                    1
+                }
+                Decoded::Invalid(_) => {
+                    text.push(char::REPLACEMENT_CHARACTER);
+                    1
+                }
+                Decoded::Unmapped(width) => {
+                    text.push(char::REPLACEMENT_CHARACTER);
+                    width
+                }
+            };
+        }
+        text
+    }
+
+    fn encode_or(
+        self,
+        text: &str,
+        out: &mut Vec<u8>,
+        missing: &mut dyn FnMut(char, &mut Vec<u8>) -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        if self == Self::Utf8 {
+            out.extend_from_slice(text.as_bytes());
+            return Ok(());
+        }
+        let mut characters = text.chars().peekable();
+        while let Some(character) = characters.next() {
+            let written = match self {
+                Self::MultiByte(encoding) => encoding.encode(character, characters.peek().copied(), out),
+                _ => self.encoded_char(character).map(|byte| {
+                    out.push(byte);
+                    1
+                }),
+            };
+            match written {
+                Some(2) => {
+                    characters.next();
+                }
+                Some(_) => {}
+                None => missing(character, out)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds `text` in the encoding to `out`; a character it has no code for is `22P05`.
+    pub(crate) fn encode(self, text: &str, out: &mut Vec<u8>) -> SqlResult<()> {
+        self.encode_or(text, out, &mut |character, _| {
+            let mut buffer = [0u8; 4];
+            Err(no_equivalent(character.encode_utf8(&mut buffer).as_bytes(), "UTF8", self.name()))
+        })
+    }
 }
 
 fn shown_bytes(bytes: &[u8]) -> String {
@@ -196,14 +299,14 @@ fn no_equivalent(bytes: &[u8], from: &str, to: &str) -> SqlError {
     )
 }
 
-/// A `client_encoding` of PostgreSQL's protocol other than UTF-8: one of the single-byte
-/// encodings `COPY ... ENCODING` reads and writes. Text the client sends is decoded to UTF-8 and
-/// text sent to it is encoded back.
+/// An encoding other than UTF-8 that a client speaks: a `client_encoding` of PostgreSQL's
+/// protocol, a character set of MySQL's, a code page of SQL Server's or a character set Oracle's
+/// packages name. Text the client sends is decoded to UTF-8 and text sent to it is encoded back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClientEncoding(CopyEncoding);
+pub struct ClientEncoding(pub(super) CopyEncoding);
 
 impl ClientEncoding {
-    /// The single-byte encoding PostgreSQL names `name` (any case or spelling of its aliases);
+    /// The encoding PostgreSQL names `name` (any case or spelling of its aliases);
     /// `None` for UTF-8, `SQL_ASCII` and every encoding EggDB does not speak on the wire.
     pub fn named(name: &str) -> Option<Self> {
         match CopyEncoding::named(name) {
@@ -223,43 +326,34 @@ impl ClientEncoding {
         self.0
     }
 
-    /// `bytes` the client sent, as UTF-8 text; a NUL or a byte the encoding leaves undefined is
-    /// an error.
+    /// `bytes` the client sent, as UTF-8 text; a NUL, a broken or cut character and a code the
+    /// encoding leaves undefined are errors.
     pub fn decode(self, bytes: &[u8]) -> SqlResult<String> {
-        let mut text = String::with_capacity(bytes.len());
-        for &byte in bytes {
-            if byte == 0 {
-                return Err(invalid_sequence(self.0, &[byte]));
-            }
-            let character = self
-                .0
-                .decoded_byte(byte)
-                .ok_or_else(|| no_equivalent(&[byte], self.0.name(), "UTF8"))?;
-            text.push(character);
-        }
-        Ok(text)
+        self.0.decode(bytes)
     }
 
-    /// `text` in the encoding; a character it has no byte for is `22P05`, as PostgreSQL
+    /// `bytes` as text, with U+FFFD for what the encoding has no character for.
+    pub fn decode_lossy(self, bytes: &[u8]) -> String {
+        self.0.decode_lossy(bytes)
+    }
+
+    /// `text` in the encoding; a character it has no code for is `22P05`, as PostgreSQL
     /// reports it.
     pub fn encode(self, text: &str) -> SqlResult<Vec<u8>> {
         let mut bytes = Vec::with_capacity(text.len());
-        let mut buffer = [0u8; 4];
-        for character in text.chars() {
-            let byte = self.0.encoded_char(character).ok_or_else(|| {
-                no_equivalent(character.encode_utf8(&mut buffer).as_bytes(), "UTF8", self.0.name())
-            })?;
-            bytes.push(byte);
-        }
+        self.0.encode(text, &mut bytes)?;
         Ok(bytes)
     }
 
-    /// `text` in the encoding with `?` for a character it has no byte for, for messages,
+    /// `text` in the encoding with `?` for a character it has no code for, for messages,
     /// names and tags, which must reach the client whatever they hold.
     pub fn encode_lossy(self, text: &str) -> Vec<u8> {
-        text.chars()
-            .map(|character| self.0.encoded_char(character).unwrap_or(b'?'))
-            .collect()
+        let mut bytes = Vec::with_capacity(text.len());
+        let _ = self.0.encode_or(text, &mut bytes, &mut |_, bytes| {
+            bytes.push(b'?');
+            Ok(())
+        });
+        bytes
     }
 }
 
@@ -294,18 +388,13 @@ impl<'c> Transcoded<'c> {
         if self.encoding.is_utf16() {
             return self.decode_utf16(data, ended);
         }
-        let mut buffer = [0u8; 4];
-        for &byte in &self.pending {
-            if byte == 0 {
-                return Err(invalid_sequence(self.encoding, &[byte]));
-            }
-            let character = self
-                .encoding
-                .decoded_byte(byte)
-                .ok_or_else(|| no_equivalent(&[byte], self.encoding.name(), "UTF8"))?;
-            data.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+        let mut text = String::with_capacity(self.pending.len());
+        let read = self.encoding.decode_whole_characters(&self.pending, &mut text)?;
+        data.extend_from_slice(text.as_bytes());
+        self.pending.drain(..read);
+        if ended && !self.pending.is_empty() {
+            return Err(invalid_sequence(self.encoding, &self.pending));
         }
-        self.pending.clear();
         Ok(())
     }
 
@@ -384,19 +473,11 @@ impl<'c> Transcoded<'c> {
             self.push_utf16(UTF16_BYTE_ORDER_MARK);
         }
         self.wrote_any = true;
+        if !self.encoding.is_utf16() {
+            return self.encoding.encode(text, &mut self.written);
+        }
         for character in text.chars() {
-            if self.encoding.is_utf16() {
-                self.push_utf16(character);
-                continue;
-            }
-            match self.encoding.encoded_char(character) {
-                Some(byte) => self.written.push(byte),
-                None => {
-                    let mut buffer = [0u8; 4];
-                    let bytes = character.encode_utf8(&mut buffer).as_bytes();
-                    return Err(no_equivalent(bytes, "UTF8", self.encoding.name()));
-                }
-            }
+            self.push_utf16(character);
         }
         Ok(())
     }
@@ -643,7 +724,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            CopyEncoding::named("EUC_JP"),
+            CopyEncoding::named("MULE_INTERNAL"),
             EncodingName::NotSupported
         ));
         assert!(matches!(
@@ -659,7 +740,8 @@ mod tests {
         assert!(ClientEncoding::named("UTF8").is_none());
         assert!(ClientEncoding::named("SQL_ASCII").is_none());
         assert!(ClientEncoding::named("utf16").is_none());
-        assert!(ClientEncoding::named("sjis").is_none());
+        assert_eq!(ClientEncoding::named("Shift_JIS").map(ClientEncoding::name), Some("SJIS"));
+        assert_eq!(ClientEncoding::named("windows-949").map(ClientEncoding::name), Some("UHC"));
         assert_eq!(latin1.decode(b"caf\xe9").unwrap(), "café");
         assert_eq!(latin1.encode("café").unwrap(), b"caf\xe9");
         assert_eq!(latin1.encode("€").unwrap_err().state().code(), "22P05");
@@ -668,5 +750,33 @@ mod tests {
         let win1251 = ClientEncoding::named("cp1251").expect("WIN1251 is a client encoding");
         assert_eq!(win1251.decode(b"\xcf\xf0\xe8").unwrap(), "При");
         assert!(win1251.decode(b"\x98").is_err());
+    }
+
+    #[test]
+    fn east_asian_encodings_are_read_in_pieces_split_inside_a_character() {
+        for (name, text, bytes) in [
+            ("EUC_JP", "1\t日本ｱ\n", &b"1\t\xc6\xfc\xcb\xdc\x8e\xb1\n"[..]),
+            ("SJIS", "表\t能\n", b"\x95\x5c\t\x94\x5c\n"),
+            ("GB18030", "中😀\n", b"\xd6\xd0\x94\x39\xfc\x36\n"),
+            ("EUC_JIS_2004", "か\u{309A}か\n", b"\xa4\xf7\xa4\xab\n"),
+        ] {
+            for piece in 1..6 {
+                assert_eq!(decoded(supported(name), bytes, piece).unwrap(), text, "{name} {piece}");
+            }
+            assert_eq!(encoded(supported(name), &[text]).unwrap(), bytes, "{name}");
+        }
+        let cut = decoded(supported("EUC_KR"), b"a\xc7", 1).unwrap_err();
+        assert_eq!(cut.state().code(), "22021");
+        assert_eq!(cut.message(), "invalid byte sequence for encoding \"EUC_KR\": 0xc7");
+        let missing = encoded(supported("EUC_CN"), &["國"]).unwrap_err();
+        assert_eq!(missing.state().code(), "22P05");
+    }
+
+    #[test]
+    fn lossy_conversions_mark_what_they_cannot_carry() {
+        let gbk = ClientEncoding::named("GBK").expect("GBK is a client encoding");
+        assert_eq!(gbk.encode_lossy("中é가"), b"\xd6\xd0\xa8\xa6?");
+        assert_eq!(gbk.decode_lossy(b"\xd6\xd0\xffa\xd6"), "中\u{FFFD}a\u{FFFD}");
+        assert!(gbk.decode(b"\xd6").is_err());
     }
 }

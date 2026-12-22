@@ -1,4 +1,5 @@
 use super::script::{ScriptItem, ScriptSource, ScriptStatement};
+use crate::copy::{ClientEncoding, MySqlCharacterSet};
 use crate::error::{SqlError, SqlResult, SqlState};
 use std::collections::VecDeque;
 use std::io::{BufRead, Read};
@@ -14,6 +15,35 @@ enum Lex {
     BlockComment,
 }
 
+const BINARY_STRING: &[u8] = b"_binary '";
+
+enum ClientCharacterSet {
+    Named(&'static MySqlCharacterSet),
+    OfTheseStatements(&'static MySqlCharacterSet),
+    AsNamed,
+}
+
+fn client_character_set_set_by(statement: &str) -> Option<ClientCharacterSet> {
+    let mut words = statement
+        .trim_start_matches("/*!")
+        .trim_start_matches(|character: char| character.is_ascii_digit())
+        .split(|character: char| character.is_ascii_whitespace() || matches!(character, '=' | ';' | '\'' | '"'))
+        .filter(|word| !word.is_empty());
+    if !words.next()?.eq_ignore_ascii_case("set") {
+        return None;
+    }
+    let (variable, value) = (words.next()?, words.next()?);
+    if variable.eq_ignore_ascii_case("names") {
+        MySqlCharacterSet::named(value).map(ClientCharacterSet::Named)
+    } else if !variable.eq_ignore_ascii_case("character_set_client") {
+        None
+    } else if value.starts_with('@') {
+        Some(ClientCharacterSet::AsNamed)
+    } else {
+        MySqlCharacterSet::named(value).map(ClientCharacterSet::OfTheseStatements)
+    }
+}
+
 /// Splits a script the `mysql` client would run, as `mysqldump` writes it, into statements:
 /// each ends at the current delimiter (`;` until a `DELIMITER` line changes it) outside
 /// strings, backquoted names and comments. `/*!` comments stay in the statement, as the server
@@ -27,6 +57,8 @@ pub(crate) struct MysqlScript<'r> {
     lex: Lex,
     ready: VecDeque<ScriptStatement>,
     ended: bool,
+    encoding: Option<ClientEncoding>,
+    named_encoding: Option<ClientEncoding>,
 }
 
 impl<'r> MysqlScript<'r> {
@@ -40,6 +72,8 @@ impl<'r> MysqlScript<'r> {
             lex: Lex::Normal,
             ready: VecDeque::new(),
             ended: false,
+            encoding: None,
+            named_encoding: None,
         }
     }
 
@@ -66,7 +100,27 @@ impl<'r> MysqlScript<'r> {
         if self.line_number == 1 && line.starts_with(BYTE_ORDER_MARK) {
             line.drain(..BYTE_ORDER_MARK.len());
         }
-        Ok(Some(line))
+        match self.encoding {
+            Some(encoding) if !line.is_ascii() => self.decoded_line(&line, encoding).map(Some),
+            _ => Ok(Some(line)),
+        }
+    }
+
+    fn decoded_line(&self, line: &[u8], encoding: ClientEncoding) -> SqlResult<Vec<u8>> {
+        let number = self.line_number;
+        if line.windows(BINARY_STRING.len()).any(|start| start.eq_ignore_ascii_case(BINARY_STRING)) {
+            return Err(SqlError::new(
+                SqlState::CHARACTER_NOT_IN_REPERTOIRE,
+                format!("line {number} of the dump mixes {} text with raw binary strings", encoding.name()),
+            )
+            .with_hint("Take the dump again with mysqldump --hex-blob, or with --default-character-set=utf8mb4."));
+        }
+        encoding.decode(line).map(String::into_bytes).map_err(|error| {
+            SqlError::new(
+                error.state(),
+                format!("line {number} of the dump is not {} text: {}", encoding.name(), error.message()),
+            )
+        })
     }
 
     fn finish_statement(&mut self) -> SqlResult<()> {
@@ -82,6 +136,15 @@ impl<'r> MysqlScript<'r> {
             )
         })?;
         let trimmed = text.trim();
+        match client_character_set_set_by(trimmed) {
+            Some(ClientCharacterSet::Named(character_set)) => {
+                self.named_encoding = character_set.encoding();
+                self.encoding = self.named_encoding;
+            }
+            Some(ClientCharacterSet::OfTheseStatements(character_set)) => self.encoding = character_set.encoding(),
+            Some(ClientCharacterSet::AsNamed) => self.encoding = self.named_encoding,
+            None => {}
+        }
         if !trimmed.is_empty() {
             self.ready.push_back(ScriptStatement::plain(
                 trimmed.to_owned(),

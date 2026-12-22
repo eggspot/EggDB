@@ -304,12 +304,10 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
             Ok(Value::Text(shown))
         }
         ("pg_encoding_to_char", [encoding]) => Ok(Value::Text(
-            match encoding.as_integer() {
-                Some(6) => "UTF8",
-                Some(0) => "SQL_ASCII",
-                _ => "",
-            }
-            .to_owned(),
+            encoding
+                .as_integer()
+                .map_or("", crate::encoding_functions::name_of)
+                .to_owned(),
         )),
         ("pg_type_is_visible", [_]) => Ok(match first {
             Some(type_oid) if oids::builtin_type(type_oid).is_some() => Value::Boolean(true),

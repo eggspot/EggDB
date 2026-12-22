@@ -946,6 +946,13 @@ What the server does:
   autocommit`, `@@max_allowed_packet`, Connector/J's list of session variables, `SHOW
   VARIABLES`, `SHOW WARNINGS`; `COM_INIT_DB`, `COM_PING`, `COM_RESET_CONNECTION`,
   `COM_FIELD_LIST`, `COM_SET_OPTION`. The server reports itself as `8.0.36-EggDB`.
+- **Character sets**: a client speaks the one of the collation it connects with or names in
+  `SET NAMES`, `character_set_client` and `character_set_results`: `utf8mb4`, `utf8mb3`, `latin1`,
+  `latin2`, `latin5`, `latin7`, `cp850`, `cp852`, `cp866`, `cp1250`, `cp1251`, `cp1256`, `cp1257`,
+  `greek`, `hebrew`, `koi8r`, `koi8u`, `tis620`, `macce`, `macroman`, `hp8`, `ujis`, `eucjpms`,
+  `sjis`, `cp932`, `gb2312`, `gbk`, `gb18030`, `big5`, `euckr`, `ascii` and `binary`. Statements,
+  parameters, names, rows and messages are converted; a character the client's set lacks arrives
+  as `?`. Another name is error 1115, and `ucs2`, `utf16` and `utf32` are 1231.
 - **Several connections**, up to `--max-connections` (64) for this listener, at most 16 of them
   still logging in; the next gets error 1040. A stop ends idle connections with error 1053.
 
@@ -1034,9 +1041,9 @@ What the server does:
 - **Parameter types** are those the drivers send: `tinyint`, `smallint`, `int` and `bigint`,
   `bit`, `real` and `float`, `decimal`/`numeric`, `money` and `smallmoney`, `datetime` and
   `smalldatetime`, `date`, `time`, `datetime2`, `datetimeoffset` (its instant), `uniqueidentifier`,
-  `nvarchar`/`nchar`/`ntext` (with `nvarchar(max)` in chunks), `varchar`/`char`/`text` (read as
-  Windows-1252, or UTF-8 under a UTF-8 collation) and `varbinary`/`binary`/`image`. `sql_variant`,
-  `xml`, user-defined and table-valued parameters and Always Encrypted are error 40517.
+  `nvarchar`/`nchar`/`ntext` (with `nvarchar(max)` in chunks), `varchar`/`char`/`text` (read in
+  the code page of their collation, or as UTF-8 under a UTF-8 one) and
+  `varbinary`/`binary`/`image`. `sql_variant`, `xml`, user-defined and table-valued parameters and Always Encrypted are error 40517.
 - **Transactions** from `SqlConnection.BeginTransaction`, `Commit` and `Rollback` arrive as
   transaction manager requests, which begin, commit and roll back as `BEGIN TRAN`, `COMMIT` and
   `ROLLBACK` do (a commit or rollback that begins the next transaction too included) and report
@@ -2042,7 +2049,9 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   after it ends); a read-write block takes it only when nothing has committed since (D369).
 - `SET [SESSION | LOCAL] name {TO | =} value | DEFAULT`, `SET [LOCAL] TIME ZONE`, `SET NAMES`,
   `RESET name | ALL`, `SHOW name | ALL`: PostgreSQL's run-time parameters (D104). `client_encoding`
-  takes `UTF8` (and `SQL_ASCII`, which passes bytes through) only; settings EggDB does not apply
+  takes `UTF8`, `SQL_ASCII` (which passes bytes through) and every other client encoding of
+  PostgreSQL except `MULE_INTERNAL`, the East Asian ones included (`SJIS`, `EUC_JP`, `GBK`,
+  `GB18030`, `BIG5`, `UHC`, `JOHAB`, ...): text is converted both ways; settings EggDB does not apply
   yet are remembered and shown. `lock_timeout` limits how long a statement waits for the
   database's single writer (`55P03 canceling statement due to lock timeout`, D393). `max_identifier_length`,
   `max_index_keys` and `max_function_args` are fixed, as PostgreSQL's server limits. Settings
@@ -2256,7 +2265,10 @@ intervals (`YYYY`, `MM`, `Month`, `Mon`, `DD`, `Day`, `HH24`, `MI`, `SS`, `MS`, 
 format (`\\` and `\ooo` octal; another backslash is `22P02`), prints hex and compares byte by
 byte; `||`, `length`, `octet_length`, `substring(b FROM s FOR n)` or `substring(b, s, n)`,
 `get_byte(b, n)` (`2202E` out of range), `encode(b, 'hex' | 'base64' | 'escape')` and
-`decode(text, ...)` work as in PostgreSQL, and a result over the size limit fails with `54000`
+`decode(text, ...)` work as in PostgreSQL, as do `convert_from(b, encoding)`,
+`convert_to(text, encoding)`, `convert(b, from, to)`, `length(b, encoding)`,
+`pg_client_encoding()`, `pg_char_to_encoding`, `pg_encoding_to_char` and
+`pg_encoding_max_length`, and a result over the size limit fails with `54000`
 before it is built. `uuid` reads upper or lower case, with braces, without hyphens or with a
 hyphen after any four digits, prints lower case with hyphens, and `gen_random_uuid()` makes a
 random version 4 UUID from the operating system's secure generator. `character(n)` pads with
@@ -4972,7 +4984,7 @@ The older forms that `pg_dump` and psql write work too (`WITH CSV HEADER`, `DELI
 | `QUOTE 'c'`, `ESCAPE 'c'` | CSV only: the quote (`"`) and the character that escapes it inside quotes (the quote itself) |
 | `FORCE_QUOTE (cols) \| *` | CSV `TO` only: quote these columns' non-NULL values |
 | `FORCE_NOT_NULL (cols) \| *`, `FORCE_NULL (cols) \| *` | CSV `FROM` only: an unquoted null string is an empty string, or a quoted one is NULL |
-| `ENCODING 'name'` | the encoding of the data the client sends or receives: `UTF8` (the default), `LATIN1`, `LATIN9`, `WIN1252`, and `UTF16` (`UTF16LE`, `UTF16BE`) beyond PostgreSQL; PostgreSQL's other encodings are `0A000`, an unknown name `22023` |
+| `ENCODING 'name'` | the encoding of the data the client sends or receives: `UTF8` (the default), any other encoding of PostgreSQL but `MULE_INTERNAL` (`0A000`), and `UTF16` (`UTF16LE`, `UTF16BE`) beyond PostgreSQL; an unknown name is `22023` |
 | `ON_ERROR stop \| ignore` | `COPY FROM` only: `stop` (the default) fails the copy at the first bad value; `ignore` skips each row with a value its column's type does not accept and reports how many (text and CSV only) |
 | `REJECT_LIMIT n` | with `ON_ERROR ignore` only (`22023` otherwise): the copy fails with `22P02` once more than `n` rows were skipped; `n` must be greater than zero (`22023`) |
 | `LOG_VERBOSITY default \| verbose \| silent` | with `ON_ERROR ignore`: `verbose` adds a notice per skipped row, `silent` drops the count |
@@ -5028,10 +5040,13 @@ incompatibility` and a `CONTEXT` naming its line, column and value, and nothing 
 
 **Encodings.** `ENCODING` names the encoding of the data on the client's side; EggDB stores
 UTF-8, so `COPY FROM` converts the data to UTF-8 before reading it and `COPY TO` converts each
-row from UTF-8. `LATIN1` (ISO 8859-1), `LATIN9` (ISO 8859-15) and `WIN1252` (Windows code page
-1252) are converted by table, with PostgreSQL's names and aliases (`ISO_8859_1`, `Windows-1252`,
-`utf-8`, ...); a byte with no character (`WIN1252`'s `0x81`) or a character with no byte (`€` in
-`LATIN1`) is `22P05`, a NUL byte `22021`. `UTF16` reads a byte-order mark (little-endian without
+row from UTF-8. PostgreSQL's single-byte encodings (`LATIN1` to `LATIN10`, `WIN1250` to `WIN1258`,
+`WIN866`, `WIN874`, `KOI8R`, `KOI8U`, `ISO_8859_5` to `ISO_8859_8`) and its East Asian ones
+(`EUC_JP`, `EUC_CN`, `EUC_KR`, `EUC_TW`, `EUC_JIS_2004`, `SJIS`, `SHIFT_JIS_2004`, `BIG5`, `GBK`,
+`UHC`, `GB18030`, `JOHAB`) are converted by table, with PostgreSQL's names and aliases
+(`ISO_8859_1`, `Windows-1252`, `Shift_JIS`, `utf-8`, ...); a code with no character (`WIN1252`'s
+`0x81`) or a character with no code (`€` in `LATIN1`) is `22P05`, a NUL byte and a broken or cut
+character `22021`. `SJIS`, `BIG5`, `GBK` and `UHC` are Windows' code pages 932, 950, 936 and 949. `UTF16` reads a byte-order mark (little-endian without
 one, as Windows tools write it) and writes one; `UTF16LE` and `UTF16BE` are fixed and write none.
 The data of a `COPY` inside a script (`eggdb sql file.sql`, `eggdb restore`) is part of the
 script's text, which is already decoded, so `ENCODING` does not apply to it; the binary format
@@ -5602,8 +5617,7 @@ constraint's columns in `constraint_column_usage` are the column names its text 
 records them as dependencies); `pg_settings` shows `vartype` `string` and no `category`, unit or
 bounds.
 
-`COPY` (D117, D154): `ENCODING` takes `UTF8`, `LATIN1`, `LATIN9`, `WIN1252` and the `UTF16`
-forms, and PostgreSQL's other encodings are `0A000`; `UTF16` is EggDB's own (PostgreSQL has no
+`COPY` (D117, D154): `ENCODING 'MULE_INTERNAL'` is `0A000`; `UTF16` is EggDB's own (PostgreSQL has no
 such encoding); a script's inline data ignores `ENCODING`; `ON_ERROR ignore` skips rows with
 values their type refuses, but a domain's `CHECK` is tested with the row's constraints and fails
 the copy (PostgreSQL skips the row), and the per-row notices of `LOG_VERBOSITY verbose` are not
@@ -6153,8 +6167,7 @@ Transact-SQL reference, never SQL Server's software) and D122 list these:
   `@@TRANCOUNT` stays 0 after reads alone.
 - Over TDS: an `OUTPUT` parameter comes back in the type of its declaration, whatever TDS type
   the client sent it as; `sp_prepare` returns no
-  column metadata; a `varchar` parameter under a collation other than Latin1 or UTF-8 is read as
-  Windows-1252; a `datetimeoffset` parameter keeps its instant, not its offset.
+  column metadata; a `datetimeoffset` parameter keeps its instant, not its offset.
 - What SSMS and sqlpackage scripts write runs (D125): `SET IDENTITY_INSERT t ON|OFF` (explicit
   identity values, 0 and negative ones too, are kept; Msg 544, 545, 8101, 8106 and 8107),
   `INSERT` without `INTO`, `PRIMARY KEY` and `UNIQUE` with `CLUSTERED` or `NONCLUSTERED`, index

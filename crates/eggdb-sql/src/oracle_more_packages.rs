@@ -1,3 +1,4 @@
+use crate::copy::ClientEncoding;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::types::{SqlType, Value};
 
@@ -753,10 +754,25 @@ const URL_RESERVED: &str = ";/?:@&=+$,[]";
 
 fn charset_of(values: &[Value], at: usize) -> SqlResult<Charset> {
     let name = values.get(at).filter(|value| !value.is_null()).and_then(Value::to_text).unwrap_or_else(|| "AL32UTF8".to_owned());
-    match name.to_ascii_uppercase().replace(['-', '_'], "").as_str() {
-        "AL32UTF8" | "UTF8" => Ok(Charset::Utf8),
-        "WE8ISO8859P1" | "ISO88591" | "WE8MSWIN1252" | "US7ASCII" => Ok(Charset::Latin1),
-        _ => Err(SqlError::new(
+    let wanted = name.to_ascii_uppercase().replace(['-', '_'], "");
+    match wanted.as_str() {
+        "AL32UTF8" | "UTF8" => return Ok(Charset::Utf8),
+        "AL16UTF16" => return Ok(Charset::Utf16),
+        _ => {}
+    }
+    let known = match wanted.as_str() {
+        "ISO88591" | "US7ASCII" => "WE8ISO8859P1",
+        "SHIFTJIS" => "JA16SJIS",
+        "EUCJP" => "JA16EUC",
+        "GB2312" => "ZHS16CGB231280",
+        "GBK" => "ZHS16GBK",
+        "BIG5" => "ZHT16BIG5",
+        "EUCKR" => "KO16KSC5601",
+        other => other,
+    };
+    match ClientEncoding::named_by_oracle(known) {
+        Some(encoding) => Ok(Charset::Legacy(encoding)),
+        None => Err(SqlError::new(
             SqlState::INVALID_PARAMETER_VALUE,
             format!("ORA-{ORACLE_NUMERIC_OR_VALUE:05}: character set {name} is not supported yet"),
         )
@@ -767,20 +783,29 @@ fn charset_of(values: &[Value], at: usize) -> SqlResult<Charset> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Charset {
     Utf8,
-    Latin1,
+    Utf16,
+    Legacy(ClientEncoding),
 }
 
 fn encoded(text: &str, charset: Charset) -> Vec<u8> {
     match charset {
         Charset::Utf8 => text.as_bytes().to_vec(),
-        Charset::Latin1 => text.chars().map(|character| u8::try_from(u32::from(character)).unwrap_or(b'?')).collect(),
+        Charset::Utf16 => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        Charset::Legacy(encoding) => encoding.encode_lossy(text),
     }
 }
 
 fn decoded(bytes: &[u8], charset: Charset) -> String {
     match charset {
         Charset::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-        Charset::Latin1 => bytes.iter().map(|byte| char::from(*byte)).collect(),
+        Charset::Utf16 => {
+            let units: Vec<u16> = bytes
+                .chunks(2)
+                .map(|unit| u16::from_be_bytes([unit[0], unit.get(1).copied().unwrap_or(0)]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        Charset::Legacy(encoding) => encoding.decode_lossy(bytes),
     }
 }
 

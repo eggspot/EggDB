@@ -5,13 +5,13 @@ use crate::packets::{
     STATUS_MORE_RESULTS, TYPE_BLOB, TYPE_GEOMETRY, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_FLOAT, TYPE_JSON,
     TYPE_LONG, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_SHORT, TYPE_TIME, TYPE_TIMESTAMP, TYPE_TINY,
     TYPE_TINY_BLOB, TYPE_VAR_STRING, UTF8MB4_0900_AI_CI, column_definition_packet, eof_packet,
-    err_packet, is_ssl_request, ok_packet, parse_command, parse_execute, parse_handshake_response,
+    err_packet, is_ssl_request, ok_packet, parse_command, parse_execute, parse_handshake_response, text_bytes,
 };
 use crate::server::{Shared, take_slot};
 use crate::wire::{POLL_INTERVAL, Wire, WireError};
 use eggdb_platform::connection_limits::LoginTicket;
 use eggdb_sql::{
-    DatabaseDirectory, DatabaseSwitch, Dialect, KeyValueStore, MYSQL_COMPATIBLE_VERSION,
+    ClientEncoding, DatabaseDirectory, DatabaseSwitch, Dialect, KeyValueStore, MySqlCharacterSet, MYSQL_COMPATIBLE_VERSION,
     OutputColumn, Parameter, QueryResult, Session, SqlError, SqlState, SqlType, TransactionStatus,
     Value,
 };
@@ -61,7 +61,7 @@ fn handshake_packet(connection_id: u32, nonce: &[u8; NONCE_BYTES], tls: bool) ->
 }
 
 fn send_error(wire: &mut Wire<'_>, code: u16, state: &str, message: &str) {
-    wire.send(&err_packet(code, state, message));
+    wire.send(&err_packet(code, state, message.as_bytes()));
     let _ = wire.flush();
 }
 
@@ -94,12 +94,12 @@ fn unbounded_value_error(columns: &[OutputColumn], rows: &[Vec<Value>]) -> Optio
     })
 }
 
-fn send_sql_error(wire: &mut Wire<'_>, error: &SqlError) {
+fn send_sql_error(wire: &mut Wire<'_>, error: &SqlError, encoding: Option<ClientEncoding>) {
     let (code, state) = match error.vendor_code() {
         Some(code) => (code, error.state().code().to_owned()),
         None => (1105, "HY000".to_owned()),
     };
-    wire.send(&err_packet(code, &state, error.message()));
+    wire.send(&err_packet(code, &state, &text_bytes(error.message(), encoding)));
 }
 
 fn refuse(wire: &mut Wire<'_>, code: u16, state: &str, message: &str) {
@@ -287,6 +287,7 @@ struct Connection<'a, 's, S: KeyValueStore + 's> {
     database: String,
     connection_id: u32,
     capabilities: u32,
+    collation: u8,
     multi_statements: bool,
     statements: HashMap<u32, Prepared>,
     next_statement: u32,
@@ -297,6 +298,7 @@ struct Carried<'a> {
     wire: Wire<'a>,
     user: String,
     capabilities: u32,
+    collation: u8,
     multi_statements: bool,
     statements: HashMap<u32, Prepared>,
     next_statement: u32,
@@ -620,6 +622,7 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
         wire,
         user: response.user,
         capabilities,
+        collation: response.collation,
         multi_statements: capabilities & CLIENT_MULTI_STATEMENTS != 0,
         statements: HashMap::new(),
         next_statement: 1,
@@ -693,7 +696,7 @@ fn serve_database<'a, 'd, D: DatabaseDirectory>(
         Some((switch, reply)) => (switch.into_session(attached), reply),
         None => {
             let stored_role = carried.user != shared.config.user;
-            let Some(session) = new_session(attached, &carried.user, &database, connection_id, stored_role) else {
+            let Some(mut session) = new_session(attached, &carried.user, &database, connection_id, stored_role) else {
                 refuse(
                     &mut carried.wire,
                     1045,
@@ -702,6 +705,7 @@ fn serve_database<'a, 'd, D: DatabaseDirectory>(
                 );
                 return None;
             };
+            session.set_mysql_character_set(MySqlCharacterSet::of_collation(carried.collation));
             (session, true)
         }
     };
@@ -726,6 +730,7 @@ fn serve_database<'a, 'd, D: DatabaseDirectory>(
         database,
         connection_id,
         capabilities: carried.capabilities,
+        collation: carried.collation,
         multi_statements: carried.multi_statements,
         statements: carried.statements,
         next_statement: carried.next_statement,
@@ -769,6 +774,7 @@ fn serve_database<'a, 'd, D: DatabaseDirectory>(
         session,
         user,
         capabilities,
+        collation,
         multi_statements,
         statements,
         next_statement,
@@ -780,6 +786,7 @@ fn serve_database<'a, 'd, D: DatabaseDirectory>(
             wire,
             user,
             capabilities,
+            collation,
             multi_statements,
             statements,
             next_statement,
@@ -958,7 +965,11 @@ fn column_for(
     }
 }
 
-fn binary_row(columns: &[ColumnDefinition], row: &[Value]) -> Result<Vec<u8>, SqlError> {
+fn binary_row(
+    columns: &[ColumnDefinition],
+    row: &[Value],
+    encoding: Option<ClientEncoding>,
+) -> Result<Vec<u8>, SqlError> {
     let mut bitmap = vec![0u8; (columns.len() + 9) / 8];
     let mut values = Payload::new();
     for (index, column) in columns.iter().enumerate() {
@@ -1005,7 +1016,7 @@ fn binary_row(columns: &[ColumnDefinition], row: &[Value]) -> Result<Vec<u8>, Sq
                 }
                 other => {
                     let text = Dialect::MySql.value_text(other).unwrap_or_default();
-                    values.length_encoded_bytes(text.as_bytes());
+                    values.length_encoded_bytes(&text_bytes(&text, encoding));
                 }
             },
             _ => match value {
@@ -1017,7 +1028,7 @@ fn binary_row(columns: &[ColumnDefinition], row: &[Value]) -> Result<Vec<u8>, Sq
                 }
                 other => {
                     let text = Dialect::MySql.value_text(other).unwrap_or_default();
-                    values.length_encoded_bytes(text.as_bytes());
+                    values.length_encoded_bytes(&text_bytes(&text, encoding));
                 }
             },
         }
@@ -1104,7 +1115,7 @@ fn packed_time(micros: i64) -> Vec<u8> {
     out
 }
 
-fn text_row(row: &[Value]) -> Vec<u8> {
+fn text_row(row: &[Value], encoding: Option<ClientEncoding>) -> Vec<u8> {
     let mut payload = Payload::new();
     for value in row {
         if let Value::Bytea(bytes) = value {
@@ -1117,7 +1128,7 @@ fn text_row(row: &[Value]) -> Vec<u8> {
         }
         match Dialect::MySql.value_text(value) {
             Some(text) => {
-                payload.length_encoded_bytes(text.as_bytes());
+                payload.length_encoded_bytes(&text_bytes(&text, encoding));
             }
             None => {
                 payload.u8(0xFB);
@@ -1131,8 +1142,24 @@ fn is_binary_type(kind: u8) -> bool {
     (TYPE_TINY_BLOB..=TYPE_BLOB).contains(&kind)
 }
 
-fn parameter_of(value: BoundValue, kind: Option<u8>) -> Result<Parameter, SqlError> {
+fn parameter_of(
+    value: BoundValue,
+    kind: Option<u8>,
+    encoding: Option<ClientEncoding>,
+) -> Result<Parameter, SqlError> {
     let binary = kind.is_some_and(is_binary_type);
+    let value = match (value, encoding) {
+        (BoundValue::Bytes(bytes), Some(encoding)) if !binary => match encoding.decode(&bytes) {
+            Ok(text) => BoundValue::Bytes(text.into_bytes()),
+            Err(_) => {
+                return Ok(Parameter {
+                    declared_type: Some(SqlType::Bytea),
+                    value: Some(hex_text(&bytes)),
+                });
+            }
+        },
+        (value, _) => value,
+    };
     let (declared_type, value) = match value {
         BoundValue::Bytes(bytes) if binary => (Some(SqlType::Bytea), Some(hex_text(&bytes))),
         BoundValue::Null => (None, None),
@@ -1191,6 +1218,18 @@ enum Encoding {
 }
 
 impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
+    fn client_encoding(&self) -> Option<ClientEncoding> {
+        self.session
+            .mysql_client_character_set()
+            .and_then(MySqlCharacterSet::encoding)
+    }
+
+    fn results_character_set(&self) -> &'static MySqlCharacterSet {
+        self.session
+            .mysql_results_character_set()
+            .unwrap_or_else(|| MySqlCharacterSet::of_collation(UTF8MB4_0900_AI_CI))
+    }
+
     fn status(&self) -> u16 {
         let mut status = 0;
         if self.session.autocommit() {
@@ -1241,7 +1280,7 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
                     return Exit::Closed;
                 }
             };
-            let command = match parse_command(&body) {
+            let command = match parse_command(&body, self.client_encoding()) {
                 Ok(command) => command,
                 Err(_) => {
                     send_error(
@@ -1302,6 +1341,7 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
                     else {
                         return self.error(1045, "28000", "the role may no longer log in");
                     };
+                    fresh.set_mysql_character_set(MySqlCharacterSet::of_collation(self.collation));
                     if let Some(served) = self.session.served_databases() {
                         fresh.set_served_databases(served);
                     }
@@ -1333,12 +1373,14 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
     }
 
     fn error(&mut self, code: u16, state: &str, message: &str) -> bool {
-        self.wire.send(&err_packet(code, state, message));
+        let message = text_bytes(message, self.results_character_set().encoding());
+        self.wire.send(&err_packet(code, state, &message));
         self.wire.flush().is_ok()
     }
 
     fn sql_error(&mut self, error: &SqlError) -> bool {
-        send_sql_error(&mut self.wire, error);
+        let encoding = self.results_character_set().encoding();
+        send_sql_error(&mut self.wire, error, encoding);
         self.wire.flush().is_ok()
     }
 
@@ -1393,9 +1435,10 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
             );
         };
         let database = self.database.clone();
+        let character_set = self.results_character_set();
         for column in &schema.columns {
             let definition = column_for(&column.name, Some(column.sql_type), &[], 0);
-            let mut packet = column_definition_packet(&definition, &database);
+            let mut packet = column_definition_packet(&definition, &database, character_set);
             packet.push(0xFB);
             self.wire.send(&packet);
         }
@@ -1405,6 +1448,8 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
     }
 
     fn send_result(&mut self, result: &QueryResult, more: bool, encoding: &Encoding) {
+        let character_set = self.results_character_set();
+        let text_encoding = character_set.encoding();
         let mut status = self.status();
         if more {
             status |= STATUS_MORE_RESULTS;
@@ -1420,7 +1465,7 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
             return;
         };
         if let Some(error) = unbounded_value_error(columns, &result.rows) {
-            send_sql_error(&mut self.wire, &error);
+            send_sql_error(&mut self.wire, &error, text_encoding);
             return;
         }
         let definitions = wire_columns(columns, &result.rows);
@@ -1430,17 +1475,17 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
         let database = self.database.clone();
         for definition in &definitions {
             self.wire
-                .send(&column_definition_packet(definition, &database));
+                .send(&column_definition_packet(definition, &database, character_set));
         }
         self.wire
             .send(&eof_packet(warnings, status & !STATUS_MORE_RESULTS));
         for row in &result.rows {
             match encoding {
-                Encoding::Text => self.wire.send(&text_row(row)),
-                Encoding::Binary => match binary_row(&definitions, row) {
+                Encoding::Text => self.wire.send(&text_row(row, text_encoding)),
+                Encoding::Binary => match binary_row(&definitions, row, text_encoding) {
                     Ok(bytes) => self.wire.send(&bytes),
                     Err(error) => {
-                        send_sql_error(&mut self.wire, &error);
+                        send_sql_error(&mut self.wire, &error, text_encoding);
                         return;
                     }
                 },
@@ -1546,19 +1591,20 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
             .u16(0);
         self.wire.send(&ok.0);
         let database = self.database.clone();
+        let character_set = self.results_character_set();
         let status = self.status();
         if count > 0 {
             let parameter = column_for("?", None, &[], 0);
             for _ in 0..count {
                 self.wire
-                    .send(&column_definition_packet(&parameter, &database));
+                    .send(&column_definition_packet(&parameter, &database, character_set));
             }
             self.wire.send(&eof_packet(0, status));
         }
         if !columns.is_empty() {
             for definition in wire_columns(&columns, &[]) {
                 self.wire
-                    .send(&column_definition_packet(&definition, &database));
+                    .send(&column_definition_packet(&definition, &database, character_set));
             }
             self.wire.send(&eof_packet(0, status));
         }
@@ -1625,13 +1671,14 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
         if let Some(prepared) = self.statements.get_mut(&statement) {
             prepared.types = types;
         }
+        let client_encoding = self.client_encoding();
         let mut parameters = Vec::with_capacity(values.len());
         for (index, value) in values.into_iter().enumerate() {
             let value = match long_data.get(index).cloned().flatten() {
                 Some(bytes) if value != BoundValue::Null => BoundValue::Bytes(bytes),
                 _ => value,
             };
-            match parameter_of(value, kinds.get(index).copied()) {
+            match parameter_of(value, kinds.get(index).copied(), client_encoding) {
                 Ok(parameter) => parameters.push(parameter),
                 Err(error) => return self.sql_error(&error),
             }

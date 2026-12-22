@@ -970,6 +970,32 @@ impl<'s> Session<'s> {
         &self.settings.database
     }
 
+    /// The character set a MySQL client sends its statements in (`character_set_client`).
+    pub fn mysql_client_character_set(&self) -> Option<&'static crate::MySqlCharacterSet> {
+        self.mysql_character_set("character_set_client")
+    }
+
+    /// The character set results go to a MySQL client in (`character_set_results`), or `None`
+    /// when they are sent as they are stored.
+    pub fn mysql_results_character_set(&self) -> Option<&'static crate::MySqlCharacterSet> {
+        self.mysql_character_set("character_set_results")
+    }
+
+    fn mysql_character_set(&self, variable: &str) -> Option<&'static crate::MySqlCharacterSet> {
+        match self.settings.mysql.system(variable) {
+            Some(Value::Text(name)) => crate::MySqlCharacterSet::named(&name),
+            _ => None,
+        }
+    }
+
+    /// Speaks `character_set` with a MySQL client from now on, as `SET NAMES` does.
+    pub fn set_mysql_character_set(&mut self, character_set: &crate::MySqlCharacterSet) {
+        let variables = &mut Arc::make_mut(&mut self.settings).mysql;
+        for name in crate::mysql_variables::CLIENT_CHARACTER_SETS {
+            let _ = variables.set_system(name, Some(Value::Text(character_set.name().to_owned())));
+        }
+    }
+
     /// Whether statements outside a `BEGIN` block commit on their own: always in PostgreSQL and
     /// SQLite, in MySQL unless `SET autocommit = 0`, in SQL Server unless `SET
     /// IMPLICIT_TRANSACTIONS ON` (then the first change, DDL included, starts a transaction
@@ -1211,7 +1237,7 @@ impl<'s> Session<'s> {
         Arc::make_mut(&mut self.settings).set(name, Some(value))
     }
 
-    /// The session's `client_encoding` when it is not UTF-8: the single-byte encoding a
+    /// The session's `client_encoding` when it is not UTF-8: the encoding a
     /// PostgreSQL client speaks, which the listener decodes and encodes text with.
     pub fn client_encoding(&self) -> Option<crate::ClientEncoding> {
         self.settings

@@ -9,7 +9,7 @@ use crate::lexer::TokenKind;
 
 const TEXT_DELIMITERS_REFUSED: &[u8] = b"\\.abcdefghijklmnopqrstuvwxyz0123456789";
 const SUPPORTED_ENCODINGS_HINT: &str =
-    "EggDB's COPY reads and writes UTF8, LATIN1, LATIN9, WIN1252 and UTF16 (UTF16LE, UTF16BE).";
+    "EggDB's COPY reads and writes every encoding of PostgreSQL but MULE_INTERNAL, and UTF16 (UTF16LE, UTF16BE).";
 const SERVER_FILE_HINT: &str =
     "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
 

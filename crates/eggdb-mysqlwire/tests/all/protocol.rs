@@ -610,3 +610,38 @@ fn fips_mode_switches_native_password_logins_to_caching_sha2() {
     let reply = client.read().unwrap();
     assert!(matches!(client.parse_reply(reply), Reply::Ok { .. }));
 }
+
+const QUERY: u8 = 0x03;
+
+fn packets_of_a_result(client: &mut Client) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
+    let mut ends = 0;
+    while ends < 2 {
+        let packet = client.read().expect("the result goes on");
+        if packet.first() == Some(&0xFE) && packet.len() < 9 {
+            ends += 1;
+        }
+        packets.push(packet);
+    }
+    packets
+}
+
+#[test]
+fn a_client_speaks_the_character_set_it_names() {
+    let server = TestServer::start(8);
+    let mut client = Client::login(server.address);
+    assert!(matches!(client.query("CREATE TABLE cities (name VARCHAR(20))"), Reply::Ok { .. }));
+    assert!(matches!(client.query("SET NAMES sjis"), Reply::Ok { .. }));
+    client.command(QUERY, b"INSERT INTO cities VALUES ('\x94\x5c\x93\x8c')");
+    assert!(matches!(client.next_reply(), Reply::Ok { affected: 1, .. }));
+    assert!(matches!(client.query("SET NAMES utf8mb4"), Reply::Ok { .. }));
+    assert_eq!(texts(&client.query("SELECT name FROM cities")), vec![vec!["能東".to_owned()]]);
+    assert!(matches!(client.query("SET character_set_results = gbk"), Reply::Ok { .. }));
+    client.command(QUERY, b"SELECT name FROM cities");
+    let packets = packets_of_a_result(&mut client);
+    assert!(packets.iter().any(|packet| packet.ends_with(b"\xc4\xdc\x96\x7c")), "{packets:?}");
+    assert!(matches!(client.query("SET character_set_results = NULL"), Reply::Ok { .. }));
+    assert_eq!(texts(&client.query("SELECT name FROM cities")), vec![vec!["能東".to_owned()]]);
+    assert!(matches!(client.query("SET NAMES klingon"), Reply::Err { code: 1115, .. }));
+    assert!(matches!(client.query("SET NAMES ucs2"), Reply::Err { code: 1231, .. }));
+}

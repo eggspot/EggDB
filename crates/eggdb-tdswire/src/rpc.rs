@@ -264,6 +264,7 @@ pub(crate) enum Encoding {
     Utf16,
     Utf8,
     Windows1252,
+    CodePage(eggdb_sql::ClientEncoding),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,13 +315,17 @@ fn scale(reader: &mut Reader<'_>) -> Result<u8, RpcError> {
 
 fn character_encoding(reader: &mut Reader<'_>, unicode: bool) -> Result<Encoding, RpcError> {
     let collation = reader.take(5)?;
+    let collation_bytes = [collation[0], collation[1], collation[2], collation[3], collation[4]];
     let info = u32::from_le_bytes([collation[0], collation[1], collation[2], collation[3]]);
     Ok(if unicode {
         Encoding::Utf16
     } else if info & UTF8_COLLATION != 0 {
         Encoding::Utf8
     } else {
-        Encoding::Windows1252
+        match eggdb_sql::ClientEncoding::of_sqlserver_collation(collation_bytes) {
+            encoding if encoding.is_windows_1252() => Encoding::Windows1252,
+            encoding => Encoding::CodePage(encoding),
+        }
     })
 }
 
@@ -677,6 +682,7 @@ pub(crate) fn decode(shape: Shape, data: Option<&[u8]>) -> Result<Value, RpcErro
                 .map_err(|_| malformed("a character parameter is not valid UTF-8"))?,
         ),
         Shape::Text(Encoding::Windows1252) => Value::Text(windows_1252_text(data)),
+        Shape::Text(Encoding::CodePage(encoding)) => Value::Text(encoding.decode_lossy(data)),
         Shape::Binary => Value::Bytea(data.to_vec()),
     })
 }

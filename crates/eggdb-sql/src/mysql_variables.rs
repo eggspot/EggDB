@@ -1,4 +1,5 @@
 use crate::ast::VariableTarget;
+use crate::copy::MySqlCharacterSet;
 use crate::types::Value;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -145,9 +146,34 @@ const READ_ONLY_VARIABLES: &[&str] = &[
     "version_compile_os",
 ];
 
+pub(crate) const CLIENT_CHARACTER_SETS: [&str; 3] = [
+    "character_set_client",
+    "character_set_connection",
+    "character_set_results",
+];
+
+const CHARACTER_SETS_OF_WIDE_UNITS: [&str; 4] = ["ucs2", "utf16", "utf16le", "utf32"];
+
+fn client_character_set(variable: &str, value: Value) -> Result<Value, SetRefused> {
+    let set = match &value {
+        Value::Null if variable == "character_set_results" => return Ok(Value::Null),
+        Value::Text(name) if CHARACTER_SETS_OF_WIDE_UNITS.iter().any(|wide| name.eq_ignore_ascii_case(wide)) => {
+            return Err(SetRefused::WrongValue);
+        }
+        Value::Text(name) => MySqlCharacterSet::named(name).ok_or(SetRefused::UnknownCharacterSet)?,
+        number => number
+            .as_integer()
+            .and_then(|number| u8::try_from(number).ok())
+            .map(MySqlCharacterSet::of_collation)
+            .ok_or(SetRefused::WrongValue)?,
+    };
+    Ok(Value::Text(set.name().to_owned()))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SetRefused {
     ReadOnly,
+    UnknownCharacterSet,
     WrongValue,
 }
 
@@ -240,7 +266,9 @@ impl MySqlVariables {
             }
             (Some(value), _) => value,
         };
-        let value = if name == "event_scheduler" {
+        let value = if CLIENT_CHARACTER_SETS.contains(&name.as_str()) {
+            client_character_set(&name, value)?
+        } else if name == "event_scheduler" {
             Value::Text(event_scheduler_state(&value).ok_or(SetRefused::WrongValue)?.to_owned())
         } else {
             value

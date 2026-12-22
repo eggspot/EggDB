@@ -3,6 +3,8 @@
 //! [`parse_execute`] read what clients send and refuse truncated or inconsistent input with a
 //! [`PacketError`], never a panic; [`Payload`] builds what the server sends.
 
+use eggdb_sql::{ClientEncoding, MySqlCharacterSet};
+use std::borrow::Cow;
 use std::fmt;
 
 /// `CLIENT_LONG_PASSWORD`.
@@ -203,8 +205,13 @@ impl<'b> Reader<'b> {
     }
 }
 
-fn text(bytes: &[u8], what: &str) -> Result<String, PacketError> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| PacketError(format!("the {what} is not UTF-8")))
+fn text(bytes: &[u8], what: &str, encoding: Option<ClientEncoding>) -> Result<String, PacketError> {
+    match encoding {
+        Some(encoding) => encoding
+            .decode(bytes)
+            .map_err(|_| PacketError(format!("the {what} is not {}", encoding.name()))),
+        None => String::from_utf8(bytes.to_vec()).map_err(|_| PacketError(format!("the {what} is not UTF-8"))),
+    }
 }
 
 /// A client's `HandshakeResponse41`.
@@ -248,8 +255,9 @@ pub fn parse_handshake_response(body: &[u8]) -> Result<HandshakeResponse, Packet
     }
     let max_packet_size = reader.u32("maximum packet size")?;
     let collation = reader.u8("character set")?;
+    let encoding = MySqlCharacterSet::of_collation(collation).encoding();
     reader.take(23, "reserved bytes")?;
-    let user = text(reader.null_terminated("user name")?, "user name")?;
+    let user = text(reader.null_terminated("user name")?, "user name", encoding)?;
     let auth_response = if capabilities & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0 {
         reader.length_encoded_bytes("authentication response")?
     } else if capabilities & CLIENT_SECURE_CONNECTION != 0 {
@@ -263,6 +271,7 @@ pub fn parse_handshake_response(body: &[u8]) -> Result<HandshakeResponse, Packet
         Some(text(
             reader.null_terminated("database name")?,
             "database name",
+            encoding,
         )?)
         .filter(|database| !database.is_empty())
     } else {
@@ -272,6 +281,7 @@ pub fn parse_handshake_response(body: &[u8]) -> Result<HandshakeResponse, Packet
         Some(text(
             reader.null_terminated("authentication method")?,
             "authentication method",
+            None,
         )?)
     } else {
         None
@@ -341,21 +351,21 @@ pub enum Command {
     Other(u8),
 }
 
-/// Reads one command payload.
-pub fn parse_command(body: &[u8]) -> Result<Command, PacketError> {
+/// Reads one command payload, whose text is in `encoding`, or in UTF-8 without one.
+pub fn parse_command(body: &[u8], encoding: Option<ClientEncoding>) -> Result<Command, PacketError> {
     let mut reader = Reader::new(body);
     let code = reader.u8("command")?;
     let statement = |reader: &mut Reader<'_>| reader.u32("statement id");
     Ok(match code {
         0x01 => Command::Quit,
-        0x02 => Command::InitDb(text(reader.rest(), "database name")?),
-        0x03 => Command::Query(text(reader.rest(), "query")?),
+        0x02 => Command::InitDb(text(reader.rest(), "database name", encoding)?),
+        0x03 => Command::Query(text(reader.rest(), "query", encoding)?),
         0x04 => {
-            let table = text(reader.null_terminated("table name")?, "table name")?;
+            let table = text(reader.null_terminated("table name")?, "table name", encoding)?;
             Command::FieldList(table)
         }
         0x0E => Command::Ping,
-        0x16 => Command::Prepare(text(reader.rest(), "statement")?),
+        0x16 => Command::Prepare(text(reader.rest(), "statement", encoding)?),
         0x17 => Command::Execute {
             statement: statement(&mut reader)?,
             body: reader.rest().to_vec(),
@@ -607,8 +617,9 @@ pub fn eof_packet(warnings: u16, status: u16) -> Vec<u8> {
     payload.0
 }
 
-/// An ERR packet's payload: MySQL's error number, SQLSTATE and message.
-pub fn err_packet(code: u16, state: &str, message: &str) -> Vec<u8> {
+/// An ERR packet's payload: MySQL's error number, SQLSTATE and message, in the client's
+/// character set.
+pub fn err_packet(code: u16, state: &str, message: &[u8]) -> Vec<u8> {
     let mut payload = Payload::new();
     let state = if state.len() == 5 { state } else { "HY000" };
     payload
@@ -616,7 +627,7 @@ pub fn err_packet(code: u16, state: &str, message: &str) -> Vec<u8> {
         .u16(code)
         .u8(b'#')
         .bytes(state.as_bytes())
-        .bytes(message.as_bytes());
+        .bytes(message);
     payload.0
 }
 
@@ -633,10 +644,25 @@ pub struct ColumnDefinition {
     pub decimals: u8,
 }
 
-/// A `ColumnDefinition41` payload.
-pub fn column_definition_packet(column: &ColumnDefinition, schema: &str) -> Vec<u8> {
+/// `text` as the bytes a client reading `encoding` gets, or UTF-8 without one; a character the
+/// encoding lacks is sent as `?`, as MySQL sends it.
+pub fn text_bytes(text: &str, encoding: Option<ClientEncoding>) -> Cow<'_, [u8]> {
+    match encoding {
+        Some(encoding) if !text.is_ascii() => Cow::Owned(encoding.encode_lossy(text)),
+        _ => Cow::Borrowed(text.as_bytes()),
+    }
+}
+
+/// A `ColumnDefinition41` payload for a client reading `character_set`.
+pub fn column_definition_packet(
+    column: &ColumnDefinition,
+    schema: &str,
+    character_set: &MySqlCharacterSet,
+) -> Vec<u8> {
+    let encoding = character_set.encoding();
+    let name = text_bytes(&column.name, encoding);
     let collation = if column.kind == TYPE_VAR_STRING {
-        u16::from(UTF8MB4_0900_AI_CI)
+        u16::from(character_set.default_collation())
     } else {
         BINARY_COLLATION
     };
@@ -648,11 +674,11 @@ pub fn column_definition_packet(column: &ColumnDefinition, schema: &str) -> Vec<
     let mut payload = Payload::new();
     payload
         .length_encoded_bytes(b"def")
-        .length_encoded_bytes(schema.as_bytes())
+        .length_encoded_bytes(&text_bytes(schema, encoding))
         .length_encoded_bytes(b"")
         .length_encoded_bytes(b"")
-        .length_encoded_bytes(column.name.as_bytes())
-        .length_encoded_bytes(column.name.as_bytes())
+        .length_encoded_bytes(&name)
+        .length_encoded_bytes(&name)
         .length_encoded(0x0C)
         .u16(collation)
         .u32(column.length)
@@ -739,13 +765,13 @@ mod tests {
 
     #[test]
     fn commands_are_read_by_their_first_byte() {
-        assert_eq!(parse_command(&[0x01]), Ok(Command::Quit));
+        assert_eq!(parse_command(&[0x01], None), Ok(Command::Quit));
         assert_eq!(
-            parse_command(b"\x03SELECT 1"),
+            parse_command(b"\x03SELECT 1", None),
             Ok(Command::Query("SELECT 1".into()))
         );
-        assert!(parse_command(&[]).is_err());
-        assert!(parse_command(&[0x17, 1, 2]).is_err());
-        assert_eq!(parse_command(&[0x99]), Ok(Command::Other(0x99)));
+        assert!(parse_command(&[], None).is_err());
+        assert!(parse_command(&[0x17, 1, 2], None).is_err());
+        assert_eq!(parse_command(&[0x99], None), Ok(Command::Other(0x99)));
     }
 }
