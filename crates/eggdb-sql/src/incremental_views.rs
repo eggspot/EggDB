@@ -198,7 +198,8 @@ pub(crate) fn quoted(name: &str) -> String {
 
 /// The notification channel, as an SQL string, that every change to `view` is announced on.
 pub(crate) fn changes_channel(view: &str) -> String {
-    crate::dump::sql_string(&format!("{}_changes", view.rsplit('.').next().unwrap_or(view).trim_matches('"')))
+    let name = crate::lexer::tokenize(view).ok().and_then(|tokens| tokens.iter().filter_map(word_of).last());
+    crate::dump::sql_string(&format!("{}_changes", name.as_deref().unwrap_or(view)))
 }
 
 /// The trigger function body that computes `view` again from `query` after a base table was
@@ -223,7 +224,7 @@ pub(crate) const VIEW_CHANGES: &str = "incremental_view_changes";
 pub(crate) fn take_turn(view: &str) -> String {
     format!(
         "UPDATE eggdb_internal.{VIEW_CHANGES} SET changes = changes + 1 WHERE view = {}; ",
-        crate::dump::sql_string(&view.to_ascii_lowercase())
+        crate::dump::sql_string(view)
     )
 }
 

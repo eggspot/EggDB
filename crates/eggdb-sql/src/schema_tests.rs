@@ -888,6 +888,35 @@ fn quoted_current_schema_calls_follow_the_search_path() {
 }
 
 #[test]
+fn a_quoted_search_path_name_keeps_its_case_and_its_commas() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    last(
+        &mut session,
+        "CREATE SCHEMA \"MySchema\"; CREATE SCHEMA \"a, b\"; CREATE SCHEMA plain; \
+         CREATE TABLE \"MySchema\".t (a int); CREATE TABLE \"a, b\".u (a int); CREATE TABLE plain.v (a int)",
+    );
+    for (setting, shown, found) in [
+        ("\"MySchema\", public", "\"MySchema\", public", "t"),
+        ("'MySchema'", "\"MySchema\"", "t"),
+        ("public, \"a, b\"", "public, \"a, b\"", "u"),
+        ("'\"a, b\", public'", "\"a, b\", public", "u"),
+        ("Plain", "plain", "v"),
+        ("\"plain\"", "plain", "v"),
+        ("''", "\"\"", "plain.v"),
+    ] {
+        last(&mut session, &format!("SET search_path = {setting}"));
+        assert_eq!(last(&mut session, "SHOW search_path"), format!("search_path\n{shown}\nSHOW"), "{setting}");
+        assert_eq!(last(&mut session, &format!("SELECT count(*) FROM {found}")), "count\n0\nSELECT 1", "{setting}");
+    }
+    last(
+        &mut session,
+        "CREATE FUNCTION public.counted() RETURNS bigint LANGUAGE sql SET search_path = \"MySchema\" AS 'SELECT count(*) FROM t'",
+    );
+    assert_eq!(last(&mut session, "SELECT public.counted() AS n"), "n\n0\nSELECT 1");
+}
+
+#[test]
 fn set_schema_refuses_index_names_the_target_schema_already_uses() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);

@@ -3753,7 +3753,9 @@ EXISTS] name[, ...]` removes it. The defining queries are kept in
 they are as fast as any table and see the rows of the last refresh. A materialized view may be
 named in any schema (`CREATE MATERIALIZED VIEW reports.daily AS ...`), takes indexes like a
 table, and is created, refreshed and dropped inside a transaction block like any other statement:
-the first one in a database leaves the block usable (D308). Not yet: column name lists, indexes on the view being kept
+the first one in a database leaves the block usable (D308). It is made in, and found along, the
+session's `search_path` as a table is, and `REFRESH` runs its query under the `search_path` it was
+created with. `DROP SCHEMA ... CASCADE` drops the materialized views in the schema too. Not yet: column name lists, indexes on the view being kept
 across a refresh, and `pg_class` showing it as a materialized view (`relkind` `m`) rather than a
 table.
 
@@ -3782,7 +3784,8 @@ subqueries, `RIGHT` and `FULL` joins, `DISTINCT`, `HAVING`, set operations, wind
 
 The view is kept with its creator's rights, so whoever may change the tables needs none on the
 view. Its query's names keep meaning what they meant when the view was created: a writer's
-`search_path` or temporary tables of the same name change nothing.
+`search_path` or temporary tables of the same name change nothing. Views of one name in two schemas
+are kept apart, but notify the same channel.
 
 Transactions at `REPEATABLE READ` or `SERIALIZABLE` that run side by side and both change the
 tables of one view with a join or a `GROUP BY` conflict, even on different rows: neither sees the
@@ -4896,7 +4899,8 @@ column may be written `schema.table.column`. `public` always exists and cannot b
 qualified names as `app.t`.
 
 Unqualified names follow `search_path`, a session setting (default `"$user", public`): `SET
-search_path [TO | =] app, public`, `RESET search_path`, `SHOW search_path`, `SELECT
+search_path [TO | =] app, public` (a quoted name, `"MySchema"`, keeps its case, its spaces and its
+commas, also in a routine's `SET` clause and in `ALTER ROLE ... SET`), `RESET search_path`, `SHOW search_path`, `SELECT
 pg_catalog.set_config('search_path', '', false)` (constants or parameters; `true` for a
 transaction's setting, D301), `current_schema()`
 and `current_schemas(bool)` (shown as `{pg_catalog,app,public}`). A name is looked up in each

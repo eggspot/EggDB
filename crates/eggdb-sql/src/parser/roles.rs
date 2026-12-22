@@ -92,7 +92,7 @@ impl Parser<'_> {
             if !self.take_word("to") && !self.take_operator("=") {
                 return Err(self.unexpected());
             }
-            match self.setting_value()? {
+            match self.setting_value(&name)? {
                 Some(value) => crate::roles::SettingChange::Set { name, value },
                 None => crate::roles::SettingChange::Reset { name },
             }

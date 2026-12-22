@@ -377,6 +377,20 @@ pub(crate) enum SettingScope {
     Transaction,
 }
 
+const LISTS_OF_NAMES: [&str; 5] = [
+    "search_path",
+    "temp_tablespaces",
+    "local_preload_libraries",
+    "session_preload_libraries",
+    "shared_preload_libraries",
+];
+
+/// Whether the parameter `name` holds a list of names, whose quoted ones keep their case and
+/// their commas.
+pub(crate) fn is_list_of_names(name: &str) -> bool {
+    LISTS_OF_NAMES.contains(&Settings::name_of(name).as_str())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SettingChange {
     pub(crate) name: String,

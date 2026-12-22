@@ -685,6 +685,106 @@ fn an_incremental_view_reads_the_schema_its_creator_chose() {
 }
 
 #[test]
+fn incremental_views_of_one_name_in_two_schemas_are_kept_and_dropped_apart() {
+    let store = MemoryStore::default();
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE SCHEMA shop",
+        "CREATE SCHEMA \"Old Shop\"",
+        "CREATE TABLE orders (id integer PRIMARY KEY, total integer)",
+        "CREATE TABLE shop.orders (id integer PRIMARY KEY, total integer)",
+        "CREATE TABLE \"Old Shop\".orders (id integer PRIMARY KEY, total integer)",
+        "CREATE INCREMENTAL MATERIALIZED VIEW totals AS\nSELECT total, count(*) AS n FROM orders GROUP BY total",
+        "CREATE INCREMENTAL MATERIALIZED VIEW shop.totals AS SELECT total, count(*) AS n FROM shop.orders GROUP BY total",
+        "SET search_path = \"Old Shop\"",
+        "CREATE INCREMENTAL MATERIALIZED VIEW totals AS SELECT total, count(*) AS n FROM orders GROUP BY total",
+        "RESET search_path",
+        "INSERT INTO orders VALUES (1, 10)",
+        "INSERT INTO shop.orders VALUES (1, 20), (2, 20)",
+        "INSERT INTO \"Old Shop\".orders VALUES (1, 30)",
+    ] {
+        run(&mut admin, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let shown = |admin: &mut Session<'_>, view: &str| run(admin, &format!("SELECT total, n FROM {view} ORDER BY total")).unwrap();
+    assert_eq!(shown(&mut admin, "totals"), "total|n\n10|1\nSELECT 1");
+    assert_eq!(shown(&mut admin, "shop.totals"), "total|n\n20|2\nSELECT 1");
+    assert_eq!(shown(&mut admin, "\"Old Shop\".totals"), "total|n\n30|1\nSELECT 1");
+    for sql in [
+        "DROP MATERIALIZED VIEW totals",
+        "INSERT INTO orders VALUES (2, 10)",
+        "INSERT INTO shop.orders VALUES (3, 21)",
+        "DROP SCHEMA \"Old Shop\" CASCADE",
+    ] {
+        run(&mut admin, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(shown(&mut admin, "shop.totals"), "total|n\n20|2\n21|1\nSELECT 2");
+    assert_eq!(
+        run(&mut admin, "SELECT DISTINCT view FROM eggdb_internal.incremental_view_triggers").unwrap(),
+        "view\nshop.totals\nSELECT 1"
+    );
+    assert_eq!(run(&mut admin, "SELECT count(*) AS n FROM eggdb_internal.materialized_views").unwrap(), "n\n1\nSELECT 1");
+}
+
+#[test]
+fn an_incremental_view_whose_drop_fails_is_still_kept_up_to_date() {
+    let store = MemoryStore::default();
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE TABLE orders (id integer PRIMARY KEY, total integer)",
+        "CREATE INCREMENTAL MATERIALIZED VIEW listed AS SELECT id, total FROM orders",
+        "CREATE VIEW shown AS SELECT total FROM listed",
+    ] {
+        run(&mut admin, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(run(&mut admin, "DROP MATERIALIZED VIEW listed").unwrap_err().state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+    run(&mut admin, "INSERT INTO orders VALUES (1, 10)").unwrap();
+    assert_eq!(run(&mut admin, "SELECT total FROM shown").unwrap(), "total\n10\nSELECT 1");
+}
+
+#[test]
+fn a_materialized_view_is_found_in_the_schema_of_its_path_and_refreshed_under_its_creators() {
+    let store = MemoryStore::default();
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE SCHEMA shop",
+        "CREATE TABLE sales (amount integer)",
+        "CREATE TABLE shop.sales (amount integer)",
+        "SET search_path = shop, public",
+        "CREATE MATERIALIZED VIEW daily AS SELECT count(*) AS n FROM sales",
+        "SET search_path = public",
+        "CREATE MATERIALIZED VIEW daily AS SELECT count(*) AS n FROM sales",
+        "INSERT INTO shop.sales VALUES (1), (2)",
+        "REFRESH MATERIALIZED VIEW shop.daily",
+        "REFRESH MATERIALIZED VIEW daily",
+    ] {
+        run(&mut admin, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(run(&mut admin, "SELECT n FROM shop.daily").unwrap(), "n\n2\nSELECT 1");
+    assert_eq!(run(&mut admin, "SELECT n FROM public.daily").unwrap(), "n\n0\nSELECT 1");
+    assert_eq!(
+        run(&mut admin, "SELECT relkind FROM pg_class WHERE oid = 'shop.daily'::regclass").unwrap(),
+        "relkind\nm\nSELECT 1"
+    );
+    assert_eq!(run(&mut admin, "SHOW search_path").unwrap(), "search_path\npublic\nSHOW");
+}
+
+#[test]
+fn a_roles_quoted_search_path_name_keeps_its_case() {
+    let store = MemoryStore::default();
+    setup(&store);
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE SCHEMA \"Audit, Log\"",
+        "ALTER ROLE clerk SET search_path TO \"Audit, Log\", public",
+    ] {
+        run(&mut admin, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let mut clerk = Session::new(&store);
+    clerk.identify_role("clerk", "eggdb").unwrap();
+    assert_eq!(run(&mut clerk, "SHOW search_path").unwrap(), "search_path\n\"Audit, Log\", public\nSHOW");
+}
+
+#[test]
 fn a_path_that_names_pg_temp_searches_it_in_its_place() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);

@@ -593,7 +593,7 @@ impl<'t> Parser<'t> {
         if !(self.take_word("to") || self.take_operator("=")) {
             return Err(self.unexpected());
         }
-        let value = self.setting_value()?.unwrap_or_default();
+        let value = self.setting_value(&name)?.unwrap_or_default();
         Ok(((name, value), None))
     }
 
@@ -613,7 +613,7 @@ impl<'t> Parser<'t> {
         if !(self.take_word("to") || self.take_operator("=")) {
             return Err(self.unexpected());
         }
-        Ok(match self.setting_value()? {
+        Ok(match self.setting_value(&name)? {
             Some(value) => RoutineSettingChange::Set { name, value },
             None => RoutineSettingChange::Reset(name),
         })

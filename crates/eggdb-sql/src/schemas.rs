@@ -78,6 +78,12 @@ pub(crate) fn display(internal: &str) -> String {
     shown
 }
 
+/// How SQL names the relation `internal` whatever the search path is.
+pub(crate) fn sql_name(internal: &str) -> String {
+    use crate::pg_keywords::quote_ident;
+    format!("{}.{}", quote_ident(schema_of(internal)), quote_ident(base_name(internal)))
+}
+
 fn is_name_character(character: char) -> bool {
     !matches!(character, ' ' | '"' | '\'' | '(' | ',' | '\n')
 }

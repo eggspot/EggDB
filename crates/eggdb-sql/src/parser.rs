@@ -1280,17 +1280,22 @@ impl<'t> Parser<'t> {
         Ok(name)
     }
 
-    fn setting_value(&mut self) -> SqlResult<Option<String>> {
+    /// The value of the parameter `name`. The names of a list such as `search_path` stay quoted
+    /// where they need it; a string that is written as such a list already is taken as it is.
+    fn setting_value(&mut self, name: &str) -> SqlResult<Option<String>> {
         if self.take_word("default") {
             return Ok(None);
         }
+        let of_names = self.postgresql() && crate::settings::is_list_of_names(name);
+        let listed = |name: &str| if of_names { crate::pg_keywords::quote_ident(name) } else { name.to_owned() };
         let mut parts = Vec::new();
         loop {
             let negative = self.take_operator("-");
             let part = match self.peek_kind() {
-                TokenKind::Word(word) => word.as_ref().to_owned(),
-                TokenKind::QuotedIdentifier(name) => name.clone(),
-                TokenKind::String(text) => text.as_ref().to_owned(),
+                TokenKind::Word(word) => listed(word.as_ref()),
+                TokenKind::QuotedIdentifier(name) => listed(name),
+                TokenKind::String(text) if text.contains([',', '"']) => text.as_ref().to_owned(),
+                TokenKind::String(text) => listed(text.as_ref()),
                 TokenKind::Integer(digits) | TokenKind::Decimal(digits) => (*digits).to_owned(),
                 _ => return Err(self.unexpected()),
             };
@@ -1345,7 +1350,7 @@ impl<'t> Parser<'t> {
             }
             return Ok(Statement::Set {
                 name: "TimeZone".into(),
-                value: self.setting_value()?,
+                value: self.setting_value("TimeZone")?,
                 scope,
             });
         } else if self.take_word("names") {
@@ -1357,11 +1362,8 @@ impl<'t> Parser<'t> {
             }
             name
         };
-        Ok(Statement::Set {
-            name,
-            value: self.setting_value()?,
-            scope,
-        })
+        let value = self.setting_value(&name)?;
+        Ok(Statement::Set { name, value, scope })
     }
 
     fn set_role(&mut self) -> SqlResult<Statement> {

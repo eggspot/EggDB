@@ -74,6 +74,11 @@ struct ArchiveIdentity {
     begun: u64,
 }
 
+/// When the archive named `id` was made, in microseconds since the Unix epoch.
+fn created_in(id: &str) -> Option<u64> {
+    id.split_once('-').and_then(|(created, _)| u64::from_str_radix(created, 16).ok())
+}
+
 impl ArchiveIdentity {
     /// An identity made now, or just after `after_micros` when this machine's clock is behind it,
     /// so an archive always sorts after those it knows of.
@@ -84,7 +89,7 @@ impl ArchiveIdentity {
     }
 
     fn created_micros(&self) -> u64 {
-        self.id.split_once('-').and_then(|(created, _)| u64::from_str_radix(created, 16).ok()).unwrap_or(0)
+        created_in(&self.id).unwrap_or(0)
     }
 
     fn text(&self) -> String {
@@ -435,6 +440,7 @@ impl ShippedObjects {
 
 struct ShippedArchive {
     identity: Option<ArchiveIdentity>,
+    created_micros: u64,
     events: Vec<ArchivedEvent>,
 }
 
@@ -445,18 +451,36 @@ fn stamp_of(event: &ArchivedEvent) -> CommitStamp {
 }
 
 impl ShippedArchive {
-    fn created_micros(&self) -> u64 {
-        self.identity
-            .as_ref()
-            .map(ArchiveIdentity::created_micros)
-            .or_else(|| self.events.first().map(|event| stamp_of(event).unix_micros()))
-            .unwrap_or(0)
+    fn new(id: &str, identity: Option<ArchiveIdentity>, events: Vec<ArchivedEvent>) -> Self {
+        let created_micros = created_in(id).or_else(|| events.first().map(|event| stamp_of(event).unix_micros())).unwrap_or(0);
+        Self { identity, created_micros, events }
+    }
+
+    fn parent(&self) -> Option<(&str, u64)> {
+        self.identity.as_ref()?.parent.as_ref().map(|(parent, reached)| (parent.as_str(), *reached))
+    }
+
+    fn begun(&self) -> u64 {
+        self.events
+            .first()
+            .map(|event| stamp_of(event).bits())
+            .or_else(|| self.identity.as_ref().map(|identity| identity.begun))
+            .unwrap_or(u64::MAX)
     }
 }
 
 /// Every change archive shipped to one place, from [`read_shipped_archives`]: the first
 /// machine's, and one for each database restored from them that went on shipping there.
 pub struct ShippedArchives(std::collections::BTreeMap<String, ShippedArchive>);
+
+/// The archive the shipped object `name` belongs to; empty for one shipped before archives had
+/// names of their own.
+pub fn shipped_archive_of(name: &str) -> &str {
+    name.rsplit_once('/')
+        .and_then(|(path, _)| path.rsplit('/').next())
+        .filter(|folder| *folder != SHIPPED_CHANGES_PREFIX.trim_end_matches('/'))
+        .unwrap_or("")
+}
 
 /// Reads the objects shipped by [`Options::ship_changes_to`](crate::Options::ship_changes_to),
 /// given as name and bytes.
@@ -467,9 +491,8 @@ pub struct ShippedArchives(std::collections::BTreeMap<String, ShippedArchive>);
 pub fn read_shipped_archives(objects: Vec<(String, Vec<u8>)>) -> Result<ShippedArchives> {
     let mut grouped: std::collections::BTreeMap<String, ShippedObjects> = std::collections::BTreeMap::new();
     for (name, bytes) in objects {
-        let (path, file) = name.rsplit_once('/').unwrap_or(("", name.as_str()));
-        let archive = path.rsplit('/').next().filter(|folder| *folder != SHIPPED_CHANGES_PREFIX.trim_end_matches('/')).unwrap_or("");
-        grouped.entry(archive.to_owned()).or_default().add(file, bytes)?;
+        let file = name.rsplit_once('/').map_or(name.as_str(), |(_, file)| file);
+        grouped.entry(shipped_archive_of(&name).to_owned()).or_default().add(file, bytes)?;
     }
     let mut archives = std::collections::BTreeMap::new();
     for (id, mut objects) in grouped {
@@ -479,9 +502,8 @@ pub fn read_shipped_archives(objects: Vec<(String, Vec<u8>)>) -> Result<ShippedA
             let records = records_in(&bytes).ok_or_else(|| Error::new(ErrorKind::Corrupt, format!("{segment} is not a change archive segment")))?;
             reader.read(records, &segment)?;
         }
-        if !reader.events.is_empty() {
-            archives.insert(id, ShippedArchive { identity, events: reader.events });
-        }
+        let archive = ShippedArchive::new(&id, identity, reader.events);
+        archives.insert(id, archive);
     }
     Ok(ShippedArchives(archives))
 }
@@ -494,20 +516,20 @@ impl ShippedArchives {
         let (leaf, _) = self
             .0
             .iter()
-            .filter(|(_, archive)| at_micros.is_none_or(|at| archive.created_micros() <= at))
-            .max_by(|(one_id, one), (other_id, other)| one.created_micros().cmp(&other.created_micros()).then_with(|| one_id.cmp(other_id)))?;
+            .filter(|(_, archive)| !archive.events.is_empty() && at_micros.is_none_or(|at| archive.created_micros <= at))
+            .max_by_key(|(id, archive)| (archive.created_micros, *id))?;
         let mut line: Vec<(&str, &ShippedArchive, u64)> = Vec::new();
         let mut next = Some((leaf.as_str(), u64::MAX));
         while let Some((id, limit)) = next.take() {
-            let Some((id, archive)) = self.0.get_key_value(id).filter(|_| line.iter().all(|(known, _, _)| *known != id)) else {
+            let Some((id, archive)) = self.0.get_key_value(id).filter(|(_, archive)| !archive.events.is_empty() && line.iter().all(|(known, _, _)| *known != id)) else {
                 break;
             };
             line.push((id.as_str(), archive, limit));
-            next = archive.identity.as_ref().and_then(|identity| identity.parent.as_ref()).map(|(parent, reached)| (parent.as_str(), *reached));
+            next = archive.parent();
         }
         let mut history = ShippedHistory {
             begun: line.last().and_then(|(_, archive, _)| archive.events.first()).map_or(CommitStamp::NONE, stamp_of),
-            latest_micros: self.0.values().map(ShippedArchive::created_micros).max().unwrap_or(0),
+            latest_micros: self.0.values().map(|archive| archive.created_micros).max().unwrap_or(0),
             newest_archive: leaf.clone(),
             events: Vec::new(),
             holders: std::collections::BTreeMap::new(),
@@ -523,6 +545,37 @@ impl ShippedArchives {
             }
         }
         Some(history)
+    }
+
+    /// The archives no restore needs any more from the copies whose last commits are `kept`, for
+    /// any time from `since_micros` (microseconds since the Unix epoch) on: a later archive is
+    /// followed from then on, and what the ones restored from it took is in every copy. One that
+    /// holds a kept copy's last commit stays, because that is how the copy is told to be on the
+    /// followed line.
+    pub fn unneeded(&self, kept: &[CommitStamp], since_micros: u64) -> Vec<&str> {
+        let Some(oldest) = kept.iter().map(|stamp| stamp.bits()).min() else {
+            return Vec::new();
+        };
+        let followed = self
+            .0
+            .iter()
+            .filter(|(_, archive)| !archive.events.is_empty() && archive.created_micros <= since_micros)
+            .map(|(id, archive)| (archive.created_micros, id))
+            .max();
+        self.0
+            .iter()
+            .filter(|(id, archive)| followed.is_some_and(|followed| (archive.created_micros, *id) < followed))
+            .filter(|(_, archive)| {
+                archive.events.iter().map(|event| stamp_of(event).bits()).all(|stamp| stamp <= oldest && kept.iter().all(|kept| kept.bits() != stamp))
+            })
+            .filter(|(id, _)| {
+                self.0
+                    .values()
+                    .filter_map(|child| child.parent().filter(|(parent, _)| parent == id).map(|(_, reached)| reached.max(child.begun())))
+                    .all(|needed_to| needed_to <= oldest)
+            })
+            .map(|(id, _)| id.as_str())
+            .collect()
     }
 }
 

@@ -31,6 +31,7 @@ mod oracle_system_triggers;
 mod backup;
 mod vacuum;
 mod incremental;
+mod materialized_views;
 mod dynamic_policies;
 mod full_text_tables;
 mod masking;
@@ -486,10 +487,6 @@ fn is_one_statement_naming_the_postgresql_catalog(text: &str) -> bool {
         previous = Some(&token.kind);
     }
     qualifies
-}
-
-fn materialized_view_key(name: &str) -> String {
-    crate::dump::sql_string(&materialized_view_key_text(name))
 }
 
 /// The name a materialized view is kept under in `eggdb_internal.materialized_views`.
@@ -2934,155 +2931,6 @@ impl<'s> Session<'s> {
         }
     }
 
-    fn materialized_views_registered(&mut self) -> SqlResult<bool> {
-        let internal = crate::schemas::qualified("eggdb_internal", "materialized_views");
-        self.read(|reader, _| {
-            Ok(reader
-                .get(&crate::encoding::table_key(&internal))?
-                .is_some())
-        })
-    }
-
-    fn materialized_view_query(&mut self, name: &str) -> SqlResult<Option<String>> {
-        if !self.materialized_views_registered()? {
-            return Ok(None);
-        }
-        let rows = self
-            .run_quietly(&format!(
-                "SELECT query FROM eggdb_internal.materialized_views WHERE name = {}",
-                materialized_view_key(name)
-            ))?
-            .into_iter()
-            .flat_map(|result| result.rows)
-            .collect::<Vec<_>>();
-        Ok(rows
-            .into_iter()
-            .next()
-            .and_then(|row| match row.into_iter().next() {
-                Some(Value::Text(query)) => Some(query),
-                _ => None,
-            }))
-    }
-
-    fn materialized_view(
-        &mut self,
-        command: &crate::ast::MaterializedViewCommand,
-    ) -> SqlResult<QueryResult> {
-        use crate::ast::MaterializedViewCommand;
-        let written = |name: &str| {
-            name.split(crate::schemas::QUALIFIER)
-                .map(crate::schema::quoted)
-                .collect::<Vec<_>>()
-                .join(".")
-        };
-        match command {
-            MaterializedViewCommand::Create {
-                name,
-                query,
-                with_data,
-                if_not_exists,
-            } => {
-                if self.materialized_view_query(&name.text)?.is_some() {
-                    if *if_not_exists {
-                        return Ok(
-                            QueryResult::command("CREATE MATERIALIZED VIEW").with_notice(format!(
-                                "NOTICE:  relation \"{}\" already exists, skipping",
-                                name.text
-                            )),
-                        );
-                    }
-                    return Err(SqlError::new(
-                        SqlState::DUPLICATE_TABLE,
-                        format!("relation \"{}\" already exists", name.text),
-                    ));
-                }
-                let described = self
-                    .run_quietly(&format!(
-                        "SELECT * FROM ({query}) AS materialized_definition LIMIT 0"
-                    ))?
-                    .into_iter()
-                    .find_map(|result| result.columns)
-                    .unwrap_or_default();
-                let columns: Vec<String> = described
-                    .iter()
-                    .map(|column| {
-                        format!(
-                            "{} {}",
-                            crate::schema::quoted(&column.name),
-                            column
-                                .sql_type
-                                .map_or_else(|| "text".to_owned(), |sql_type| sql_type.name())
-                        )
-                    })
-                    .collect();
-                let table = written(&name.text);
-                let name_text = name.text.clone();
-                let query = query.clone();
-                let with_data = *with_data;
-                self.atomically(|session| {
-                    session.run_quietly(
-                        "CREATE SCHEMA IF NOT EXISTS eggdb_internal; CREATE TABLE IF NOT EXISTS eggdb_internal.materialized_views (name text PRIMARY KEY, query text NOT NULL)",
-                    )?;
-                    session.run_quietly(&format!("CREATE TABLE {table} ({})", columns.join(", ")))?;
-                    session.run_quietly(&format!(
-                        "INSERT INTO eggdb_internal.materialized_views VALUES ({}, {})",
-                        materialized_view_key(&name_text),
-                        crate::dump::sql_string(&query)
-                    ))?;
-                    if with_data {
-                        session.run_quietly(&format!("INSERT INTO {table} {query}"))?;
-                    }
-                    Ok(())
-                })?;
-                Ok(QueryResult::command("CREATE MATERIALIZED VIEW"))
-            }
-            MaterializedViewCommand::Refresh { name, with_data } => {
-                let Some(query) = self.materialized_view_query(&name.text)? else {
-                    return Err(SqlError::new(
-                        SqlState::WRONG_OBJECT_TYPE,
-                        format!("\"{}\" is not a materialized view", name.text),
-                    ));
-                };
-                let table = written(&name.text);
-                let with_data = *with_data;
-                self.atomically(|session| {
-                    session.run_quietly(&format!("DELETE FROM {table}"))?;
-                    if with_data {
-                        session.run_quietly(&format!("INSERT INTO {table} {query}"))?;
-                    }
-                    Ok(())
-                })?;
-                Ok(QueryResult::command("REFRESH MATERIALIZED VIEW"))
-            }
-            MaterializedViewCommand::Drop { names, if_exists } => {
-                let mut dropped = Vec::new();
-                for name in names {
-                    match self.materialized_view_query(&name.text)? {
-                        Some(_) => dropped.push(name.text.clone()),
-                        None if *if_exists => {}
-                        None => {
-                            return Err(SqlError::new(
-                                SqlState::UNDEFINED_TABLE,
-                                format!("materialized view \"{}\" does not exist", name.text),
-                            ));
-                        }
-                    }
-                }
-                self.atomically(|session| {
-                    for name in &dropped {
-                        session.run_quietly(&format!("DROP TABLE {}", written(name)))?;
-                        session.run_quietly(&format!(
-                            "DELETE FROM eggdb_internal.materialized_views WHERE name = {}",
-                            materialized_view_key(name)
-                        ))?;
-                    }
-                    Ok(())
-                })?;
-                Ok(QueryResult::command("DROP MATERIALIZED VIEW"))
-            }
-        }
-    }
-
     fn run_rule(&mut self, command: &crate::pg_objects::ObjectCommand) -> SqlResult<QueryResult> {
         use crate::pg_objects::ObjectCommand;
         let (table, rule, if_exists) = match command {
@@ -3556,6 +3404,14 @@ impl<'s> Session<'s> {
                 }
                 Statement::SqlServer(statement) => return self.run_sqlserver(statement),
                 _ => {}
+            }
+        }
+        if let Statement::DropSchema { names, cascade: true, .. } = statement
+            && self.dialect == Dialect::PostgreSql
+        {
+            let views = self.materialized_views_in(names)?;
+            if !views.is_empty() {
+                return self.drop_with_materialized_views(&views, statement, io);
             }
         }
         match statement {

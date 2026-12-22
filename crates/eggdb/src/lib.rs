@@ -98,7 +98,7 @@ pub use memory_collections::MemoryCollection;
 pub use database::{BackupReport, CheckReport, CloneReport, CompactReport, Database, DifferentialReport, OnlineCompactReport, Stats};
 pub use eggdb_platform::{Clock, SimClock};
 pub use eggdb_storage::CommitStamp;
-pub use change_archive::{ArchivedChange, ArchivedEvent, ChangeShipping, SHIPPED_CHANGES_PREFIX, ShippedArchives, ShippedHistory, continue_shipped_archive, read_change_archive, read_change_archive_from, read_change_file, read_shipped_archives, segment_latest_stamp};
+pub use change_archive::{ArchivedChange, ArchivedEvent, ChangeShipping, SHIPPED_CHANGES_PREFIX, ShippedArchives, ShippedHistory, continue_shipped_archive, read_change_archive, read_change_archive_from, read_change_file, read_shipped_archives, segment_latest_stamp, shipped_archive_of};
 pub use replay::{ReplayReport, replay_changes, replay_events};
 pub use replication::{DatabaseApply, ReplicationPrimary};
 pub use eggdb_replication::{Batch as ReplicationBatch, Change as ReplicationChange, Mode as ReplicationMode, Refusal as ReplicationRefusal, Replica, ReplicaId, decode_batch, encode_batch};

@@ -1474,6 +1474,50 @@ fn prune_objects(location: &impl PrunableObjects, retention: &Retention, url: &s
             removed.push(name);
         }
     }
+    let restorable: Vec<&Archived> = entries.iter().filter(|entry| is_kept(entry, &kept, now)).collect();
+    let still_held = held.iter().filter(|name| name.starts_with(eggdb::SHIPPED_CHANGES_PREFIX) && !removed.contains(name)).cloned().collect();
+    prune_followed_archives(location, &restorable, still_held, removed)
+}
+
+/// The order an archive's objects go in, so that one removed only in part still reads: its
+/// oldest segments first, each one's pieces from the last, and what names the archive at the end.
+fn removal_order(name: &str) -> (bool, &str, std::cmp::Reverse<&str>) {
+    let file = name.rsplit_once('/').map_or(name, |(_, file)| file);
+    match file.split_once(".eggcl") {
+        Some((segment, piece)) => (false, segment, std::cmp::Reverse(piece)),
+        None => (true, file, std::cmp::Reverse("")),
+    }
+}
+
+/// Removes each shipped change archive that no restore from the copies in `restorable` needs,
+/// because a machine restored from it ships its own since before the oldest of them.
+fn prune_followed_archives(location: &impl PrunableObjects, restorable: &[&Archived], held: Vec<String>, removed: &mut Vec<String>) -> Result<(), String> {
+    let several = held.iter().map(|name| eggdb::shipped_archive_of(name)).collect::<std::collections::BTreeSet<_>>().len() > 1;
+    let Some(stamps) = restorable.iter().map(|entry| entry.stamp).collect::<Option<Vec<u64>>>().filter(|_| several) else {
+        return Ok(());
+    };
+    let since_micros = restorable
+        .iter()
+        .zip(&stamps)
+        .map(|(entry, stamp)| u64::try_from(entry.taken_at_ms).unwrap_or(0).saturating_mul(1000).min(eggdb::CommitStamp::from_bits(*stamp).unix_micros()))
+        .min()
+        .unwrap_or(0);
+    let mut objects = Vec::with_capacity(held.len());
+    for name in &held {
+        if let Some(bytes) = location.object(name)? {
+            objects.push((name.clone(), bytes));
+        }
+    }
+    let archives = eggdb::read_shipped_archives(objects).map_err(|error| format!("cannot gather the shipped change archives: {error}"))?;
+    let kept: Vec<eggdb::CommitStamp> = stamps.into_iter().map(eggdb::CommitStamp::from_bits).collect();
+    for archive in archives.unneeded(&kept, since_micros) {
+        let mut names: Vec<&String> = held.iter().filter(|name| eggdb::shipped_archive_of(name) == archive).collect();
+        names.sort_by_key(|name| removal_order(name));
+        for name in names {
+            location.remove(name)?;
+            removed.push(name.clone());
+        }
+    }
     Ok(())
 }
 
@@ -1700,8 +1744,9 @@ mod shipped_machines {
             let mut manifest = self.objects.get(MANIFEST).unwrap().unwrap_or_default();
             let taken = manifest.iter().filter(|byte| **byte == b'\n').count() + 1;
             let name = format!("db-{taken}.eggdb");
+            let taken_at_ms = super::now_ms() + i64::try_from(taken).unwrap();
             let sha256 = super::hex_of(&eggdb_crypto::sha256(bytes));
-            manifest.extend_from_slice(format!("{{\"file\":\"{name}\",\"taken_at_ms\":{taken},\"sha256\":\"{sha256}\",\"stamp\":{stamp}}}\n").as_bytes());
+            manifest.extend_from_slice(format!("{{\"file\":\"{name}\",\"taken_at_ms\":{taken_at_ms},\"sha256\":\"{sha256}\",\"stamp\":{stamp}}}\n").as_bytes());
             self.objects.put(&name, bytes).unwrap();
             self.objects.put(MANIFEST, &manifest).unwrap();
         }
@@ -1732,6 +1777,83 @@ mod shipped_machines {
         assert_eq!(restore_shipped(&bucket, URL, None, &fourth).unwrap().0, "db-2.eggdb");
         assert!(holds(&fourth, "shipped by the third"));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    fn shipped_objects(bucket: &TestBucket, archive: &str) -> usize {
+        bucket.objects.names().iter().filter(|name| eggdb::shipped_archive_of(name) == archive).count()
+    }
+
+    fn archives(bucket: &TestBucket) -> Vec<String> {
+        let mut found: Vec<String> = bucket
+            .objects
+            .names()
+            .iter()
+            .filter(|name| name.starts_with(eggdb::SHIPPED_CHANGES_PREFIX))
+            .map(|name| eggdb::shipped_archive_of(name).to_owned())
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn a_replaced_machines_archive_goes_once_every_kept_copy_is_from_the_machine_after_it() {
+        let directory = std::env::temp_dir().join(format!("eggdb-followed-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let bucket = TestBucket::default();
+        let first = directory.join("first.eggdb");
+        bucket.serve(&first, &["copied"], true);
+        bucket.serve(&first, &["shipped by the first"], false);
+        let second = directory.join("second.eggdb");
+        restore_shipped(&bucket, URL, None, &second).unwrap();
+        bucket.serve(&second, &["shipped by the second"], true);
+        bucket.serve(&second, &["and again"], false);
+        let [replaced, running] = archives(&bucket).try_into().unwrap();
+        let both = prune_bucket(&bucket, &Retention { count: Some(2), days: None }, URL);
+        assert_eq!(both.failure, None);
+        assert!(shipped_objects(&bucket, &replaced) > 1, "the first copy still needs its archive");
+        let newest_only = Retention { count: Some(1), days: None };
+        let restores = |name: &str| {
+            let restored = directory.join(name);
+            restore_shipped(&bucket, URL, None, &restored).unwrap();
+            for key in ["copied", "shipped by the first", "shipped by the second", "and again"] {
+                assert!(holds(&restored, key), "{key} is missing from {name}");
+            }
+        };
+        for allowed in 1.. {
+            bucket.removals_left.set(Some(allowed));
+            let pruned = prune_bucket(&bucket, &newest_only, URL);
+            restores(&format!("after-{allowed}.eggdb"));
+            if pruned.failure.is_none() {
+                break;
+            }
+            assert!(allowed < 100, "{:?}", pruned.failure);
+        }
+        assert_eq!((shipped_objects(&bucket, &replaced), archives(&bucket)), (0, vec![running]));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn an_archive_goes_with_its_name_last_and_each_segments_pieces_from_the_end() {
+        let mut names = [
+            "changes/a-1/archive.txt",
+            "changes/a-1/changes-0002.eggcl.0000",
+            "changes/a-1/changes-0002.eggcl.0010",
+            "changes/a-1/changes-0002.eggcl",
+            "changes/a-1/changes-0001.eggcl",
+        ];
+        names.sort_by_key(|name| super::removal_order(name));
+        assert_eq!(
+            names,
+            [
+                "changes/a-1/changes-0001.eggcl",
+                "changes/a-1/changes-0002.eggcl.0010",
+                "changes/a-1/changes-0002.eggcl.0000",
+                "changes/a-1/changes-0002.eggcl",
+                "changes/a-1/archive.txt",
+            ]
+        );
     }
 
     #[test]
