@@ -4,6 +4,7 @@ use std::collections::HashMap;
 pub(crate) const GROUPING: &str = "grouping";
 pub(crate) const GROUPING_ID: &str = "grouping_id";
 pub(crate) const GROUP_ID: &str = "group_id";
+pub(crate) const EVERY_PLAIN_ITEM: &str = "*every plain item*";
 pub(crate) const MAX_GROUPING_ARGUMENTS: usize = 31;
 
 pub(crate) fn is_operation(name: &str) -> bool {

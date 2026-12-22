@@ -3,6 +3,7 @@ use crate::ast::{
     BinaryOperator, ColumnDefinition, ConflictResolution, ConflictTarget, Expr, ExprKind, Literal,
     Name, OnDuplicate, Pragma, Statement, TableReference, UnaryOperator,
 };
+use crate::ast::InsertValue;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::children_mut;
 use crate::lexer::TokenKind;
@@ -761,7 +762,18 @@ impl<'t> Parser<'t> {
         let mut assignments = Vec::new();
         loop {
             if self.peek_kind() == &TokenKind::LeftParen {
-                return Err(self.not_supported("multiple-column assignment in DO UPDATE"));
+                let position = self.position();
+                for (name, value) in self.column_list_assignment()? {
+                    let InsertValue::Expr(mut expr) = value else {
+                        return Err(SqlError::not_supported("DEFAULT in DO UPDATE is not supported yet").at(position));
+                    };
+                    point_excluded_values(&mut expr);
+                    assignments.push((name, expr));
+                }
+                if self.take(&TokenKind::Comma) {
+                    continue;
+                }
+                break;
             }
             let name = self.name()?;
             if !self.take_operator("=") {

@@ -1911,7 +1911,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   may itself be a `ROLLUP`, a `CUBE` or another `GROUPING SETS`; `()` is the grand total, and a
   parenthesized list such as `ROLLUP ((a, b), c)` counts as one key. Several items multiply
   their sets (`GROUP BY a, ROLLUP (b)` is `(a, b)` and `(a)`), `GROUP BY DISTINCT` drops repeated
-  sets and `GROUP BY ALL` is the default. In a row of one set, the keys the set leaves out are
+  sets and `GROUP BY ALL a, b` is the default. `GROUP BY ALL` with nothing after it groups by every
+  item of the select list that holds no aggregate and no window function. In a row of one set, the keys the set leaves out are
   NULL, and `GROUPING(a, b, ...)` tells such a NULL from a NULL in the data: one bit per argument,
   the last argument the lowest, 1 when the key is left out of the row's set (`42803` when an
   argument is not a grouping key). The empty set returns its row even over no rows. Every set
@@ -2000,7 +2001,7 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `WHERE`, `GROUP BY`, `HAVING`, `JOIN ... ON` or `LIMIT` they are `42P20`, nested ones are
   `42P20`, and one inside an aggregate is `42803`, as PostgreSQL reports them. MySQL, SQLite,
   Oracle and Transact-SQL take the same syntax.
-- `UPDATE name [[AS] alias] SET column = expr | DEFAULT, ... [FROM from_list] [WHERE expr]
+- `UPDATE name [[AS] alias] SET {column = expr | DEFAULT | (column, ...) = [ROW] (expr | DEFAULT, ...)}, ... [FROM from_list] [WHERE expr]
   [RETURNING items]`. Changing a primary key moves the row; the uniqueness check runs after every
   row moved, so `UPDATE t SET id = id + 1` succeeds (PostgreSQL may refuse it, depending on the
   order it visits rows).

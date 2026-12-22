@@ -389,7 +389,8 @@ fn time_ordered_pick(name: Name, arguments: Vec<Expr>) -> Expr {
     }
 }
 
-const INTERNAL_FUNCTIONS: [&str; 39] = [
+const INTERNAL_FUNCTIONS: [&str; 40] = [
+    crate::grouping_sets::EVERY_PLAIN_ITEM,
     crate::row_values::ROW_ORDERING,
     crate::row_values::ROW_MEMBERSHIP,
     crate::triggers::RAISE_FUNCTION,
@@ -3486,10 +3487,14 @@ impl<'t> Parser<'t> {
         if self.sqlserver() && self.at_sqlserver_table_function() {
             return self.sqlserver_table_function();
         }
-        self.table_reference()
+        self.table_reference_with(self.postgresql())
     }
 
     fn table_reference(&mut self) -> SqlResult<TableReference> {
+        self.table_reference_with(false)
+    }
+
+    fn table_reference_with(&mut self, takes_column_names: bool) -> SqlResult<TableReference> {
         if self.sqlserver()
             && let Some(reference) = self.transition_table_reference()?
         {
@@ -3526,9 +3531,23 @@ impl<'t> Parser<'t> {
         } else {
             None
         };
+        let column_names = if takes_column_names
+            && alias.is_some()
+            && self.peek_kind() == &TokenKind::LeftParen
+        {
+            self.name_list()?
+        } else {
+            Vec::new()
+        };
         if self.is_word("tablesample") && !self.sqlite() {
             let sampled_alias = alias.clone().unwrap_or_else(|| crate::schemas::base_name(&name.text).to_owned());
-            return self.table_sample(&name_text, &sampled_alias);
+            let mut sampled = self.table_sample(&name_text, &sampled_alias)?;
+            if let Some(derived) = &mut sampled.derived
+                && !column_names.is_empty()
+            {
+                derived.column_names = column_names;
+            }
+            return Ok(sampled);
         }
         if self.peek_kind() == &TokenKind::LeftParen && alias.is_some() {
             return Err(self.not_supported("column aliases in FROM"));
@@ -3537,7 +3556,36 @@ impl<'t> Parser<'t> {
         reference.only = only && self.postgresql();
         reference.partition_selection = partition_selection;
         reference.system_time = system_time;
-        Ok(reference)
+        if column_names.is_empty() {
+            return Ok(reference);
+        }
+        self.count_query()?;
+        Ok(self.with_column_names(reference, column_names))
+    }
+
+    fn with_column_names(&self, mut table: TableReference, column_names: Vec<Name>) -> TableReference {
+        let position = table.name.position;
+        let alias = table.alias.take();
+        let name = Name {
+            text: alias.clone().unwrap_or_else(|| table.name.text.clone()),
+            position,
+        };
+        TableReference {
+            name,
+            alias,
+            derived: Some(Box::new(DerivedTable {
+                query: Query::of_select(merge::every_column_of(table, position), position),
+                column_names,
+                dialect: self.dialect,
+                lateral: false,
+                hierarchy: None,
+                barrier: false,
+            })),
+            generated: None,
+            only: false,
+            partition_selection: None,
+            system_time: None,
+        }
     }
 
     fn table_sample(&mut self, table: &str, alias: &str) -> SqlResult<TableReference> {
@@ -3780,7 +3828,14 @@ impl<'t> Parser<'t> {
         let mut written = Vec::new();
         loop {
             if self.peek_kind() == &TokenKind::LeftParen {
-                return Err(self.not_supported("multiple-column assignment in UPDATE"));
+                for (column, value) in self.column_list_assignment()? {
+                    assignments.push((column.clone(), value));
+                    written.push(joined_dml::WrittenColumn { table: None, column });
+                }
+                if self.take(&TokenKind::Comma) {
+                    continue;
+                }
+                break;
             }
             let column = self.written_column()?;
             if self.peek_kind() == &TokenKind::Dot || self.peek_kind() == &TokenKind::LeftBracket {
@@ -3837,6 +3892,44 @@ impl<'t> Parser<'t> {
             statement,
             output_into,
         ))
+    }
+
+    fn column_list_assignment(&mut self) -> SqlResult<Vec<(Name, InsertValue)>> {
+        if !self.postgresql() && !self.sqlite() {
+            return Err(self.not_supported("multiple-column assignment"));
+        }
+        let position = self.position();
+        let columns = self.name_list()?;
+        if !self.take_operator("=") {
+            return Err(self.unexpected());
+        }
+        if self.at_subquery() {
+            if columns.len() > 1 {
+                return Err(self.not_supported("assigning a subquery to several columns"));
+            }
+            let value = InsertValue::Expr(self.expression()?);
+            return Ok(columns.into_iter().map(|column| (column, value.clone())).collect());
+        }
+        if self.postgresql() {
+            self.take_word("row");
+        }
+        self.expect(&TokenKind::LeftParen)?;
+        let mut values = vec![self.insert_value()?];
+        while self.take(&TokenKind::Comma) {
+            values.push(self.insert_value()?);
+        }
+        self.expect(&TokenKind::RightParen)?;
+        if columns.len() != values.len() {
+            return Err(SqlError::syntax(
+                if self.sqlite() {
+                    format!("{} columns assigned {} values", columns.len(), values.len())
+                } else {
+                    "number of columns does not match number of values".to_owned()
+                },
+                position,
+            ));
+        }
+        Ok(columns.into_iter().zip(values).collect())
     }
 
     fn delete(&mut self) -> SqlResult<Statement> {

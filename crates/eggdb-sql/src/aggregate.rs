@@ -1005,13 +1005,29 @@ fn first_equal_keys(key_shapes: &[Expr]) -> Vec<usize> {
         .collect()
 }
 
+fn groups_by_every_plain_item(select: &Select) -> bool {
+    matches!(
+        select.group_by.as_slice(),
+        [Expr { kind: ExprKind::Function { name, .. }, .. }] if name == crate::grouping_sets::EVERY_PLAIN_ITEM
+    )
+}
+
 pub(crate) fn analyze(select: &Select, scope: Scope<'_>) -> SqlResult<Grouping> {
     let outputs = output_items(&select.items, scope)?;
-    let keys: Vec<Expr> = select
-        .group_by
-        .iter()
-        .map(|key| group_key(key, &outputs, scope))
-        .collect::<SqlResult<_>>()?;
+    let keys: Vec<Expr> = if groups_by_every_plain_item(select) {
+        outputs
+            .iter()
+            .map(|output| &output.expr)
+            .filter(|expr| first_aggregate(expr).is_none() && crate::window::first_call(expr).is_none())
+            .cloned()
+            .collect()
+    } else {
+        select
+            .group_by
+            .iter()
+            .map(|key| group_key(key, &outputs, scope))
+            .collect::<SqlResult<_>>()?
+    };
     let key_offsets: Vec<Option<usize>> = keys
         .iter()
         .map(|key| match &key.kind {

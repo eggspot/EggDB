@@ -580,7 +580,7 @@ impl Parser<'_> {
         Ok(SetExpr::Select(Box::new(self.select_core()?)))
     }
 
-    fn count_query(&mut self) -> SqlResult<()> {
+    pub(super) fn count_query(&mut self) -> SqlResult<()> {
         self.queries += 1;
         if self.queries > MAX_QUERIES {
             return Err(too_many_queries(self.position()));

@@ -1,7 +1,7 @@
 use super::{MAX_NESTING, Parser, too_deep};
 use crate::ast::{Expr, ExprKind, GroupingSets, Name};
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::grouping_sets::{GROUP_ID, GROUPING, GROUPING_ID};
+use crate::grouping_sets::{EVERY_PLAIN_ITEM, GROUP_ID, GROUPING, GROUPING_ID};
 use crate::lexer::TokenKind;
 
 const MAX_GROUPING_SETS: usize = 4096;
@@ -108,8 +108,15 @@ impl Parser<'_> {
     pub(super) fn group_by(&mut self) -> SqlResult<(Vec<Expr>, Option<GroupingSets>)> {
         let position = self.position();
         let distinct = self.postgresql() && self.take_word("distinct");
-        if self.postgresql() && !distinct {
-            self.take_word("all");
+        if self.postgresql() && !distinct && self.take_word("all") && self.at_end_of_grouping() {
+            let every_plain_item = Expr {
+                kind: ExprKind::Function {
+                    name: EVERY_PLAIN_ITEM.to_owned(),
+                    arguments: Vec::new(),
+                },
+                position,
+            };
+            return Ok((vec![every_plain_item], None));
         }
         if self.is_word("all") || self.is_word("distinct") {
             return Err(self.not_supported("GROUP BY ALL and GROUP BY DISTINCT"));
@@ -151,6 +158,18 @@ impl Parser<'_> {
             None
         };
         Ok((keys, grouping_sets))
+    }
+
+    fn at_end_of_grouping(&self) -> bool {
+        matches!(
+            self.peek_kind(),
+            TokenKind::End | TokenKind::Semicolon | TokenKind::RightParen
+        ) || [
+            "having", "window", "qualify", "union", "intersect", "except", "order", "limit", "offset", "fetch", "for",
+            "on", "returning", "with",
+        ]
+        .iter()
+        .any(|word| self.is_word(word))
     }
 
     fn with_rollup_or_cube(&mut self, keys: &[Expr], uses_sets: bool) -> SqlResult<Option<Sets>> {

@@ -400,6 +400,8 @@ mod index_expression_tests;
 #[cfg(test)]
 mod view_option_tests;
 #[cfg(test)]
+mod column_list_tests;
+#[cfg(test)]
 mod insert_select_tests;
 #[cfg(test)]
 mod joined_dml_tests;
