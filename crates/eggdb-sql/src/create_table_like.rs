@@ -115,6 +115,7 @@ fn shell_table(
         constraints: Vec::new(),
         comment: crate::comments::relation_comment(reader, &source.name)?,
         partition_by: None,
+        inherits: Vec::new(),
         partition_of: None,
         sqlite_text: None,
     })

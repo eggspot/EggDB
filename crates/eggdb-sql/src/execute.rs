@@ -148,6 +148,7 @@ pub(crate) struct TableCache {
     pub(crate) triggers: crate::triggers::TriggerCache,
     pub(crate) routines: crate::routines::RoutineCache,
     pub(crate) partitions: crate::partitions::PartitionCache,
+    pub(crate) inheritance: crate::inheritance::InheritanceCache,
     pub(crate) view_registries: crate::materialized_views::RegistriesSeen,
 }
 
@@ -290,6 +291,9 @@ pub(crate) fn create_table(
     create: &CreateTable,
     dialect: Dialect,
 ) -> SqlResult<QueryResult> {
+    if crate::inheritance::concerns(create) {
+        return crate::inheritance::create_table(writer, tables, create, dialect);
+    }
     if crate::partition_ddl::wants(create) {
         if let Some(spec) = create
             .columns
@@ -716,9 +720,35 @@ pub(crate) fn drop_tables(
     cascade: bool,
     dialect: Dialect,
 ) -> SqlResult<QueryResult> {
+    let mut notices = Vec::new();
+    let with_children =
+        crate::inheritance::with_children(writer, tables, names, cascade, &mut notices)?;
+    let names = with_children.as_deref().unwrap_or(names);
+    let going: Vec<String> = names.iter().map(|name| name.text.clone()).collect();
+    for name in names {
+        constraints::refuse_removing_partition(writer, tables, &name.text, &going)?;
+    }
+    let mut result = erase_tables(writer, tables, names, if_exists, cascade, dialect)?;
+    for notice in notices {
+        result = result.with_notice(notice);
+    }
+    Ok(result)
+}
+
+/// Drops `names` and their partitions without checking that the rows of a dropped partition are
+/// still referenced through its partitioned table.
+pub(crate) fn erase_tables(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    names: &[Name],
+    if_exists: bool,
+    cascade: bool,
+    dialect: Dialect,
+) -> SqlResult<QueryResult> {
     let mut result = QueryResult::command("DROP TABLE");
     let with_partitions = crate::partitions::with_descendants(writer, tables, names)?;
     let names = with_partitions.as_deref().unwrap_or(names);
+    let partitions = crate::partitions::catalog(writer, tables)?;
     for name in names {
         let Some(dropped) = tables.table(writer, &name.text)? else {
             continue;
@@ -737,7 +767,12 @@ pub(crate) fn drop_tables(
         if dropped.owns_sequence {
             result = release_owned_sequences(writer, tables, &dropped, names, cascade, result)?;
         }
-        for child in constraints::referencing_tables(writer, &name.text)? {
+        let referencing = constraints::referencing_tables(writer, &name.text)?;
+        for child in &referencing {
+            let child = child.clone();
+            let has_it_from_its_parent = partitions
+                .parent_of(&child)
+                .is_some_and(|(parent, _)| referencing.iter().any(|other| other == parent));
             if child == name.text || names.iter().any(|dropped| dropped.text == child) {
                 continue;
             }
@@ -754,6 +789,9 @@ pub(crate) fn drop_tables(
             if dependent.is_empty() || dialect == Dialect::Sqlite {
                 continue;
             }
+            if !cascade && has_it_from_its_parent {
+                continue;
+            }
             if !cascade {
                 return Err(dependent_table(&name.text, &child, &dependent[0], dialect));
             }
@@ -763,6 +801,9 @@ pub(crate) fn drop_tables(
                 .retain(|key| key.parent != name.text);
             writer.put(&table_key(&definition.name), &definition.encode())?;
             constraints::register_references(writer, tables, &definition)?;
+            if has_it_from_its_parent {
+                continue;
+            }
             for constraint in &dependent {
                 result = result.with_notice(format!(
                     "NOTICE:  drop cascades to constraint {constraint} on table {child}"
@@ -811,6 +852,7 @@ pub(crate) fn drop_tables(
         crate::comments::forget_owner(writer, &table.name)?;
         crate::triggers::remove_table_triggers(writer, &table.name)?;
         crate::partitions::forget(writer, &table.name)?;
+        crate::inheritance::forget(writer, &table.name)?;
         crate::statistics::forget(writer, &table.name)?;
         crate::sqlite_schema_text::forget(writer, &table.name)?;
         crate::roles::forget_relation_access(writer, &table.name)?;
@@ -1477,7 +1519,7 @@ fn oracle_value_count(message: &str, code: u16, position: usize) -> SqlError {
         .at(position)
 }
 
-fn insert_rows(
+pub(crate) fn insert_rows(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     insert: &Insert,
@@ -1496,7 +1538,7 @@ fn insert_rows(
                 return Ok(QueryResult::command("INSERT 0 0".to_owned()));
             }
         }
-        return self::insert(writer, tables, &limited);
+        return insert_rows(writer, tables, &limited);
     }
     if crate::updatable_views::is_view(writer, tables, &insert.table)? {
         crate::partition_selection::refuse_on_unpartitioned(&insert.table)?;
@@ -1507,7 +1549,7 @@ fn insert_rows(
     }
     if let InsertSource::Query(query) = &insert.source {
         let selected = with_selected_rows(writer, tables, insert, query)?;
-        return self::insert(writer, tables, &selected);
+        return insert_rows(writer, tables, &selected);
     }
     let prepared = if insert_mentions_subquery(insert) {
         let (prepared, subqueries) =
@@ -4977,7 +5019,62 @@ pub(crate) fn update_with_row_movement(
     crate::row_security::checked_new_rows(result, &update.table.name.text, check_appended)
 }
 
-fn update_rows(
+pub(crate) fn updated_columns(
+    table: &TableDefinition,
+    assignments: &[(Name, InsertValue)],
+) -> SqlResult<Vec<usize>> {
+    let names: Vec<Name> = assignments.iter().map(|(name, _)| name.clone()).collect();
+    target_columns(table, &names).map_err(|error| {
+        if error.state() == SqlState::DUPLICATE_COLUMN {
+            SqlError::syntax(
+                format!(
+                    "multiple assignments to same column \"{}\"",
+                    error
+                        .message()
+                        .trim_start_matches("column \"")
+                        .split('"')
+                        .next()
+                        .unwrap_or("")
+                ),
+                error.position().unwrap_or(0),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+/// The default of `table`'s column `index` as the expression `DEFAULT` stands for, `NULL`
+/// without one.
+pub(crate) fn written_default(
+    table: &TableDefinition,
+    index: usize,
+    position: usize,
+) -> SqlResult<Expr> {
+    let null = || Expr {
+        kind: ExprKind::Literal(crate::ast::Literal::Null),
+        position,
+    };
+    let Some(column) = table.columns.get(index) else {
+        return Ok(null());
+    };
+    let dialect = table.default_dialect(index);
+    if dialect != constraints::current_dialect() {
+        let value = default_value(table, index)?;
+        return Ok(Expr {
+            kind: ExprKind::Constant {
+                sql_type: value.sql_type(),
+                value,
+            },
+            position,
+        });
+    }
+    let domain_default = with_domain_default(table, index, column);
+    let column = domain_default.as_ref().unwrap_or(column);
+    Ok(default_expression(column, dialect)?.unwrap_or_else(null))
+}
+
+pub(crate) fn update_rows(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     update: &Update,
@@ -4987,17 +5084,19 @@ fn update_rows(
     if row_limit.is_some()
         && (update.from.is_some()
             || crate::updatable_views::is_view(writer, tables, &update.table)?
-            || tables
-                .require_target(writer, &update.table.name, "update")
-                .and_then(|table| crate::partitions::partitioned(writer, tables, &table))?
-                .is_some())
+            || crate::partition_dml::has_members(
+                writer,
+                tables,
+                &update.table.name.text,
+                update.table.only,
+            )?)
     {
         return Err(SqlError::not_supported(
-            "TOP in an UPDATE with FROM, of a view or of a partitioned table",
+            "TOP in an UPDATE with FROM, of a view or of a partitioned or inherited table",
         ));
     }
     if let Some(joined) = &update.from {
-        return crate::joined_dml::update(writer, tables, update, joined);
+        return crate::joined_dml::update(writer, tables, update, joined, moved);
     }
     if crate::updatable_views::is_view(writer, tables, &update.table)? {
         crate::partition_selection::refuse_on_unpartitioned(&update.table)?;
@@ -5011,6 +5110,7 @@ fn update_rows(
         }
         return crate::updatable_views::update(writer, tables, update);
     }
+    let written = update;
     let (prepared, subqueries) = if update_mentions_subquery(update) {
         let (prepared, subqueries) =
             with_subqueries_run(writer, tables, update, &update.table, false, update_exprs)?;
@@ -5020,17 +5120,23 @@ fn update_rows(
     };
     let update = prepared.as_ref().unwrap_or(update);
     let table = tables.require_target(writer, &update.table.name, "update")?;
-    if let Some(partitioned) = crate::partitions::partitioned(writer, tables, &table)? {
+    let members = crate::partition_dml::members_of(
+        writer,
+        tables,
+        &table,
+        &update.table,
+        update.filter.as_ref(),
+    )?;
+    if let Some(members) = members {
         if table.auto_increment_column().is_some() {
-            let names: Vec<Name> = update
-                .assignments
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect();
-            let targets = target_columns(&table, &names)?;
+            let targets = updated_columns(&table, &update.assignments)?;
             check_updated_to_default(&table, &targets, &update.assignments)?;
         }
-        return crate::partition_dml::update(writer, tables, update, &partitioned, moved);
+        let update = match &subqueries {
+            Some(subqueries) if subqueries.is_correlated() => written,
+            _ => update,
+        };
+        return crate::partition_dml::update(writer, tables, update, &table, &members, moved);
     }
     crate::partition_selection::refuse_on_unpartitioned(&update.table)?;
     if crate::sequences::mentions_nextval(&table) {
@@ -5067,29 +5173,7 @@ fn update_rows(
     } else {
         scope
     };
-    let names: Vec<Name> = update
-        .assignments
-        .iter()
-        .map(|(name, _)| name.clone())
-        .collect();
-    let targets = target_columns(&table, &names).map_err(|error| {
-        if error.state() == SqlState::DUPLICATE_COLUMN {
-            SqlError::syntax(
-                format!(
-                    "multiple assignments to same column \"{}\"",
-                    error
-                        .message()
-                        .trim_start_matches("column \"")
-                        .split('"')
-                        .next()
-                        .unwrap_or("")
-                ),
-                error.position().unwrap_or(0),
-            )
-        } else {
-            error
-        }
-    })?;
+    let targets = updated_columns(&table, &update.assignments)?;
     for (_, value) in &update.assignments {
         if let InsertValue::Expr(expr) = value {
             reject_aggregates(expr, "UPDATE")?;
@@ -5383,6 +5467,7 @@ pub(crate) fn delete_rows(
             indexes::delete_entries(writer, table, row, key)?;
         }
         writer.delete_whole_row(key)?;
+        crate::online_rebuild::mirror_erase(writer, table, row, key)?;
         on_deleted(row)?;
     }
     let count = rows.len();
@@ -5414,61 +5499,32 @@ pub(crate) fn every_row(
     matching_rows(reader, table, scope_of(table, &reference), None)
 }
 
-pub(crate) fn truncate(
+/// Deletes every row of `table` and its index entries, leaving alone the tables whose foreign
+/// keys refer to it.
+pub(crate) fn erase_every_row(
     writer: &mut dyn KeyValueWrite,
-    tables: &mut TableCache,
-    table: &TableReference,
-) -> SqlResult<QueryResult> {
-    let definition = tables.require_target(writer, &table.name, "truncate")?;
-    if let Some(partitioned) = crate::partitions::partitioned(writer, tables, &definition)? {
-        let children: Vec<String> = partitioned.children().map(str::to_owned).collect();
-        for child in children {
-            let reference = TableReference::named(
-                Name {
-                    text: child,
-                    position: table.name.position,
-                },
-                None,
-            );
-            truncate(writer, tables, &reference)?;
+    table: &TableDefinition,
+) -> SqlResult<()> {
+    let prefix = rows_prefix(table.id);
+    let end = prefix_end(&prefix);
+    loop {
+        crate::cancel::check()?;
+        let mut rows: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+        writer.scan(&prefix, &end, ScanDirection::Forward, &mut |key, bytes| {
+            rows.push((key.to_vec(), decode_row(bytes, &table.columns)?));
+            Ok(rows.len() < DELETE_BATCH)
+        })?;
+        if rows.is_empty() {
+            return Ok(());
         }
-        return Ok(QueryResult::command("TRUNCATE TABLE".to_owned()));
-    }
-    if constraints::is_referenced(&definition) {
-        for child in constraints::referencing_tables(writer, &definition.name)? {
-            if child != definition.name {
-                return Err(SqlError::not_supported(
-                    "cannot truncate a table referenced in a foreign key constraint",
-                )
-                .with_detail(format!(
-                    "Table \"{child}\" references \"{}\".",
-                    definition.name
-                ))
-                .with_hint(format!(
-                    "Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."
-                )));
+        for (key, row) in &rows {
+            if !table.indexes.is_empty() {
+                indexes::delete_entries(writer, table, row, key)?;
             }
+            writer.delete_whole_row(key)?;
+            crate::online_rebuild::mirror_erase(writer, table, row, key)?;
         }
     }
-    let firing = Firing::for_table(
-        &mut *writer,
-        tables,
-        &definition,
-        TriggerEvent::Truncate,
-        &[],
-    )?;
-    let every_row = Delete {
-        table: table.clone(),
-        filter: None,
-        returning: None,
-        using: None,
-    };
-    delete_matching(writer, tables, &every_row, false, None)?;
-    crate::cdc::mark_truncated(writer, definition.id)?;
-    if let Some(firing) = firing {
-        firing.finish();
-    }
-    Ok(QueryResult::command("TRUNCATE TABLE".to_owned()))
 }
 
 pub(crate) fn delete(
@@ -5486,7 +5542,7 @@ pub(crate) fn delete(
     delete_matching(writer, tables, delete, true, row_limit)
 }
 
-fn delete_matching(
+pub(crate) fn delete_matching(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     delete: &Delete,
@@ -5505,6 +5561,7 @@ fn delete_matching(
         }
         return crate::updatable_views::delete(writer, tables, delete);
     }
+    let written = delete;
     let (prepared, subqueries) = if delete.filter.iter().any(crate::subquery::mentions_subquery)
         || returning_mentions_subquery(&delete.returning)
     {
@@ -5516,11 +5573,31 @@ fn delete_matching(
     };
     let delete = prepared.as_ref().unwrap_or(delete);
     let table = tables.require_target(writer, &delete.table.name, "delete from")?;
-    if let Some(partitioned) = crate::partitions::partitioned(writer, tables, &table)? {
+    let members = crate::partition_dml::members_of(
+        writer,
+        tables,
+        &table,
+        &delete.table,
+        delete.filter.as_ref(),
+    )?;
+    if let Some(members) = members {
         if row_limit.is_some() {
-            return Err(SqlError::not_supported("TOP in a DELETE of a partitioned table"));
+            return Err(SqlError::not_supported(
+                "TOP in a DELETE of a partitioned or inherited table",
+            ));
         }
-        return crate::partition_dml::delete(writer, tables, delete, &partitioned);
+        let delete = match &subqueries {
+            Some(subqueries) if subqueries.is_correlated() => written,
+            _ => delete,
+        };
+        return crate::partition_dml::delete(
+            writer,
+            tables,
+            delete,
+            &table,
+            &members,
+            fires_triggers,
+        );
     }
     crate::partition_selection::refuse_on_unpartitioned(&delete.table)?;
     let scope = scope_of(&table, &delete.table);

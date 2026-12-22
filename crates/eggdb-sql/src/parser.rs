@@ -1248,19 +1248,7 @@ impl<'t> Parser<'t> {
             "truncate" if !self.sqlite() => {
                 self.at += 1;
                 self.take_word("table");
-                self.take_word("only");
-                let name = self.table_name()?;
-                if self.take(&TokenKind::Comma) {
-                    return Err(self.not_supported("TRUNCATE of several tables in one statement"));
-                }
-                if self.take_word("restart") || self.take_word("continue") {
-                    self.expect_word("identity")?;
-                }
-                if self.take_word("cascade") {
-                    return Err(self.not_supported("TRUNCATE ... CASCADE"));
-                }
-                self.take_word("restrict");
-                Ok(Statement::Truncate(TableReference::named(name, None)))
+                self.truncate_tables()
             }
             "alter" | "truncate" | "release" | "copy" | "grant" | "revoke" | "prepare"
             | "execute" | "vacuum" | "discard" | "listen" | "notify" | "unlisten"
@@ -1553,13 +1541,80 @@ impl<'t> Parser<'t> {
         Ok(())
     }
 
+    fn truncate_tables(&mut self) -> SqlResult<Statement> {
+        let mut tables = Vec::new();
+        loop {
+            let (name, only) = self.only_table_name()?;
+            let mut table = TableReference::named(name, None);
+            table.only = only;
+            tables.push(table);
+            if !self.postgresql() || !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let mut restart_identity = !self.postgresql();
+        if self.is_word("restart") || self.is_word("continue") {
+            restart_identity = self.is_word("restart");
+            self.at += 1;
+            self.expect_word("identity")?;
+        }
+        let cascade = self.postgresql() && self.take_word("cascade");
+        if !cascade {
+            self.take_word("restrict");
+        }
+        Ok(Statement::Truncate(crate::ast::Truncate {
+            tables,
+            restart_identity,
+            cascade,
+        }))
+    }
+
+    pub(super) fn only_table_name(&mut self) -> SqlResult<(Name, bool)> {
+        let parenthesized = self.peek_kind_at(1) == &TokenKind::LeftParen;
+        let only = (self.postgresql() || (self.oracle() && parenthesized)) && self.take_word("only");
+        if only && self.take(&TokenKind::LeftParen) {
+            let name = self.table_name()?;
+            self.expect(&TokenKind::RightParen)?;
+            return Ok((name, true));
+        }
+        let name = self.table_name()?;
+        if self.postgresql() && !only {
+            self.take_operator("*");
+        }
+        Ok((name, only))
+    }
+
+    fn inherited_tables(&mut self) -> SqlResult<Vec<Name>> {
+        if !self.postgresql() || !self.take_word("inherits") {
+            return Ok(Vec::new());
+        }
+        self.expect(&TokenKind::LeftParen)?;
+        let mut names = Vec::new();
+        loop {
+            if names.len() >= crate::inheritance::MAX_PARENTS {
+                return Err(SqlError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    format!(
+                        "a table can inherit from at most {} tables",
+                        crate::inheritance::MAX_PARENTS
+                    ),
+                )
+                .at(self.position()));
+            }
+            names.push(self.table_name()?);
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok(names)
+    }
+
     fn lock_table(&mut self) -> SqlResult<Statement> {
         self.expect_word("lock")?;
         self.take_word("table");
-        self.take_word("only");
         loop {
-            self.table_name()?;
-            self.take_operator("*");
+            self.only_table_name()?;
             if !self.take(&TokenKind::Comma) {
                 break;
             }
@@ -2232,6 +2287,7 @@ impl<'t> Parser<'t> {
                 constraints,
                 comment,
                 partition_by: None,
+                inherits: Vec::new(),
                 partition_of: None,
                 sqlite_text: None,
             };
@@ -2248,6 +2304,7 @@ impl<'t> Parser<'t> {
         if self.oracle() {
             self.skip_table_physical_properties()?;
         }
+        let inherits = self.inherited_tables()?;
         if let Some(action) = self.on_commit_clause(temporary.is_some())? {
             temporary = Some(action);
         }
@@ -2279,7 +2336,7 @@ impl<'t> Parser<'t> {
             }
             self.table_space()?;
         }
-        if self.is_word("partition") || self.is_word("inherits") || self.is_word("with") {
+        if self.is_word("partition") || self.is_word("with") {
             return Err(self.not_supported("table options"));
         }
         Ok(Statement::CreateTable(CreateTable {
@@ -2296,6 +2353,7 @@ impl<'t> Parser<'t> {
             constraints,
             comment,
             partition_by,
+            inherits,
             partition_of: None,
             sqlite_text: self.sqlite().then(|| {
                 format!(
@@ -3342,11 +3400,8 @@ impl<'t> Parser<'t> {
             }
             return Err(self.not_supported("parenthesized joins in FROM"));
         }
-        if self.is_word("only") {
-            self.at += 1;
-        }
         let name_start = self.peek().start;
-        let name = self.table_name()?;
+        let (name, only) = self.only_table_name()?;
         let name = if self.oracle() { self.database_link_table(name)? } else { name };
         let name_text = self.slice(name_start, self.previous_end());
         let partition_selection = self.partition_selection()?;
@@ -3367,6 +3422,7 @@ impl<'t> Parser<'t> {
             return Err(self.not_supported("column aliases in FROM"));
         }
         let mut reference = TableReference::named(name, alias);
+        reference.only = only && self.postgresql();
         reference.partition_selection = partition_selection;
         reference.system_time = system_time;
         Ok(reference)

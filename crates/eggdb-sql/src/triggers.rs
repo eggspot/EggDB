@@ -15,7 +15,7 @@ use crate::settings::Settings;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::types::Value;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod body;
@@ -305,7 +305,7 @@ fn any_enabled(
     event: TriggerEvent,
     chosen: impl Fn(&TriggerDefinition) -> bool,
 ) -> SqlResult<bool> {
-    Ok(of_table(reader, tables, table)?.is_some_and(|table| {
+    Ok(reaching_table(reader, tables, table)?.is_some_and(|table| {
         table
             .triggers
             .iter()
@@ -336,6 +336,43 @@ pub(crate) fn of_table(
         .map(|found| found.triggers.clone())
         .unwrap_or_default();
     triggers.extend(temporary.triggers);
+    Ok(Some(Arc::new(TableTriggers {
+        table: table.to_owned(),
+        triggers,
+    })))
+}
+
+/// The triggers that fire for rows of `table`: its own, and the row triggers of the partitioned
+/// tables it is a partition of.
+fn reaching_table(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    table: &str,
+) -> SqlResult<Option<Arc<TableTriggers>>> {
+    let own = of_table(reader, tables, table)?;
+    let partitions = crate::partitions::catalog(reader, tables)?;
+    let mut inherited: Vec<TriggerDefinition> = Vec::new();
+    let mut at = table;
+    while let Some((parent, _)) = partitions.parent_of(at) {
+        if let Some(found) = of_table(reader, tables, parent)? {
+            for trigger in &found.triggers {
+                let known = own
+                    .iter()
+                    .flat_map(|own| &own.triggers)
+                    .chain(&inherited)
+                    .any(|known| known.name == trigger.name);
+                if trigger.level == TriggerLevel::Row && !known {
+                    inherited.push(trigger.clone());
+                }
+            }
+        }
+        at = parent;
+    }
+    if inherited.is_empty() {
+        return Ok(own);
+    }
+    let mut triggers = own.map(|own| own.triggers.clone()).unwrap_or_default();
+    triggers.extend(inherited);
     Ok(Some(Arc::new(TableTriggers {
         table: table.to_owned(),
         triggers,
@@ -882,6 +919,196 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
     static MOVING_INTO: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static ROUTES: RefCell<Vec<Route>> = const { RefCell::new(Vec::new()) };
+}
+
+struct Route {
+    frame: usize,
+    event: TriggerEvent,
+    columns: Vec<String>,
+    members: HashSet<String>,
+    records: bool,
+    replaces_writes: bool,
+    old_rows: Vec<Vec<Value>>,
+    new_rows: Vec<Vec<Value>>,
+}
+
+struct RoutedMember {
+    route: usize,
+    records: bool,
+    replaces_writes: bool,
+    columns: Vec<Option<usize>>,
+}
+
+fn row_under(columns: &[Option<usize>], row: &[Value]) -> Vec<Value> {
+    columns
+        .iter()
+        .map(|index| {
+            index
+                .and_then(|index| row.get(index))
+                .cloned()
+                .unwrap_or(Value::Null)
+        })
+        .collect()
+}
+
+fn routed_member(table: &TableDefinition, event: TriggerEvent) -> Option<RoutedMember> {
+    let frame = statement_depth();
+    ROUTES.with(|routes| {
+        let routes = routes.try_borrow().ok()?;
+        let position = routes.iter().rposition(|route| {
+            route.frame == frame && route.event == event && route.members.contains(&table.name)
+        })?;
+        let route = routes.get(position)?;
+        Some(RoutedMember {
+            route: position,
+            records: route.records,
+            replaces_writes: route.replaces_writes,
+            columns: route
+                .columns
+                .iter()
+                .map(|name| table.column_index(name))
+                .collect(),
+        })
+    })
+}
+
+fn record_in_route(
+    member: &RoutedMember,
+    old: Option<&[Value]>,
+    new: Option<&[Value]>,
+) {
+    ROUTES.with(|routes| {
+        if let Ok(mut routes) = routes.try_borrow_mut()
+            && let Some(route) = routes.get_mut(member.route)
+        {
+            route
+                .old_rows
+                .extend(old.map(|row| row_under(&member.columns, row)));
+            route
+                .new_rows
+                .extend(new.map(|row| row_under(&member.columns, row)));
+        }
+    });
+}
+
+/// Gives the statement triggers of the table an `UPDATE` names the row it takes out of the
+/// partition `table` and puts, as `new`, into another.
+pub(crate) fn record_moved_row(table: &TableDefinition, old: &[Value], new: &[Value]) {
+    if let Some(member) = routed_member(table, TriggerEvent::Update)
+        && member.records
+    {
+        record_in_route(&member, Some(old), Some(new));
+    }
+}
+
+fn statement_depth() -> usize {
+    STATE.with(|state| state.try_borrow().map_or(0, |state| state.frames.len()))
+}
+
+/// A statement that names one table and changes rows of several, its partitions or the tables
+/// that inherit from it: only the named table's statement triggers fire, once, and see the rows
+/// of all of them in its own columns.
+pub(crate) struct RoutedStatement {
+    route: Option<usize>,
+    firing: Option<Firing>,
+}
+
+impl RoutedStatement {
+    pub(crate) fn open(
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        table: &TableDefinition,
+        event: TriggerEvent,
+        updated: &[usize],
+        members: &[String],
+    ) -> SqlResult<Self> {
+        let moved_in = event == TriggerEvent::Insert && receives_moved_rows(&table.name);
+        if moved_in || routed_member(table, event).is_some() {
+            return Ok(Self {
+                route: None,
+                firing: None,
+            });
+        }
+        let firing = Firing::chosen_for_table(writer, tables, table, event, updated, &|trigger| {
+            trigger.level == TriggerLevel::Statement
+        })?;
+        let firing = Firing::fire_before_statement(writer, tables, firing)?;
+        let route = Route {
+            frame: statement_depth(),
+            event,
+            columns: table
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            members: members.iter().cloned().collect(),
+            records: firing
+                .as_ref()
+                .is_some_and(|firing| !firing.calls.is_empty()),
+            replaces_writes: firing
+                .as_ref()
+                .is_some_and(|firing| firing.replaces_writes),
+            old_rows: Vec::new(),
+            new_rows: Vec::new(),
+        };
+        let position = ROUTES.with(|routes| {
+            let mut routes = routes.try_borrow_mut().map_err(|_| {
+                SqlError::new(SqlState::INTERNAL_ERROR, "trigger routes in use")
+            })?;
+            routes.push(route);
+            Ok::<usize, SqlError>(routes.len() - 1)
+        })?;
+        Ok(Self {
+            route: Some(position),
+            firing,
+        })
+    }
+
+    /// Adds `members`, tables the statement made while it ran, to those it changes.
+    pub(crate) fn reach(&mut self, members: &[String]) {
+        let Some(position) = self.route else {
+            return;
+        };
+        ROUTES.with(|routes| {
+            if let Ok(mut routes) = routes.try_borrow_mut()
+                && let Some(route) = routes.get_mut(position)
+            {
+                route.members.extend(members.iter().cloned());
+            }
+        });
+    }
+
+    pub(crate) fn finish(mut self) {
+        let Some(route) = self.close() else {
+            return;
+        };
+        let Some(mut firing) = self.firing.take() else {
+            return;
+        };
+        for call in &mut firing.calls {
+            if call.trigger.timing != TriggerTiming::Before {
+                call.old_rows.clone_from(&route.old_rows);
+                call.new_rows.clone_from(&route.new_rows);
+            }
+        }
+        firing.finish();
+    }
+
+    fn close(&mut self) -> Option<Route> {
+        let position = self.route.take()?;
+        ROUTES.with(|routes| {
+            let mut routes = routes.try_borrow_mut().ok()?;
+            routes.truncate(position + 1);
+            routes.pop()
+        })
+    }
+}
+
+impl Drop for RoutedStatement {
+    fn drop(&mut self) {
+        drop(self.close());
+    }
 }
 
 pub(crate) struct MovingRows {
@@ -1107,6 +1334,7 @@ pub(crate) struct Firing {
     instead: Vec<TriggerDefinition>,
     calls: Vec<StatementTriggerCall>,
     replaces_writes: bool,
+    routed: Option<RoutedMember>,
 }
 
 impl Firing {
@@ -1118,10 +1346,28 @@ impl Firing {
         updated: &[usize],
     ) -> SqlResult<Option<Self>> {
         let moved_in = event == TriggerEvent::Insert && receives_moved_rows(&table.name);
+        let routed = routed_member(table, event);
+        let rows_only = moved_in || routed.is_some();
         let firing = Self::chosen_for_table(writer, tables, table, event, updated, &|trigger| {
-            !(moved_in && trigger.level == TriggerLevel::Statement)
+            !(rows_only && trigger.level == TriggerLevel::Statement)
         })?;
-        Self::fire_before_statement(writer, tables, firing)
+        let Some(routed) = routed.filter(|routed| routed.records) else {
+            return Self::fire_before_statement(writer, tables, firing);
+        };
+        let mut firing = firing.unwrap_or_else(|| Self {
+            table: table.name.clone(),
+            columns: Arc::new(table_columns(table)),
+            updated: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+            instead: Vec::new(),
+            calls: Vec::new(),
+            replaces_writes: false,
+            routed: None,
+        });
+        firing.replaces_writes |= routed.replaces_writes;
+        firing.routed = Some(routed);
+        Ok(Some(firing))
     }
 
     pub(crate) fn for_moved_row(
@@ -1189,7 +1435,7 @@ impl Firing {
         updated: &[usize],
         chosen: &dyn Fn(&TriggerDefinition) -> bool,
     ) -> SqlResult<Option<Self>> {
-        let Some(listed) = of_table(&*writer, tables, &table.name)? else {
+        let Some(listed) = reaching_table(&*writer, tables, &table.name)? else {
             return Ok(None);
         };
         let updated: Vec<&str> = updated
@@ -1281,6 +1527,7 @@ impl Firing {
             instead: Vec::new(),
             calls: Vec::new(),
             replaces_writes: false,
+            routed: None,
         };
         for trigger in ordered {
             match (trigger.level, trigger.timing) {
@@ -1335,6 +1582,9 @@ impl Firing {
     }
 
     fn record(&mut self, timing: TriggerTiming, old: Option<&[Value]>, new: Option<&[Value]>) {
+        if let Some(member) = &self.routed {
+            record_in_route(member, old, new);
+        }
         for call in &mut self.calls {
             let records = match timing {
                 TriggerTiming::InsteadOf => call.trigger.timing == TriggerTiming::InsteadOf,

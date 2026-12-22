@@ -212,7 +212,7 @@ pub struct SkippedObject {
     pub name: String,
     /// Why it was not created.
     pub reason: String,
-    /// More about it: `partitioned`, `inherited`, `partition` or `not supported yet`.
+    /// More about it: `typed` or `not supported yet`.
     pub detail: Option<String>,
     /// For a table, the rows of the dump that were not loaded because it was skipped.
     pub rows: Option<u64>,

@@ -56,7 +56,7 @@ pub(crate) enum Statement {
     Pragma(Pragma),
     VacuumInto(VacuumInto),
     Vacuum(Vacuum),
-    Truncate(TableReference),
+    Truncate(Truncate),
     CreateIndex(CreateIndex),
     Reindex(Reindex),
     DropIndex(DropIndex),
@@ -967,12 +967,14 @@ pub(crate) struct ConstraintSpec {
     pub(crate) column: Option<Name>,
     pub(crate) using_index: Option<Name>,
     pub(crate) not_valid: bool,
+    pub(crate) no_inherit: bool,
     pub(crate) nulls_not_distinct: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AlterTable {
     pub(crate) name: Name,
+    pub(crate) only: bool,
     pub(crate) if_exists: bool,
     pub(crate) actions: Vec<AlterAction>,
 }
@@ -1064,6 +1066,8 @@ pub(crate) enum AlterAction {
         column: Name,
         if_exists: bool,
     },
+    Inherit(Name),
+    NoInherit(Name),
     AttachPartition {
         partition: Name,
         bound: PartitionBoundSpec,
@@ -1474,6 +1478,13 @@ pub(crate) enum SavepointCommand {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Truncate {
+    pub(crate) tables: Vec<TableReference>,
+    pub(crate) restart_identity: bool,
+    pub(crate) cascade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CreateTable {
     pub(crate) name: Name,
     pub(crate) temporary: Option<OnCommit>,
@@ -1486,6 +1497,7 @@ pub(crate) struct CreateTable {
     pub(crate) comment: Option<String>,
     pub(crate) partition_by: Option<PartitionBy>,
     pub(crate) partition_of: Option<PartitionOf>,
+    pub(crate) inherits: Vec<Name>,
     pub(crate) sqlite_text: Option<String>,
     pub(crate) system_versioning: Option<SystemVersioning>,
     pub(crate) rowversion_column: Option<String>,
@@ -1626,6 +1638,7 @@ pub(crate) struct TableReference {
     pub(crate) alias: Option<String>,
     pub(crate) derived: Option<Box<DerivedTable>>,
     pub(crate) generated: Option<Box<GeneratedTable>>,
+    pub(crate) only: bool,
     pub(crate) partition_selection: Option<Box<PartitionSelection>>,
     pub(crate) system_time: Option<Box<SystemTime>>,
 }
@@ -1655,6 +1668,7 @@ impl TableReference {
             alias,
             derived: None,
             generated: None,
+            only: false,
             partition_selection: None,
             system_time: None,
         }

@@ -593,6 +593,7 @@ pub(super) fn connect_by(mut select: Select, clause: HierarchicalClause) -> SqlR
                 hierarchy: Some(Box::new(hierarchy)),
             })),
             generated: None,
+            only: false,
             partition_selection: None,
             system_time: None,
         },

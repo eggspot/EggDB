@@ -49,6 +49,7 @@ pub(super) fn wrap(mut inner: Select, condition: Expr, dialect: Dialect) -> Sele
                     hierarchy: None,
                 })),
                 generated: None,
+                only: false,
                 partition_selection: None,
                 system_time: None,
             },

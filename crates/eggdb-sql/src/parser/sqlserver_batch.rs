@@ -1266,6 +1266,7 @@ impl Parser<'_> {
             name,
             derived: None,
             generated: Some(Box::new(generated)),
+            only: false,
             partition_selection: None,
             system_time: None,
         })

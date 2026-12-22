@@ -712,6 +712,7 @@ impl Parser<'_> {
             alias,
             derived: None,
             generated: Some(Box::new(GeneratedTable::Function(function))),
+            only: false,
             partition_selection: None,
             system_time: None,
         })

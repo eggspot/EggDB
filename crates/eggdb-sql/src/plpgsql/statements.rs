@@ -117,9 +117,11 @@ fn run_statement(
             crate::multitable_insert::run(writer, tables, &binding, &mut insert)
         }
         Statement::With(with) => crate::with_statement::run(writer, tables, &with, &binding),
-        Statement::Truncate(mut table) => {
-            binding.target(&*writer, tables, &mut table)?;
-            execute::truncate(writer, tables, &table)
+        Statement::Truncate(mut truncate) => {
+            for table in &mut truncate.tables {
+                binding.target(&*writer, tables, table)?;
+            }
+            crate::truncate::truncate(writer, tables, &truncate, dialect)
         }
         Statement::CreateTable(mut create) => {
             binding.create_table(&*writer, tables, &mut create)?;

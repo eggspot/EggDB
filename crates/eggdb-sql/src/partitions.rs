@@ -11,7 +11,7 @@ use crate::execute::TableCache;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::types::{Conversion, SqlType, Value, compare_values, convert};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 pub(crate) const MAX_KEY_COLUMNS: usize = 32;
@@ -364,6 +364,46 @@ impl PartitionCatalog {
 pub(crate) struct PartitionCache {
     version: Option<u64>,
     catalog: Option<Arc<PartitionCatalog>>,
+    routers: HashMap<String, (Arc<TableDefinition>, Arc<Partitioned>)>,
+    routers_since: u64,
+}
+
+thread_local! {
+    static ROUTING_CHANGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes every [`router`] built so far on this thread be built again: at the start of a
+/// statement, which may see other partitions, and after a change to a partition's record.
+pub(crate) fn forget_routers() {
+    ROUTING_CHANGES.set(ROUTING_CHANGES.get().wrapping_add(1));
+}
+
+/// What sends a row of the partitioned table `table` to its partition, kept for the statement;
+/// `None` when `table` is not partitioned.
+pub(crate) fn router(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    table: &Arc<TableDefinition>,
+) -> SqlResult<Option<Arc<Partitioned>>> {
+    let now = ROUTING_CHANGES.get();
+    if tables.partitions.routers_since != now {
+        tables.partitions.routers.clear();
+        tables.partitions.routers_since = now;
+    }
+    if let Some((built_for, router)) = tables.partitions.routers.get(&table.name)
+        && Arc::ptr_eq(built_for, table)
+    {
+        return Ok(Some(Arc::clone(router)));
+    }
+    let Some(built) = partitioned(reader, tables, table)? else {
+        return Ok(None);
+    };
+    let built = Arc::new(built);
+    tables
+        .partitions
+        .routers
+        .insert(table.name.clone(), (Arc::clone(table), Arc::clone(&built)));
+    Ok(Some(built))
 }
 
 pub(crate) fn catalog(
@@ -588,6 +628,7 @@ pub(crate) fn save(
     table: &str,
     record: &PartitionRecord,
 ) -> SqlResult<()> {
+    forget_routers();
     let key = partition_key(table);
     if record.is_empty() {
         writer.delete(&key)?;
@@ -2105,6 +2146,7 @@ pub(crate) fn rename_key_column(
 }
 
 pub(crate) fn forget(writer: &mut dyn KeyValueWrite, table: &str) -> SqlResult<()> {
+    forget_routers();
     writer.delete(&partition_key(table)).map(|_| ())
 }
 

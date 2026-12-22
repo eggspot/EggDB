@@ -120,6 +120,7 @@ mod table_settings;
 #[cfg(test)]
 mod index_methods_tests;
 mod information_schema;
+mod inheritance;
 mod interval;
 mod interval_style;
 mod date_style;
@@ -328,6 +329,7 @@ mod time_zones;
 mod top_n;
 mod triggers;
 mod tsql;
+mod truncate;
 mod type_affinity;
 mod types;
 mod typing;
@@ -414,6 +416,8 @@ mod oracle_tests;
 mod output_into_tests;
 #[cfg(test)]
 mod asof_tests;
+#[cfg(test)]
+mod inheritance_tests;
 #[cfg(test)]
 mod partition_alter_tests;
 #[cfg(test)]

@@ -1161,6 +1161,7 @@ impl Parser<'_> {
             constraints: Vec::new(),
             comment: None,
             partition_by: None,
+            inherits: Vec::new(),
             partition_of: None,
             sqlite_text: Some(text),
             system_versioning: None,

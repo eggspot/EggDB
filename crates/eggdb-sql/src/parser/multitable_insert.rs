@@ -66,6 +66,7 @@ fn source_select(computed: Vec<Expr>, query: Query, position: usize) -> Select {
                     hierarchy: None,
                 })),
                 generated: None,
+                only: false,
                 partition_selection: None,
                 system_time: None,
             },

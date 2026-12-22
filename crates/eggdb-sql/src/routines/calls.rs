@@ -2043,6 +2043,7 @@ fn values_table(
                 .collect(),
             position,
         }))),
+        only: false,
         partition_selection: None,
         system_time: None,
     }

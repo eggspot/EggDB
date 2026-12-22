@@ -87,6 +87,7 @@ pub(crate) fn variable_table(variable: &Name) -> TableReference {
         alias: Some(variable.text.clone()),
         derived: None,
         generated: Some(Box::new(GeneratedTable::Variable(variable.text.clone()))),
+        only: false,
         partition_selection: None,
         system_time: None,
     }

@@ -2683,6 +2683,7 @@ fn lateral_source(reference: &TableReference) -> Option<LateralSource> {
                 alias: reference.alias.clone(),
                 derived: None,
                 generated: Some(Box::new(generated.clone())),
+                only: false,
                 partition_selection: None,
                 system_time: None,
             },

@@ -583,6 +583,7 @@ impl<'s> Session<'s> {
             lsm_storage: false,
             comment: None,
             partition_by: None,
+            inherits: Vec::new(),
             partition_of: None,
             temporary: None,
             name: Name {

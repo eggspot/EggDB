@@ -1,6 +1,6 @@
 use super::oids::{self, BuiltinType};
 use super::snapshot::{
-    CatalogSnapshot, CompositeClass, ConstraintSource, IndexSource, RelationEntry, RelationKind,
+    CatalogSnapshot, CompositeClass, ConstraintEntry, ConstraintSource, IndexSource, RelationEntry, RelationKind,
     RelationSource, RoutineEntry,
 };
 use super::{CatalogRelation, deparse, routines};
@@ -354,20 +354,154 @@ fn index_oids(snapshot: &CatalogSnapshot) -> std::collections::HashMap<(&str, u3
     found
 }
 
-fn inherits_row(child: u32, parent: u32) -> Vec<Value> {
+fn inherits_row(child: u32, parent: u32, position: usize) -> Vec<Value> {
     Row::new(CatalogRelation::Inherits)
         .set("inhrelid", oid(child))
         .set("inhparent", oid(parent))
-        .set("inhseqno", int(1))
+        .set("inhseqno", int(position as i64))
         .set("inhdetachpending", flag(false))
         .done()
 }
 
 fn inherits_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
-    inheritance_pairs(snapshot)
+    let mut rows: Vec<Vec<Value>> = inheritance_pairs(snapshot)
         .into_iter()
-        .map(|(child, parent)| inherits_row(child, parent))
+        .map(|(child, parent)| inherits_row(child, parent, 1))
+        .collect();
+    for (child, record) in snapshot.inheritance.every() {
+        let Some(child) = table_oid(snapshot, child) else {
+            continue;
+        };
+        for (at, parent) in record.parents.iter().enumerate() {
+            if let Some(parent) = table_oid(snapshot, parent) {
+                rows.push(inherits_row(child, parent, at + 1));
+            }
+        }
+    }
+    rows
+}
+
+#[derive(Clone, Copy)]
+struct Ancestry {
+    parents: usize,
+    local: bool,
+}
+
+impl Ancestry {
+    const NONE: Self = Self {
+        parents: 0,
+        local: true,
+    };
+}
+
+fn parent_tables<'s>(snapshot: &'s CatalogSnapshot, table: &str) -> Vec<&'s TableDefinition> {
+    let partitioned = snapshot
+        .partitions
+        .parent_of(table)
+        .map(|(parent, _)| parent);
+    let inherited = snapshot
+        .inheritance
+        .parents_of(table)
+        .iter()
+        .map(String::as_str);
+    partitioned
+        .into_iter()
+        .chain(inherited)
+        .filter_map(|parent| snapshot.table_named(parent))
+        .filter_map(|at| snapshot.relations.get(at))
+        .filter_map(|entry| entry.table())
         .collect()
+}
+
+fn column_ancestry(
+    snapshot: &CatalogSnapshot,
+    parents: &[&TableDefinition],
+    table: &str,
+    column: &str,
+) -> Ancestry {
+    let holding = parents
+        .iter()
+        .filter(|parent| parent.column_index(column).is_some())
+        .count();
+    Ancestry {
+        parents: holding,
+        local: holding == 0
+            || snapshot
+                .inheritance
+                .record(table)
+                .is_some_and(|record| record.local_columns.iter().any(|name| name == column)),
+    }
+}
+
+fn check_ancestry(
+    snapshot: &CatalogSnapshot,
+    table: &TableDefinition,
+    check: &crate::encoding::CheckConstraint,
+) -> Ancestry {
+    let holding = parent_tables(snapshot, &table.name)
+        .into_iter()
+        .filter(|parent| {
+            snapshot
+                .inheritance
+                .passes_on_check(&parent.name, &check.name)
+                && parent.checks.iter().any(|known| {
+                    known.name == check.name && crate::inheritance::same_check(known, check)
+                })
+        })
+        .count();
+    Ancestry {
+        parents: holding,
+        local: holding == 0
+            || snapshot
+                .inheritance
+                .record(&table.name)
+                .is_some_and(|record| record.local_checks.contains(&check.name)),
+    }
+}
+
+fn index_source(table: &TableDefinition, id: u32) -> Option<ConstraintSource> {
+    if id == crate::partitions::PRIMARY_KEY_LINK {
+        return Some(ConstraintSource::Primary);
+    }
+    table
+        .indexes
+        .iter()
+        .position(|index| index.id == id)
+        .map(ConstraintSource::Unique)
+}
+
+/// The constraint of the partitioned table that `source` of its partition `table` came from.
+fn parent_constraint(
+    snapshot: &CatalogSnapshot,
+    of_tables: &std::collections::HashMap<usize, Vec<&ConstraintEntry>>,
+    table: &TableDefinition,
+    source: ConstraintSource,
+) -> Option<u32> {
+    let (parent, _) = snapshot.partitions.parent_of(&table.name)?;
+    let at = snapshot.table_named(parent)?;
+    let definition = snapshot.relations.get(at)?.table()?;
+    let wanted = match source {
+        ConstraintSource::Check(_) => return None,
+        ConstraintSource::Foreign(position) => {
+            let key = table.foreign_keys.get(position)?;
+            ConstraintSource::Foreign(definition.foreign_keys.iter().position(|known| {
+                crate::alter::family::same_foreign_key(definition, known, table, key)
+            })?)
+        }
+        ConstraintSource::Primary | ConstraintSource::Unique(_) => {
+            let id = match source {
+                ConstraintSource::Unique(position) => table.indexes.get(position)?.id,
+                _ => crate::partitions::PRIMARY_KEY_LINK,
+            };
+            let (_, parent_index) = snapshot.partitions.parent_index_of(&table.name, id)?;
+            index_source(definition, parent_index)?
+        }
+    };
+    of_tables
+        .get(&at)?
+        .iter()
+        .find(|entry| entry.source == wanted)
+        .map(|entry| entry.oid)
 }
 
 pub(crate) fn inheritance_pairs(snapshot: &CatalogSnapshot) -> Vec<(u32, u32)> {
@@ -453,7 +587,9 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         let mut file_node = entry.oid;
         let mut partition_bound = None;
         let mut index_is_partition = false;
-        let mut has_subclass = false;
+        let mut has_subclass = entry
+            .table()
+            .is_some_and(|table| snapshot.inheritance.has_children(&table.name));
         let mut row_security = crate::row_security::RowSecuritySwitch::default();
         match &entry.source {
             RelationSource::Table(table) => {
@@ -648,6 +784,7 @@ struct AttributeRow<'a> {
     has_default: bool,
     identity: &'a str,
     generated: &'a str,
+    ancestry: Ancestry,
     acl: Value,
 }
 
@@ -672,8 +809,8 @@ fn attribute_row(attribute: AttributeRow<'_>) -> Vec<Value> {
         .set("attidentity", text(attribute.identity))
         .set("attgenerated", text(attribute.generated))
         .set("attisdropped", flag(false))
-        .set("attislocal", flag(true))
-        .set("attinhcount", small(0))
+        .set("attislocal", flag(attribute.ancestry.local))
+        .set("attinhcount", small(attribute.ancestry.parents as i64))
         .set("attstattarget", small(-1))
         .set("attcollation", oid(facts.collation))
         .set("attacl", attribute.acl)
@@ -699,6 +836,7 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         let relation = entry.oid;
         match &entry.source {
             RelationSource::Table(table) => {
+                let parents = parent_tables(snapshot, &table.name);
                 for (at, column) in table.columns.iter().enumerate() {
                     rows.push(attribute_row(AttributeRow {
                         relation,
@@ -719,6 +857,12 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                             Some(_) => "v",
                             None => "",
                         },
+                        ancestry: column_ancestry(
+                            snapshot,
+                            &parents,
+                            &table.name,
+                            &column.name,
+                        ),
                         acl: column_acl(snapshot, &entry.internal, &column.name),
                     }));
                 }
@@ -734,6 +878,7 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         has_default: false,
                         identity: "",
                         generated: "",
+                        ancestry: Ancestry::NONE,
                         acl: column_acl(snapshot, &entry.internal, &column.name),
                     }));
                 }
@@ -756,6 +901,7 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         has_default: false,
                         identity: "",
                         generated: "",
+                        ancestry: Ancestry::NONE,
                         acl: Value::Null,
                     }));
                 }
@@ -786,6 +932,7 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         has_default: false,
                         identity: "",
                         generated: "",
+                        ancestry: Ancestry::NONE,
                         acl: Value::Null,
                     }));
                 }
@@ -801,6 +948,7 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         has_default: false,
                         identity: "",
                         generated: "",
+                        ancestry: Ancestry::NONE,
                         acl: Value::Null,
                     }));
                 }
@@ -821,6 +969,7 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 has_default: false,
                 identity: "",
                 generated: "",
+                ancestry: Ancestry::NONE,
                 acl: Value::Null,
             }));
         }
@@ -1552,6 +1701,14 @@ pub(crate) fn referenced_index(
 
 fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let mut rows = Vec::with_capacity(snapshot.constraints.len());
+    let mut of_tables: std::collections::HashMap<usize, Vec<&ConstraintEntry>> =
+        std::collections::HashMap::new();
+    for constraint in &snapshot.constraints {
+        of_tables
+            .entry(constraint.table)
+            .or_default()
+            .push(constraint);
+    }
     for constraint in &snapshot.constraints {
         let Some(entry) = snapshot.relations.get(constraint.table) else {
             continue;
@@ -1590,6 +1747,17 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 flag(table.is_initially_deferred(&constraint.name)),
             )
             .set("convalidated", flag(table.is_validated(&constraint.name)));
+        if let Some(parent) = parent_constraint(snapshot, &of_tables, table, constraint.source) {
+            row = row
+                .set("conparentid", oid(parent))
+                .set("conislocal", flag(false))
+                .set("coninhcount", small(1))
+                .set("connoinherit", flag(false));
+        } else if matches!(constraint.source, ConstraintSource::Foreign(_))
+            && snapshot.partitions.key_of(&table.name).is_some()
+        {
+            row = row.set("connoinherit", flag(false));
+        }
         match constraint.source {
             ConstraintSource::Primary => {
                 row = row.set("conkey", smallints(&table.primary_key));
@@ -1600,10 +1768,25 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 }
             }
             ConstraintSource::Check(at) => {
-                row = row.set("connoinherit", flag(false)).set(
-                    "conbin",
-                    Value::Text(deparse::check_text(snapshot, constraint.table, at, true)),
-                );
+                let ancestry = table
+                    .checks
+                    .get(at)
+                    .map_or(Ancestry::NONE, |check| check_ancestry(snapshot, table, check));
+                row = row
+                    .set(
+                        "connoinherit",
+                        flag(
+                            !snapshot
+                                .inheritance
+                                .passes_on_check(&table.name, &constraint.name),
+                        ),
+                    )
+                    .set("conislocal", flag(ancestry.local))
+                    .set("coninhcount", small(ancestry.parents as i64))
+                    .set(
+                        "conbin",
+                        Value::Text(deparse::check_text(snapshot, constraint.table, at, true)),
+                    );
             }
             ConstraintSource::Foreign(at) => {
                 if let Some(key) = table.foreign_keys.get(at) {

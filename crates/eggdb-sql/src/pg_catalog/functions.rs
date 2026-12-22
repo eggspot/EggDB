@@ -613,6 +613,13 @@ pub(crate) fn constraint_definition(
         }
     })
     .map(|mut shown| {
+        if matches!(constraint.source, ConstraintSource::Check(_))
+            && !snapshot
+                .inheritance
+                .passes_on_check(&table.name, &constraint.name)
+        {
+            shown.push_str(" NO INHERIT");
+        }
         if !table.is_validated(&constraint.name) {
             shown.push_str(" NOT VALID");
         }

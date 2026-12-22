@@ -48,6 +48,16 @@ pub(crate) fn hidden_name(name: &str) -> Option<&'static str> {
         .map(|(_, hidden, _)| *hidden)
 }
 
+pub(crate) fn written_and_hidden() -> Vec<(&'static str, &'static str)> {
+    if crate::constraints::current_dialect() == crate::Dialect::Oracle {
+        return vec![ORACLE_ROWID];
+    }
+    COLUMNS
+        .iter()
+        .map(|(written, hidden, _)| (*written, *hidden))
+        .collect()
+}
+
 pub(crate) fn named_in(select: &Select, query_order: &[OrderItem]) -> bool {
     crate::subquery::select_expressions(select)
         .chain(query_order.iter().map(|item| &item.expr))
@@ -230,7 +240,7 @@ pub(crate) fn rewrite_update(
     tables: &mut TableCache,
     update: &mut Update,
 ) -> SqlResult<()> {
-    let Some(table) = plain_table(reader, tables, &update.table.name.text)? else {
+    let Some(table) = plain_table(reader, tables, &update.table)? else {
         return Ok(());
     };
     let assigned = update.assignments.iter().filter_map(|(_, value)| match value {
@@ -241,6 +251,7 @@ pub(crate) fn rewrite_update(
         return Ok(());
     }
     let replacements = Replacements::of(reader, &table, &update.returning, update.filter.as_ref())?;
+    keep_output_names(&mut update.returning);
     for expr in crate::execute::update_exprs(update) {
         replacements.apply(expr);
     }
@@ -252,20 +263,75 @@ pub(crate) fn rewrite_delete(
     tables: &mut TableCache,
     delete: &mut Delete,
 ) -> SqlResult<()> {
-    let Some(table) = plain_table(reader, tables, &delete.table.name.text)? else {
+    let Some(table) = plain_table(reader, tables, &delete.table)? else {
         return Ok(());
     };
     if !dml_names_them(&table, delete.filter.as_ref(), &delete.returning, std::iter::empty()) {
         return Ok(());
     }
     let replacements = Replacements::of(reader, &table, &delete.returning, delete.filter.as_ref())?;
+    keep_output_names(&mut delete.returning);
     for expr in crate::execute::delete_exprs(delete) {
         replacements.apply(expr);
     }
     Ok(())
 }
 
+fn keep_output_names(returning: &mut Option<Vec<SelectItem>>) {
+    for item in returning.iter_mut().flatten() {
+        if let SelectItem::Expr { expr, alias } = item
+            && alias.is_none()
+            && names_a_system_column(expr)
+        {
+            *alias = Some(crate::eval::output_name(expr));
+        }
+    }
+}
+
+/// The items `RETURNING` lists when the rows come from the partitions or children of `target`,
+/// which each show system columns of their own, with those columns as `target`'s would be: the
+/// names and types of the result.
+pub(crate) fn described_returning(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    target: &crate::ast::TableReference,
+    returning: &Option<Vec<SelectItem>>,
+) -> SqlResult<Option<Vec<SelectItem>>> {
+    let mut described = returning.clone();
+    if !returned(returning).any(names_a_system_column)
+        || !crate::partition_dml::has_members(reader, tables, &target.name.text, target.only)?
+    {
+        return Ok(described);
+    }
+    let Some(table) = table_with_system_columns(reader, tables, &target.name.text)? else {
+        return Ok(described);
+    };
+    if !wanted_for(&table) {
+        return Ok(described);
+    }
+    let replacements = Replacements::of(reader, &table, returning, None)?;
+    keep_output_names(&mut described);
+    for item in described.iter_mut().flatten() {
+        if let SelectItem::Expr { expr, .. } = item {
+            replacements.apply(expr);
+        }
+    }
+    Ok(described)
+}
+
 fn plain_table(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    reference: &crate::ast::TableReference,
+) -> SqlResult<Option<std::sync::Arc<TableDefinition>>> {
+    let name = &reference.name.text;
+    if crate::partition_dml::has_members(reader, tables, name, reference.only)? {
+        return Ok(None);
+    }
+    table_with_system_columns(reader, tables, name)
+}
+
+fn table_with_system_columns(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     name: &str,

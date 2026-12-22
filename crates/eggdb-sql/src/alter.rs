@@ -19,6 +19,8 @@ use crate::store::{KeyValueWrite, ScanDirection};
 use crate::types::{Conversion, SqlType, Value, convert};
 use std::sync::Arc;
 
+pub(crate) mod family;
+
 const REWRITE_BATCH: usize = 1024;
 
 #[cold]
@@ -110,23 +112,8 @@ pub(crate) fn alter_table(
         crate::sqlite_schema_text::AlteredTexts::take(writer, &alter.name.text, dialect)?;
     let mut name = alter.name.text.clone();
     for action in &alter.actions {
-        let change = (dialect == Dialect::PostgreSql)
-            .then(|| column_change(action, &name))
-            .flatten();
-        let materialized_readers = match change {
-            Some(_) => crate::materialized_views::readers_of(&*writer, tables, &name)?,
-            None => Vec::new(),
-        };
-        if let Some(notice) = apply(writer, tables, &mut name, action, dialect)? {
+        for notice in family::apply(writer, tables, &mut name, action, alter.only, dialect)? {
             result = result.with_notice(notice);
-        }
-        if let Some(change) = change {
-            crate::views::check_dependents(writer, tables, &name, &change, None)?;
-            crate::views::check_materialized_readers(&*writer, tables, &materialized_readers, &change)?;
-        }
-        if let AlterAction::DropColumn { name: column, .. } = action {
-            crate::comments::forget_part(writer, &name, CommentKind::Column, &column.text)?;
-            crate::roles::forget_column(writer, &name, &column.text)?;
         }
     }
     sqlite_texts.save(writer, &name, &alter.actions)?;
@@ -179,7 +166,7 @@ fn apply(
             cascade,
         } => drop_column(writer, tables, name, column, *if_exists, *cascade, dialect),
         AlterAction::RenameColumn { from, to } => {
-            rename_partitioned_column(writer, tables, name, from, to, dialect)?;
+            rename_column(writer, tables, name, from, to, dialect)?;
             crate::comments::move_part(writer, name, CommentKind::Column, &from.text, &to.text)?;
             crate::roles::move_column(writer, name, &from.text, &to.text)?;
             Ok(None)
@@ -206,6 +193,14 @@ fn apply(
             let new_name = current(writer, tables, &target.text)?.name;
             crate::table_settings::rename(writer, &old_name, &new_name)?;
             *name = target.text;
+            Ok(None)
+        }
+        AlterAction::Inherit(parent) => {
+            family::inherit(writer, tables, name, parent)?;
+            Ok(None)
+        }
+        AlterAction::NoInherit(parent) => {
+            family::stop_inheriting(writer, tables, name, parent)?;
             Ok(None)
         }
         AlterAction::AttachPartition { partition, bound } => {
@@ -815,6 +810,7 @@ fn add_column(
                 column: Some(definition.name.clone()),
                 using_index: None,
                 not_valid: false,
+                no_inherit: false,
                 nulls_not_distinct: false,
             },
             dialect,
@@ -1037,43 +1033,6 @@ fn drop_column(
     cascade: bool,
     dialect: Dialect,
 ) -> SqlResult<Option<String>> {
-    let catalog = crate::partitions::catalog(&*writer, tables)?;
-    if catalog.is_empty() {
-        return drop_column_here(writer, tables, name, column, if_exists, cascade, dialect);
-    }
-    if let Some((parent, _)) = catalog.parent_of(name)
-        && current(writer, tables, parent)?
-            .column_index(&column.text)
-            .is_some()
-    {
-        return Err(SqlError::new(
-            SqlState::INVALID_TABLE_DEFINITION,
-            format!("cannot drop inherited column \"{}\"", column.text),
-        )
-        .at(column.position));
-    }
-    let partitions = catalog.descendants_of(name);
-    let notice = drop_column_here(writer, tables, name, column, if_exists, cascade, dialect)?;
-    for partition in partitions {
-        if current(writer, tables, &partition)?
-            .column_index(&column.text)
-            .is_some()
-        {
-            drop_column_here(writer, tables, &partition, column, false, cascade, dialect)?;
-        }
-    }
-    Ok(notice)
-}
-
-fn drop_column_here(
-    writer: &mut dyn KeyValueWrite,
-    tables: &mut TableCache,
-    name: &str,
-    column: &Name,
-    if_exists: bool,
-    cascade: bool,
-    dialect: Dialect,
-) -> SqlResult<Option<String>> {
     let table = current(writer, tables, name)?;
     let Some(index) = table.column_index(&column.text) else {
         if if_exists {
@@ -1121,7 +1080,7 @@ fn drop_column_here(
             text: dependent.clone(),
             position: column.position,
         };
-        drop_column_here(
+        drop_column(
             writer,
             tables,
             name,
@@ -1353,43 +1312,6 @@ fn key_column_drop_refused(column: &str, name: &str, dialect: Dialect) -> SqlErr
     .with_vendor_code(1054)
 }
 
-fn rename_partitioned_column(
-    writer: &mut dyn KeyValueWrite,
-    tables: &mut TableCache,
-    name: &str,
-    from: &Name,
-    to: &Name,
-    dialect: Dialect,
-) -> SqlResult<()> {
-    let catalog = crate::partitions::catalog(&*writer, tables)?;
-    if catalog.is_empty() {
-        return rename_column(writer, tables, name, from, to, dialect);
-    }
-    if let Some((parent, _)) = catalog.parent_of(name)
-        && current(writer, tables, parent)?
-            .column_index(&from.text)
-            .is_some()
-    {
-        return Err(SqlError::new(
-            SqlState::INVALID_TABLE_DEFINITION,
-            format!("cannot rename inherited column \"{}\"", from.text),
-        )
-        .at(from.position));
-    }
-    rename_column(writer, tables, name, from, to, dialect)?;
-    crate::partitions::rename_key_column(writer, name, &from.text, &to.text)?;
-    for partition in catalog.descendants_of(name) {
-        if current(writer, tables, &partition)?
-            .column_index(&from.text)
-            .is_some()
-        {
-            rename_column(writer, tables, &partition, from, to, dialect)?;
-            crate::partitions::rename_key_column(writer, &partition, &from.text, &to.text)?;
-        }
-    }
-    Ok(())
-}
-
 fn rename_column(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
@@ -1477,6 +1399,8 @@ fn rename_column(
             save(writer, &definition)?;
         }
     }
+    crate::partitions::rename_key_column(writer, &table.name, &from.text, &to.text)?;
+    crate::inheritance::rename_column(writer, &table.name, &from.text, &to.text)?;
     crate::sequences::rename_owner(
         writer,
         &table.name,
@@ -1624,6 +1548,7 @@ fn rename_table(
     crate::row_security::move_table(writer, &old_name, &to.text)?;
     crate::masking::move_table(writer, &old_name, &to.text)?;
     crate::partitions::rename(writer, &old_name, &to.text)?;
+    crate::inheritance::rename(writer, &old_name, &to.text)?;
     crate::statistics::rename(writer, &old_name, &to.text)?;
     constraints::refresh_flags(writer, tables, &to.text)
 }
@@ -2034,7 +1959,8 @@ pub(crate) enum StepwiseChange {
 }
 
 /// Whether `alter` runs in steps that block neither reads nor writes: one `ALTER COLUMN ... TYPE`
-/// without `USING` that rewrites the column's stored values, on a table that is not partitioned,
+/// without `USING` that rewrites the column's stored values, on a table that is not partitioned, a
+/// partition, inheriting or inherited from,
 /// temporary or generating columns, where the column is no identity and no foreign key on either
 /// side names it. A widening [`widens_in_place`] keeps is not rewritten at all, and every other
 /// change runs at once. The same change repeated while its rebuild is recorded resumes it.
@@ -2069,7 +1995,8 @@ pub(crate) fn stepwise_change(
         || table.foreign_keys.iter().any(|key| key.columns.contains(&index))
         || !table.generated.is_empty()
         || crate::temporary::is_temporary_name(&table.name)
-        || crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some()
+        || crate::partitions::catalog(writer, tables)?.record(&table.name).is_some()
+        || crate::inheritance::catalog(writer, tables)?.is_related(&table.name)
         || widens_in_place(writer, tables, &table, index, sql_type, domain)?
         || crate::views::first_dependent(&*writer, &table.name)?.is_some()
     {
@@ -2363,6 +2290,7 @@ fn redefine(
                 column: Some(column.name.clone()),
                 using_index: None,
                 not_valid: false,
+                no_inherit: false,
                 nulls_not_distinct: column.unique_nulls_not_distinct,
             },
             dialect,
@@ -2380,6 +2308,7 @@ fn redefine(
                 column: Some(column.name.clone()),
                 using_index: None,
                 not_valid: false,
+                no_inherit: false,
                 nulls_not_distinct: false,
             },
             dialect,
@@ -3238,7 +3167,7 @@ fn drop_expression(
     Ok(None)
 }
 
-fn serial_sequence_name(
+pub(crate) fn serial_sequence_name(
     writer: &mut dyn KeyValueWrite,
     table: &str,
     column: &str,

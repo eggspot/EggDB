@@ -94,7 +94,7 @@ fn spec_for(parent: &TableDefinition, index: &IndexDefinition, dialect: Dialect)
     }
 }
 
-fn check_unique_covers_key(
+pub(crate) fn check_unique_covers_key(
     table: &TableDefinition,
     key: &PartitionKey,
     columns: &[&str],

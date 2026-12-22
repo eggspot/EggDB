@@ -6,11 +6,12 @@
 use super::{DumpReport, ROWS_PER_INSERT, io_error, literal, name_in, sql_string};
 use crate::ast::ReferentialAction;
 use crate::dialect::Dialect;
-use crate::encoding::{CheckOption, CommentKind, IdentityGeneration, TableDefinition, ViewDefinition};
+use crate::encoding::{CheckConstraint, CheckOption, CommentKind, IdentityGeneration, TableDefinition, ViewDefinition};
 use crate::error::SqlResult;
 use crate::event_triggers::EventTrigger;
 use crate::foreign_expressions::carried;
 use crate::incremental_views::INTERNAL_SCHEMA;
+use crate::inheritance::InheritanceCatalog;
 use crate::materialized_views::MaterializedView;
 use crate::partitions::{KeyPart, PartitionCatalog, PartitionKey};
 use crate::pg_catalog::{dollar_quote_tag, routine_definition_text, setting_value};
@@ -185,8 +186,18 @@ struct Catalog<'r> {
     materialized: BTreeSet<String>,
     views: BTreeSet<String>,
     partitions: PartitionCatalog,
+    inheritance: InheritanceCatalog,
+    identity_defaults: BTreeSet<String>,
     roles: Vec<roles::StoredRole>,
     schemas: Vec<String>,
+}
+
+fn stamp_on_update(table: &TableDefinition, index: usize) -> String {
+    format!(
+        "ALTER TABLE {} ALTER COLUMN {} SET (eggdb.on_update_current_timestamp = true);",
+        sql_name(&table.name),
+        quote_ident(&table.columns[index].name)
+    )
 }
 
 fn stored_schemas(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
@@ -234,7 +245,180 @@ struct NamedRoutine {
     stage: RoutineStage,
 }
 
+/// The defaults of the identity columns of `table` that draw from a sequence: the sequence exists
+/// only once the dump has made the column an identity again.
+fn identity_defaults(table: &TableDefinition) -> Vec<String> {
+    table
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(index, column)| table.identity_of(*index).is_some() && !column.auto_increment)
+        .filter_map(|(_, column)| column.default.clone())
+        .collect()
+}
+
+/// What a child's column has as its default when the child says nothing about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InheritedDefault {
+    Nothing,
+    Expression(String),
+    SharedCounter,
+}
+
+/// What a child says about a column its parents have too.
+struct InheritedColumn {
+    must_be_written: bool,
+    default: InheritedDefault,
+    generation: Option<String>,
+    not_null: bool,
+}
+
 impl Catalog<'_> {
+    fn parents(&self, table: &str) -> Vec<&TableDefinition> {
+        self.partitions
+            .parent_of(table)
+            .map(|(parent, _)| parent)
+            .into_iter()
+            .chain(self.inheritance.parents_of(table).iter().map(String::as_str))
+            .filter_map(|parent| self.tables.get(parent))
+            .collect()
+    }
+
+    /// The tables, each after the ones it inherits from or is a partition of.
+    fn parents_first(&self) -> Vec<&TableDefinition> {
+        in_dependency_order(
+            self.dumped_tables()
+                .map(|table| {
+                    let parents = self.parents(&table.name).iter().map(|parent| parent.name.clone()).collect();
+                    (table.name.clone(), parents, table)
+                })
+                .collect(),
+        )
+    }
+
+    fn draws_from_an_identity(&self, table: &TableDefinition, index: usize) -> bool {
+        table.identity_of(index).is_none()
+            && table.columns[index].default.as_ref().is_some_and(|default| self.identity_defaults.contains(default))
+    }
+
+    fn early_default(&self, table: &TableDefinition, index: usize) -> Option<String> {
+        let default = table.columns[index].default.as_ref()?;
+        let waits = table.identity_of(index).is_some() || table.is_generated(index) || self.draws_from_an_identity(table, index);
+        (!waits).then(|| carried(table.default_dialect(index), default))
+    }
+
+    fn generation_text(table: &TableDefinition, index: usize) -> Option<String> {
+        table.generation_of(index).map(|generated| carried(generated.dialect, &generated.expression))
+    }
+
+    fn passed_on_default(&self, parent: &TableDefinition, index: usize) -> InheritedDefault {
+        if parent.columns[index].auto_increment {
+            return if parent.identity_of(index) == Some(IdentityGeneration::Always) {
+                InheritedDefault::Nothing
+            } else {
+                InheritedDefault::SharedCounter
+            };
+        }
+        self.early_default(parent, index).map_or(InheritedDefault::Nothing, InheritedDefault::Expression)
+    }
+
+    fn inherited_column(&self, table: &TableDefinition, column: &str) -> Option<InheritedColumn> {
+        let record = self.inheritance.record(&table.name)?;
+        let mut found: Option<InheritedColumn> = None;
+        for parent in record.parents.iter().filter_map(|parent| self.tables.get(parent)) {
+            let Some(index) = parent.column_index(column) else {
+                continue;
+            };
+            let default = self.passed_on_default(parent, index);
+            let generation = Self::generation_text(parent, index);
+            let not_null = parent.columns[index].not_null;
+            let Some(known) = &mut found else {
+                found = Some(InheritedColumn {
+                    must_be_written: record.local_columns.iter().any(|name| name == column),
+                    default,
+                    generation,
+                    not_null,
+                });
+                continue;
+            };
+            known.not_null |= not_null;
+            known.must_be_written |= known.generation != generation;
+            if known.default == InheritedDefault::Nothing {
+                known.default = default;
+            } else if default != InheritedDefault::Nothing && default != known.default {
+                known.must_be_written = true;
+            }
+        }
+        found
+    }
+
+    /// The statements that give a column of a child what its `CREATE TABLE` did not: the child's
+    /// own default, expression or `NOT NULL` where its parents have another.
+    fn inherited_differences(&self, table: &TableDefinition, index: usize, inherited: &InheritedColumn, written: bool) -> Vec<String> {
+        let column = &table.columns[index];
+        let head = format!("ALTER TABLE ONLY {} ALTER COLUMN {}", sql_name(&table.name), quote_ident(&column.name));
+        let mut statements = Vec::new();
+        let default = self.early_default(table, index);
+        let numbered = column.auto_increment || table.identity_of(index).is_some();
+        match (&default, &inherited.default) {
+            _ if table.is_generated(index) || (numbered && written) => {}
+            (None, InheritedDefault::Nothing) => {}
+            (None, _) => statements.push(format!("{head} DROP DEFAULT;")),
+            (Some(text), InheritedDefault::Expression(known)) if text == known => {}
+            (Some(_), _) if written => {}
+            (Some(text), _) => statements.push(format!("{head} SET DEFAULT {text};")),
+        }
+        if let Some(expression) = Self::generation_text(table, index)
+            && !written
+            && inherited.generation.as_ref() != Some(&expression)
+        {
+            statements.push(format!("{head} SET EXPRESSION AS ({expression});"));
+        }
+        if inherited.not_null && !column.not_null {
+            statements.push(format!("{head} DROP NOT NULL;"));
+        } else if column.not_null && !inherited.not_null && !written && !table.primary_key.contains(&index) {
+            statements.push(format!("{head} SET NOT NULL;"));
+        }
+        statements
+    }
+
+    /// Whether a parent of `table` gives it `check`, so that the parent's own statement makes it.
+    fn comes_with_a_parent(&self, table: &TableDefinition, check: &CheckConstraint) -> bool {
+        let kept = self.inheritance.record(&table.name).is_some_and(|record| record.local_checks.contains(&check.name));
+        !kept
+            && self.parents(&table.name).into_iter().any(|parent| {
+                self.inheritance.passes_on_check(&parent.name, &check.name)
+                    && parent
+                        .checks
+                        .iter()
+                        .any(|known| known.name == check.name && crate::inheritance::same_check(known, check))
+            })
+    }
+
+    fn check_text(&self, table: &TableDefinition, check: &CheckConstraint) -> String {
+        format!(
+            "CONSTRAINT {} CHECK ({}){}",
+            quote_ident(&check.name),
+            carried(check.dialect, &check.expression),
+            if self.inheritance.passes_on_check(&table.name, &check.name) { "" } else { " NO INHERIT" }
+        )
+    }
+
+    fn write_shared_defaults(&self, script: &mut Script) {
+        for table in self.parents_first() {
+            for (index, column) in table.columns.iter().enumerate() {
+                if let Some(default) = column.default.as_ref().filter(|_| self.draws_from_an_identity(table, index)) {
+                    script.line(&format!(
+                        "ALTER TABLE ONLY {} ALTER COLUMN {} SET DEFAULT {};",
+                        sql_name(&table.name),
+                        quote_ident(&column.name),
+                        carried(table.default_dialect(index), default)
+                    ));
+                }
+            }
+        }
+    }
+
     fn is_dumped_table(&self, name: &str) -> bool {
         self.tables.contains_key(name) && !self.materialized.contains(name)
     }
@@ -669,6 +853,17 @@ impl Catalog<'_> {
         let mut parts = Vec::new();
         let mut options = Vec::new();
         for (index, column) in table.columns.iter().enumerate() {
+            let inherited = self.inherited_column(table, &column.name);
+            if let Some(inherited) = &inherited {
+                let written = inherited.must_be_written || column.auto_increment;
+                options.extend(self.inherited_differences(table, index, inherited, written));
+                if !written {
+                    if table.stamps_on_update(index) {
+                        options.push(stamp_on_update(table, index));
+                    }
+                    continue;
+                }
+            }
             let sql_type = table
                 .domain_of(index)
                 .and_then(crate::user_types::formatted_type)
@@ -681,8 +876,8 @@ impl Catalog<'_> {
                     carried(generated.dialect, &generated.expression),
                     if generated.stored { "STORED" } else { "VIRTUAL" }
                 ));
-            } else if let Some(default) = column.default.as_ref().filter(|_| identity.is_none()) {
-                text.push_str(&format!(" DEFAULT {}", carried(table.default_dialect(index), default)));
+            } else if let Some(default) = self.early_default(table, index) {
+                text.push_str(&format!(" DEFAULT {default}"));
             }
             if column.not_null {
                 text.push_str(" NOT NULL");
@@ -712,11 +907,7 @@ impl Catalog<'_> {
                 }
             }
             if table.stamps_on_update(index) {
-                options.push(format!(
-                    "ALTER TABLE {} ALTER COLUMN {} SET (eggdb.on_update_current_timestamp = true);",
-                    sql_name(&table.name),
-                    quote_ident(&column.name)
-                ));
+                options.push(stamp_on_update(table, index));
             }
             parts.push(text);
         }
@@ -728,12 +919,22 @@ impl Catalog<'_> {
             ));
             script.report.constraints += 1;
         }
+        let inherits = self.inheritance.parents_of(&table.name);
         for check in table.checks.iter().filter(|check| table.is_validated(&check.name)) {
-            parts.push(format!("CONSTRAINT {} CHECK ({})", quote_ident(&check.name), carried(check.dialect, &check.expression)));
+            if !inherits.is_empty() && self.comes_with_a_parent(table, check) {
+                continue;
+            }
+            parts.push(self.check_text(table, check));
             script.report.constraints += 1;
         }
         let body = if parts.is_empty() { "()".to_owned() } else { format!("(\n  {}\n)", parts.join(",\n  ")) };
-        script.line(&format!("\nCREATE TABLE {} {body}{};", sql_name(&table.name), self.key_clause(&table.name)));
+        let from = if inherits.is_empty() {
+            String::new()
+        } else {
+            let parents: Vec<String> = inherits.iter().map(|parent| sql_name(parent)).collect();
+            format!(" INHERITS ({})", parents.join(", "))
+        };
+        script.line(&format!("\nCREATE TABLE {} {body}{from}{};", sql_name(&table.name), self.key_clause(&table.name)));
         for option in options {
             script.line(&option);
         }
@@ -791,14 +992,7 @@ impl Catalog<'_> {
     }
 
     fn write_tables(&self, script: &mut Script) {
-        let ordered: Vec<(String, Vec<String>, &TableDefinition)> = self
-            .dumped_tables()
-            .map(|table| {
-                let parent = self.partitions.parent_of(&table.name).map(|(parent, _)| parent.to_owned());
-                (table.name.clone(), parent.into_iter().collect(), table)
-            })
-            .collect();
-        let ordered = in_dependency_order(ordered);
+        let ordered = self.parents_first();
         for table in &ordered {
             self.write_table(script, table);
         }
@@ -854,19 +1048,24 @@ impl Catalog<'_> {
         for table in self.dumped_tables().filter(|table| !self.in_partition_tree(&table.name)) {
             self.write_indexes(script, table, false);
         }
-        for table in self.dumped_tables() {
+        for table in self.parents_first().into_iter().rev() {
             for check in table.checks.iter().filter(|check| !table.is_validated(&check.name)) {
-                script.line(&format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({}) NOT VALID;",
-                    sql_name(&table.name),
-                    quote_ident(&check.name),
-                    carried(check.dialect, &check.expression)
-                ));
+                if self.comes_with_a_parent(table, check) {
+                    continue;
+                }
+                script.line(&format!("ALTER TABLE {} ADD {} NOT VALID;", sql_name(&table.name), self.check_text(table, check)));
                 script.report.constraints += 1;
             }
         }
         for table in self.dumped_tables() {
+            let partitioned = self.partitions.parent_of(&table.name).and_then(|(parent, _)| self.tables.get(parent));
             for key in &table.foreign_keys {
+                let comes_with_its_parent = partitioned.is_some_and(|parent| {
+                    parent.foreign_keys.iter().any(|known| crate::alter::family::same_foreign_key(parent, known, table, key))
+                });
+                if comes_with_its_parent {
+                    continue;
+                }
                 let mut text = format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
                     sql_name(&table.name),
@@ -1377,6 +1576,7 @@ fn plan(
         .filter(|table| !temporary(&table.name) && !is_bookkeeping(&table.name))
         .map(|table| (table.name.clone(), table))
         .collect();
+    let identity_defaults = tables.values().flat_map(identity_defaults).collect();
     let keeps_internal_tables = tables.keys().any(|table| schema_of(table) == INTERNAL_SCHEMA);
     let mut schemas = stored_schemas(reader)?;
     schemas.retain(|name| name != INTERNAL_SCHEMA || keeps_internal_tables);
@@ -1386,6 +1586,8 @@ fn plan(
         materialized: materialized.iter().map(|(view, _)| view.internal.clone()).collect(),
         views: plain.iter().map(|view| view.name.clone()).collect(),
         partitions: crate::partitions::load(reader)?,
+        inheritance: crate::inheritance::load(reader)?,
+        identity_defaults,
         roles: roles::stored_roles(reader)?,
         schemas,
     };
@@ -1416,6 +1618,7 @@ fn plan(
     catalog.write_sequences(&mut before)?;
     catalog.write_tables(&mut before);
     catalog.write_sequence_owners(&mut before)?;
+    catalog.write_shared_defaults(&mut before);
 
     let mut after = Script { base_path, path: before.path.clone(), ..Script::default() };
     catalog.write_identity_positions(&mut after)?;

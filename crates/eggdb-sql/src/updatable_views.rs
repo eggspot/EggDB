@@ -199,7 +199,10 @@ fn view_level(
     Ok(Level {
         view: view.name.clone(),
         label,
-        base: TableReference::named(first.name.clone(), Some(base_label.clone())),
+        base: TableReference {
+            only: first.only,
+            ..TableReference::named(first.name.clone(), Some(base_label.clone()))
+        },
         base_label,
         columns,
         condition: select.filter.clone(),

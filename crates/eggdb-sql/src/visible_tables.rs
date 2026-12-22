@@ -888,7 +888,12 @@ fn referenced_through_hidden_columns(
         .iter()
         .map(|&at| full.columns[at].name.as_str())
         .collect();
-    for child_name in crate::constraints::referencing_tables(reader, &full.name)? {
+    let known_as = crate::constraints::names_referenced_as(reader, &full.name)?;
+    let mut referencing = Vec::new();
+    for name in &known_as {
+        referencing.extend(crate::constraints::referencing_tables(reader, name)?);
+    }
+    for child_name in referencing {
         if !shown.relations.contains(child_name.as_bytes()) {
             continue;
         }
@@ -906,7 +911,7 @@ fn referenced_through_hidden_columns(
             return Ok(true);
         };
         if child.foreign_keys.iter().any(|key| {
-            key.parent == full.name
+            known_as.contains(&key.parent)
                 && key
                     .parent_columns
                     .iter()

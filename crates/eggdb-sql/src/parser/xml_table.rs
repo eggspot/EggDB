@@ -118,6 +118,7 @@ impl Parser<'_> {
                 column_names: names,
                 position,
             }))),
+            only: false,
             partition_selection: None,
             system_time: None,
         })

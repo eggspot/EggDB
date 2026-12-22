@@ -1474,29 +1474,46 @@ pub(crate) fn drop_types(
                 ))
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
             }
+            let mut left = Vec::new();
             for found_use in &uses {
                 let column = &found_use.table.columns[found_use.column];
+                left.push((found_use.table.name.clone(), column.name.clone()));
                 result = result.with_notice(format!(
                     "NOTICE:  drop cascades to column {} of table {}",
                     column.name,
                     crate::schemas::display(&found_use.table.name)
                 ));
-                let alter = crate::ast::AlterTable {
-                    name: Name {
-                        text: found_use.table.name.clone(),
-                        position: 0,
-                    },
-                    if_exists: true,
-                    actions: vec![crate::ast::AlterAction::DropColumn {
+            }
+            while !left.is_empty() {
+                let before = left.len();
+                let mut waiting = Vec::new();
+                for (table, column) in left {
+                    if crate::alter::family::is_inherited_column(&*writer, tables, &table, &column)? {
+                        waiting.push((table, column));
+                        continue;
+                    }
+                    let alter = crate::ast::AlterTable {
                         name: Name {
-                            text: column.name.clone(),
+                            text: table,
                             position: 0,
                         },
+                        only: false,
                         if_exists: true,
-                        cascade: true,
-                    }],
-                };
-                crate::alter::alter_table(writer, tables, &alter, crate::Dialect::PostgreSql)?;
+                        actions: vec![crate::ast::AlterAction::DropColumn {
+                            name: Name {
+                                text: column,
+                                position: 0,
+                            },
+                            if_exists: true,
+                            cascade: true,
+                        }],
+                    };
+                    crate::alter::alter_table(writer, tables, &alter, crate::Dialect::PostgreSql)?;
+                }
+                if waiting.len() == before {
+                    return Err(crate::encoding::corrupt("inheritance"));
+                }
+                left = waiting;
             }
         }
         writer.delete(&user_type_key(&found.name))?;

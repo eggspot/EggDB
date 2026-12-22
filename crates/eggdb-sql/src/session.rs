@@ -3646,10 +3646,13 @@ impl<'s> Session<'s> {
                     crate::statistics::analyze(writer, tables, &names)
                 })
             }
-            Statement::Truncate(table) => {
+            Statement::Truncate(truncate) => {
+                let dialect = self.dialect;
                 self.write_firing_triggers("TRUNCATE TABLE", |writer, tables| {
-                    binding.target(writer, tables, table)?;
-                    execute::truncate(writer, tables, table)
+                    for table in &mut truncate.tables {
+                        binding.target(writer, tables, table)?;
+                    }
+                    crate::truncate::truncate(writer, tables, truncate, dialect)
                 })
             }
             Statement::Select(select) if self.statement_uses_sequences => {
@@ -4674,6 +4677,7 @@ impl<'s> Session<'s> {
             } else {
                 writer
             };
+            crate::partitions::forget_routers();
             sequences::load_for_sequence_calls(writer)?;
             let result =
                 body(writer, tables).map_err(|error| sequences::explain_missing(writer, error))?;

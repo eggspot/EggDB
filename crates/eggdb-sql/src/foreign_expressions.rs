@@ -20,6 +20,21 @@ pub(crate) fn carried(dialect: Dialect, text: &str) -> String {
     )
 }
 
+/// The expression that carries `text`, an expression of `dialect`, inside any other statement.
+pub(crate) fn carrier(dialect: Dialect, text: &str, position: usize) -> Expr {
+    let literal = |text: &str| Expr {
+        kind: ExprKind::Literal(Literal::String(text.into())),
+        position,
+    };
+    Expr {
+        kind: ExprKind::Function {
+            name: CARRIER.to_owned(),
+            arguments: vec![literal(dialect.name()), literal(text)],
+        },
+        position,
+    }
+}
+
 fn literal_text(argument: &Expr) -> Option<&str> {
     match &argument.kind {
         ExprKind::Literal(Literal::String(text)) => Some(text.as_ref()),

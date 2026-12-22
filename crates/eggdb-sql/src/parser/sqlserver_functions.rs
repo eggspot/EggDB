@@ -1058,6 +1058,7 @@ impl Parser<'_> {
                 column_names: Vec::new(),
                 position,
             }))),
+            only: false,
             partition_selection: None,
             system_time: None,
         };
@@ -1126,6 +1127,7 @@ impl Parser<'_> {
                 column_names: Vec::new(),
                 position,
             }))),
+            only: false,
             partition_selection: None,
             system_time: None,
         })
@@ -1222,6 +1224,7 @@ impl Parser<'_> {
                 column_names: Vec::new(),
                 position,
             }))),
+            only: false,
             partition_selection: None,
             system_time: None,
         };
@@ -1276,6 +1279,7 @@ fn derived_rows(
             hierarchy: None,
         })),
         generated: None,
+        only: false,
         partition_selection: None,
         system_time: None,
     }

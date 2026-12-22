@@ -1182,6 +1182,7 @@ impl<'t> Parser<'t> {
             generated: Some(Box::new(GeneratedTable::Variable(name.text.clone()))),
             name,
             derived: None,
+            only: false,
             partition_selection: None,
             system_time: None,
         }))

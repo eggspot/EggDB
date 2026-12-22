@@ -237,10 +237,10 @@ pub(crate) fn classify(
             cascade: true,
             ..
         } => dropped(DestructiveKind::DropType, names, true),
-        Statement::Truncate(table) => Some(DestructiveStatement::new(
+        Statement::Truncate(truncate) => Some(DestructiveStatement::new(
             DestructiveKind::Truncate,
-            vec![shown(&table.name)],
-            false,
+            truncate.tables.iter().map(|table| shown(&table.name)).collect(),
+            truncate.cascade,
         )),
         Statement::Delete(delete) => deleted(delete, keys),
         Statement::Update(update) => updated(update, keys),
@@ -1150,6 +1150,8 @@ fn altered(table: &Name, actions: &[AlterAction]) -> Option<DestructiveStatement
             | AlterAction::DropIdentity { .. }
             | AlterAction::SetExpression { .. }
             | AlterAction::DropExpression { .. }
+            | AlterAction::Inherit(_)
+            | AlterAction::NoInherit(_)
             | AlterAction::AttachPartition { .. }
             | AlterAction::DetachPartition(_)
             | AlterAction::AddPartitions { .. }

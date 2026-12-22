@@ -471,7 +471,11 @@ impl<'a> Resolver<'a> {
         let view = crate::encoding::ViewDefinition {
             name: table.name.clone(),
             dialect: Dialect::PostgreSql,
-            query: format!("SELECT * FROM {} WHERE {text}", shown.join(".")),
+            query: format!(
+                "SELECT * FROM {}{} WHERE {text}",
+                if reference.only { "ONLY " } else { "" },
+                shown.join(".")
+            ),
             columns: table
                 .columns
                 .iter()
@@ -1004,22 +1008,9 @@ impl<'a> Resolver<'a> {
                 }
                 self.expand(reference, view)?
             }
-            Some(Relation::Table(table))
-                if self.system_columns_named
-                    && reference.partition_selection.is_none()
-                    && crate::system_columns::wanted_for(&table)
-                    && crate::partitions::catalog(self.reader, self.tables)?
-                        .key_of(&table.name)
-                        .is_none() =>
-            {
-                if reference.alias.is_none() {
-                    reference.alias = Some(base_name(&reference.name.text).to_owned());
-                }
-                reference.generated = Some(Box::new(GeneratedTable::SystemColumns(
-                    reference.name.text.clone(),
-                )));
+            Some(Relation::Table(table)) => {
+                self.stored_table_reference(reference, &table, filter)?;
             }
-            Some(Relation::Table(table)) => self.expand_partitioned(reference, &table, filter)?,
             None => self.sequence_reference(reference)?,
         }
         Ok(item)
@@ -1211,27 +1202,74 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    fn expand_partitioned(
+    fn stored_table_reference(
         &mut self,
         reference: &mut TableReference,
         table: &crate::encoding::TableDefinition,
         filter: Option<&Expr>,
     ) -> SqlResult<()> {
+        let members = self.members_to_read(reference, table, filter)?;
+        if let [single] = members.as_slice()
+            && self.reads_like(table, single)?
+        {
+            reference.alias = Some(reference_label(reference));
+            reference.name.text = single.clone();
+        } else if !members.is_empty() {
+            return self.read_members(reference, table, &members);
+        }
+        if self.system_columns_named && crate::system_columns::wanted_for(table) {
+            reference.alias = Some(reference_label(reference));
+            reference.generated = Some(Box::new(GeneratedTable::SystemColumns(
+                reference.name.text.clone(),
+            )));
+        }
+        Ok(())
+    }
+
+    fn reads_like(
+        &mut self,
+        table: &crate::encoding::TableDefinition,
+        member: &str,
+    ) -> SqlResult<bool> {
+        Ok(self.tables.table(self.reader, member)?.is_some_and(|found| {
+            found.columns.len() == table.columns.len()
+                && found
+                    .columns
+                    .iter()
+                    .zip(&table.columns)
+                    .all(|(left, right)| left.name == right.name)
+        }))
+    }
+
+    fn members_to_read(
+        &mut self,
+        reference: &mut TableReference,
+        table: &crate::encoding::TableDefinition,
+        filter: Option<&Expr>,
+    ) -> SqlResult<Vec<String>> {
         let selection = reference.partition_selection.take();
         let position = reference.name.position;
         let catalog = crate::partitions::catalog(self.reader, self.tables)?;
-        if catalog.is_empty() || catalog.key_of(&table.name).is_none() {
-            return match selection {
-                Some(_) => {
-                    Err(crate::partition_selection::not_partitioned(&table.name).at(position))
-                }
-                None => Ok(()),
-            };
+        if catalog.key_of(&table.name).is_none() {
+            if selection.is_some() {
+                return Err(
+                    crate::partition_selection::not_partitioned(&table.name).at(position)
+                );
+            }
+            if reference.only {
+                return Ok(Vec::new());
+            }
+            let mut members =
+                crate::inheritance::members_below(self.reader, self.tables, &table.name)?;
+            if !members.is_empty() {
+                members.insert(0, table.name.clone());
+            }
+            return Ok(members);
         }
-        let label = reference
-            .alias
-            .clone()
-            .unwrap_or_else(|| base_name(&reference.name.text).to_owned());
+        if reference.only {
+            return Ok(Vec::new());
+        }
+        let label = reference_label(reference);
         let qualifiers = [label.as_str(), base_name(&table.name)];
         let mut leaves = Vec::new();
         self.surviving_leaves(&catalog, table, filter, &qualifiers, 0, &mut leaves)?;
@@ -1241,41 +1279,44 @@ impl<'a> Resolver<'a> {
                     .map_err(|error| error.at_if_unplaced(position))?;
             leaves = selected.narrowed(&catalog, leaves);
         }
-        if leaves.is_empty() {
-            return Ok(());
-        }
-        reference.alias = Some(label);
-        if let [only] = leaves.as_slice() {
-            reference.name.text = only.clone();
-            return Ok(());
-        }
-        let items: Vec<SelectItem> = table
+        Ok(leaves)
+    }
+
+    fn read_members(
+        &mut self,
+        reference: &mut TableReference,
+        table: &crate::encoding::TableDefinition,
+        members: &[String],
+    ) -> SqlResult<()> {
+        let position = reference.name.position;
+        let mut read: Vec<&str> = table
             .columns
             .iter()
-            .map(|column| SelectItem::Expr {
-                expr: Expr {
-                    kind: crate::ast::ExprKind::Column {
-                        qualifier: None,
-                        name: column.name.clone(),
-                    },
+            .map(|column| column.name.as_str())
+            .collect();
+        let mut shown = read.clone();
+        if self.system_columns_named && crate::system_columns::wanted_for(table) {
+            for (written, hidden) in crate::system_columns::written_and_hidden() {
+                read.push(written);
+                shown.push(hidden);
+            }
+        }
+        let items = column_items(read.into_iter(), position);
+        let dialect = crate::constraints::current_dialect();
+        let branch = |member: &String| {
+            let mut first = TableReference::named(
+                Name {
+                    text: member.clone(),
                     position,
                 },
-                alias: None,
-            })
-            .collect();
-        let dialect = crate::constraints::current_dialect();
-        let branch = |leaf: &String| {
+                None,
+            );
+            first.only = true;
             crate::ast::SetExpr::Select(Box::new(Select {
                 distinct: false,
                 items: items.clone(),
                 from: Some(crate::ast::FromClause {
-                    first: TableReference::named(
-                        Name {
-                            text: leaf.clone(),
-                            position,
-                        },
-                        None,
-                    ),
+                    first,
                     joins: Vec::new(),
                 }),
                 filter: None,
@@ -1290,13 +1331,16 @@ impl<'a> Resolver<'a> {
                 distinct_on: Vec::new(),
             }))
         };
-        let mut body = branch(&leaves[0]);
-        for leaf in &leaves[1..] {
+        let mut branches = members.iter().map(branch);
+        let Some(mut body) = branches.next() else {
+            return Ok(());
+        };
+        for right in branches {
             body = crate::ast::SetExpr::Operation(Box::new(crate::ast::SetOperation {
                 operator: crate::ast::SetOperator::Union,
                 all: true,
                 left: body,
-                right: branch(leaf),
+                right,
                 dialect,
                 position,
             }));
@@ -1310,17 +1354,25 @@ impl<'a> Resolver<'a> {
             offset: None,
             position,
         };
+        let above = self.stack.len();
+        self.stack.push(table.name.clone());
+        self.stack.extend(members.iter().cloned());
+        self.view_paths.push(vec![DEFAULT_SCHEMA.to_owned()].into());
         let walk_expressions = std::mem::replace(&mut self.walk_expressions, true);
+        let outer_columns = self.columns.suspend();
         let walked = self.walk_query(&mut query, &mut Vec::new());
+        self.columns.resume(outer_columns);
         self.walk_expressions = walk_expressions;
+        self.view_paths.pop();
+        self.stack.truncate(above);
         walked?;
+        reference.alias = Some(reference_label(reference));
         reference.derived = Some(Box::new(DerivedTable {
             query,
-            column_names: table
-                .columns
-                .iter()
-                .map(|column| Name {
-                    text: column.name.clone(),
+            column_names: shown
+                .into_iter()
+                .map(|name| Name {
+                    text: name.to_owned(),
                     position,
                 })
                 .collect(),
@@ -1648,6 +1700,13 @@ fn not_system_versioned(name: &Name) -> SqlError {
     .at(name.position)
 }
 
+fn reference_label(reference: &TableReference) -> String {
+    reference
+        .alias
+        .clone()
+        .unwrap_or_else(|| base_name(&reference.name.text).to_owned())
+}
+
 fn refuse_partition_selection(reference: &TableReference) -> SqlResult<()> {
     match reference.partition_selection {
         Some(_) => Err(
@@ -1699,6 +1758,7 @@ fn select_from(
                     hierarchy: None,
                 })),
                 generated: None,
+                only: false,
                 partition_selection: None,
                 system_time: None,
             },
@@ -2068,6 +2128,10 @@ impl Binding<'_> {
                 resolver.name(&mut key.parent)?;
             }
         }
+        for parent in &mut create.inherits {
+            crate::pg_catalog::refuse_catalog_change(reader, parent)?;
+            resolver.name(parent)?;
+        }
         Ok(())
     }
 
@@ -2081,10 +2145,15 @@ impl Binding<'_> {
         crate::pg_catalog::refuse_catalog_change(reader, &alter.name)?;
         resolver.name(&mut alter.name)?;
         for action in &mut alter.actions {
-            if let AlterAction::AddConstraint(spec) = action
-                && let ConstraintKind::ForeignKey(key) = &mut spec.kind
-            {
-                resolver.name(&mut key.parent)?;
+            match action {
+                AlterAction::AddConstraint(crate::ast::ConstraintSpec {
+                    kind: ConstraintKind::ForeignKey(key),
+                    ..
+                }) => resolver.name(&mut key.parent)?,
+                AlterAction::Inherit(parent) | AlterAction::NoInherit(parent) => {
+                    resolver.name(parent)?;
+                }
+                _ => {}
             }
         }
         Ok(())

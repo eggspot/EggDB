@@ -402,17 +402,6 @@ fn skip(kind: &'static str, name: String, reason: &'static str) -> Action {
     })
 }
 
-fn skip_change(kind: &'static str, table: String, reason: &'static str) -> Action {
-    Action::Skip(Skip {
-        kind,
-        name: table,
-        reason,
-        detail: None,
-        is_table: false,
-        names_an_object: false,
-    })
-}
-
 fn skipped_table(name: String, detail: &'static str, reason: &'static str) -> Action {
     Action::Skip(Skip {
         kind: "table",
@@ -612,8 +601,6 @@ fn create_table(tokens: &[Token], mut at: usize) -> Action {
             depth = depth.saturating_sub(1);
         } else if depth == 1 && token.is_word("constraint") {
             constraints += 1;
-        } else if depth == 0 && token.is_word("inherits") {
-            return skipped_table(name, "inherited", "EggDB has no table inheritance; partitions replace it");
         }
     }
     Action::Run(Effect::Table { name, constraints })
@@ -649,7 +636,6 @@ enum AlterKind {
     Storage,
     Trigger,
     Partition,
-    Inheritance,
     Change,
 }
 
@@ -718,9 +704,6 @@ fn action_kind(action: &[Token]) -> AlterKind {
     {
         return AlterKind::Partition;
     }
-    if starts_with_words(action, &["inherit"]) || starts_with_words(action, &["no", "inherit"]) {
-        return AlterKind::Inheritance;
-    }
     AlterKind::Change
 }
 
@@ -771,9 +754,6 @@ fn alter_table(tokens: &[Token]) -> Action {
     }
     actions.retain(|action| !action.is_empty());
     let kinds: Vec<AlterKind> = actions.iter().map(|action| action_kind(action)).collect();
-    if kinds.contains(&AlterKind::Inheritance) {
-        return skip_change("inheritance", table, "table inheritance comes later");
-    }
     if !kinds.is_empty() && kinds.iter().all(|kind| *kind == AlterKind::Storage) {
         return Action::Ignore(Ignored::Other("storage settings"));
     }

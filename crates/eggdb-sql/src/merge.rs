@@ -325,6 +325,13 @@ pub(crate) fn merge(
         memory.charge_row(row)?;
     }
     let table = tables.require_target(writer, &merge.target.name, "merge into")?;
+    if crate::partition_dml::has_members(&*writer, tables, &table.name, merge.target.only)? {
+        return Err(SqlError::not_supported(
+            "MERGE into a partitioned table or one that other tables inherit from",
+        )
+        .with_hint("Use INSERT ... ON CONFLICT, or an UPDATE and an INSERT in one transaction.")
+        .at(merge.target.name.position));
+    }
     let label = merge
         .target
         .alias
@@ -747,6 +754,7 @@ pub(crate) struct PlannedUpdate {
     pub(crate) source_index: Option<usize>,
 }
 
+#[derive(Default)]
 pub(crate) struct StoredUpdates {
     pub(crate) changes: Vec<execute::RowUpdate>,
     pub(crate) old_rows: Vec<Vec<Value>>,
@@ -790,6 +798,7 @@ pub(crate) fn store_updates(
         planned,
         memory,
         crate::ast::ConflictResolution::Abort,
+        None,
     )
 }
 
@@ -803,6 +812,7 @@ pub(crate) fn store_updates_resolving(
     planned: Vec<PlannedUpdate>,
     memory: &mut WorkMemory,
     resolution: crate::ast::ConflictResolution,
+    moved: Option<&mut Vec<crate::partition_dml::MovedRow>>,
 ) -> SqlResult<StoredUpdates> {
     let row_by_row = resolution.resolves_row_by_row();
     let mut stopped: Option<SqlError> = None;
@@ -836,7 +846,7 @@ pub(crate) fn store_updates_resolving(
         }
         checks.generate(table, &mut new_row)?;
         let fits = execute::check_not_null_of(table, &new_row).and_then(|()| {
-            if checks.is_empty() {
+            if checks.is_empty() || (moved.is_some() && !checks.fits_partition(&new_row)) {
                 Ok(())
             } else {
                 checks.check(table, &new_row)
@@ -864,6 +874,10 @@ pub(crate) fn store_updates_resolving(
         stored.changes.push((old_key.clone(), new_key, new_row));
         stored.sources.push(source_index);
     }
+    let left = match moved {
+        Some(moved) => move_leaving_rows(writer, tables, table, &checks, &mut stored, moved)?,
+        None => None,
+    };
     if row_by_row {
         let resolved = crate::conflict_resolution::write_updated_rows_resolving_conflicts(
             writer,
@@ -919,7 +933,60 @@ pub(crate) fn store_updates_resolving(
     if let Some(error) = stopped {
         return Err(error);
     }
+    if let Some(left) = left {
+        stored.changes.extend(left.changes);
+        stored.old_rows.extend(left.old_rows);
+        stored.sources.extend(left.sources);
+    }
     Ok(stored)
+}
+
+fn move_leaving_rows(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    table: &std::sync::Arc<TableDefinition>,
+    checks: &PreparedChecks,
+    stored: &mut StoredUpdates,
+    moved: &mut Vec<crate::partition_dml::MovedRow>,
+) -> SqlResult<Option<StoredUpdates>> {
+    if stored
+        .changes
+        .iter()
+        .all(|(_, _, new_row)| checks.fits_partition(new_row))
+    {
+        return Ok(None);
+    }
+    let mut staying = StoredUpdates::default();
+    let mut left = StoredUpdates::default();
+    let StoredUpdates {
+        changes,
+        old_rows,
+        sources,
+    } = std::mem::take(stored);
+    for ((change, old_row), source) in changes.into_iter().zip(old_rows).zip(sources) {
+        let part = if checks.fits_partition(&change.2) {
+            &mut staying
+        } else {
+            let gone = crate::partition_dml::move_out(
+                writer,
+                tables,
+                table,
+                checks,
+                &mut vec![change.clone()],
+                &mut vec![old_row.clone()],
+                moved,
+            )?;
+            if gone == 0 {
+                continue;
+            }
+            &mut left
+        };
+        part.changes.push(change);
+        part.old_rows.push(old_row);
+        part.sources.push(source);
+    }
+    *stored = staying;
+    Ok(Some(left))
 }
 
 fn push_update_outputs(stored: &StoredUpdates, outputs: &mut Vec<OutputRow>) {

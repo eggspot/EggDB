@@ -249,6 +249,8 @@ impl SqlState {
     pub const INVALID_ARGUMENT_FOR_NTH_VALUE: Self = Self(*b"22016");
     /// `44000` with_check_option_violation.
     pub const WITH_CHECK_OPTION_VIOLATION: Self = Self(*b"44000");
+    /// `42611` invalid_column_definition.
+    pub const INVALID_COLUMN_DEFINITION: Self = Self(*b"42611");
     /// `42P16` invalid_table_definition.
     pub const INVALID_TABLE_DEFINITION: Self = Self(*b"42P16");
     /// `42P06` duplicate_schema.

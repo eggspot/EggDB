@@ -554,7 +554,11 @@ impl<'t> Parser<'t> {
                 self.at += 1;
                 self.expect_word("table")?;
                 let name = self.table_name()?;
-                Statement::Truncate(TableReference::named(name, None))
+                Statement::Truncate(crate::ast::Truncate {
+                    tables: vec![TableReference::named(name, None)],
+                    restart_identity: false,
+                    cascade: false,
+                })
             }
             "create" if self.is_word_at(1, "sequence") => {
                 self.at += 1;
@@ -2214,6 +2218,7 @@ impl Parser<'_> {
                     column_names: Vec::new(),
                     position,
                 }))),
+                only: false,
                 partition_selection: None,
                 system_time: None,
             }
@@ -2255,6 +2260,7 @@ impl Parser<'_> {
                 column_names: Vec::new(),
                 position,
             }))),
+            only: false,
             partition_selection: None,
             system_time: None,
         })

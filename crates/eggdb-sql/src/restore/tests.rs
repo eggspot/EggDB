@@ -778,11 +778,6 @@ fn every_kind_eggdb_cannot_create_yet_is_reported_with_its_name() {
             "plperlu",
         ),
         (
-            "CREATE TABLE public.child (b integer) INHERITS (public.parent);",
-            "table",
-            "public.child",
-        ),
-        (
             "CREATE FOREIGN TABLE public.f (a integer) SERVER s;",
             "foreign table",
             "public.f",
@@ -946,9 +941,9 @@ CREATE TABLE public.inherit (
 );
 CREATE TABLE public.m (
     id integer NOT NULL,
-    at date NOT NULL
-)
-INHERITS (public.inherit);
+    at date NOT NULL,
+    price money
+);
 CREATE TABLE public.m_2024 (
     id integer NOT NULL,
     at date NOT NULL

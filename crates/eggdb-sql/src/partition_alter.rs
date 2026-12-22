@@ -310,7 +310,7 @@ fn drop_children(
         .iter()
         .map(|child| table_name(child, position))
         .collect();
-    execute::drop_tables(writer, tables, &names, false, false, dialect)?;
+    execute::erase_tables(writer, tables, &names, false, false, dialect)?;
     Ok(())
 }
 
@@ -383,7 +383,19 @@ pub(crate) fn drop(
         .with_oracle_code(14083)
         .at(position));
     }
+    refuse_referenced(writer, tables, &children)?;
     drop_children(writer, tables, &children, position, dialect)
+}
+
+fn refuse_referenced(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    partitions: &[String],
+) -> SqlResult<()> {
+    for partition in partitions {
+        crate::constraints::refuse_removing_partition(writer, tables, partition, partitions)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn truncate(
@@ -466,6 +478,7 @@ pub(crate) fn drop_subpartitions(
         }
     }
     let subpartitions: Vec<String> = found.into_iter().map(|(_, sub)| sub).collect();
+    refuse_referenced(writer, tables, &subpartitions)?;
     drop_children(writer, tables, &subpartitions, position, dialect)
 }
 

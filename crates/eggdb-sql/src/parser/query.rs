@@ -77,14 +77,9 @@ impl Parser<'_> {
     fn table_query(&mut self) -> SqlResult<Select> {
         let position = self.position();
         self.expect_word("table")?;
-        let only = self.postgresql() && self.take_word("only");
-        let parenthesized = only && self.take(&TokenKind::LeftParen);
-        let name = self.table_name()?;
-        if parenthesized {
-            self.expect(&TokenKind::RightParen)?;
-        } else if self.postgresql() && !only {
-            self.take_operator("*");
-        }
+        let (name, only) = self.only_table_name()?;
+        let mut table = TableReference::named(name, None);
+        table.only = only;
         Ok(Select {
             distinct: false,
             items: vec![crate::ast::SelectItem::Wildcard {
@@ -92,7 +87,7 @@ impl Parser<'_> {
                 position,
             }],
             from: Some(crate::ast::FromClause {
-                first: TableReference::named(name, None),
+                first: table,
                 joins: Vec::new(),
             }),
             filter: None,
@@ -844,6 +839,7 @@ impl Parser<'_> {
                 alias,
                 derived: None,
                 generated: Some(Box::new(GeneratedTable::Values(list))),
+                only: false,
                 partition_selection: None,
                 system_time: None,
             });
@@ -859,6 +855,7 @@ impl Parser<'_> {
                 hierarchy: None,
             })),
             generated: None,
+            only: false,
             partition_selection: None,
             system_time: None,
         })

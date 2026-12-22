@@ -777,7 +777,13 @@ Stored values are kept exactly as the key space stores them, a time to live incl
   value list of length 1 follow (only on a range key of one column). An older EggDB reports
   version 3 as a newer format. Subpartitions are partitions that are themselves partitioned,
   as in PostgreSQL. Rows stay in each partition's own
-  table; a partitioned table holds none. Table-definition version 11 (D259) is written only for
+  table; a partitioned table holds none. Table inheritance is one record per table that inherits,
+  keeps a check to itself or has a type (catalog prefix, `0x29`, the table's internal name) with
+  record version 1: four lists, each a varint count and that many names (a varint length and UTF-8
+  bytes) - the parents in the order written, the columns the table declares itself, the inherited
+  checks it declares too, and its checks marked `NO INHERIT` - then a byte (`0` no type, `1` the
+  OID of the table's composite type follows as a varint). A table without such a record inherits
+  nothing. Table-definition version 11 (D259) is written only for
   a table with a `citext` or `hstore` column (defined-type kind `5`, a built-in base type, with
   OID 9000 or 9002), whose values in rows are tags `27` (`citext`, its text) and `28` (`hstore`,
   its sorted pairs); a view with such a column starts with version byte 12, and a user-defined

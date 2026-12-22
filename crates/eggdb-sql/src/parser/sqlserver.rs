@@ -869,7 +869,11 @@ impl<'t> Parser<'t> {
                 self.at += 1;
                 self.expect_word("table")?;
                 let name = self.table_name()?;
-                Statement::Truncate(TableReference::named(name, None))
+                Statement::Truncate(crate::ast::Truncate {
+                    tables: vec![TableReference::named(name, None)],
+                    restart_identity: true,
+                    cascade: false,
+                })
             }
             "update" | "delete" | "insert" if self.is_word_at(1, "top") => {
                 self.sqlserver_top_dml()?

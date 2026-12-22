@@ -44,6 +44,7 @@ impl Parser<'_> {
             constraints: Vec::new(),
             comment: None,
             partition_by,
+            inherits: Vec::new(),
             partition_of: Some(PartitionOf { parent, bound }),
             sqlite_text: None,
         }))
@@ -763,6 +764,7 @@ impl Parser<'_> {
         let partition_index = self.table_name()?;
         Ok(Statement::AlterTable(AlterTable {
             name,
+            only: false,
             if_exists,
             actions: vec![AlterAction::AttachIndex(partition_index)],
         }))

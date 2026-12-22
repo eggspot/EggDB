@@ -346,6 +346,7 @@ fn empty_table(create: &CreateTableAs) -> CreateTable {
         constraints: Vec::new(),
         comment: None,
         partition_by: None,
+        inherits: Vec::new(),
         partition_of: None,
         sqlite_text: None,
     }

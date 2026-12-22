@@ -576,6 +576,7 @@ impl Parser<'_> {
                 column_names,
                 position,
             }))),
+            only: false,
             partition_selection: None,
             system_time: None,
         })
@@ -668,6 +669,7 @@ impl Parser<'_> {
                         column_names,
                         position,
                     }))),
+                    only: false,
                     partition_selection: None,
                     system_time: None,
                 },

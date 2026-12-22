@@ -8,6 +8,7 @@ use crate::eval::{Evaluator, Scope, Source, Sources, check_columns, reject_aggre
 use crate::execute::{self, TableCache};
 use crate::memory::WorkMemory;
 use crate::merge::{PlannedUpdate, source_definition, store_updates_resolving};
+use crate::partition_dml::{Members, MovedRow};
 use crate::session::{OutputColumn, QueryResult};
 use crate::store::{KeyValueRead, KeyValueWrite};
 use crate::triggers::{Firing, RowOutcome, TriggerEvent};
@@ -20,6 +21,7 @@ struct Item {
     label: String,
     definition: Arc<TableDefinition>,
     stored: bool,
+    only: bool,
     offset: usize,
 }
 
@@ -190,6 +192,7 @@ fn joined_source(
                     .unwrap_or_else(|| definition.name.clone()),
                 definition,
                 stored: true,
+                only: reference.only,
                 offset,
             },
             None => {
@@ -208,6 +211,7 @@ fn joined_source(
                     label,
                     definition,
                     stored: false,
+                    only: reference.only,
                     offset,
                 }
             }
@@ -371,9 +375,9 @@ impl JoinedSource {
         if !item.stored {
             return Err(not_writable(verb, item, position));
         }
-        if crate::partitions::partitioned(reader, tables, &item.definition)?.is_some() {
+        if crate::partition_dml::has_members(reader, tables, &item.definition.name, item.only)? {
             return Err(SqlError::not_supported(format!(
-                "{verb} a partitioned table joined with other tables"
+                "{verb} a partitioned or inherited table that the joined tables list by name"
             ))
             .at(position));
         }
@@ -526,8 +530,12 @@ pub(crate) fn update(
     tables: &mut TableCache,
     update: &Update,
     joined: &JoinedTables,
+    mut moved: Option<&mut Vec<MovedRow>>,
 ) -> SqlResult<QueryResult> {
     let position = update.table.name.position;
+    if let Some((table, members)) = target_members(&*writer, tables, &update.table, joined)? {
+        return crate::partition_dml::update(writer, tables, update, &table, &members, moved);
+    }
     let source = joined_source(&*writer, tables, full_from(&update.table, joined))?;
     let main = target_position(joined);
     let assigned = assigned_items(&source, update, joined);
@@ -673,6 +681,7 @@ pub(crate) fn update(
             planned,
             &mut memory,
             update.conflict_resolution,
+            moved.as_deref_mut(),
         )?;
         affected += stored.changes.len();
         if at == main && update.returning.is_some() {
@@ -689,6 +698,24 @@ pub(crate) fn update(
         scope,
         returned_rows,
         format!("UPDATE {affected}"),
+    )
+}
+
+fn target_members(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    target: &TableReference,
+    joined: &JoinedTables,
+) -> SqlResult<Option<(Arc<TableDefinition>, Members)>> {
+    if joined.target_at.is_some() || !joined.more_targets_at.is_empty() {
+        return Ok(None);
+    }
+    let Some(table) = stored_table(reader, tables, target)? else {
+        return Ok(None);
+    };
+    Ok(
+        crate::partition_dml::members_of(reader, tables, &table, target, None)?
+            .map(|members| (table, members)),
     )
 }
 
@@ -733,6 +760,9 @@ pub(crate) fn delete(
     joined: &JoinedTables,
 ) -> SqlResult<QueryResult> {
     let position = delete.table.name.position;
+    if let Some((table, members)) = target_members(&*writer, tables, &delete.table, joined)? {
+        return crate::partition_dml::delete(writer, tables, delete, &table, &members, true);
+    }
     let source = joined_source(&*writer, tables, full_from(&delete.table, joined))?;
     let main = target_position(joined);
     let mut targets = vec![main];
@@ -808,7 +838,7 @@ pub(crate) fn update_columns(
     update: &Update,
 ) -> SqlResult<Option<Vec<OutputColumn>>> {
     match &update.from {
-        None => execute::returning_columns(reader, tables, &update.table, &update.returning),
+        None => described_columns(reader, tables, &update.table, &update.returning),
         Some(joined) => joined_columns(reader, tables, &update.table, joined, &update.returning),
     }
 }
@@ -819,9 +849,20 @@ pub(crate) fn delete_columns(
     delete: &Delete,
 ) -> SqlResult<Option<Vec<OutputColumn>>> {
     match &delete.using {
-        None => execute::returning_columns(reader, tables, &delete.table, &delete.returning),
+        None => described_columns(reader, tables, &delete.table, &delete.returning),
         Some(joined) => joined_columns(reader, tables, &delete.table, joined, &delete.returning),
     }
+}
+
+fn described_columns(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    target: &TableReference,
+    returning: &Option<Vec<SelectItem>>,
+) -> SqlResult<Option<Vec<OutputColumn>>> {
+    let described =
+        crate::system_columns::described_returning(reader, tables, target, returning)?;
+    execute::returning_columns(reader, tables, target, &described)
 }
 
 fn joined_columns(

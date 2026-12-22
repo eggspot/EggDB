@@ -1,5 +1,5 @@
 use crate::ast::{
-    ColumnDefinition, ConstraintKind, ConstraintSpec, CreateTable, Name, NamedPartition,
+    ColumnDefinition, CreateTable, Name, NamedPartition,
     NamedPartitionBound, PartitionBoundSpec, PartitionBoundValue, PartitionBy, PartitionKeyPart,
 };
 use crate::dialect::Dialect;
@@ -32,13 +32,31 @@ fn unsupported(what: &str, position: usize) -> SqlError {
     SqlError::not_supported(what).at(position)
 }
 
-fn copied_column(
+pub(crate) fn copied_column(
     table: &TableDefinition,
     index: usize,
     position: usize,
 ) -> SqlResult<ColumnDefinition> {
     let column = &table.columns[index];
     let dialect = table.default_dialect(index);
+    let sql_type = match table.domain_of(index) {
+        Some(oid) => crate::types::SqlType::Defined(crate::types::DefinedType {
+            kind: crate::types::DefinedKind::Domain,
+            oid,
+        }),
+        None => column.sql_type,
+    };
+    let generated = match table.generation_of(index) {
+        Some(entry) => Some(crate::ast::GenerationSpec {
+            expr: crate::generated_columns::parse(entry)?,
+            text: entry.expression.clone(),
+            stored: entry.stored,
+            type_given: true,
+            dialect: Some(entry.dialect),
+            position,
+        }),
+        None => None,
+    };
     let default = match (
         &column.default,
         execute::default_expression(column, dialect)?,
@@ -51,7 +69,7 @@ fn copied_column(
             text: column.name.clone(),
             position,
         },
-        sql_type: column.sql_type,
+        sql_type,
         not_null: column.not_null,
         primary_key: false,
         default,
@@ -62,12 +80,12 @@ fn copied_column(
         generated_always: false,
         identity_on_null: false,
         sequence_identity: None,
-        on_update_current_timestamp: false,
+        on_update_current_timestamp: table.on_update_current_timestamp.contains(&index),
         unique: None,
         unique_nulls_not_distinct: false,
         constraints: Vec::new(),
         comment: None,
-        generated: None,
+        generated,
     })
 }
 
@@ -88,25 +106,11 @@ pub(crate) fn copy_of(parent: &TableDefinition, name: Name) -> SqlResult<CreateT
         .collect::<SqlResult<Vec<_>>>()?;
     let primary_key = (!parent.primary_key.is_empty())
         .then(|| (names_of(parent, &parent.primary_key, position), position));
-    let mut constraints = Vec::with_capacity(parent.checks.len());
-    for check in &parent.checks {
-        let expr = crate::constraints::parse_check(check)?;
-        constraints.push(ConstraintSpec {
-            name: Some(Name {
-                text: check.name.clone(),
-                position,
-            }),
-            kind: ConstraintKind::Check {
-                expr,
-                text: check.expression.clone(),
-            },
-            position,
-            column: None,
-            using_index: None,
-            not_valid: false,
-            nulls_not_distinct: false,
-        });
-    }
+    let constraints = parent
+        .checks
+        .iter()
+        .map(|check| crate::inheritance::inherited_check(check, position))
+        .collect();
     Ok(CreateTable {
         system_versioning: None,
         rowversion_column: None,
@@ -121,6 +125,7 @@ pub(crate) fn copy_of(parent: &TableDefinition, name: Name) -> SqlResult<CreateT
         constraints,
         comment: None,
         partition_by: None,
+        inherits: Vec::new(),
         partition_of: None,
         sqlite_text: None,
     })
@@ -362,6 +367,7 @@ pub(crate) fn create_table(
     if existed && create.if_not_exists {
         let plain = CreateTable {
             partition_by: None,
+            inherits: Vec::new(),
             partition_of: None,
             ..create.clone()
         };
@@ -388,6 +394,7 @@ pub(crate) fn create_table(
     };
     let plain = CreateTable {
         partition_by: None,
+        inherits: Vec::new(),
         partition_of: None,
         ..create.clone()
     };
@@ -664,14 +671,11 @@ fn attach_with(
         return Err(not_partitioned(&parent.name, position));
     };
     let child_name = crate::schemas::resolve_relation(writer, &partition.text)?;
-    let child = tables.require_target(
-        writer,
-        &Name {
-            text: child_name.clone(),
-            position,
-        },
-        "attach",
-    )?;
+    let child_reference = Name {
+        text: child_name,
+        position,
+    };
+    let child = tables.require_target(writer, &child_reference, "attach")?;
     if !child.generated.is_empty() || !parent.generated.is_empty() {
         return Err(
             SqlError::not_supported("generated columns in a partitioned table").at(position),
@@ -698,7 +702,27 @@ fn attach_with(
         )
         .at(position));
     }
+    let inheritance = crate::inheritance::catalog(writer, tables)?;
+    for (is_so, role) in [
+        (!inheritance.parents_of(&child.name).is_empty(), "child"),
+        (inheritance.has_children(&child.name), "parent"),
+    ] {
+        if is_so {
+            return Err(SqlError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("cannot attach inheritance {role} as partition"),
+            )
+            .at(position));
+        }
+    }
     same_columns(parent, &child, position)?;
+    crate::inheritance::require_matching_child(
+        parent,
+        &[],
+        &child,
+        &crate::inheritance::stored(writer, &child.name)?.checks_not_inherited,
+        position,
+    )?;
     let types = crate::partitions::key_types(parent, &key)?;
     let bound = resolve(&key, &types)?;
     crate::partitions::check_no_overlap(
@@ -709,6 +733,15 @@ fn attach_with(
         &types,
         position,
     )?;
+    crate::alter::family::share_primary_key(
+        writer,
+        tables,
+        parent,
+        &child.name,
+        position,
+        crate::constraints::current_dialect(),
+    )?;
+    let child = tables.require_target(writer, &child_reference, "attach")?;
     let mut record = crate::partitions::stored(writer, &child.name)?;
     record.parent = Some((parent.name.clone(), bound));
     crate::partitions::save(writer, &child.name, &record)?;
@@ -726,10 +759,24 @@ fn attach_with(
             check_existing_rows(writer, tables, &sibling, position)?;
         }
     }
+    crate::alter::family::share_foreign_keys(writer, tables, parent, &child.name)?;
+    refresh_branch(writer, tables, &child.name)?;
     crate::partition_indexes::reach_partition(writer, tables, &parent.name, &child.name, position)
 }
 
-fn check_existing_rows(
+fn refresh_branch(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    partition: &str,
+) -> SqlResult<()> {
+    crate::constraints::refresh_flags(writer, tables, partition)?;
+    for below in crate::partitions::catalog(writer, tables)?.descendants_of(partition) {
+        crate::constraints::refresh_flags(writer, tables, &below)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_existing_rows(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     table: &TableDefinition,
@@ -775,8 +822,11 @@ pub(crate) fn detach(
             .at(partition.position));
         }
     }
+    crate::constraints::refuse_removing_partition(writer, tables, &child_name, &[])
+        .map_err(|error| error.at_if_unplaced(partition.position))?;
     let mut record = crate::partitions::stored(writer, &child_name)?;
     record.parent = None;
     record.index_links.clear();
-    crate::partitions::save(writer, &child_name, &record)
+    crate::partitions::save(writer, &child_name, &record)?;
+    refresh_branch(writer, tables, &child_name)
 }

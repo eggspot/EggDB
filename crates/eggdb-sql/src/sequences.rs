@@ -88,6 +88,36 @@ pub(crate) fn further_than_drawn(
     }))
 }
 
+pub(crate) fn keep_identity(
+    writer: &mut dyn KeyValueWrite,
+    table_id: u32,
+    furthest: i64,
+) -> SqlResult<()> {
+    writer.put(&identity_mark_key(table_id), &furthest.to_be_bytes())
+}
+
+/// Starts over every sequence a column of `table` owns, as `TRUNCATE … RESTART IDENTITY` does.
+pub(crate) fn restart_owned_by(writer: &mut dyn KeyValueWrite, table: &str) -> SqlResult<()> {
+    let mut restarted = false;
+    for (name, mut sequence) in every_sequence(writer)? {
+        if sequence
+            .owned_by
+            .as_ref()
+            .is_none_or(|(owner, _)| owner != table)
+        {
+            continue;
+        }
+        sequence.last_value = sequence.start;
+        sequence.is_called = false;
+        writer.put(&sequence_key(&name), &sequence.encode())?;
+        restarted = true;
+    }
+    if restarted {
+        forget_loaded();
+    }
+    Ok(())
+}
+
 pub(crate) fn forget_identity_mark(writer: &mut dyn KeyValueWrite, table_id: u32) -> SqlResult<()> {
     writer.delete(&identity_mark_key(table_id)).map(drop)
 }

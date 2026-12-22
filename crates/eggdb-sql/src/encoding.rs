@@ -16,6 +16,7 @@ mod dynamic_keys_tests;
 mod generated;
 #[cfg(test)]
 mod generated_tests;
+mod inheritance;
 mod packages;
 mod partitions;
 mod routines;
@@ -24,6 +25,9 @@ mod triggers;
 pub(crate) use catalog::*;
 pub(crate) use defined::*;
 pub(crate) use generated::{GeneratedColumn, generated_without_column};
+pub(crate) use inheritance::{
+    decode_inheritance, encode_inheritance, inheritance_key, inheritance_prefix,
+};
 pub(crate) use packages::{decode_package, encode_package, package_key, packages_prefix};
 pub(crate) use partitions::{
     decode_partitioning, encode_partitioning, partition_key, partitions_prefix,
@@ -223,6 +227,7 @@ pub(crate) fn is_temporary_key(key: &[u8]) -> bool {
         | SEQUENCE_SPACE
         | triggers::TRIGGER_SPACE
         | partitions::PARTITION_SPACE
+        | inheritance::INHERITANCE_SPACE
         | routines::ROUTINE_SPACE => names_temporary_object(rest),
         ROW_SPACE | INDEX_SPACE => has_temporary_id(rest),
         TEMPORARY_ACTION_SPACE => true,
@@ -259,9 +264,11 @@ pub(crate) fn key_owner(key: &[u8]) -> KeyOwner<'_> {
         return KeyOwner::Everyone;
     };
     match space {
-        TABLE_SPACE | SEQUENCE_SPACE | triggers::TRIGGER_SPACE | partitions::PARTITION_SPACE => {
-            KeyOwner::Relation(rest)
-        }
+        TABLE_SPACE
+        | SEQUENCE_SPACE
+        | triggers::TRIGGER_SPACE
+        | partitions::PARTITION_SPACE
+        | inheritance::INHERITANCE_SPACE => KeyOwner::Relation(rest),
         ROW_SPACE | INDEX_SPACE | crate::cdc::TRUNCATE_MARK_SPACE => rest
             .get(..4)
             .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
@@ -1077,6 +1084,13 @@ impl TableDefinition {
         self.stored_identities()
             .iter()
             .any(|identity| identity.column == column)
+    }
+
+    /// Whether `column` is computed from the row's other columns.
+    pub(crate) fn is_generated_column(&self, column: usize) -> bool {
+        self.generated
+            .iter()
+            .any(|generated| generated.column == column)
     }
 
     pub(crate) fn is_generated_always(&self, column: usize) -> bool {

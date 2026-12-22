@@ -13,6 +13,7 @@ use crate::types::SqlType;
 pub(super) struct ConstraintTail {
     pub(super) using_index: Option<Name>,
     pub(super) not_valid: bool,
+    pub(super) no_inherit: bool,
     pub(super) deferrable: Option<bool>,
     pub(super) initially_deferred: bool,
 }
@@ -171,6 +172,7 @@ impl Parser<'_> {
                 column: None,
                 using_index: tail.using_index,
                 not_valid: tail.not_valid,
+                no_inherit: tail.no_inherit,
                 nulls_not_distinct: spec.nulls_not_distinct,
             });
         } else {
@@ -186,6 +188,7 @@ impl Parser<'_> {
             column: None,
             using_index: tail.using_index,
             not_valid: tail.not_valid,
+            no_inherit: tail.no_inherit,
             nulls_not_distinct: false,
         })
     }
@@ -211,6 +214,7 @@ impl Parser<'_> {
                 return Err(self.not_supported("NOT VALID constraints"));
             } else if self.is_word("no") && self.is_word_at(1, "inherit") {
                 self.at += 2;
+                tail.no_inherit = true;
             } else if self.mysql() && self.take_word("enforced") {
             } else if self.mysql() && self.is_word("not") && self.is_word_at(1, "enforced") {
                 return Err(self.not_supported("NOT ENFORCED constraints"));
@@ -375,6 +379,7 @@ impl Parser<'_> {
             column: Some(column.name.clone()),
             using_index: None,
             not_valid: tail.not_valid,
+            no_inherit: tail.no_inherit,
             nulls_not_distinct: false,
         });
         Ok(true)
@@ -634,10 +639,7 @@ impl Parser<'_> {
         } else {
             false
         };
-        if postgresql {
-            self.take_word("only");
-        }
-        let name = self.table_name()?;
+        let (name, only) = self.only_table_name()?;
         let mut actions = Vec::new();
         if self.sqlserver() && self.sqlserver_alter_system_versioning(&mut actions)? {
         } else if self.sqlserver() {
@@ -672,6 +674,7 @@ impl Parser<'_> {
         self.rowversion_column = None;
         Ok(Statement::AlterTable(AlterTable {
             name,
+            only,
             if_exists,
             actions,
         }))
@@ -705,6 +708,7 @@ impl Parser<'_> {
         Ok(Statement::MaterializedView(
             crate::ast::MaterializedViewCommand::Alter(AlterTable {
                 name,
+                only: false,
                 if_exists,
                 actions,
             }),
@@ -882,6 +886,15 @@ impl Parser<'_> {
             self.check_tablespace(&space)?;
             self.take_word("nowait");
             actions.push(AlterAction::Accepted);
+            return Ok(());
+        }
+        if self.postgresql() && self.take_word("inherit") {
+            actions.push(AlterAction::Inherit(self.table_name()?));
+            return Ok(());
+        }
+        if self.postgresql() && self.is_word("no") && self.is_word_at(1, "inherit") {
+            self.at += 2;
+            actions.push(AlterAction::NoInherit(self.table_name()?));
             return Ok(());
         }
         if self.postgresql() && self.is_word("attach") && self.is_word_at(1, "partition") {

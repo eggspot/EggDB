@@ -1,6 +1,6 @@
 use crate::ast::{
-    Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, Name, OnDuplicate, Overriding,
-    TableReference, Update,
+    Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, JoinedTables, Name, OnDuplicate,
+    Overriding, SelectItem, TableReference, Update,
 };
 use crate::constraints::{PreparedChecks, RowChange};
 use crate::dialect::Dialect;
@@ -15,12 +15,191 @@ use crate::partition_selection::SelectedPartitions;
 use crate::partitions::{PartitionCatalog, Partitioned};
 use crate::session::QueryResult;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
+use crate::triggers::{RoutedStatement, TriggerEvent};
 use crate::types::{Conversion, Value, convert};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// The tables a statement that names one table reads or writes besides or instead of it: a
+/// partitioned table's partitions, or a table and those that inherit from it.
+pub(crate) struct Members {
+    names: Vec<String>,
+    every: Vec<String>,
+    partitioned: Option<Partitioned>,
+}
+
+/// Whether a statement that names `name` reaches other tables: its partitions, or without
+/// `ONLY` the tables that inherit from it.
+pub(crate) fn has_members(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    name: &str,
+    only: bool,
+) -> SqlResult<bool> {
+    if crate::partitions::catalog(reader, tables)?.key_of(name).is_some() {
+        return Ok(true);
+    }
+    Ok(!only && crate::inheritance::catalog(reader, tables)?.has_children(name))
+}
+
+/// The tables an `UPDATE` or `DELETE` of `written` changes, leaving out the partitions `filter`
+/// rules out; `None` when it changes `table` alone.
+pub(crate) fn members_of(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    table: &TableDefinition,
+    written: &TableReference,
+    filter: Option<&Expr>,
+) -> SqlResult<Option<Members>> {
+    if let Some(partitioned) = crate::partitions::partitioned(reader, tables, table)? {
+        let names = if written.only {
+            Vec::new()
+        } else {
+            surviving_selected(reader, tables, &partitioned, written, filter)?
+        };
+        return Ok(Some(Members {
+            names,
+            every: crate::partitions::catalog(reader, tables)?.descendants_of(&table.name),
+            partitioned: Some(partitioned),
+        }));
+    }
+    if written.only {
+        return Ok(None);
+    }
+    let below = crate::inheritance::members_below(reader, tables, &table.name)?;
+    if below.is_empty() {
+        return Ok(None);
+    }
+    crate::partition_selection::refuse_on_unpartitioned(written)?;
+    let mut names = vec![table.name.clone()];
+    names.extend(below);
+    Ok(Some(Members {
+        every: names.clone(),
+        names,
+        partitioned: None,
+    }))
+}
+
+impl Members {
+    fn reference(&self, member: &str, written: &TableReference) -> TableReference {
+        TableReference {
+            only: self.partitioned.is_none(),
+            ..reference_to(member, written)
+        }
+    }
+}
+
+fn own_columns(
+    returning: &Option<Vec<SelectItem>>,
+    table: &TableDefinition,
+    written: &TableReference,
+    joined: Option<&JoinedTables>,
+) -> Option<Vec<SelectItem>> {
+    let label = written
+        .alias
+        .clone()
+        .unwrap_or_else(|| crate::schemas::base_name(&written.name.text).to_owned());
+    let mut items = Vec::new();
+    for item in returning.as_ref()? {
+        let SelectItem::Wildcard {
+            qualifier,
+            position,
+        } = item
+        else {
+            items.push(item.clone());
+            continue;
+        };
+        if qualifier.as_ref().is_some_and(|name| *name != label) {
+            items.push(item.clone());
+            continue;
+        }
+        items.extend(
+            table
+                .columns
+                .iter()
+                .filter(|column| !crate::temp_tables::is_hidden_column(&column.name))
+                .map(|column| SelectItem::Expr {
+                    expr: Expr {
+                        kind: ExprKind::Column {
+                            qualifier: Some(label.clone()),
+                            name: column.name.clone(),
+                        },
+                        position: *position,
+                    },
+                    alias: Some(column.name.clone()),
+                }),
+        );
+        if qualifier.is_none()
+            && let Some(joined) = joined
+        {
+            items.extend(joined.references().map(|reference| SelectItem::Wildcard {
+                qualifier: Some(
+                    reference
+                        .alias
+                        .clone()
+                        .unwrap_or_else(|| reference.name.text.clone()),
+                ),
+                position: *position,
+            }));
+        }
+    }
+    Some(items)
+}
+
+fn with_defaults_of(
+    writer: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    table: &TableDefinition,
+    member: &str,
+    assignments: &mut [(Name, InsertValue)],
+) -> SqlResult<()> {
+    if assignments
+        .iter()
+        .all(|(_, value)| matches!(value, InsertValue::Expr(_)))
+    {
+        return Ok(());
+    }
+    let differing = differing_defaults(writer, tables, table, member)?;
+    for (name, value) in assignments {
+        if matches!(value, InsertValue::Default)
+            && let Some(column) = table.column_index(&name.text)
+            && differing.contains(&column)
+        {
+            *value = InsertValue::Expr(execute::written_default(table, column, name.position)?);
+        }
+    }
+    Ok(())
+}
+
+fn differing_defaults(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    table: &TableDefinition,
+    member: &str,
+) -> SqlResult<Vec<usize>> {
+    let Some(member) = tables.table(reader, member)? else {
+        return Ok(Vec::new());
+    };
+    Ok((0..table.columns.len())
+        .filter(|&index| {
+            let column = &table.columns[index];
+            if column.auto_increment || table.is_generated_column(index) {
+                return false;
+            }
+            member.column_index(&column.name).is_some_and(|at| {
+                !member.columns[at].auto_increment
+                    && !member.is_generated_column(at)
+                    && (member.columns[at].default != column.default
+                        || member.default_dialect(at) != table.default_dialect(index))
+            })
+        })
+        .collect())
+}
 
 pub(crate) struct MovedRow {
     from: Arc<TableDefinition>,
     row: Vec<Value>,
+    referenced_as: Option<Vec<Value>>,
 }
 
 fn constant(value: Value) -> Expr {
@@ -74,14 +253,21 @@ impl Merged {
         }
     }
 
-    fn finish(self, empty_tag: &str) -> QueryResult {
-        match self.result {
+    fn finish(
+        self,
+        empty_tag: &str,
+        columns: impl FnOnce() -> SqlResult<Option<Vec<crate::session::OutputColumn>>>,
+    ) -> SqlResult<QueryResult> {
+        Ok(match self.result {
             Some(mut result) => {
                 result.tag = retagged(&result.tag, self.total);
                 result
             }
-            None => QueryResult::command(empty_tag.to_owned()),
-        }
+            None => match columns()? {
+                Some(columns) => QueryResult::rows(empty_tag.to_owned(), columns, Vec::new()),
+                None => QueryResult::command(empty_tag.to_owned()),
+            },
+        })
     }
 }
 
@@ -320,6 +506,25 @@ fn furthest_identity_value(
     Ok(furthest)
 }
 
+/// The furthest value the identity or `AUTO_INCREMENT` column of `table` has reached: the
+/// furthest in its rows, or its partitions' rows, or the last one its sequence handed out.
+pub(crate) fn furthest_identity(
+    reader: &dyn KeyValueRead,
+    catalog: &PartitionCatalog,
+    table: &TableDefinition,
+) -> SqlResult<Option<i64>> {
+    let Some(column) = table.auto_increment_column() else {
+        return Ok(None);
+    };
+    let seed = table.identity_seed();
+    let stored = if catalog.key_of(&table.name).is_none() {
+        furthest_in_table(reader, table, column, seed)?
+    } else {
+        furthest_identity_value(reader, catalog, table, column, seed)?
+    };
+    crate::sequences::further_than_drawn(reader, table, seed, stored)
+}
+
 /// The value the identity or `AUTO_INCREMENT` column of `table` gives its next row: for a
 /// partitioned table, the one past the furthest value any of its partitions holds.
 pub(crate) fn next_identity_value(
@@ -330,14 +535,12 @@ pub(crate) fn next_identity_value(
     if catalog.key_of(&table.name).is_none() {
         return execute::StoredRows::next_identity_value(reader, table);
     }
-    let Some(column) = table.auto_increment_column() else {
+    if table.auto_increment_column().is_none() {
         return Ok(None);
-    };
-    let seed = table.identity_seed();
-    let stored = furthest_identity_value(reader, catalog, table, column, seed)?;
-    Ok(seed.next_after(crate::sequences::further_than_drawn(
-        reader, table, seed, stored,
-    )?))
+    }
+    Ok(table
+        .identity_seed()
+        .next_after(furthest_identity(reader, catalog, table)?))
 }
 
 pub(crate) fn numbered_for_partition(
@@ -428,10 +631,34 @@ pub(crate) fn insert(
     partitioned: &Partitioned,
 ) -> SqlResult<QueryResult> {
     let mut refreshed: Option<Partitioned> = None;
+    let every = crate::partitions::catalog(writer, tables)?.descendants_of(&table.name);
+    let mut inserting =
+        RoutedStatement::open(writer, tables, table, TriggerEvent::Insert, &[], &every)?;
+    let mut updating = match &insert.on_duplicate {
+        OnDuplicate::Update(assignments, _) => {
+            let names: Vec<Name> = assignments.iter().map(|(name, _)| name.clone()).collect();
+            let updated = execute::target_columns(table, &names)?;
+            Some(RoutedStatement::open(
+                writer,
+                tables,
+                table,
+                TriggerEvent::Update,
+                &updated,
+                &every,
+            )?)
+        }
+        _ => None,
+    };
     loop {
         let routing = refreshed.as_ref().unwrap_or(partitioned);
         let key = match insert_routed(writer, tables, insert, table, routing)? {
-            Routed::Done(result) => return Ok(result),
+            Routed::Done(result) => {
+                if let Some(updating) = updating {
+                    updating.finish();
+                }
+                inserting.finish();
+                return Ok(result);
+            }
             Routed::NeedsPartition(key) => key,
         };
         let root = tables.require_target(
@@ -458,6 +685,11 @@ pub(crate) fn insert(
             crate::partitions::partitioned(writer, tables, table)?
                 .ok_or_else(|| crate::encoding::corrupt("partition tree"))?,
         );
+        let every = crate::partitions::catalog(writer, tables)?.descendants_of(&table.name);
+        inserting.reach(&every);
+        if let Some(updating) = &mut updating {
+            updating.reach(&every);
+        }
     }
 }
 
@@ -503,6 +735,7 @@ fn insert_routed(
     let mut skipped: Vec<crate::mysql_errors::Warning> = Vec::new();
     let mut key_row = vec![Value::Null; table.columns.len()];
     let key_columns = partitioned.columns_read();
+    let mut own_defaults: HashMap<String, Vec<usize>> = HashMap::new();
     for row in rows {
         let mut values: Vec<InsertValue> = row.clone();
         let mut columns = targets.clone();
@@ -553,6 +786,24 @@ fn insert_routed(
             }
             return Err(outside);
         }
+        if !own_defaults.contains_key(child) {
+            let differing = differing_defaults(&*writer, tables, table, child)?;
+            own_defaults.insert(child.to_owned(), differing);
+        }
+        for &column in own_defaults.get(child).into_iter().flatten() {
+            let slot = columns.iter().position(|&target| target == column);
+            if matches!(slot.and_then(|at| values.get(at)), Some(InsertValue::Expr(_))) {
+                continue;
+            }
+            let value = InsertValue::Expr(constant(execute::default_of(table, column)?));
+            match slot.and_then(|at| values.get_mut(at)) {
+                Some(written) => *written = value,
+                None => {
+                    columns.push(column);
+                    values.push(value);
+                }
+            }
+        }
         match groups
             .iter_mut()
             .find(|(name, group_columns, _)| name == child && *group_columns == columns)
@@ -565,6 +816,7 @@ fn insert_routed(
         Some(target) => Some(execute::routed_conflict_target(table, target)?),
         None => None,
     };
+    let returning = own_columns(&insert.returning, table, &insert.table, None);
     let mut merged = Merged::default();
     for (child, columns, rows) in groups {
         let names = columns
@@ -584,16 +836,19 @@ fn insert_routed(
             table: routed_table,
             columns: Some(names),
             source: InsertSource::Values(rows),
-            returning: insert.returning.clone(),
+            returning: returning.clone(),
             on_duplicate: insert.on_duplicate.clone(),
             conflict_target: conflict_target.clone(),
             rollback_on_conflict: insert.rollback_on_conflict,
             keeps_changes_on_conflict: insert.keeps_changes_on_conflict,
             overriding: insert.overriding,
         };
-        merged.add(execute::insert(writer, tables, &routed)?);
+        merged.add(execute::insert_rows(writer, tables, &routed)?);
     }
-    let mut result = merged.finish("INSERT 0 0");
+    let mut result = merged.finish("INSERT 0 0", || {
+        let target = reference_to(&table.name, &insert.table);
+        execute::returning_columns(&*writer, tables, &target, &returning)
+    })?;
     if !skipped.is_empty() {
         skipped.append(&mut result.warnings);
         result.warnings = skipped;
@@ -640,36 +895,50 @@ pub(crate) fn update(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     update: &Update,
-    partitioned: &Partitioned,
+    table: &TableDefinition,
+    members: &Members,
     moved: Option<&mut Vec<MovedRow>>,
 ) -> SqlResult<QueryResult> {
-    let children = surviving_selected(
+    let updated = execute::updated_columns(table, &update.assignments)?;
+    let routed = RoutedStatement::open(
         writer,
         tables,
-        partitioned,
-        &update.table,
-        update.filter.as_ref(),
+        table,
+        TriggerEvent::Update,
+        &updated,
+        &members.every,
     )?;
+    let returning = own_columns(
+        &update.returning,
+        table,
+        &update.table,
+        update.from.as_ref(),
+    );
     let mut own_moves = Vec::new();
     let routes_moves = moved.is_none();
     let moved = moved.unwrap_or(&mut own_moves);
     let mut merged = Merged::default();
-    for child in children {
-        let routed = Update {
-            table: reference_to(&child, &update.table),
+    for member in &members.names {
+        let mut part = Update {
+            table: members.reference(member, &update.table),
+            returning: returning.clone(),
             ..update.clone()
         };
-        merged.add(execute::update_with_row_movement(
-            writer,
-            tables,
-            &routed,
-            Some(&mut *moved),
-        )?);
+        with_defaults_of(&*writer, tables, table, member, &mut part.assignments)?;
+        if part.from.is_none() {
+            crate::system_columns::rewrite_update(&*writer, tables, &mut part)?;
+        }
+        let moving = if members.partitioned.is_some() {
+            Some(&mut *moved)
+        } else {
+            None
+        };
+        merged.add(execute::update_rows(writer, tables, &part, moving)?);
     }
-    if routes_moves && !own_moves.is_empty() {
-        refuse_disabled_row_movement(writer, tables, partitioned)?;
-    }
-    if routes_moves {
+    if routes_moves && let Some(partitioned) = &members.partitioned {
+        if !own_moves.is_empty() {
+            refuse_disabled_row_movement(writer, tables, partitioned)?;
+        }
         let mut target = TableReference::named(
             Name {
                 text: partitioned.table.clone(),
@@ -680,7 +949,15 @@ pub(crate) fn update(
         target.partition_selection = update.table.partition_selection.clone();
         insert_moved_rows(writer, tables, target, own_moves)?;
     }
-    Ok(merged.finish("UPDATE 0"))
+    routed.finish();
+    merged.finish("UPDATE 0", || {
+        let described = Update {
+            table: reference_to(&table.name, &update.table),
+            returning,
+            ..update.clone()
+        };
+        crate::joined_dml::update_columns(&*writer, tables, &described)
+    })
 }
 
 fn refuse_disabled_row_movement(
@@ -738,17 +1015,16 @@ pub(crate) fn move_out(
     }
     let mut deleting = crate::triggers::Firing::for_moved_row(writer, tables, table)?;
     let mut count = 0usize;
-    let mut propagated = Vec::new();
     for LeavingRow {
         old_key,
         mut old_row,
         new_row,
     } in leaving
     {
+        if old_row.is_none() {
+            old_row = execute::stored_row(&*writer, table, &old_key)?;
+        }
         if let Some(firing) = deleting.as_mut() {
-            if old_row.is_none() {
-                old_row = execute::stored_row(&*writer, table, &old_key)?;
-            }
             let outcome = firing.before_row(writer, tables, old_row.as_deref(), None)?;
             if outcome == crate::triggers::RowOutcome::Skip {
                 continue;
@@ -761,30 +1037,49 @@ pub(crate) fn move_out(
             crate::indexes::delete_entries(writer, table, old_row, &old_key)?;
         }
         writer.delete(&old_key)?;
+        if let Some(old_row) = &old_row {
+            crate::online_rebuild::mirror_erase(writer, table, old_row, &old_key)?;
+            crate::triggers::record_moved_row(table, old_row, &new_row);
+        }
         if let Some(firing) = deleting.as_mut() {
             firing.after_row(writer, tables, old_row.as_deref(), None)?;
-        }
-        if let Some(old_row) = old_row
-            && crate::constraints::is_referenced(table)
-        {
-            propagated.push(RowChange {
-                table: Arc::clone(table),
-                old: old_row,
-                new: Some(new_row.clone()),
-            });
         }
         moved.push(MovedRow {
             from: Arc::clone(table),
             row: new_row,
+            referenced_as: old_row.filter(|_| crate::constraints::is_referenced(table)),
         });
     }
     if let Some(firing) = deleting {
         firing.finish();
     }
-    if !propagated.is_empty() {
-        crate::constraints::propagate(writer, tables, propagated)?;
-    }
     Ok(count)
+}
+
+/// Stores `row`, taken out of the partition `from`, in the partition of the same tree it belongs
+/// to now.
+pub(crate) fn move_row(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    from: &Arc<TableDefinition>,
+    row: Vec<Value>,
+) -> SqlResult<()> {
+    let root = crate::constraints::names_referenced_as(writer, &from.name)?
+        .pop()
+        .unwrap_or_else(|| from.name.clone());
+    let target = TableReference::named(
+        Name {
+            text: root,
+            position: 0,
+        },
+        None,
+    );
+    let moved = MovedRow {
+        from: Arc::clone(from),
+        row,
+        referenced_as: None,
+    };
+    insert_moved_rows(writer, tables, target, vec![moved])
 }
 
 pub(crate) fn reinsert_rows(
@@ -808,6 +1103,7 @@ pub(crate) fn reinsert_rows(
         .map(|row| MovedRow {
             from: Arc::clone(parent),
             row,
+            referenced_as: None,
         })
         .collect();
     insert_moved_rows(writer, tables, target, moved)
@@ -826,7 +1122,20 @@ fn insert_moved_rows(
     receiving.push(target.name.text.clone());
     let _moving = crate::triggers::moving_rows_into(receiving);
     let mut groups: Vec<(Arc<TableDefinition>, Vec<Vec<InsertValue>>)> = Vec::new();
-    for MovedRow { from, row } in moved {
+    let mut propagated = Vec::new();
+    for MovedRow {
+        from,
+        row,
+        referenced_as,
+    } in moved
+    {
+        if let Some(old) = referenced_as {
+            propagated.push(RowChange {
+                table: Arc::clone(&from),
+                old,
+                new: Some(row.clone()),
+            });
+        }
         let values = row
             .into_iter()
             .map(|value| InsertValue::Expr(constant(value)))
@@ -861,29 +1170,59 @@ fn insert_moved_rows(
         };
         execute::insert(writer, tables, &insert)?;
     }
-    Ok(())
+    crate::constraints::propagate(writer, tables, propagated)
 }
 
 pub(crate) fn delete(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     delete: &Delete,
-    partitioned: &Partitioned,
+    table: &TableDefinition,
+    members: &Members,
+    fires_triggers: bool,
 ) -> SqlResult<QueryResult> {
-    let children = surviving_selected(
-        writer,
-        tables,
-        partitioned,
+    let routed = if fires_triggers {
+        Some(RoutedStatement::open(
+            writer,
+            tables,
+            table,
+            TriggerEvent::Delete,
+            &[],
+            &members.every,
+        )?)
+    } else {
+        None
+    };
+    let returning = own_columns(
+        &delete.returning,
+        table,
         &delete.table,
-        delete.filter.as_ref(),
-    )?;
+        delete.using.as_ref(),
+    );
     let mut merged = Merged::default();
-    for child in children {
-        let routed = Delete {
-            table: reference_to(&child, &delete.table),
+    for member in &members.names {
+        let mut part = Delete {
+            table: members.reference(member, &delete.table),
+            returning: returning.clone(),
             ..delete.clone()
         };
-        merged.add(execute::delete(writer, tables, &routed)?);
+        if part.using.is_none() {
+            crate::system_columns::rewrite_delete(&*writer, tables, &mut part)?;
+        }
+        merged.add(match &part.using {
+            Some(joined) => crate::joined_dml::delete(writer, tables, &part, joined)?,
+            None => execute::delete_matching(writer, tables, &part, fires_triggers, None)?,
+        });
     }
-    Ok(merged.finish("DELETE 0"))
+    if let Some(routed) = routed {
+        routed.finish();
+    }
+    merged.finish("DELETE 0", || {
+        let described = Delete {
+            table: reference_to(&table.name, &delete.table),
+            returning,
+            ..delete.clone()
+        };
+        crate::joined_dml::delete_columns(&*writer, tables, &described)
+    })
 }

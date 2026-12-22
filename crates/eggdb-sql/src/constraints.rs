@@ -465,6 +465,24 @@ pub(crate) fn referencing_tables(
     Ok(children)
 }
 
+/// Every name a foreign key may reference the rows of `table` by: its own and, for a partition,
+/// those of the partitioned tables above it.
+pub(crate) fn names_referenced_as(
+    reader: &dyn KeyValueRead,
+    table: &str,
+) -> SqlResult<Vec<String>> {
+    let mut names = vec![table.to_owned()];
+    let mut parent = crate::partitions::stored(reader, table)?.parent;
+    while let Some((name, _)) = parent {
+        if names.contains(&name) {
+            return Err(crate::encoding::corrupt("partition tree"));
+        }
+        parent = crate::partitions::stored(reader, &name)?.parent;
+        names.push(name);
+    }
+    Ok(names)
+}
+
 pub(crate) fn register_references(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
@@ -497,13 +515,23 @@ fn refresh_parents(
         if !done.contains(&key.parent.as_str()) {
             done.push(&key.parent);
             refresh_flags(writer, tables, &key.parent)?;
+            for partition in crate::partitions::catalog(writer, tables)?.descendants_of(&key.parent)
+            {
+                refresh_flags(writer, tables, &partition)?;
+            }
         }
     }
     Ok(())
 }
 
 pub(crate) fn flags_of(reader: &dyn KeyValueRead, name: &str) -> SqlResult<(bool, bool)> {
-    let referenced = !referencing_tables(reader, name)?.is_empty();
+    let mut referenced = false;
+    for known_as in names_referenced_as(reader, name)? {
+        if !referencing_tables(reader, &known_as)?.is_empty() {
+            referenced = true;
+            break;
+        }
+    }
     let owns_sequence = crate::sequences::every_sequence(reader)?
         .iter()
         .any(|(_, sequence)| {
@@ -537,6 +565,7 @@ struct ChildLink {
     child: Arc<TableDefinition>,
     key: usize,
     parent_columns: Vec<usize>,
+    through: Option<Arc<TableDefinition>>,
 }
 
 fn child_links(
@@ -545,35 +574,105 @@ fn child_links(
     parent: &TableDefinition,
 ) -> SqlResult<Vec<ChildLink>> {
     let mut links = Vec::new();
-    for name in referencing_tables(reader, &parent.name)? {
-        let child = if name == parent.name {
-            Some(Arc::new(parent.clone()))
+    for referenced in names_referenced_as(reader, &parent.name)? {
+        let through = if referenced == parent.name {
+            None
         } else {
-            tables.table(reader, &name)?
+            tables.table(reader, &referenced)?
         };
-        let Some(child) = child else {
-            continue;
-        };
-        for (position, key) in child.foreign_keys.iter().enumerate() {
-            if key.parent != parent.name {
-                continue;
-            }
-            let Some(parent_columns) = key
-                .parent_columns
-                .iter()
-                .map(|name| parent.column_index(name))
-                .collect::<Option<Vec<usize>>>()
-            else {
-                return Err(crate::encoding::corrupt("foreign key"));
+        for name in referencing_tables(reader, &referenced)? {
+            let child = if name == parent.name {
+                Some(Arc::new(parent.clone()))
+            } else {
+                tables.table(reader, &name)?
             };
-            links.push(ChildLink {
-                child: Arc::clone(&child),
-                key: position,
-                parent_columns,
-            });
+            let Some(child) = child else {
+                continue;
+            };
+            for (position, key) in child.foreign_keys.iter().enumerate() {
+                if key.parent == referenced {
+                    links.push(ChildLink {
+                        child: Arc::clone(&child),
+                        key: position,
+                        parent_columns: columns_named(parent, &key.parent_columns)?,
+                        through: through.clone(),
+                    });
+                }
+            }
         }
     }
     Ok(links)
+}
+
+fn columns_named(table: &TableDefinition, names: &[String]) -> SqlResult<Vec<usize>> {
+    names
+        .iter()
+        .map(|name| table.column_index(name))
+        .collect::<Option<Vec<usize>>>()
+        .ok_or_else(|| crate::encoding::corrupt("foreign key"))
+}
+
+/// Refuses to drop or detach `partition` while a row outside `going` references one of its rows
+/// through the partitioned table it belongs to.
+pub(crate) fn refuse_removing_partition(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    partition: &str,
+    going: &[String],
+) -> SqlResult<()> {
+    let catalog = crate::partitions::catalog(reader, tables)?;
+    if !foreign_keys_enforced()
+        || catalog
+            .parent_of(partition)
+            .is_none_or(|(parent, _)| going.iter().any(|name| name == parent))
+    {
+        return Ok(());
+    }
+    let mut leaving = catalog.descendants_of(partition);
+    leaving.push(partition.to_owned());
+    for name in &leaving {
+        let Some(table) = tables.table(reader, name)? else {
+            continue;
+        };
+        if !table.referenced {
+            continue;
+        }
+        for link in child_links(reader, tables, &table)? {
+            let stays = link
+                .through
+                .as_ref()
+                .is_some_and(|through| !leaving.contains(&through.name));
+            if !stays || leaving.contains(&link.child.name) || going.contains(&link.child.name) {
+                continue;
+            }
+            let key = &link.child.foreign_keys[link.key];
+            execute::for_each_row_with(reader, &table, &[], &mut |_, row| {
+                let Some(values) = key_values(&row, &link.parent_columns) else {
+                    return Ok(true);
+                };
+                let pairs: Vec<(usize, Value)> = key.columns.iter().copied().zip(values).collect();
+                if first_row_with(reader, &link.child, &pairs)?.is_none() {
+                    return Ok(true);
+                }
+                Err(SqlError::new(
+                    SqlState::FOREIGN_KEY_VIOLATION,
+                    format!(
+                        "removing partition \"{}\" violates foreign key constraint \"{}\"",
+                        crate::schemas::base_name(name),
+                        key.name
+                    ),
+                )
+                .with_detail(format!(
+                    "Key ({})=({}) is still referenced from table \"{}\".",
+                    key.parent_columns.join(", "),
+                    shown_values(&row, &link.parent_columns),
+                    crate::schemas::base_name(&link.child.name)
+                ))
+                .with_table(&link.child.name))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn key_values(row: &[Value], columns: &[usize]) -> Option<Vec<Value>> {
@@ -589,6 +688,81 @@ fn key_values(row: &[Value], columns: &[usize]) -> Option<Vec<Value>> {
 }
 
 fn parent_has_key(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    parent: &TableDefinition,
+    parent_columns: &[usize],
+    values: &[Value],
+) -> SqlResult<bool> {
+    if table_has_key(reader, parent, parent_columns, values)? {
+        return Ok(true);
+    }
+    if crate::partitions::stored(reader, &parent.name)?.key.is_none() {
+        return Ok(false);
+    }
+    a_partition_has_key(reader, tables, parent, parent_columns, values)
+}
+
+fn a_partition_has_key(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    parent: &TableDefinition,
+    parent_columns: &[usize],
+    values: &[Value],
+) -> SqlResult<bool> {
+    let names: Vec<String> = parent_columns
+        .iter()
+        .map(|&index| parent.columns[index].name.clone())
+        .collect();
+    let mut next = parent.name.clone();
+    loop {
+        let Some(table) = tables.table(reader, &next)? else {
+            return Err(crate::encoding::corrupt("partition tree"));
+        };
+        let columns = columns_named(&table, &names)?;
+        let Some(router) = crate::partitions::router(reader, tables, &table)? else {
+            return table_has_key(reader, &table, &columns, values);
+        };
+        if !router
+            .columns_read()
+            .iter()
+            .all(|column| columns.contains(column))
+        {
+            return any_partition_has_key(reader, tables, &table.name, &names, values);
+        }
+        let mut row = vec![Value::Null; table.columns.len()];
+        for (&column, value) in columns.iter().zip(values) {
+            let Ok(value) = execute::assign_to(value.clone(), &table.columns[column]) else {
+                return Ok(false);
+            };
+            row[column] = value;
+        }
+        let Some(partition) = router.route(&row)? else {
+            return Ok(false);
+        };
+        next = partition.to_owned();
+    }
+}
+
+fn any_partition_has_key(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    parent: &str,
+    names: &[String],
+    values: &[Value],
+) -> SqlResult<bool> {
+    for partition in crate::partitions::catalog(reader, tables)?.descendants_of(parent) {
+        let Some(table) = tables.table(reader, &partition)? else {
+            continue;
+        };
+        if table_has_key(reader, &table, &columns_named(&table, names)?, values)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn table_has_key(
     reader: &dyn KeyValueRead,
     parent: &TableDefinition,
     parent_columns: &[usize],
@@ -649,7 +823,7 @@ fn check_parent(
     else {
         return Err(crate::encoding::corrupt("foreign key"));
     };
-    if parent_has_key(reader, &parent, &parent_columns, &values)? {
+    if parent_has_key(reader, tables, &parent, &parent_columns, &values)? {
         Ok(())
     } else if deferral && deferred_now(child, key) {
         defer(values)
@@ -716,7 +890,13 @@ pub(crate) fn check_parent_outside_the_session(
     else {
         return Err(crate::encoding::corrupt("foreign key"));
     };
-    if parent_has_key(reader, parent, &parent_columns, &values)? {
+    if parent_has_key(
+        reader,
+        &mut TableCache::default(),
+        parent,
+        &parent_columns,
+        &values,
+    )? {
         return Ok(());
     }
     let without_parent_columns = ForeignKey {
@@ -829,7 +1009,17 @@ fn apply_action(
         }
         None => None,
     };
-    if parent_has_key(writer, &change.table, &link.parent_columns, &old_key)? {
+    let still_held = match &link.through {
+        Some(root) => parent_has_key(
+            writer,
+            tables,
+            root,
+            &columns_named(root, &key.parent_columns)?,
+            &old_key,
+        )?,
+        None => table_has_key(writer, &change.table, &link.parent_columns, &old_key)?,
+    };
+    if still_held {
         return Ok(());
     }
     let action = if change.new.is_some() {
@@ -850,7 +1040,7 @@ fn apply_action(
             action,
             ReferentialAction::SetNull | ReferentialAction::SetDefault
         ) {
-        Some(PreparedChecks::of(child)?)
+        Some(PreparedChecks::of(child)?.with_partitions(writer, tables, child)?)
     } else {
         None
     };
@@ -898,7 +1088,7 @@ fn apply_action(
                 ReferentialAction::NoAction if deferred_now(child, key) => {
                     return crate::deferred_checks::defer(
                         crate::deferred_checks::PendingCheck::ChildrenOfParent {
-                            parent: change.table.name.clone(),
+                            parent: key.parent.clone(),
                             child: child.name.clone(),
                             constraint: key.name.clone(),
                             values: pairs.iter().map(|(_, value)| value.clone()).collect(),
@@ -1010,10 +1200,18 @@ fn apply_action(
                         checks.generate(child, &mut updated)?;
                     }
                     execute::check_not_null_of(child, &updated)?;
-                    if let Some(checks) = &checks {
-                        checks.check(child, &updated)?;
+                    if checks
+                        .as_ref()
+                        .is_some_and(|checks| !checks.fits_partition(&updated))
+                    {
+                        execute::delete_stored_row(writer, child, &row_key, &row)?;
+                        crate::partition_dml::move_row(writer, tables, child, updated.clone())?;
+                    } else {
+                        if let Some(checks) = &checks {
+                            checks.check(child, &updated)?;
+                        }
+                        execute::replace_stored_row(writer, child, &row_key, &row, &updated)?;
                     }
-                    execute::replace_stored_row(writer, child, &row_key, &row, &updated)?;
                     if changed_by_before_triggers {
                         check_parents(writer, tables, child, &updated, Some(&row))?;
                     } else if action == ReferentialAction::SetDefault {
@@ -1108,7 +1306,7 @@ fn event_of_action(
     }
 }
 
-fn generated_name(table: &TableDefinition, base: String) -> String {
+pub(crate) fn generated_name(table: &TableDefinition, base: String) -> String {
     if !table.constraint_name_taken(&base) {
         return base;
     }
@@ -1553,7 +1751,7 @@ pub(crate) fn check_pending(
                 else {
                     continue;
                 };
-                if parent_has_key(reader, &parent, &parent_columns, values)? {
+                if parent_has_key(reader, tables, &parent, &parent_columns, values)? {
                     continue;
                 }
                 let pairs: Vec<(usize, Value)> = key

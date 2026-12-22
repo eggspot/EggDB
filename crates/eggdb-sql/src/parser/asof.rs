@@ -198,6 +198,7 @@ impl Parser<'_> {
                 hierarchy: None,
             })),
             generated: None,
+            only: false,
             partition_selection: None,
             system_time: None,
         };
