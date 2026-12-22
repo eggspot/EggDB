@@ -2001,7 +2001,7 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `WHERE`, `GROUP BY`, `HAVING`, `JOIN ... ON` or `LIMIT` they are `42P20`, nested ones are
   `42P20`, and one inside an aggregate is `42803`, as PostgreSQL reports them. MySQL, SQLite,
   Oracle and Transact-SQL take the same syntax.
-- `UPDATE name [[AS] alias] SET {column = expr | DEFAULT | (column, ...) = [ROW] (expr | DEFAULT, ...)}, ... [FROM from_list] [WHERE expr]
+- `UPDATE name [[AS] alias] SET {column = expr | DEFAULT | (column, ...) = [ROW] (expr | DEFAULT, ...) | (column, ...) = (SELECT ...)}, ... [FROM from_list] [WHERE expr]
   [RETURNING items]`. Changing a primary key moves the row; the uniqueness check runs after every
   row moved, so `UPDATE t SET id = id + 1` succeeds (PostgreSQL may refuse it, depending on the
   order it visits rows).

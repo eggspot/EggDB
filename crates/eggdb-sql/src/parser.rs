@@ -26,6 +26,7 @@ mod grouping_sets;
 mod hierarchy;
 mod indexes;
 mod joined_dml;
+mod column_lists;
 mod merge;
 mod multitable_insert;
 mod mysql;
@@ -86,9 +87,9 @@ pub use sqlite::SQLITE_COMPATIBLE_VERSION;
 pub(crate) use sqlite::is_schema_table;
 
 use crate::ast::{
-    AggregateFunction, BinaryOperator, ColumnDefinition, CreateTable, Delete, DiscardTarget, Expr,
+    AggregateFunction, BinaryOperator, ColumnDefinition, CreateTable, Delete, DerivedTable, DiscardTarget, Expr,
     ExprKind, FromClause, IndexSpec, Insert, InsertSource, InsertValue, Join, JoinCondition,
-    JoinKind, JoinedTables, Literal, Name, OnDuplicate, Overriding, Select, SelectItem, Statement,
+    JoinKind, JoinedTables, Literal, Name, OnDuplicate, Overriding, Query, Select, SelectItem, Statement,
     TableReference, TruthTest, UnaryOperator, Update,
 };
 use crate::ast::{CharacteristicsTarget, ConflictResolution, TransactionCharacteristics};
@@ -389,7 +390,9 @@ fn time_ordered_pick(name: Name, arguments: Vec<Expr>) -> Expr {
     }
 }
 
-const INTERNAL_FUNCTIONS: [&str; 40] = [
+const INTERNAL_FUNCTIONS: [&str; 42] = [
+    crate::assigned_rows::ASSIGNED_FIELD,
+    crate::assigned_rows::ROW_OF_VALUES,
     crate::grouping_sets::EVERY_PLAIN_ITEM,
     crate::row_values::ROW_ORDERING,
     crate::row_values::ROW_MEMBERSHIP,
@@ -3892,44 +3895,6 @@ impl<'t> Parser<'t> {
             statement,
             output_into,
         ))
-    }
-
-    fn column_list_assignment(&mut self) -> SqlResult<Vec<(Name, InsertValue)>> {
-        if !self.postgresql() && !self.sqlite() {
-            return Err(self.not_supported("multiple-column assignment"));
-        }
-        let position = self.position();
-        let columns = self.name_list()?;
-        if !self.take_operator("=") {
-            return Err(self.unexpected());
-        }
-        if self.at_subquery() {
-            if columns.len() > 1 {
-                return Err(self.not_supported("assigning a subquery to several columns"));
-            }
-            let value = InsertValue::Expr(self.expression()?);
-            return Ok(columns.into_iter().map(|column| (column, value.clone())).collect());
-        }
-        if self.postgresql() {
-            self.take_word("row");
-        }
-        self.expect(&TokenKind::LeftParen)?;
-        let mut values = vec![self.insert_value()?];
-        while self.take(&TokenKind::Comma) {
-            values.push(self.insert_value()?);
-        }
-        self.expect(&TokenKind::RightParen)?;
-        if columns.len() != values.len() {
-            return Err(SqlError::syntax(
-                if self.sqlite() {
-                    format!("{} columns assigned {} values", columns.len(), values.len())
-                } else {
-                    "number of columns does not match number of values".to_owned()
-                },
-                position,
-            ));
-        }
-        Ok(columns.into_iter().zip(values).collect())
     }
 
     fn delete(&mut self) -> SqlResult<Statement> {

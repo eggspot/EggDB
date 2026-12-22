@@ -195,6 +195,16 @@ fn missing_field(name: &str, type_name: &str) -> SqlError {
     )
 }
 
+pub(crate) fn fields_of(value: &Value) -> Option<&[Value]> {
+    match value {
+        Value::Defined(defined) => match defined.as_ref() {
+            DefinedValue::Record(record) => Some(record.fields.as_slice()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn field(value: &Value, name: &str) -> SqlResult<Value> {
     match value {
         Value::Null => Ok(Value::Null),

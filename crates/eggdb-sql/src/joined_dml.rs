@@ -1,3 +1,4 @@
+use crate::assigned_rows::{AssignedRow, assigned_field};
 use crate::ast::{
     Delete, Expr, ExprKind, FromClause, InsertValue, Join, JoinCondition, JoinKind, JoinedTables,
     Name, Select, SelectItem, TableReference, Update,
@@ -571,9 +572,13 @@ pub(crate) fn update(
     }
     let extra: Vec<Expr> = computed_in_query
         .iter()
-        .filter_map(|&index| match &update.assignments[index].1 {
-            InsertValue::Expr(expr) => Some(expr.clone()),
-            InsertValue::Default => None,
+        .filter_map(|&index| {
+            let value = &update.assignments[index].1;
+            match (assigned_field(value).and_then(|field| field.row), value) {
+                (Some(subquery), _) => Some(subquery.clone()),
+                (None, InsertValue::Expr(expr)) => Some(expr.clone()),
+                (None, InsertValue::Default) => None,
+            }
         })
         .collect();
     refuse_subqueries(returning_exprs(&update.returning), "RETURNING clause")?;
@@ -648,12 +653,17 @@ pub(crate) fn update(
                 correlation: None,
             };
             let mut new_row = old_row.clone();
+            let mut assigned_row = AssignedRow::default();
             for (((_, value), &column), &assignment) in assignments.iter().zip(&columns).zip(&written) {
                 let computed = computed_in_query
                     .iter()
                     .position(|&index| index == assignment)
                     .and_then(|slot| rows[joined_row].get(width + slot));
-                let value = match computed {
+                let field_of_row = match assigned_field(value) {
+                    Some(field) => Some(assigned_row.value(&field, |_| computed.cloned().ok_or_else(width_mismatch))?),
+                    None => None,
+                };
+                let value = match field_of_row.as_ref().or(computed) {
                     Some(computed) => InsertValue::Expr(Expr {
                         kind: ExprKind::Constant {
                             sql_type: computed.sql_type(),

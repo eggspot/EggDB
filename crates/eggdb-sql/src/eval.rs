@@ -1557,6 +1557,9 @@ impl Evaluator<'_> {
                 }
                 return crate::records::construct(self.arguments(arguments)?);
             }
+            crate::assigned_rows::ROW_OF_VALUES => {
+                return crate::records::construct(self.arguments(arguments)?);
+            }
             crate::records::FIELD_FUNCTION => return self.field_selection(arguments),
             name if crate::row_values::is_internal_call(name) => {
                 return crate::row_values::evaluate_internal_call(self, name, arguments);

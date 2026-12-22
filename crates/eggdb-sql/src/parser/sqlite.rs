@@ -763,7 +763,17 @@ impl<'t> Parser<'t> {
         loop {
             if self.peek_kind() == &TokenKind::LeftParen {
                 let position = self.position();
-                for (name, value) in self.column_list_assignment()? {
+                let assigned = self.column_list_assignment()?;
+                if assigned
+                    .iter()
+                    .any(|(_, value)| crate::assigned_rows::assigned_field(value).is_some())
+                {
+                    return Err(SqlError::not_supported(
+                        "assigning a subquery to several columns in DO UPDATE is not supported yet",
+                    )
+                    .at(position));
+                }
+                for (name, value) in assigned {
                     let InsertValue::Expr(mut expr) = value else {
                         return Err(SqlError::not_supported("DEFAULT in DO UPDATE is not supported yet").at(position));
                     };

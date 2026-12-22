@@ -1,4 +1,5 @@
 use crate::aggregate::{self, shape_of};
+use crate::assigned_rows::{AssignedRow, assigned_field};
 use crate::ast::{
     BinaryOperator, ConflictResolution, ConflictTarget, ConstraintKind, CreateTable, Delete, Expr,
     ExprKind, Insert, InsertSource, InsertValue, Name, OnDuplicate, OrderItem, Overriding, Select,
@@ -5303,8 +5304,15 @@ pub(crate) fn update_rows(
             }
             taken += 1;
             let mut new_row = old_row.clone();
+            let mut assigned_row = AssignedRow::default();
             for ((_, value), &index) in update.assignments.iter().zip(&targets) {
-                new_row[index] = assigned_value(&evaluator, value, &table, index, rule)?;
+                new_row[index] = match assigned_field(value) {
+                    Some(field) => {
+                        let found = assigned_row.value(&field, |subquery| evaluator.eval(subquery, None))?;
+                        rule(found, &table.columns[index])?
+                    }
+                    None => assigned_value(&evaluator, value, &table, index, rule)?,
+                };
             }
             crate::on_update_timestamps::stamp(&table, &old_row, &mut new_row, &targets)?;
             checks.generate(&table, &mut new_row)?;

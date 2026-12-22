@@ -42,6 +42,7 @@ pub mod multi_primary;
 pub mod placement;
 pub mod sync_tables;
 mod citext;
+mod assigned_rows;
 mod column_privileges;
 mod comments;
 mod conflict_resolution;

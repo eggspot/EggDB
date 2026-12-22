@@ -90,6 +90,44 @@ fn an_update_assigns_a_list_of_values_to_a_list_of_columns() {
 }
 
 #[test]
+fn an_update_assigns_the_row_of_one_subquery_to_a_list_of_columns() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE TABLE prices (id integer PRIMARY KEY, low integer, high integer, note text)");
+    answer(&mut session, "INSERT INTO prices VALUES (1, 0, 0, 'a'), (2, 0, 0, 'b'), (3, 5, 5, 'c')");
+    answer(&mut session, "CREATE TABLE offers (price_id integer, amount integer)");
+    answer(&mut session, "INSERT INTO offers VALUES (1, 10), (1, 30), (2, 7)");
+    answer(
+        &mut session,
+        "UPDATE prices SET (low, high) = (SELECT min(amount), max(amount) FROM offers WHERE price_id = prices.id), \
+         note = note || '!'",
+    );
+    holds(
+        &mut session,
+        "(SELECT string_agg(id || ':' || coalesce(low, -1) || '-' || coalesce(high, -1) || note, ' ' ORDER BY id) \
+          FROM prices) = '1:10-30a! 2:7-7b! 3:-1--1c!'",
+    );
+    answer(
+        &mut session,
+        "UPDATE prices p SET (low, high) = (SELECT o.amount, o.amount + p.id FROM offers o WHERE o.price_id = p.id \
+         ORDER BY random() LIMIT 1) WHERE id = 1",
+    );
+    holds(&mut session, "(SELECT high - low FROM prices WHERE id = 1) = 1");
+    answer(&mut session, "UPDATE prices SET (low, high) = (SELECT DISTINCT 3, 4 UNION SELECT 3, 4) WHERE id = 2");
+    holds(&mut session, "(SELECT low * 10 + high FROM prices WHERE id = 2) = 34");
+    answer(
+        &mut session,
+        "UPDATE prices p SET (low, high) = (SELECT o.amount, p.id) FROM offers o WHERE o.price_id = p.id AND p.id = 2",
+    );
+    holds(&mut session, "(SELECT low * 10 + high FROM prices WHERE id = 2) = 72");
+    assert_eq!(
+        refused(&mut session, "UPDATE prices SET (low, high) = (SELECT amount, amount FROM offers WHERE price_id = 1)"),
+        "21000"
+    );
+    assert_eq!(refused(&mut session, "UPDATE prices SET (low, high) = (SELECT 1)"), "42601");
+}
+
+#[test]
 fn an_upsert_assigns_a_list_of_values_to_a_list_of_columns() {
     for dialect in [Dialect::PostgreSql, Dialect::Sqlite] {
         let store = MemoryStore::default();

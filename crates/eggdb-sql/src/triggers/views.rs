@@ -1,4 +1,5 @@
 use super::{Firing, TriggerEvent};
+use crate::assigned_rows::{AssignedRow, assigned_field};
 use crate::ast::{
     Delete, Expr, ExprKind, FromClause, Insert, InsertSource, InsertValue, Literal, Select,
     SelectItem, TableReference, Update,
@@ -33,6 +34,9 @@ fn null_expr(position: usize) -> Expr {
 }
 
 fn value_expr(value: &InsertValue, position: usize) -> Expr {
+    if let Some(field) = assigned_field(value) {
+        return field.row.cloned().unwrap_or_else(|| null_expr(position));
+    }
     match value {
         InsertValue::Expr(expr) => expr.clone(),
         InsertValue::Default => null_expr(position),
@@ -198,7 +202,14 @@ pub(crate) fn update_instead_of_view(
     for row in rows {
         let old: Vec<Value> = row.iter().take(width).cloned().collect();
         let mut new = old.clone();
-        for (value, &target) in row.into_iter().skip(width).zip(&targets) {
+        let mut assigned_row = AssignedRow::default();
+        for ((computed, &target), (_, written)) in
+            row.into_iter().skip(width).zip(&targets).zip(&update.assignments)
+        {
+            let value = match assigned_field(written) {
+                Some(field) => assigned_row.value(&field, |_| Ok(computed))?,
+                None => computed,
+            };
             if let Some(slot) = new.get_mut(target) {
                 *slot = value;
             }

@@ -296,7 +296,9 @@ fn defined_function_type(
             .and_then(|argument| static_type(argument, scope))
     };
     match name {
-        crate::records::ROW_FUNCTION | crate::records::EXPAND_ARRAY_FUNCTION => {
+        crate::records::ROW_FUNCTION
+        | crate::records::EXPAND_ARRAY_FUNCTION
+        | crate::assigned_rows::ROW_OF_VALUES => {
             return Some(Some(SqlType::Defined(crate::types::DefinedType::RECORD)));
         }
         crate::records::FIELD_FUNCTION => {
