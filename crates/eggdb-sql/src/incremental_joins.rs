@@ -430,7 +430,8 @@ impl JoinPlan {
             }
         };
         format!(
-            "DECLARE eggdb_changed record; eggdb_touched record; BEGIN IF TG_OP <> 'INSERT' THEN {}END IF; IF TG_OP <> 'DELETE' THEN {}END IF; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
+            "DECLARE eggdb_changed record; eggdb_touched record; BEGIN {}IF TG_OP <> 'INSERT' THEN {}END IF; IF TG_OP <> 'DELETE' THEN {}END IF; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
+            crate::incremental_views::take_turn(view),
             refresh("OLD"),
             refresh("NEW"),
             crate::incremental_views::changes_channel(view)

@@ -131,7 +131,54 @@ pub(super) fn families(databases: &[(&str, &Database)]) -> Vec<Family> {
             |stats| stats.log_bytes_since_checkpoint,
         ),
     ]);
+    families.extend(shipping_families(databases));
     families
+}
+
+fn shipping_families(databases: &[(&str, &Database)]) -> Vec<Family> {
+    let shipping: Vec<(&str, eggdb::ChangeShipping)> =
+        databases.iter().filter_map(|(name, db)| Some((*name, db.change_shipping()?))).collect();
+    if shipping.is_empty() {
+        return Vec::new();
+    }
+    let now_micros = eggdb_platform::time::SystemTime::now()
+        .duration_since(eggdb_platform::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+    let family = |name: &'static str, kind: &'static str, help: &'static str, pick: &dyn Fn(&eggdb::ChangeShipping) -> Option<u64>| Family {
+        name,
+        kind,
+        help,
+        samples: shipping
+            .iter()
+            .filter_map(|(database, state)| Some((Some((*database).to_owned()), pick(state)?)))
+            .collect(),
+    };
+    vec![
+        family(
+            "eggdb_change_archive_shipped_commit_seconds",
+            "gauge",
+            "When the newest commit known to be in object storage was made, in seconds since the Unix epoch.",
+            &|state| state.shipped.map(|stamp| stamp.unix_micros() / 1_000_000),
+        ),
+        family(
+            "eggdb_change_archive_shipping_age_seconds",
+            "gauge",
+            "Seconds since object storage last held every commit.",
+            &|state| Some(now_micros.saturating_sub(state.complete_at_micros) / 1_000_000),
+        ),
+        family(
+            "eggdb_change_archive_shipping_failing",
+            "gauge",
+            "Whether the last shipment of the change archive failed.",
+            &|state| Some(u64::from(state.last_error.is_some())),
+        ),
+        family(
+            "eggdb_change_archive_shipping_failures_total",
+            "counter",
+            "Shipments of the change archive that failed.",
+            &|state| Some(state.failures),
+        ),
+    ]
 }
 
 pub(super) fn metrics_text(databases: &[(&str, &Database)]) -> String {
@@ -167,6 +214,27 @@ pub(super) fn answer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shipped_change_archive_shows_how_far_it_got() {
+        let directory = std::env::temp_dir().join(format!("eggdb-shipping-metrics-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let objects = std::sync::Arc::new(eggdb::page_store::MemoryObjects::default());
+        let options = eggdb::Options::new().archive_changes_to(directory.join("changes")).ship_changes_to(objects);
+        std::fs::create_dir_all(&directory).unwrap();
+        let db = Database::open_with(directory.join("shop.eggdb"), options).unwrap();
+        let text = metrics_text(&[("shop", &db)]);
+        for name in [
+            "eggdb_change_archive_shipping_age_seconds{database=\"shop\"} ",
+            "eggdb_change_archive_shipping_failing{database=\"shop\"} 0",
+            "# TYPE eggdb_change_archive_shipping_failures_total counter",
+            "# TYPE eggdb_change_archive_shipped_commit_seconds gauge",
+        ] {
+            assert!(text.contains(name), "{name} missing from:\n{text}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
 
     #[test]
     fn the_exposition_names_every_metric_with_its_type() {

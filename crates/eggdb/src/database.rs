@@ -543,7 +543,7 @@ impl Database {
         let change_archive = match &options.change_archive {
             Some(directory) if !options.read_only => {
                 let last_commit = store.last_commit().map_err(Error::storage)?;
-                Some(crate::change_archive::ChangeArchive::open_shipped(directory, last_commit, options.change_shipping.0.clone())?)
+                Some(crate::change_archive::ChangeArchive::open_shipped(directory, last_commit, options.change_shipping.target())?)
             }
             _ => None,
         };
@@ -705,6 +705,12 @@ impl Database {
         self.primary
             .set(primary)
             .map_err(|_| Error::new(ErrorKind::InvalidOption, "the database already replicates as a primary"))
+    }
+
+    /// How far the change archive has been shipped to object storage; `None` unless the database
+    /// was opened with [`Options::ship_changes_to`](crate::Options::ship_changes_to).
+    pub fn change_shipping(&self) -> Option<crate::ChangeShipping> {
+        self.change_archive.as_ref()?.shipping()
     }
 
     pub(crate) fn change_archive(&self) -> Option<&crate::change_archive::ChangeArchive> {

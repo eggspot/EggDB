@@ -850,7 +850,20 @@ impl<'a> Session<'a> {
             (Access::Write { .. }, Some(url)) => {
                 let objects = archive::page_store_objects(url)
                     .map_err(|message| Error::new(eggdb::ErrorKind::InvalidOption, format!("--archive-changes {url}: {message}")))?;
-                options.ship_changes_to(std::sync::Arc::new(objects))
+                let shown = url.to_owned();
+                options.ship_changes_to(std::sync::Arc::new(objects)).report_change_shipping(move |shipping| {
+                    let reached = shipping.shipped.map_or_else(
+                        || "no commit is known to be there yet".to_owned(),
+                        |stamp| format!("the commits up to {} are there", archive::rfc3339(i64::try_from(stamp.unix_micros() / 1000).unwrap_or(i64::MAX))),
+                    );
+                    match &shipping.last_error {
+                        Some(message) => eprintln!(
+                            "eggdb: the change archive could not be shipped to {shown} ({} failed so far): {message}; {reached}, and the local archive keeps the rest",
+                            shipping.failures
+                        ),
+                        None => eprintln!("eggdb: the change archive is shipped to {shown} again; {reached}"),
+                    }
+                })
             }
             _ => options,
         };
@@ -947,9 +960,7 @@ impl<'a> Session<'a> {
     fn change_archive_directory(&self) -> Option<PathBuf> {
         let directory = self.request.archive_changes.as_ref()?;
         if self.archive_changes_bucket().is_some() {
-            let mut local = self.request.file.clone().into_os_string();
-            local.push(".changes");
-            return Some(PathBuf::from(local));
+            return Some(archive::shipped_archive_directory(&self.request.file));
         }
         Some(directory.clone())
     }

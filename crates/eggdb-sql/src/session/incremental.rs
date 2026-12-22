@@ -3,11 +3,11 @@ use crate::dialect::Dialect;
 use crate::dump::sql_string;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::incremental_joins::{joins_tables, plan_join};
-use crate::incremental_views::{plan, trigger_body, truncate_body};
+use crate::incremental_views::{VIEW_CHANGES, plan, trigger_body, truncate_body};
 
 const ONE_TABLE_REGISTRY: &str = "incremental_views";
 const REGISTRY: &str = "incremental_view_triggers";
-const CREATE_REGISTRY: &str = "CREATE SCHEMA IF NOT EXISTS eggdb_internal; CREATE TABLE IF NOT EXISTS eggdb_internal.incremental_view_triggers (view text NOT NULL, base_table text NOT NULL, trigger_name text NOT NULL, function_name text NOT NULL, PRIMARY KEY (view, trigger_name, base_table))";
+const CREATE_REGISTRY: &str = "CREATE SCHEMA IF NOT EXISTS eggdb_internal; CREATE TABLE IF NOT EXISTS eggdb_internal.incremental_view_triggers (view text NOT NULL, base_table text NOT NULL, trigger_name text NOT NULL, function_name text NOT NULL, PRIMARY KEY (view, trigger_name, base_table)); CREATE TABLE IF NOT EXISTS eggdb_internal.incremental_view_changes (view text PRIMARY KEY, changes bigint NOT NULL)";
 const CREATE_PREFIX: &str = "create incremental materialized view ";
 
 fn object_suffix(name: &str) -> String {
@@ -129,10 +129,14 @@ impl Session<'_> {
         self.atomically(|session| {
             session.incremental_sql(&format!("CREATE MATERIALIZED VIEW {name} AS {query}"))?;
             session.incremental_sql(CREATE_REGISTRY)?;
+            let kept_as = sql_string(&name.to_ascii_lowercase());
+            session.incremental_sql(&format!(
+                "DELETE FROM eggdb_internal.{VIEW_CHANGES} WHERE view = {kept_as}; INSERT INTO eggdb_internal.{VIEW_CHANGES} VALUES ({kept_as}, 0)"
+            ))?;
             for statement in &parts.tables_and_indexes {
                 session.incremental_sql(statement)?;
             }
-            let define = |function: &str, body: &str| format!("CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $eggdb_ivm$ {body} $eggdb_ivm$");
+            let define = |function: &str, body: &str| format!("CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $eggdb_ivm$ {body} $eggdb_ivm$");
             let truncate = format!("eggdb_internal.ivm_{suffix}_truncate");
             session.incremental_sql(&define(&truncate, &parts.truncate_body))?;
             let mut truncated: Vec<&str> = Vec::new();
@@ -177,6 +181,9 @@ impl Session<'_> {
                     "SELECT base_table, trigger_name, function_name FROM eggdb_internal.{registry} WHERE {column} = {kept_as}"
                 )));
                 self.incremental_sql(&format!("DELETE FROM eggdb_internal.{registry} WHERE {column} = {kept_as}"))?;
+            }
+            if self.internal_table_exists(VIEW_CHANGES)? {
+                self.incremental_sql(&format!("DELETE FROM eggdb_internal.{VIEW_CHANGES} WHERE view = {}", sql_string(name)))?;
             }
             for row in &triggers {
                 if let [base, trigger, _] = row.as_slice() {

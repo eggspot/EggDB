@@ -3738,6 +3738,11 @@ joined rows' keys and groups in a table of its own in `eggdb_internal`. Refused 
 subqueries, `RIGHT` and `FULL` joins, `DISTINCT`, `HAVING`, set operations, window functions,
 `ORDER BY` and `LIMIT`. `DROP MATERIALIZED VIEW` removes the view with everything that kept it.
 
+The view is kept with its creator's rights, so whoever may change the tables needs none on the
+view. Transactions at `REPEATABLE READ` or `SERIALIZABLE` that run side by side and both change
+the tables of one view with a join or a `GROUP BY` conflict, even on different rows: neither sees
+the other's row, so the one that commits second fails with `40001` and is to be run again.
+
 ## Compacting the file
 
 EggDB reuses the pages that deleted rows free, so a plain `VACUUM` has nothing to do (it checks

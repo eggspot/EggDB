@@ -1,9 +1,10 @@
 use crate::{CommitStamp, Error, ErrorKind, Result};
+use eggdb_platform::time::{SystemTime, UNIX_EPOCH};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const MAGIC: &[u8; 8] = b"EGGCHG01";
 const SEGMENT_BYTES: u64 = 64 << 20;
@@ -44,14 +45,147 @@ pub(crate) struct ChangeArchive {
     pub(crate) directory: PathBuf,
     segment: Mutex<Option<Segment>>,
     failed: AtomicBool,
+    confirmed: std::sync::Arc<AtomicU64>,
     shipper: Option<ChangeShipper>,
 }
 
-/// Where shipped objects of the change archive are named: this prefix and the segment's file
-/// name, with `.<offset>` in 16 hexadecimal digits for a piece of a segment still growing.
+/// Where shipped objects of the change archive are named: this prefix, the archive's own id and
+/// the segment's file name, with `.<offset>` in 16 hexadecimal digits for a piece of a segment
+/// still growing.
 pub const SHIPPED_CHANGES_PREFIX: &str = "changes/";
 const SHIPPED_RECORD: &str = "shipped.txt";
+const IDENTITY_FILE: &str = "archive.txt";
 const SHIP_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+const REPORT_EVERY_MICROS: u64 = 60_000_000;
+
+fn now_micros() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX))
+}
+
+/// What makes one database's archive its own among those shipped to the same place: a name no
+/// other archive has, and the archive and commit it continues from when the database was
+/// restored from one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArchiveIdentity {
+    id: String,
+    parent: Option<(String, u64)>,
+    begun: u64,
+}
+
+impl ArchiveIdentity {
+    /// An identity made now, or just after `after_micros` when this machine's clock is behind it,
+    /// so an archive always sorts after those it knows of.
+    fn new(parent: Option<(String, u64)>, begun: u64, after_micros: u64) -> Self {
+        let created = now_micros().max(after_micros.saturating_add(1));
+        let random = std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), created);
+        Self { id: format!("{created:016x}-{random:016x}"), parent, begun }
+    }
+
+    fn created_micros(&self) -> u64 {
+        self.id.split_once('-').and_then(|(created, _)| u64::from_str_radix(created, 16).ok()).unwrap_or(0)
+    }
+
+    fn text(&self) -> String {
+        let (parent, reached) = self.parent.as_ref().map_or(("-", 0), |(parent, reached)| (parent.as_str(), *reached));
+        format!("{} {parent} {reached:x} {:x}\n", self.id, self.begun)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut fields = text.trim_end().split(' ');
+        let id = fields.next().filter(|id| !id.is_empty())?.to_owned();
+        let parent = fields.next()?;
+        let reached = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let begun = u64::from_str_radix(fields.next()?, 16).ok()?;
+        let parent = (parent != "-").then(|| (parent.to_owned(), reached));
+        fields.next().is_none().then_some(Self { id, parent, begun })
+    }
+
+    fn read(directory: &Path) -> Result<Option<Self>> {
+        let path = directory.join(IDENTITY_FILE);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text)
+                .map(Some)
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, format!("{} does not name a change archive", path.display()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(archive_error(format!("cannot read {}: {error}", path.display()))),
+        }
+    }
+
+    fn write(&self, directory: &Path) -> Result<()> {
+        let path = directory.join(IDENTITY_FILE);
+        File::create(&path)
+            .and_then(|mut file| file.write_all(self.text().as_bytes()).and_then(|()| file.sync_all()))
+            .map_err(|error| archive_error(format!("cannot write {}: {error}", path.display())))
+    }
+
+    /// The identity of the archive in `directory`, for a database whose last commit is
+    /// `last_commit`. One a restore left keeps its parent only while no commit was made since
+    /// the restore, because the archive would not hold it.
+    fn of(directory: &Path, last_commit: CommitStamp) -> Result<Self> {
+        let known = Self::read(directory)?;
+        if let Some(known) = &known
+            && (known.parent.is_none() || known.begun == last_commit.bits() || !segment_numbers(directory)?.is_empty())
+        {
+            return Ok(known.clone());
+        }
+        let identity = Self::new(None, last_commit.bits(), known.as_ref().map_or(0, Self::created_micros));
+        std::fs::write(directory.join(SHIPPED_RECORD), "")
+            .map_err(|error| archive_error(format!("cannot write {}: {error}", directory.display())))?;
+        identity.write(directory)?;
+        Ok(identity)
+    }
+}
+
+/// Prepares the empty archive directory of a database just restored from shipped archives, so
+/// that what it ships continues `history` after the commit `reached` instead of being taken for
+/// a history of its own. `last_commit` is the restored database's own newest stamp.
+///
+/// # Errors
+///
+/// A directory that already holds an archive, or one that cannot be written.
+pub fn continue_shipped_archive(directory: &Path, history: &ShippedHistory, reached: CommitStamp, last_commit: CommitStamp) -> Result<()> {
+    std::fs::create_dir_all(directory).map_err(|error| archive_error(format!("cannot create {}: {error}", directory.display())))?;
+    if ArchiveIdentity::read(directory)?.is_some() || !segment_numbers(directory)?.is_empty() {
+        return Err(archive_error(format!("{} already holds a change archive", directory.display())));
+    }
+    let parent = (history.archive_of(reached).to_owned(), reached.bits());
+    ArchiveIdentity::new(Some(parent), last_commit.bits(), history.latest_micros).write(directory)
+}
+
+/// How far a database's change archive has been shipped, from
+/// [`Database::change_shipping`](crate::Database::change_shipping).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeShipping {
+    /// The archive's own name among those shipped to the same place.
+    pub archive: String,
+    /// The newest commit object storage is known to hold; `None` before the first shipment.
+    pub shipped: Option<CommitStamp>,
+    /// When object storage last held every commit, in microseconds since the Unix epoch, or
+    /// when the database was opened if it has not since.
+    pub complete_at_micros: u64,
+    /// Why the last shipment failed; `None` once one succeeds.
+    pub last_error: Option<String>,
+    /// How many shipments failed since the database was opened.
+    pub failures: u64,
+}
+
+/// Called with the shipping's state when it fails, at most once a minute while it goes on
+/// failing, and when it recovers.
+pub(crate) type ShippingReport = std::sync::Arc<dyn Fn(&ChangeShipping) + Send + Sync>;
+
+/// Where the change archive ships to, and who hears of failures.
+#[derive(Clone)]
+pub(crate) struct ShippingTarget {
+    pub(crate) objects: std::sync::Arc<dyn crate::page_store::ObjectStore>,
+    pub(crate) report: Option<ShippingReport>,
+}
+
+struct ShippingProgress {
+    state: ChangeShipping,
+    reported_at_micros: Option<u64>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ShippedSegment {
@@ -85,17 +219,64 @@ fn parse_shipped_record(text: &str) -> std::collections::BTreeMap<u64, ShippedSe
 }
 
 fn piece_name(number: u64, offset: u64) -> String {
-    format!("{SHIPPED_CHANGES_PREFIX}{}.{offset:016x}", segment_name(number))
+    format!("{}.{offset:016x}", segment_name(number))
 }
 
 struct ShippingState {
     directory: PathBuf,
-    objects: std::sync::Arc<dyn crate::page_store::ObjectStore>,
+    target: ShippingTarget,
+    identity: ArchiveIdentity,
+    identity_shipped: AtomicBool,
+    confirmed: std::sync::Arc<AtomicU64>,
     shipped: Mutex<std::collections::BTreeMap<u64, ShippedSegment>>,
+    progress: Mutex<ShippingProgress>,
 }
 
 impl ShippingState {
+    fn object_name(&self, file: &str) -> String {
+        format!("{SHIPPED_CHANGES_PREFIX}{}/{file}", self.identity.id)
+    }
+
+    /// Ships once and keeps the outcome, reporting a failure or a recovery; `last` reports even
+    /// a failure already reported within the minute, because no later try follows.
+    fn attempt(&self, last: bool) {
+        let reached = self.confirmed.load(Ordering::Acquire);
+        let outcome = self.ship();
+        let now = now_micros();
+        let Ok(mut progress) = self.progress.lock() else {
+            return;
+        };
+        let due = match outcome {
+            Ok(()) => {
+                progress.state.shipped = (reached != 0).then(|| CommitStamp::from_bits(reached));
+                progress.state.complete_at_micros = now;
+                let recovered = progress.state.last_error.take().is_some();
+                progress.reported_at_micros = None;
+                recovered
+            }
+            Err(message) => {
+                progress.state.last_error = Some(message);
+                progress.state.failures += 1;
+                let due = last || progress.reported_at_micros.is_none_or(|reported| now.saturating_sub(reported) >= REPORT_EVERY_MICROS);
+                if due {
+                    progress.reported_at_micros = Some(now);
+                }
+                due
+            }
+        };
+        let state = progress.state.clone();
+        drop(progress);
+        if let (true, Some(report)) = (due, &self.target.report) {
+            report(&state);
+        }
+    }
+
     fn ship(&self) -> std::result::Result<(), String> {
+        let objects = &self.target.objects;
+        if !self.identity_shipped.load(Ordering::Acquire) {
+            objects.put(&self.object_name(IDENTITY_FILE), self.identity.text().as_bytes())?;
+            self.identity_shipped.store(true, Ordering::Release);
+        }
         let mut shipped = self.shipped.lock().map_err(|_| "the change archive's shipping failed".to_owned())?;
         let numbers = segment_numbers(&self.directory).map_err(|error| error.to_string())?;
         let Some(&last) = numbers.last() else {
@@ -111,9 +292,9 @@ impl ShippingState {
             let length = std::fs::metadata(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?.len();
             if number < last {
                 let bytes = std::fs::read(&path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-                self.objects.put(&format!("{SHIPPED_CHANGES_PREFIX}{}", segment_name(number)), &bytes)?;
+                objects.put(&self.object_name(&segment_name(number)), &bytes)?;
                 for offset in std::mem::take(&mut entry.pieces) {
-                    self.objects.delete(&piece_name(number, offset))?;
+                    objects.delete(&self.object_name(&piece_name(number, offset)))?;
                 }
                 *entry = ShippedSegment { bytes: length, whole: true, pieces: Vec::new() };
                 changed = true;
@@ -128,7 +309,7 @@ impl ShippingState {
             let Some(new) = bytes.get(usize::try_from(entry.bytes).unwrap_or(usize::MAX)..) else {
                 continue;
             };
-            self.objects.put(&piece_name(number, entry.bytes), new)?;
+            objects.put(&self.object_name(&piece_name(number, entry.bytes)), new)?;
             entry.pieces.push(entry.bytes);
             entry.bytes = bytes.len() as u64;
             changed = true;
@@ -149,9 +330,21 @@ struct ChangeShipper {
 }
 
 impl ChangeShipper {
-    fn start(directory: &Path, objects: std::sync::Arc<dyn crate::page_store::ObjectStore>) -> Self {
+    fn start(directory: &Path, target: ShippingTarget, identity: ArchiveIdentity, confirmed: std::sync::Arc<AtomicU64>) -> Self {
         let shipped = std::fs::read_to_string(directory.join(SHIPPED_RECORD)).map(|text| parse_shipped_record(&text)).unwrap_or_default();
-        let state = std::sync::Arc::new(ShippingState { directory: directory.to_path_buf(), objects, shipped: Mutex::new(shipped) });
+        let progress = ShippingProgress {
+            state: ChangeShipping { archive: identity.id.clone(), shipped: None, complete_at_micros: now_micros(), last_error: None, failures: 0 },
+            reported_at_micros: None,
+        };
+        let state = std::sync::Arc::new(ShippingState {
+            directory: directory.to_path_buf(),
+            target,
+            identity,
+            identity_shipped: AtomicBool::new(false),
+            confirmed,
+            shipped: Mutex::new(shipped),
+            progress: Mutex::new(progress),
+        });
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let thread = {
             let state = std::sync::Arc::clone(&state);
@@ -161,7 +354,9 @@ impl ChangeShipper {
                 .spawn(move || {
                     while !stop.load(Ordering::Acquire) {
                         std::thread::park_timeout(SHIP_EVERY);
-                        let _ = state.ship();
+                        if !stop.load(Ordering::Acquire) {
+                            state.attempt(false);
+                        }
                     }
                 })
                 .ok()
@@ -177,65 +372,199 @@ impl Drop for ChangeShipper {
             thread.thread().unpark();
             let _ = thread.join();
         }
-        let _ = self.state.ship();
+        self.state.attempt(true);
     }
 }
 
-/// Writes the change archive objects shipped by
-/// [`Options::ship_changes_to`](crate::Options::ship_changes_to), given as name and bytes, into
-/// `directory` as segment files: a segment shipped whole as itself, one still growing as its
-/// pieces joined in offset order (a piece overlapping what is already joined adds only what
-/// follows). Returns how many segments were written.
+#[derive(Default)]
+struct ShippedObjects {
+    identity: Option<ArchiveIdentity>,
+    wholes: std::collections::BTreeMap<String, Vec<u8>>,
+    pieces: std::collections::BTreeMap<String, Vec<(u64, Vec<u8>)>>,
+}
+
+impl ShippedObjects {
+    fn add(&mut self, name: &str, bytes: Vec<u8>) -> Result<()> {
+        if name == IDENTITY_FILE {
+            let identity = ArchiveIdentity::parse(&String::from_utf8_lossy(&bytes))
+                .ok_or_else(|| Error::new(ErrorKind::Corrupt, format!("a shipped {IDENTITY_FILE} does not name a change archive")))?;
+            self.identity = Some(identity);
+            return Ok(());
+        }
+        if !name.starts_with(SEGMENT_PREFIX) {
+            return Ok(());
+        }
+        if name.ends_with(SEGMENT_SUFFIX) {
+            self.wholes.insert(name.to_owned(), bytes);
+            return Ok(());
+        }
+        if let Some((segment, offset)) = name.rsplit_once('.')
+            && let Ok(offset) = u64::from_str_radix(offset, 16)
+            && segment.ends_with(SEGMENT_SUFFIX)
+        {
+            self.pieces.entry(segment.to_owned()).or_default().push((offset, bytes));
+        }
+        Ok(())
+    }
+
+    /// Every segment in order: one shipped whole as itself, one still growing as its pieces
+    /// joined in offset order, a piece overlapping what is already joined adding only what
+    /// follows.
+    fn segments(self) -> Result<std::collections::BTreeMap<String, Vec<u8>>> {
+        let mut segments = self.wholes;
+        for (segment, mut parts) in self.pieces {
+            if segments.contains_key(&segment) {
+                continue;
+            }
+            parts.sort_by_key(|(offset, _)| *offset);
+            let mut joined: Vec<u8> = Vec::new();
+            for (offset, bytes) in parts {
+                let at = usize::try_from(offset).unwrap_or(usize::MAX);
+                if at > joined.len() {
+                    return Err(archive_error(format!("the shipped pieces of {segment} leave a hole at byte {}", joined.len())));
+                }
+                if let Some(rest) = bytes.get(joined.len() - at..) {
+                    joined.extend_from_slice(rest);
+                }
+            }
+            segments.insert(segment, joined);
+        }
+        Ok(segments)
+    }
+}
+
+struct ShippedArchive {
+    identity: Option<ArchiveIdentity>,
+    events: Vec<ArchivedEvent>,
+}
+
+fn stamp_of(event: &ArchivedEvent) -> CommitStamp {
+    match event {
+        ArchivedEvent::Base(stamp) | ArchivedEvent::Gap(stamp) | ArchivedEvent::Commit(stamp, _) => *stamp,
+    }
+}
+
+impl ShippedArchive {
+    fn created_micros(&self) -> u64 {
+        self.identity
+            .as_ref()
+            .map(ArchiveIdentity::created_micros)
+            .or_else(|| self.events.first().map(|event| stamp_of(event).unix_micros()))
+            .unwrap_or(0)
+    }
+}
+
+/// Every change archive shipped to one place, from [`read_shipped_archives`]: the first
+/// machine's, and one for each database restored from them that went on shipping there.
+pub struct ShippedArchives(std::collections::BTreeMap<String, ShippedArchive>);
+
+/// Reads the objects shipped by [`Options::ship_changes_to`](crate::Options::ship_changes_to),
+/// given as name and bytes.
 ///
 /// # Errors
 ///
-/// A segment whose pieces leave a hole, or a file that cannot be written.
-pub fn assemble_shipped_changes(objects: Vec<(String, Vec<u8>)>, directory: &Path) -> Result<usize> {
-    let mut wholes: std::collections::BTreeMap<String, Vec<u8>> = std::collections::BTreeMap::new();
-    let mut pieces: std::collections::BTreeMap<String, Vec<(u64, Vec<u8>)>> = std::collections::BTreeMap::new();
+/// A segment whose pieces leave a hole, or a damaged object.
+pub fn read_shipped_archives(objects: Vec<(String, Vec<u8>)>) -> Result<ShippedArchives> {
+    let mut grouped: std::collections::BTreeMap<String, ShippedObjects> = std::collections::BTreeMap::new();
     for (name, bytes) in objects {
-        let name = name.rsplit('/').next().unwrap_or(&name).to_owned();
-        if !name.starts_with(SEGMENT_PREFIX) {
-            continue;
+        let (path, file) = name.rsplit_once('/').unwrap_or(("", name.as_str()));
+        let archive = path.rsplit('/').next().filter(|folder| *folder != SHIPPED_CHANGES_PREFIX.trim_end_matches('/')).unwrap_or("");
+        grouped.entry(archive.to_owned()).or_default().add(file, bytes)?;
+    }
+    let mut archives = std::collections::BTreeMap::new();
+    for (id, mut objects) in grouped {
+        let identity = objects.identity.take();
+        let mut reader = EventReader::default();
+        for (segment, bytes) in objects.segments()? {
+            let records = records_in(&bytes).ok_or_else(|| Error::new(ErrorKind::Corrupt, format!("{segment} is not a change archive segment")))?;
+            reader.read(records, &segment)?;
         }
-        if name.ends_with(SEGMENT_SUFFIX) {
-            wholes.insert(name, bytes);
-            continue;
+        if !reader.events.is_empty() {
+            archives.insert(id, ShippedArchive { identity, events: reader.events });
         }
-        let Some((segment, offset)) = name.rsplit_once('.') else {
-            continue;
+    }
+    Ok(ShippedArchives(archives))
+}
+
+impl ShippedArchives {
+    /// The history of the archive made last, by `at_micros` (microseconds since the Unix epoch)
+    /// when given: its own commits after those of the archives it continues, each up to the
+    /// commit the next one was restored to. `None` when there was no archive yet.
+    pub fn history(&self, at_micros: Option<u64>) -> Option<ShippedHistory> {
+        let (leaf, _) = self
+            .0
+            .iter()
+            .filter(|(_, archive)| at_micros.is_none_or(|at| archive.created_micros() <= at))
+            .max_by(|(one_id, one), (other_id, other)| one.created_micros().cmp(&other.created_micros()).then_with(|| one_id.cmp(other_id)))?;
+        let mut line: Vec<(&str, &ShippedArchive, u64)> = Vec::new();
+        let mut next = Some((leaf.as_str(), u64::MAX));
+        while let Some((id, limit)) = next.take() {
+            let Some((id, archive)) = self.0.get_key_value(id).filter(|_| line.iter().all(|(known, _, _)| *known != id)) else {
+                break;
+            };
+            line.push((id.as_str(), archive, limit));
+            next = archive.identity.as_ref().and_then(|identity| identity.parent.as_ref()).map(|(parent, reached)| (parent.as_str(), *reached));
+        }
+        let mut history = ShippedHistory {
+            begun: line.last().and_then(|(_, archive, _)| archive.events.first()).map_or(CommitStamp::NONE, stamp_of),
+            latest_micros: self.0.values().map(ShippedArchive::created_micros).max().unwrap_or(0),
+            newest_archive: leaf.clone(),
+            events: Vec::new(),
+            holders: std::collections::BTreeMap::new(),
+            elsewhere: self.0.values().flat_map(|archive| archive.events.iter().map(|event| stamp_of(event).bits())).collect(),
         };
-        let Ok(offset) = u64::from_str_radix(offset, 16) else {
-            continue;
-        };
-        if segment.ends_with(SEGMENT_SUFFIX) {
-            pieces.entry(segment.to_owned()).or_default().push((offset, bytes));
-        }
-    }
-    for (segment, mut parts) in pieces {
-        if wholes.contains_key(&segment) {
-            continue;
-        }
-        parts.sort_by_key(|(offset, _)| *offset);
-        let mut joined: Vec<u8> = Vec::new();
-        for (offset, bytes) in parts {
-            let at = usize::try_from(offset).unwrap_or(usize::MAX);
-            if at > joined.len() {
-                return Err(archive_error(format!("the shipped pieces of {segment} leave a hole at byte {}", joined.len())));
-            }
-            let skip = joined.len() - at;
-            if let Some(rest) = bytes.get(skip..) {
-                joined.extend_from_slice(rest);
+        for (id, archive, limit) in line.into_iter().rev() {
+            let own = || archive.events.iter().filter(move |event| stamp_of(event).bits() <= limit);
+            history.holders.extend(own().map(|event| (stamp_of(event).bits(), id.to_owned())));
+            history.events.extend(own().cloned());
+            if limit != u64::MAX && !own().any(|event| stamp_of(event).bits() == limit) {
+                history.holders.insert(limit, id.to_owned());
+                history.events.push(ArchivedEvent::Gap(CommitStamp::from_bits(limit)));
             }
         }
-        wholes.insert(segment, joined);
+        Some(history)
     }
-    std::fs::create_dir_all(directory).map_err(|error| archive_error(format!("cannot create {}: {error}", directory.display())))?;
-    for (name, bytes) in &wholes {
-        let path = directory.join(name);
-        std::fs::write(&path, bytes).map_err(|error| archive_error(format!("cannot write {}: {error}", path.display())))?;
+}
+
+/// One line of commits through the archives shipped to one place, from
+/// [`ShippedArchives::history`].
+pub struct ShippedHistory {
+    begun: CommitStamp,
+    latest_micros: u64,
+    newest_archive: String,
+    events: Vec<ArchivedEvent>,
+    holders: std::collections::BTreeMap<u64, String>,
+    elsewhere: std::collections::BTreeSet<u64>,
+}
+
+impl ShippedHistory {
+    /// The stamp its first archive starts from.
+    pub fn begun(&self) -> CommitStamp {
+        self.begun
     }
-    Ok(wholes.len())
+
+    /// Its events in order, for [`replay_events`](crate::replay_events).
+    pub fn events(&self) -> &[ArchivedEvent] {
+        &self.events
+    }
+
+    /// The newest stamp any archive shipped to the same place holds, on this line or not.
+    pub fn newest_stamp(&self) -> CommitStamp {
+        CommitStamp::from_bits(self.elsewhere.last().copied().unwrap_or(0))
+    }
+
+    /// Whether a copy whose last commit is `stamp` belongs to this line: one of its commits, or
+    /// a later one no archive holds, which a machine made and copied but did not ship.
+    pub fn holds(&self, stamp: CommitStamp) -> bool {
+        self.holders.contains_key(&stamp.bits())
+            || (!self.elsewhere.contains(&stamp.bits())
+                && self.events.last().is_none_or(|last| stamp.bits() > stamp_of(last).bits()))
+    }
+
+    /// The archive that holds the commit `stamp`, or the line's newest when none does.
+    pub fn archive_of(&self, stamp: CommitStamp) -> &str {
+        self.holders.get(&stamp.bits()).unwrap_or(&self.newest_archive)
+    }
 }
 
 /// The newest commit stamp the change archive segment `bytes` mentions, or `None` when they
@@ -408,37 +737,48 @@ pub fn read_change_file(path: &Path) -> Result<Vec<ArchivedEvent>> {
 }
 
 fn events_of(files: &[PathBuf], shown: &Path) -> Result<Vec<ArchivedEvent>> {
-    let directory = shown;
-    let mut events = Vec::new();
-    let mut pending: Option<Vec<ArchivedChange>> = None;
+    let mut reader = EventReader::default();
     for file in files {
-        for (kind, payload) in records(file)? {
+        reader.read(records(file)?, &shown.display().to_string())?;
+    }
+    Ok(reader.events)
+}
+
+/// Turns the records of an archive's segments, given in order, into its events. A commit may
+/// be confirmed in the segment after the one that holds its changes.
+#[derive(Default)]
+struct EventReader {
+    events: Vec<ArchivedEvent>,
+    pending: Option<Vec<ArchivedChange>>,
+}
+
+impl EventReader {
+    fn read(&mut self, records: Vec<(u8, Vec<u8>)>, shown: &str) -> Result<()> {
+        for (kind, payload) in records {
             let stamp = || payload.get(..8).and_then(|bytes| bytes.try_into().ok()).map(u64::from_le_bytes).map(CommitStamp::from_bits);
             match kind {
                 PENDING => {
-                    pending = Some(parse_changes(&payload).ok_or_else(|| {
-                        Error::new(ErrorKind::Corrupt, format!("a commit in the change archive {} is damaged", directory.display()))
-                    })?);
+                    let changes = parse_changes(&payload)
+                        .ok_or_else(|| Error::new(ErrorKind::Corrupt, format!("a commit in the change archive {shown} is damaged")))?;
+                    self.pending = Some(changes);
                 }
                 COMMITTED => {
-                    if let (Some(changes), Some(stamp)) = (pending.take(), stamp()) {
-                        events.push(ArchivedEvent::Commit(stamp, changes));
+                    if let (Some(changes), Some(stamp)) = (self.pending.take(), stamp()) {
+                        self.events.push(ArchivedEvent::Commit(stamp, changes));
                     }
                 }
-                ABORTED => pending = None,
-                BASE => events.extend(stamp().map(ArchivedEvent::Base)),
-                GAP => events.extend(stamp().map(ArchivedEvent::Gap)),
+                ABORTED => self.pending = None,
+                BASE => self.events.extend(stamp().map(ArchivedEvent::Base)),
+                GAP => self.events.extend(stamp().map(ArchivedEvent::Gap)),
                 _ => {}
             }
         }
+        Ok(())
     }
-    Ok(events)
 }
 
 fn last_known(events: &[ArchivedEvent]) -> Option<CommitStamp> {
-    events.iter().rev().map(|event| match event {
-        ArchivedEvent::Base(stamp) | ArchivedEvent::Gap(stamp) | ArchivedEvent::Commit(stamp, _) => *stamp,
-    }).next()
+    events.last().map(stamp_of)
 }
 
 fn unconfirmed(directory: &Path) -> Result<bool> {
@@ -526,28 +866,46 @@ impl ChangeArchive {
         Self::open_shipped(directory, last_commit, None)
     }
 
-    /// [`ChangeArchive::open`], shipping the archive to `objects` as it grows when given.
-    pub(crate) fn open_shipped(directory: &Path, last_commit: CommitStamp, objects: Option<std::sync::Arc<dyn crate::page_store::ObjectStore>>) -> Result<Self> {
+    /// [`ChangeArchive::open`], shipping the archive to `target` as it grows when given.
+    pub(crate) fn open_shipped(directory: &Path, last_commit: CommitStamp, target: Option<ShippingTarget>) -> Result<Self> {
         std::fs::create_dir_all(directory)
             .map_err(|error| archive_error(format!("cannot create the change archive {}: {error}", directory.display())))?;
-        let shipper = objects.map(|objects| ChangeShipper::start(directory, objects));
-        let archive = Self { directory: directory.to_path_buf(), segment: Mutex::new(None), failed: AtomicBool::new(false), shipper };
-        let events = read_change_archive(directory)?;
-        let known = last_known(&events);
-        if unconfirmed(directory)? {
-            if known.is_some_and(|known| last_commit.bits() > known.bits()) {
-                archive.append(COMMITTED, &last_commit.bits().to_le_bytes())?;
+        let identity = target.as_ref().map(|_| ArchiveIdentity::of(directory, last_commit)).transpose()?;
+        let mut archive = Self {
+            directory: directory.to_path_buf(),
+            segment: Mutex::new(None),
+            failed: AtomicBool::new(false),
+            confirmed: std::sync::Arc::new(AtomicU64::new(0)),
+            shipper: None,
+        };
+        archive.settle(last_commit)?;
+        archive.confirmed.store(last_commit.bits(), Ordering::Release);
+        archive.shipper = target
+            .zip(identity)
+            .map(|(target, identity)| ChangeShipper::start(directory, target, identity, std::sync::Arc::clone(&archive.confirmed)));
+        Ok(archive)
+    }
+
+    fn settle(&self, last_commit: CommitStamp) -> Result<()> {
+        let known = last_known(&read_change_archive(&self.directory)?);
+        if unconfirmed(&self.directory)? {
+            return if known.is_some_and(|known| last_commit.bits() > known.bits()) {
+                self.append(COMMITTED, &last_commit.bits().to_le_bytes())
             } else {
-                archive.append(ABORTED, &[])?;
-            }
-            return Ok(archive);
+                self.append(ABORTED, &[])
+            };
         }
         match known {
-            None => archive.append(BASE, &last_commit.bits().to_le_bytes())?,
-            Some(known) if last_commit.bits() > known.bits() => archive.append(GAP, &last_commit.bits().to_le_bytes())?,
-            Some(_) => {}
+            None => self.append(BASE, &last_commit.bits().to_le_bytes()),
+            Some(known) if last_commit.bits() > known.bits() => self.append(GAP, &last_commit.bits().to_le_bytes()),
+            Some(_) => Ok(()),
         }
-        Ok(archive)
+    }
+
+    /// How far the archive has been shipped, when it is.
+    pub(crate) fn shipping(&self) -> Option<ChangeShipping> {
+        let progress = self.shipper.as_ref()?.state.progress.lock().ok()?;
+        Some(progress.state.clone())
     }
 
     fn append(&self, kind: u8, payload: &[u8]) -> Result<()> {
@@ -591,7 +949,9 @@ impl ChangeArchive {
 
     /// Confirms the commit whose changes [`ChangeArchive::pending`] wrote.
     pub(crate) fn committed(&self, stamp: CommitStamp) -> Result<()> {
-        self.append(COMMITTED, &stamp.bits().to_le_bytes())
+        self.append(COMMITTED, &stamp.bits().to_le_bytes())?;
+        self.confirmed.store(stamp.bits(), Ordering::Release);
+        Ok(())
     }
 
     /// Drops the changes [`ChangeArchive::pending`] wrote, for a commit that failed.
@@ -633,29 +993,126 @@ pub(crate) fn damage_newest_segment(directory: &Path, damage: CrashDamage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::page_store::ObjectStore;
+
+    fn shipping_to(objects: &std::sync::Arc<crate::page_store::MemoryObjects>) -> Option<ShippingTarget> {
+        Some(ShippingTarget { objects: objects.clone(), report: None })
+    }
+
+    fn shipped(objects: &crate::page_store::MemoryObjects) -> Vec<(String, Vec<u8>)> {
+        objects.names().into_iter().filter_map(|name| Some((name.clone(), objects.get(&name).ok()??))).collect()
+    }
+
+    fn commit(archive: &ChangeArchive, stamp: u64) {
+        archive.pending(&[(stamp.to_be_bytes().to_vec(), Some(b"v".to_vec()))]).unwrap();
+        archive.committed(CommitStamp::from_bits(stamp)).unwrap();
+    }
+
+    fn stamps(history: &ShippedHistory) -> Vec<u64> {
+        history.events().iter().filter(|event| matches!(event, ArchivedEvent::Commit(..))).map(|event| stamp_of(event).bits()).collect()
+    }
 
     #[test]
-    fn shipped_pieces_and_whole_segments_assemble_into_the_archive() {
+    fn shipped_pieces_and_whole_segments_read_back_as_the_archive() {
         let directory = std::env::temp_dir().join(format!("eggdb-shipped-changes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         let objects = std::sync::Arc::new(crate::page_store::MemoryObjects::default());
-        let archive = ChangeArchive::open_shipped(&directory.join("local"), CommitStamp::from_bits(10), Some(objects.clone())).unwrap();
-        archive.pending(&[(b"a".to_vec(), Some(b"1".to_vec()))]).unwrap();
-        archive.committed(CommitStamp::from_bits(11)).unwrap();
-        archive.shipper.as_ref().unwrap().state.ship().unwrap();
-        archive.pending(&[(b"b".to_vec(), None)]).unwrap();
-        archive.committed(CommitStamp::from_bits(12)).unwrap();
+        let archive = ChangeArchive::open_shipped(&directory, CommitStamp::from_bits(10), shipping_to(&objects)).unwrap();
+        commit(&archive, 11);
+        archive.shipper.as_ref().unwrap().state.attempt(false);
+        assert_eq!(archive.shipping().unwrap().shipped, Some(CommitStamp::from_bits(11)));
+        commit(&archive, 12);
         drop(archive);
-        let shipped: Vec<(String, Vec<u8>)> = objects.names().into_iter().filter_map(|name| Some((name.clone(), objects.get(&name).ok()??))).collect();
-        assert_eq!(shipped.len(), 2);
-        assert!(shipped.iter().all(|(name, _)| name.starts_with(SHIPPED_CHANGES_PREFIX)));
-        assert_eq!(assemble_shipped_changes(shipped.clone(), &directory.join("restored")).unwrap(), 1);
-        assert_eq!(read_change_archive(&directory.join("restored")).unwrap(), read_change_archive(&directory.join("local")).unwrap());
-        let mut holed = shipped;
+        let found = shipped(&objects);
+        assert!(found.len() >= 3);
+        assert!(found.iter().all(|(name, _)| name.starts_with(SHIPPED_CHANGES_PREFIX)));
+        let history = read_shipped_archives(found.clone()).unwrap().history(None).unwrap();
+        assert_eq!(history.events(), read_change_archive(&directory).unwrap());
+        let mut holed = found;
         holed.retain(|(name, _)| !name.ends_with(".0000000000000000"));
-        assert!(assemble_shipped_changes(holed, &directory.join("holed")).is_err());
-        let record = std::fs::read_to_string(directory.join("local").join(SHIPPED_RECORD)).unwrap();
-        assert_eq!(parse_shipped_record(&record).len(), 1);
+        assert!(read_shipped_archives(holed).is_err());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_restored_machine_ships_beside_the_first_one_and_neither_loses_a_commit() {
+        let directory = std::env::temp_dir().join(format!("eggdb-shipped-machines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let objects = std::sync::Arc::new(crate::page_store::MemoryObjects::default());
+        let first = ChangeArchive::open_shipped(&directory.join("first"), CommitStamp::from_bits(10), shipping_to(&objects)).unwrap();
+        for stamp in [11, 12, 13] {
+            commit(&first, stamp);
+        }
+        drop(first);
+        let history = read_shipped_archives(shipped(&objects)).unwrap().history(None).unwrap();
+        let second_directory = directory.join("second");
+        continue_shipped_archive(&second_directory, &history, CommitStamp::from_bits(12), CommitStamp::from_bits(20)).unwrap();
+        let second = ChangeArchive::open_shipped(&second_directory, CommitStamp::from_bits(20), shipping_to(&objects)).unwrap();
+        commit(&second, 21);
+        drop(second);
+        let history = read_shipped_archives(shipped(&objects)).unwrap().history(None).unwrap();
+        assert_eq!(stamps(&history), [11, 12, 21]);
+        let holds = |stamp| history.holds(CommitStamp::from_bits(stamp));
+        assert!(holds(10) && holds(12) && holds(20) && holds(21) && holds(22));
+        assert!(!holds(13), "a commit the restore left out belongs to the first machine only");
+        assert_eq!(history.newest_stamp(), CommitStamp::from_bits(21));
+        assert!(continue_shipped_archive(&second_directory, &history, CommitStamp::from_bits(12), CommitStamp::from_bits(20)).is_err());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn commits_the_first_archive_never_shipped_show_as_a_gap() {
+        let directory = std::env::temp_dir().join(format!("eggdb-shipped-gap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let objects = std::sync::Arc::new(crate::page_store::MemoryObjects::default());
+        let first = ChangeArchive::open_shipped(&directory.join("first"), CommitStamp::from_bits(10), shipping_to(&objects)).unwrap();
+        commit(&first, 11);
+        drop(first);
+        let history = read_shipped_archives(shipped(&objects)).unwrap().history(None).unwrap();
+        continue_shipped_archive(&directory.join("second"), &history, CommitStamp::from_bits(15), CommitStamp::from_bits(15)).unwrap();
+        drop(ChangeArchive::open_shipped(&directory.join("second"), CommitStamp::from_bits(15), shipping_to(&objects)).unwrap());
+        let history = read_shipped_archives(shipped(&objects)).unwrap().history(None).unwrap();
+        assert!(history.events().contains(&ArchivedEvent::Gap(CommitStamp::from_bits(15))));
+        continue_shipped_archive(&directory.join("third"), &history, CommitStamp::from_bits(11), CommitStamp::from_bits(30)).unwrap();
+        drop(ChangeArchive::open_shipped(&directory.join("third"), CommitStamp::from_bits(31), shipping_to(&objects)).unwrap());
+        let history = read_shipped_archives(shipped(&objects)).unwrap().history(None).unwrap();
+        assert!(!history.holds(CommitStamp::from_bits(11)), "commits made before archiving resumed cut the line");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    struct Unreachable;
+
+    impl crate::page_store::ObjectStore for Unreachable {
+        fn get(&self, _: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+            Err("no route".to_owned())
+        }
+
+        fn put(&self, _: &str, _: &[u8]) -> std::result::Result<(), String> {
+            Err("no route".to_owned())
+        }
+
+        fn delete(&self, _: &str) -> std::result::Result<(), String> {
+            Err("no route".to_owned())
+        }
+    }
+
+    #[test]
+    fn failed_shipments_are_counted_and_reported_once_a_minute_and_at_the_end() {
+        let directory = std::env::temp_dir().join(format!("eggdb-shipping-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let reported = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let heard = std::sync::Arc::clone(&reported);
+        let report: ShippingReport = std::sync::Arc::new(move |state: &ChangeShipping| heard.lock().unwrap().push(state.last_error.clone()));
+        let target = ShippingTarget { objects: std::sync::Arc::new(Unreachable), report: Some(report) };
+        let archive = ChangeArchive::open_shipped(&directory, CommitStamp::from_bits(10), Some(target)).unwrap();
+        for _ in 0..3 {
+            archive.shipper.as_ref().unwrap().state.attempt(false);
+        }
+        let state = archive.shipping().unwrap();
+        assert!(state.failures >= 3 && state.shipped.is_none());
+        assert_eq!(state.last_error.as_deref(), Some("no route"));
+        drop(archive);
+        assert_eq!(*reported.lock().unwrap(), vec![Some("no route".to_owned()); 2]);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

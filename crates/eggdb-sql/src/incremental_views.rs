@@ -189,9 +189,25 @@ pub(crate) fn changes_channel(view: &str) -> String {
 /// truncated, first running `before`.
 pub(crate) fn truncate_body(view: &str, query: &str, before: &str) -> String {
     format!(
-        "BEGIN {before}DELETE FROM {view}; INSERT INTO {view} {}; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
+        "BEGIN {}{before}DELETE FROM {view}; INSERT INTO {view} {}; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
+        take_turn(view),
         query.trim().trim_end_matches(';').trim_end(),
         changes_channel(view)
+    )
+}
+
+/// The table with a row for each incremental view, which every change that recomputes shared rows
+/// of the view writes.
+pub(crate) const VIEW_CHANGES: &str = "incremental_view_changes";
+
+/// The statement a trigger runs before it recomputes joined rows or groups. Two transactions
+/// that run side by side each see their own snapshot, so neither would see the other's row and
+/// the view would miss what they make together; both writing the view's row makes the one that
+/// commits second fail with a serialization error instead.
+pub(crate) fn take_turn(view: &str) -> String {
+    format!(
+        "UPDATE eggdb_internal.{VIEW_CHANGES} SET changes = changes + 1 WHERE view = {}; ",
+        crate::dump::sql_string(&view.to_ascii_lowercase())
     )
 }
 
@@ -245,8 +261,12 @@ pub(crate) fn trigger_body(view: &str, plan: &IncrementalPlan) -> String {
             }
         }
     };
+    let turn = match plan.shape {
+        IncrementalShape::Rows { .. } => String::new(),
+        IncrementalShape::Groups { .. } => take_turn(view),
+    };
     format!(
-        "BEGIN IF TG_OP <> 'INSERT' THEN {} END IF; IF TG_OP <> 'DELETE' THEN {} END IF; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
+        "BEGIN {turn}IF TG_OP <> 'INSERT' THEN {} END IF; IF TG_OP <> 'DELETE' THEN {} END IF; PERFORM pg_notify({}, TG_OP); RETURN NULL; END",
         refresh("OLD"),
         refresh("NEW"),
         changes_channel(view)

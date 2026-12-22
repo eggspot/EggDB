@@ -86,11 +86,20 @@ pub struct Options {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ShippingChoice(pub(crate) Option<Arc<dyn crate::page_store::ObjectStore>>);
+pub(crate) struct ShippingChoice {
+    objects: Option<Arc<dyn crate::page_store::ObjectStore>>,
+    report: Option<crate::change_archive::ShippingReport>,
+}
+
+impl ShippingChoice {
+    pub(crate) fn target(&self) -> Option<crate::change_archive::ShippingTarget> {
+        Some(crate::change_archive::ShippingTarget { objects: Arc::clone(self.objects.as_ref()?), report: self.report.clone() })
+    }
+}
 
 impl PartialEq for ShippingChoice {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
+        match (&self.objects, &other.objects) {
             (None, None) => true,
             (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
             _ => false,
@@ -312,14 +321,25 @@ impl Options {
 
     /// Ships the change archive (see [`Options::archive_changes_to`]) to `objects` as it grows
     /// (#316): every second, the bytes appended since the last shipment go up as a piece named
-    /// `changes/<segment>.<offset>`, and a finished segment goes up whole as
-    /// `changes/<segment>`, replacing its pieces, so object storage holds every commit within
-    /// about a second. A failed shipment is tried again on the next tick; the local archive
-    /// keeps everything meanwhile. [`assemble_shipped_changes`](crate::assemble_shipped_changes)
-    /// turns the objects back into an archive directory for
-    /// [`replay_changes`](crate::replay_changes).
+    /// `changes/<archive>/<segment>.<offset>`, and a finished segment goes up whole as
+    /// `changes/<archive>/<segment>`, replacing its pieces, so object storage holds every commit
+    /// within about a second. Each archive has a name of its own, so a database restored from
+    /// these objects may ship to the same place. A failed shipment is tried again on the next
+    /// tick, and the local archive keeps everything meanwhile;
+    /// [`Database::change_shipping`](crate::Database::change_shipping) tells how far it got.
+    /// [`read_shipped_archives`](crate::read_shipped_archives) reads the objects back for
+    /// [`replay_events`](crate::replay_events).
     pub fn ship_changes_to(mut self, objects: Arc<dyn crate::page_store::ObjectStore>) -> Self {
-        self.change_shipping = ShippingChoice(Some(objects));
+        self.change_shipping.objects = Some(objects);
+        self
+    }
+
+    /// Calls `report` when shipping the change archive (see [`Options::ship_changes_to`]) fails,
+    /// at most once a minute while it goes on failing, when it recovers (its
+    /// [`last_error`](crate::ChangeShipping::last_error) is `None` then), and when the last
+    /// shipment on closing fails. It runs on the thread that ships.
+    pub fn report_change_shipping(mut self, report: impl Fn(&crate::ChangeShipping) + Send + Sync + 'static) -> Self {
+        self.change_shipping.report = Some(Arc::new(report));
         self
     }
 

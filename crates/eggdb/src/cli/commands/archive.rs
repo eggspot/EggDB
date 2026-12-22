@@ -237,6 +237,27 @@ trait ArchiveObjects {
     fn keys_under(&self, name: &str) -> Result<Vec<String>, String>;
 }
 
+/// Objects that pruning may also write and remove.
+trait PrunableObjects: ArchiveObjects {
+    fn name_of(&self, key: &str) -> String;
+    fn store(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
+    fn remove(&self, name: &str) -> Result<(), String>;
+}
+
+impl PrunableObjects for eggdb_s3::client::Location {
+    fn name_of(&self, key: &str) -> String {
+        key.strip_prefix(&self.key("")).unwrap_or(key).to_owned()
+    }
+
+    fn store(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.bucket.put(&self.key(name), bytes)
+    }
+
+    fn remove(&self, name: &str) -> Result<(), String> {
+        self.bucket.delete(&self.key(name))
+    }
+}
+
 impl ArchiveObjects for eggdb_s3::client::Location {
     fn object(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
         self.bucket.get(&self.key(name))
@@ -310,17 +331,34 @@ pub(super) fn edge_copy(url: &str, at: Option<&str>) -> Result<PathBuf, String> 
     Ok(copy)
 }
 
+/// The directory the change archive of the database at `file` is kept in when it ships to a
+/// bucket.
+pub(super) fn shipped_archive_directory(file: &Path) -> PathBuf {
+    let mut local = file.to_path_buf().into_os_string();
+    local.push(".changes");
+    PathBuf::from(local)
+}
+
 /// Restores into the new file `target` the copy archived in the bucket at `url` taken at or
-/// before `at` (the newest without it), after checking its SHA-256; returns the copy chosen.
+/// before `at` (the newest without it), after checking its SHA-256, and replays the changes
+/// shipped beside it (`--archive-changes s3://...`, #316) up to `at`; returns the copy chosen.
 pub(super) fn restore_from_bucket_into(
     url: &str,
     at: Option<&str>,
     target: &Path,
 ) -> Result<(String, i64, u64), String> {
-    let location = bucket(url)?;
-    let (file, taken_at_ms, stamp) = restore_from_objects(&location, url, at, target)?;
-    match replay_shipped_changes(&location, target, stamp, at) {
-        Ok(report) => Ok((file, taken_at_ms, report.map_or(0, |report| report.commits))),
+    restore_shipped(&bucket(url)?, url, at, target)
+}
+
+fn restore_shipped(location: &impl ArchiveObjects, url: &str, at: Option<&str>, target: &Path) -> Result<(String, i64, u64), String> {
+    let at_micros = at_micros(at)?;
+    let history = shipped_archives(location)?.and_then(|archives| archives.history(at_micros));
+    let (file, taken_at_ms, stamp) = restore_from_objects(location, url, at, target, history.as_ref())?;
+    let (Some(history), Some(stamp)) = (history, stamp) else {
+        return Ok((file, taken_at_ms, 0));
+    };
+    match replay_shipped(&history, url, target, eggdb::CommitStamp::from_bits(stamp), at_micros) {
+        Ok(commits) => Ok((file, taken_at_ms, commits)),
         Err(message) => {
             let _ = std::fs::remove_file(target);
             Err(message)
@@ -328,34 +366,80 @@ pub(super) fn restore_from_bucket_into(
     }
 }
 
-/// Replays the change archive shipped beside a bucket's copies (`--archive-changes s3://...`,
-/// #316) onto the restored copy at `target`, from the copy's stamp up to `at`. `None` when the
-/// bucket holds no shipped changes or the copy's manifest line predates stamps.
-fn replay_shipped_changes(location: &impl ArchiveObjects, target: &Path, stamp: Option<u64>, at: Option<&str>) -> Result<Option<eggdb::ReplayReport>, String> {
-    let Some(stamp) = stamp else {
-        return Ok(None);
-    };
-    let keys = location.keys_under(eggdb::SHIPPED_CHANGES_PREFIX)?;
-    if keys.is_empty() {
-        return Ok(None);
-    }
-    let mut objects = Vec::with_capacity(keys.len());
-    for key in keys {
-        if let Some(bytes) = location.object_at(&key)? {
+fn at_micros(at: Option<&str>) -> Result<Option<u64>, String> {
+    at.map(|text| {
+        let at_ms = parse_time(text).ok_or_else(|| format!("--at {text}: give a time such as 2026-10-31T12:00:00Z"))?;
+        Ok(u64::try_from(at_ms).unwrap_or(0).saturating_mul(1000).saturating_add(999))
+    })
+    .transpose()
+}
+
+const LISTING_TRIES: usize = 5;
+
+/// The change archives shipped beside a bucket's copies. A listed object may be gone when it is
+/// read, because a server still shipping puts a finished segment in place of its pieces, so the
+/// listing is read again then.
+fn shipped_archives(location: &impl ArchiveObjects) -> Result<Option<eggdb::ShippedArchives>, String> {
+    for _ in 0..LISTING_TRIES {
+        let keys = location.keys_under(eggdb::SHIPPED_CHANGES_PREFIX)?;
+        if keys.is_empty() {
+            return Ok(None);
+        }
+        let listed = keys.len();
+        let mut objects = Vec::with_capacity(listed);
+        for key in keys {
+            let Some(bytes) = location.object_at(&key)? else {
+                break;
+            };
             objects.push((key, bytes));
         }
+        if objects.len() == listed {
+            return eggdb::read_shipped_archives(objects)
+                .map(Some)
+                .map_err(|error| format!("cannot gather the shipped change archive: {error}"));
+        }
     }
-    let mut assembled = target.to_path_buf().into_os_string();
-    assembled.push(".changes.restoring");
-    let assembled = PathBuf::from(assembled);
-    if std::fs::symlink_metadata(&assembled).is_ok() {
-        return Err(format!("{} exists from an earlier restore; remove it first", assembled.display()));
+    Err("the shipped change archive kept changing while it was read; try again".to_owned())
+}
+
+/// Replays `history` onto the restored copy at `target`, which holds the commit `after`, and
+/// leaves beside it the identity its own shipped archive continues with. The replayed commits
+/// get stamps after every one the bucket holds, whatever this machine's clock says, so copies
+/// of either machine stay told apart.
+fn replay_shipped(history: &eggdb::ShippedHistory, url: &str, target: &Path, after: eggdb::CommitStamp, at_micros: Option<u64>) -> Result<u64, String> {
+    let up_to = at_micros.map(|micros| {
+        history
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                eggdb::ArchivedEvent::Commit(found, _) if found.unix_micros() <= micros => Some(*found),
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or(after)
+    });
+    let now_nanos = u64::try_from(now_ms()).unwrap_or(0).saturating_mul(1_000_000);
+    let floor_nanos = history.newest_stamp().unix_micros().saturating_add(1).saturating_mul(1000);
+    let clock = std::sync::Arc::new(eggdb::SimClock::new(now_nanos.max(floor_nanos)));
+    let db = eggdb::Database::open_with(target, eggdb::Options::default().clock(clock)).map_err(|error| format!("cannot open the restored copy: {error}"))?;
+    let replayed = eggdb::replay_events(&db, history.events().to_vec(), Path::new(url), after, up_to)
+        .map_err(|error| format!("cannot replay the change archive: {error}"));
+    let last_commit = db.stats().map(|stats| stats.last_commit).map_err(|error| format!("cannot read the restored copy: {error}"));
+    let closed = db.close().map_err(|error| format!("cannot close the restored copy: {error}"));
+    let report = replayed?;
+    let last_commit = last_commit?;
+    closed?;
+    let directory = shipped_archive_directory(target);
+    if std::fs::symlink_metadata(&directory).is_ok() {
+        let mut aside = directory.clone().into_os_string();
+        aside.push(format!(".before-{}", now_ms()));
+        let aside = PathBuf::from(aside);
+        std::fs::rename(&directory, &aside).map_err(|error| format!("cannot move the earlier change archive {} aside: {error}", directory.display()))?;
+        eprintln!("eggdb: the change archive of the database that was at {} is kept in {}", target.display(), aside.display());
     }
-    let outcome = eggdb::assemble_shipped_changes(objects, &assembled)
-        .map_err(|error| format!("cannot gather the shipped change archive: {error}"))
-        .and_then(|_| replay_from(target, &assembled, stamp, at));
-    let _ = std::fs::remove_dir_all(&assembled);
-    outcome.map(Some)
+    eggdb::continue_shipped_archive(&directory, history, report.reached, last_commit)
+        .map_err(|error| format!("cannot prepare the restored copy's change archive: {error}"))?;
+    Ok(report.commits)
 }
 
 fn restore_from_objects(
@@ -363,8 +447,20 @@ fn restore_from_objects(
     url: &str,
     at: Option<&str>,
     target: &Path,
+    history: Option<&eggdb::ShippedHistory>,
 ) -> Result<(String, i64, Option<u64>), String> {
-    let chosen = choose(&bucket_entries(location, url)?, at, url)?;
+    let mut entries = bucket_entries(location, url)?;
+    choose(&entries, at, url)?;
+    if let Some(history) = history {
+        entries.retain(|entry| entry.stamp.is_some_and(|stamp| history.holds(eggdb::CommitStamp::from_bits(stamp))));
+    }
+    let chosen = choose(&entries, at, url).map_err(|message| match history {
+        Some(history) => format!(
+            "{url} holds no copy that the change archive begun at {begun} continues from, so commits would be missing: archive a new copy with eggdb backup, or restore an earlier state with --at and a time before {begun}",
+            begun = rfc3339(i64::try_from(history.begun().unix_micros() / 1000).unwrap_or(i64::MAX))
+        ),
+        None => message,
+    })?;
     let bytes = location
         .object(&chosen.file)?
         .ok_or_else(|| format!("{} is in the manifest but not in the bucket", chosen.file))?;
@@ -756,10 +852,13 @@ impl Session<'_> {
                     if outcome.differential { "changes" } else { "entries" },
                     if outcome.encrypted { ", encrypted" } else { "" }
                 ));
-                for pruned in &outcome.pruned {
-                    self.out.text(&format!("pruned {pruned}\n"));
+                for file in &outcome.pruned.removed {
+                    self.out.text(&format!("pruned {file}\n"));
                 }
             }
+        }
+        if let Some(message) = &outcome.pruned.failure {
+            self.messages.text(&format!("warning: the backup is complete, but older copies in {shown} could not all be pruned: {message}; the next backup tries again\n"));
         }
     }
 
@@ -862,9 +961,9 @@ impl Session<'_> {
         let (line, entries) = outcome.map_err(failed)?;
         let retention = self.retention();
         let pruned = if retention.prunes() {
-            prune_bucket(&location, &retention, url).map_err(failed)?
+            prune_bucket(&location, &retention, url)
         } else {
-            Vec::new()
+            Pruned::default()
         };
         match self.format {
             Format::Json => self.out.text(&line),
@@ -874,10 +973,13 @@ impl Session<'_> {
                     self.file,
                     render::count(entries)
                 ));
-                for pruned in &pruned {
-                    self.out.text(&format!("pruned {pruned}\n"));
+                for file in &pruned.removed {
+                    self.out.text(&format!("pruned {file}\n"));
                 }
             }
+        }
+        if let Some(message) = &pruned.failure {
+            self.messages.text(&format!("warning: the backup is complete, but older copies in {url} could not all be pruned: {message}; the next backup tries again\n"));
         }
         Ok(Exit::Done)
     }
@@ -1051,7 +1153,7 @@ struct ArchiveOutcome {
     entries: u64,
     differential: bool,
     encrypted: bool,
-    pruned: Vec<String>,
+    pruned: Pruned,
 }
 
 /// Archives the database at `source` into `directory` (D208, D1020): a full copy, checked by
@@ -1135,9 +1237,9 @@ fn archive_database(source: &Path, directory: &Path, settings: &ArchiveSettings)
     let line = line.line();
     append_manifest(directory, &line).map_err(|error| format!("cannot record {name} in {shown}/{MANIFEST}: {error}"))?;
     let pruned = if settings.retention.prunes() {
-        prune(directory, &settings.retention).map_err(|error| format!("cannot prune {shown}: {error}"))?
+        prune(directory, &settings.retention)
     } else {
-        Vec::new()
+        Pruned::default()
     };
     Ok(ArchiveOutcome { line, name, entries, differential: base.is_some(), encrypted: settings.key.is_some(), pruned })
 }
@@ -1225,47 +1327,79 @@ fn append_manifest(directory: &Path, line: &str) -> std::io::Result<()> {
     manifest.sync_all()
 }
 
+/// The files a manifest records as pruned that none of its `entries` names.
+fn pruned_files(manifest_text: &str, entries: &[Archived]) -> Vec<String> {
+    let mut files: Vec<String> = manifest_text
+        .lines()
+        .filter_map(|line| json_field(line, "pruned"))
+        .filter(|file| !file.contains(['/', '\\']) && !file.starts_with('.') && *file != MANIFEST)
+        .filter(|file| entries.iter().all(|entry| entry.file != *file))
+        .map(str::to_owned)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn is_kept(entry: &Archived, kept: &[String], now: i64) -> bool {
+    let wanted = if entry.differential { entry.base.as_ref().unwrap_or(&entry.file) } else { &entry.file };
+    kept.contains(wanted) || entry.locked_until_ms.is_some_and(|until| until > now)
+}
+
+fn oldest_kept_stamp(entries: &[Archived], kept: &[String]) -> Option<u64> {
+    entries.iter().filter(|entry| kept.contains(&entry.file)).filter_map(|entry| entry.stamp).min()
+}
+
+/// What pruning removed, and why it stopped early when it did.
+#[derive(Debug, Default)]
+struct Pruned {
+    removed: Vec<String>,
+    failure: Option<String>,
+}
+
+fn remove_unlocking(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            unlock_local(path)?;
+            std::fs::remove_file(path)
+        }
+        outcome => outcome,
+    }
+}
+
 /// Keeps the full copies in `directory` that `retention` keeps and the differential backups
-/// taken against them; removes the rest and records each removal in the manifest, then the
-/// change archive's segments the oldest kept copy no longer needs. Returns the files removed.
-fn prune(directory: &Path, retention: &Retention) -> std::io::Result<Vec<String>> {
-    let entries = manifest(directory)?;
+/// taken against them, and removes the rest, then the change archive's segments the oldest kept
+/// copy no longer needs. The manifest records a removal before the file goes, so it never names
+/// a copy that is gone, and a file an earlier run recorded but could not remove goes now.
+fn prune(directory: &Path, retention: &Retention) -> Pruned {
+    let mut pruned = Pruned::default();
+    pruned.failure = prune_directory(directory, retention, &mut pruned.removed).err().map(|error| error.to_string());
+    pruned
+}
+
+fn prune_directory(directory: &Path, retention: &Retention, removed: &mut Vec<String>) -> std::io::Result<()> {
+    let manifest_text = std::fs::read_to_string(directory.join(MANIFEST))?;
+    let entries = parse_manifest(&manifest_text);
     let now = now_ms();
-    let kept_files = retention.kept(&entries, now);
-    let kept: Vec<&str> = kept_files.iter().map(String::as_str).collect();
-    let mut pruned = Vec::new();
-    for entry in &entries {
-        if entry.locked_until_ms.is_some_and(|until| until > now) {
-            continue;
+    let kept = retention.kept(&entries, now);
+    for file in pruned_files(&manifest_text, &entries) {
+        let path = directory.join(&file);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            remove_unlocking(&path)?;
+            removed.push(file);
         }
-        let keeps = if entry.differential {
-            entry.base.as_deref().is_some_and(|base| kept.contains(&base))
-        } else {
-            kept.contains(&entry.file.as_str())
-        };
-        if keeps {
-            continue;
-        }
-        if entry.locked_until_ms.is_some() {
-            match unlock_local(&directory.join(&entry.file)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-        match std::fs::remove_file(directory.join(&entry.file)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+    }
+    for entry in entries.iter().filter(|entry| !is_kept(entry, &kept, now)) {
+        let path = directory.join(&entry.file);
         append_manifest(directory, &JsonObject::new().string("pruned", &entry.file).line())?;
-        pruned.push(entry.file.clone());
+        remove_unlocking(&path)?;
+        removed.push(entry.file.clone());
     }
-    let oldest_kept = entries.iter().filter(|entry| kept.contains(&entry.file.as_str())).filter_map(|entry| entry.stamp).min();
-    if let Some(oldest_kept) = oldest_kept {
-        pruned.extend(prune_change_segments(&directory.join(CHANGES), oldest_kept)?);
+    if let Some(oldest_kept) = oldest_kept_stamp(&entries, &kept) {
+        removed.extend(prune_change_segments(&directory.join(CHANGES), oldest_kept)?);
     }
-    Ok(pruned)
+    Ok(())
 }
 
 fn segment_latest_stamp(path: &Path) -> Option<u64> {
@@ -1289,54 +1423,58 @@ fn covered_segments(segments: &[(String, Option<u64>)], oldest_kept: u64) -> Vec
         .collect()
 }
 
-/// Prunes the copies in the bucket at `location` that `retention` does not keep (never one
-/// still under Object Lock), recording each in the manifest, then the shipped change archive
-/// segments the oldest kept copy no longer needs (#316). Returns the objects removed.
-fn prune_bucket(location: &eggdb_s3::client::Location, retention: &Retention, url: &str) -> Result<Vec<String>, String> {
+/// [`prune`] for the bucket at `location`: the copies `retention` does not keep (never one still
+/// under Object Lock), then the segments of each shipped change archive the oldest kept copy no
+/// longer needs (#316). A copy's line under `manifest.d/` goes before the copy does.
+fn prune_bucket(location: &impl PrunableObjects, retention: &Retention, url: &str) -> Pruned {
+    let mut pruned = Pruned::default();
+    pruned.failure = prune_objects(location, retention, url, &mut pruned.removed).err();
+    pruned
+}
+
+fn prune_objects(location: &impl PrunableObjects, retention: &Retention, url: &str, removed: &mut Vec<String>) -> Result<(), String> {
     let entries = bucket_entries(location, url)?;
     let now = now_ms();
     let kept = retention.kept(&entries, now);
-    let mut removed = Vec::new();
-    let mut manifest_lines = String::new();
-    for entry in &entries {
-        let keeps = if entry.differential {
-            entry.base.as_ref().is_some_and(|base| kept.contains(base))
-        } else {
-            kept.contains(&entry.file)
-        };
-        if keeps || entry.locked_until_ms.is_some_and(|until| until > now) {
-            continue;
-        }
-        location.bucket.delete(&location.key(&entry.file))?;
-        manifest_lines.push_str(&JsonObject::new().string("pruned", &entry.file).line());
-        removed.push(entry.file.clone());
-    }
-    if !manifest_lines.is_empty() {
-        let mut manifest_text = location.bucket.get(&location.key(MANIFEST))?.unwrap_or_default();
-        manifest_text.extend_from_slice(manifest_lines.as_bytes());
-        location.bucket.put(&location.key(MANIFEST), &manifest_text)?;
-    }
-    let Some(oldest_kept) = entries.iter().filter(|entry| kept.contains(&entry.file)).filter_map(|entry| entry.stamp).min() else {
-        return Ok(removed);
-    };
-    let prefix = location.key(eggdb::SHIPPED_CHANGES_PREFIX);
-    let mut whole: Vec<String> = location
-        .bucket
-        .list(&prefix)?
+    let mut manifest_text = location.object(MANIFEST)?.unwrap_or_default();
+    let held: Vec<String> = location.keys_under("")?.iter().map(|key| location.name_of(key)).collect();
+    let mut leaving: Vec<String> = pruned_files(&String::from_utf8_lossy(&manifest_text), &entries)
         .into_iter()
-        .filter(|key| key.ends_with(".eggcl"))
+        .filter(|file| held.contains(file))
         .collect();
-    whole.sort();
-    let mut segments = Vec::with_capacity(whole.len());
-    for key in whole {
-        let latest = location.bucket.get(&key)?.and_then(|bytes| eggdb::segment_latest_stamp(&bytes));
-        segments.push((key, latest));
+    let expired: Vec<&Archived> = entries.iter().filter(|entry| !is_kept(entry, &kept, now)).collect();
+    if !expired.is_empty() {
+        for entry in &expired {
+            manifest_text.extend_from_slice(JsonObject::new().string("pruned", &entry.file).line().as_bytes());
+        }
+        location.store(MANIFEST, &manifest_text)?;
+        leaving.extend(expired.iter().map(|entry| entry.file.clone()));
     }
-    for key in covered_segments(&segments, oldest_kept) {
-        location.bucket.delete(&key)?;
-        removed.push(key.strip_prefix(&format!("{}/", location.prefix)).unwrap_or(&key).to_owned());
+    for file in leaving {
+        let locked_line = format!("{LOCKED_MANIFEST}{file}.json");
+        if held.contains(&locked_line) {
+            location.remove(&locked_line)?;
+        }
+        location.remove(&file)?;
+        removed.push(file);
     }
-    Ok(removed)
+    let Some(oldest_kept) = oldest_kept_stamp(&entries, &kept) else {
+        return Ok(());
+    };
+    let mut archives: std::collections::BTreeMap<String, Vec<(String, Option<u64>)>> = std::collections::BTreeMap::new();
+    for name in held.iter().filter(|name| name.starts_with(eggdb::SHIPPED_CHANGES_PREFIX) && name.ends_with(".eggcl")) {
+        let latest = location.object(name)?.and_then(|bytes| eggdb::segment_latest_stamp(&bytes));
+        let archive = name.rsplit_once('/').map_or("", |(archive, _)| archive);
+        archives.entry(archive.to_owned()).or_default().push((name.clone(), latest));
+    }
+    for mut segments in archives.into_values() {
+        segments.sort();
+        for name in covered_segments(&segments, oldest_kept) {
+            location.remove(&name)?;
+            removed.push(name);
+        }
+    }
+    Ok(())
 }
 
 /// Removes the change archive's segments that only hold commits the oldest kept copy already
@@ -1449,7 +1587,7 @@ mod restore_under_failures {
         for seed in 1..=200u64 {
             let faulty = FaultyObjects { objects: objects.clone(), state: Cell::new(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1) };
             let target = directory.join(format!("restored-{seed}.eggdb"));
-            match restore_from_objects(&faulty, "s3://test/archive", None, &target) {
+            match restore_from_objects(&faulty, "s3://test/archive", None, &target, None) {
                 Ok((file, taken_at_ms, _)) => {
                     assert_eq!((file.as_str(), taken_at_ms), ("db-1.eggdb", 1000));
                     assert_eq!(std::fs::read(&target).unwrap(), bytes, "seed {seed}");
@@ -1494,5 +1632,165 @@ mod tests {
         ] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shipped_machines {
+    use super::{ArchiveObjects, LOCKED_MANIFEST, MANIFEST, PrunableObjects, Retention, prune_bucket, restore_shipped, shipped_archive_directory};
+    use eggdb::page_store::{MemoryObjects, ObjectStore};
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    const URL: &str = "s3://test/archive";
+
+    #[derive(Default)]
+    struct TestBucket {
+        objects: Arc<MemoryObjects>,
+        removals_left: Cell<Option<usize>>,
+    }
+
+    impl ArchiveObjects for TestBucket {
+        fn object(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+            self.objects.get(name)
+        }
+
+        fn object_at(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+            self.objects.get(key)
+        }
+
+        fn keys_under(&self, name: &str) -> Result<Vec<String>, String> {
+            Ok(self.objects.names().into_iter().filter(|key| key.starts_with(name)).collect())
+        }
+    }
+
+    impl PrunableObjects for TestBucket {
+        fn name_of(&self, key: &str) -> String {
+            key.to_owned()
+        }
+
+        fn store(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+            self.objects.put(name, bytes)
+        }
+
+        fn remove(&self, name: &str) -> Result<(), String> {
+            if let Some(left) = self.removals_left.get() {
+                self.removals_left.set(Some(left.checked_sub(1).ok_or("connection reset by peer")?));
+            }
+            self.objects.delete(name)
+        }
+    }
+
+    impl TestBucket {
+        fn serve(&self, file: &Path, keys: &[&str], copied: bool) {
+            let options = eggdb::Options::new().archive_changes_to(shipped_archive_directory(file)).ship_changes_to(self.objects.clone());
+            let db = eggdb::Database::open_with(file, options).unwrap();
+            for key in keys {
+                db.put(*key, "value").unwrap();
+            }
+            if copied {
+                let (bytes, report) = db.backup_to_bytes().unwrap();
+                self.add_copy(&bytes, report.stamp.bits());
+            }
+            db.close().unwrap();
+        }
+
+        fn add_copy(&self, bytes: &[u8], stamp: u64) {
+            let mut manifest = self.objects.get(MANIFEST).unwrap().unwrap_or_default();
+            let taken = manifest.iter().filter(|byte| **byte == b'\n').count() + 1;
+            let name = format!("db-{taken}.eggdb");
+            let sha256 = super::hex_of(&eggdb_crypto::sha256(bytes));
+            manifest.extend_from_slice(format!("{{\"file\":\"{name}\",\"taken_at_ms\":{taken},\"sha256\":\"{sha256}\",\"stamp\":{stamp}}}\n").as_bytes());
+            self.objects.put(&name, bytes).unwrap();
+            self.objects.put(MANIFEST, &manifest).unwrap();
+        }
+    }
+
+    fn holds(file: &Path, key: &str) -> bool {
+        eggdb::Database::open_with(file, eggdb::Options::new().read_only(true)).unwrap().get(key).unwrap().is_some()
+    }
+
+    #[test]
+    fn a_second_restore_brings_back_what_both_machines_shipped() {
+        let directory = std::env::temp_dir().join(format!("eggdb-two-machines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let bucket = TestBucket::default();
+        bucket.serve(&directory.join("first.eggdb"), &["copied"], true);
+        bucket.serve(&directory.join("first.eggdb"), &["shipped by the first"], false);
+        let second = directory.join("second.eggdb");
+        assert_eq!(restore_shipped(&bucket, URL, None, &second).unwrap().2, 1);
+        bucket.serve(&second, &["shipped by the second", "and again"], false);
+        let third = directory.join("third.eggdb");
+        assert_eq!(restore_shipped(&bucket, URL, None, &third).unwrap().2, 3);
+        for key in ["copied", "shipped by the first", "shipped by the second", "and again"] {
+            assert!(holds(&third, key), "{key} is missing");
+        }
+        bucket.serve(&third, &["shipped by the third"], true);
+        let fourth = directory.join("fourth.eggdb");
+        assert_eq!(restore_shipped(&bucket, URL, None, &fourth).unwrap().0, "db-2.eggdb");
+        assert!(holds(&fourth, "shipped by the third"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_restore_refuses_when_the_newest_archive_starts_after_every_copy() {
+        let directory = std::env::temp_dir().join(format!("eggdb-lost-archive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let bucket = TestBucket::default();
+        let file = directory.join("first.eggdb");
+        bucket.serve(&file, &["copied"], true);
+        bucket.serve(&file, &["later"], false);
+        std::fs::rename(shipped_archive_directory(&file), directory.join("lost")).unwrap();
+        bucket.serve(&file, &["after the loss"], false);
+        let restored = directory.join("restored.eggdb");
+        let refused = restore_shipped(&bucket, URL, None, &restored).unwrap_err();
+        assert!(refused.contains("commits would be missing"), "{refused}");
+        assert!(!restored.exists());
+        bucket.serve(&file, &[], true);
+        restore_shipped(&bucket, URL, None, &restored).unwrap();
+        assert!(holds(&restored, "later") && holds(&restored, "after the loss"));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_copy_an_earlier_run_recorded_as_pruned_goes_with_the_next_one() {
+        let directory = std::env::temp_dir().join(format!("eggdb-prune-leftover-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut manifest = String::new();
+        for taken in 1..=3 {
+            std::fs::write(directory.join(format!("db-{taken}.eggdb")), "copy").unwrap();
+            manifest.push_str(&format!("{{\"file\":\"db-{taken}.eggdb\",\"taken_at_ms\":{taken},\"sha256\":\"00\",\"stamp\":{taken}}}\n"));
+        }
+        manifest.push_str("{\"pruned\":\"db-1.eggdb\"}\n");
+        std::fs::write(directory.join(MANIFEST), manifest).unwrap();
+        let pruned = super::prune(&directory, &Retention { count: Some(1), days: None });
+        assert_eq!((pruned.removed, pruned.failure), (vec!["db-1.eggdb".to_owned(), "db-2.eggdb".to_owned()], None));
+        assert!(directory.join("db-3.eggdb").exists() && !directory.join("db-1.eggdb").exists());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn pruning_that_stops_halfway_never_lists_a_copy_that_is_gone() {
+        let bucket = TestBucket::default();
+        for copy in 1..=4u8 {
+            bucket.add_copy(&[copy], u64::from(copy));
+        }
+        let locked = r#"{"file":"db-1.eggdb","taken_at_ms":1,"sha256":"00","stamp":1,"locked_until":"2020-01-01T00:00:00Z"}"#;
+        bucket.objects.put(&format!("{LOCKED_MANIFEST}db-1.eggdb.json"), locked.as_bytes()).unwrap();
+        let retention = Retention { count: Some(1), days: None };
+        for allowed in [0, 1, 2] {
+            bucket.removals_left.set(Some(allowed));
+            assert!(prune_bucket(&bucket, &retention, URL).failure.is_some());
+            for entry in super::bucket_entries(&bucket, URL).unwrap() {
+                assert!(bucket.objects.get(&entry.file).unwrap().is_some(), "{} is listed but gone", entry.file);
+            }
+        }
+        bucket.removals_left.set(None);
+        assert!(prune_bucket(&bucket, &retention, URL).failure.is_none());
+        assert_eq!(bucket.objects.names(), ["db-4.eggdb", MANIFEST]);
     }
 }

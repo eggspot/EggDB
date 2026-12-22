@@ -724,6 +724,45 @@ fn snapshot_sql_blocks_on_different_rows_both_commit() {
 }
 
 #[test]
+fn blocks_side_by_side_never_leave_a_row_out_of_an_incremental_view() {
+    use eggdb::sql::{Dialect, Value};
+    let file = TempPath::new("sql-incremental-views-side-by-side");
+    let db = Database::open(file.path()).unwrap();
+    let store = db.sql_store();
+    let mut setup = store.session(Dialect::PostgreSql);
+    for statement in [
+        "CREATE TABLE customers (id integer PRIMARY KEY, name text)",
+        "CREATE TABLE orders (id integer PRIMARY KEY, customer_id integer)",
+        "CREATE INCREMENTAL MATERIALIZED VIEW named_orders AS SELECT o.id AS order_id, c.id AS customer_id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id",
+        "CREATE INCREMENTAL MATERIALIZED VIEW order_counts AS SELECT customer_id, count(*) AS orders FROM orders GROUP BY customer_id",
+    ] {
+        setup.execute(statement, &mut |_| {}).unwrap();
+    }
+    let side_by_side = |one: &str, other: &str| {
+        let mut first = store.session(Dialect::PostgreSql);
+        let mut second = store.session(Dialect::PostgreSql);
+        for session in [&mut first, &mut second] {
+            session.execute("BEGIN ISOLATION LEVEL REPEATABLE READ", &mut |_| {}).unwrap();
+            session.execute("SELECT count(*) FROM orders", &mut |_| {}).unwrap();
+        }
+        first.execute(one, &mut |_| {}).unwrap();
+        let written = second.execute(other, &mut |_| {});
+        first.execute("COMMIT", &mut |_| {}).unwrap();
+        let refused = written.and_then(|_| second.execute("COMMIT", &mut |_| {})).unwrap_err();
+        assert_eq!(refused.state().code(), "40001");
+        let mut again = store.session(Dialect::PostgreSql);
+        again.execute(other, &mut |_| {}).unwrap();
+    };
+    side_by_side("INSERT INTO customers VALUES (1, 'Ada')", "INSERT INTO orders VALUES (10, 1)");
+    side_by_side("INSERT INTO orders VALUES (11, 2)", "INSERT INTO orders VALUES (12, 2)");
+    let mut answers = Vec::new();
+    for query in ["SELECT name FROM named_orders", "SELECT orders FROM order_counts WHERE customer_id = 2"] {
+        setup.execute(query, &mut |result| answers.extend(result.rows)).unwrap();
+    }
+    assert_eq!(answers, vec![vec![Value::Text("Ada".to_owned())], vec![Value::BigInt(2)]]);
+}
+
+#[test]
 fn a_prepared_transaction_survives_a_reopen_and_commits_from_another_session() {
     use eggdb::sql::Dialect;
     let file = TempPath::new("two-phase");
