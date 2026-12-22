@@ -22,7 +22,7 @@ pub enum Strength {
     Tertiary,
 }
 
-struct Table {
+pub(crate) struct Table {
     singles: &'static [u8],
     contractions: &'static [u8],
     sequences: &'static [u8],
@@ -35,7 +35,7 @@ fn word(bytes: &[u8], index: usize) -> Option<u32> {
     bytes.get(at..at + 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn table() -> Option<Table> {
+pub(crate) fn table() -> Option<Table> {
     let rest = TABLE.strip_prefix(MAGIC)?;
     let count = |index: usize| word(rest, index).map(|count| count as usize);
     let (singles, contractions, sequences, elements, implicit) = (count(0)?, count(1)?, count(2)?, count(3)?, count(4)?);
@@ -55,10 +55,10 @@ fn table() -> Option<Table> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct Element {
-    primary: u16,
-    secondary: u16,
-    tertiary: u8,
+pub(crate) struct Element {
+    pub(crate) primary: u16,
+    pub(crate) secondary: u16,
+    pub(crate) tertiary: u8,
 }
 
 fn unpacked(packed: u32) -> Element {
@@ -70,7 +70,7 @@ fn unpacked(packed: u32) -> Element {
 }
 
 impl Table {
-    fn elements_of(&self, entry: u32, out: &mut Vec<Element>) {
+    pub(crate) fn elements_of(&self, entry: u32, out: &mut Vec<Element>) {
         let start = (entry >> 5) as usize;
         for index in start..start + (entry & 0x1F) as usize {
             if let Some(packed) = word(self.elements, index) {
@@ -79,7 +79,7 @@ impl Table {
         }
     }
 
-    fn single(&self, code: u32) -> Option<u32> {
+    pub(crate) fn single(&self, code: u32) -> Option<u32> {
         let rows = self.singles.len() / 8;
         let (mut low, mut high) = (0, rows);
         while low < high {
@@ -94,7 +94,7 @@ impl Table {
         None
     }
 
-    fn longest_contraction(&self, codes: &[u32]) -> Option<(usize, u32)> {
+    pub(crate) fn longest_contraction(&self, codes: &[u32]) -> Option<(usize, u32)> {
         let first = *codes.first()?;
         let rows = self.contractions.len() / 12;
         let first_of = |row: usize| word(self.contractions, row * 3).and_then(|start| word(self.sequences, start as usize));
@@ -147,7 +147,7 @@ fn is_other_han(code: u32) -> bool {
         || (0x30000..=0x323AF).contains(&code)
 }
 
-fn implicit(table: &Table, code: u32, out: &mut Vec<Element>) {
+pub(crate) fn implicit(table: &Table, code: u32, out: &mut Vec<Element>) {
     let (first, second) = match table.implicit_base(code) {
         Some((base, offset)) => (base, offset | 0x8000),
         None => {
@@ -194,16 +194,19 @@ fn elements(text: &str) -> Vec<Element> {
 /// The sort key of `text` at `strength`: comparing keys bytewise orders texts as the Unicode
 /// Collation Algorithm does.
 pub fn sort_key(text: &str, strength: Strength) -> Vec<u8> {
-    let found = elements(text);
+    key_of(&elements(text), strength)
+}
+
+pub(crate) fn key_of(found: &[Element], strength: Strength) -> Vec<u8> {
     let mut key = Vec::with_capacity(found.len() * 6);
-    for element in &found {
+    for element in found {
         if element.primary != 0 {
             key.extend_from_slice(&element.primary.to_be_bytes());
         }
     }
     if strength >= Strength::Secondary {
         key.extend_from_slice(&[0, 0]);
-        for element in &found {
+        for element in found {
             if element.secondary != 0 {
                 key.extend_from_slice(&element.secondary.to_be_bytes());
             }
@@ -211,7 +214,7 @@ pub fn sort_key(text: &str, strength: Strength) -> Vec<u8> {
     }
     if strength >= Strength::Tertiary {
         key.extend_from_slice(&[0, 0]);
-        for element in &found {
+        for element in found {
             if element.tertiary != 0 {
                 key.push(element.tertiary);
             }

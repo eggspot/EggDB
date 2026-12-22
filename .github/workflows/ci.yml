@@ -2298,6 +2298,11 @@ jobs:
           curl --retry 3 -fsSL -o "$RUNNER_TEMP/ucd/allkeys.txt" "https://www.unicode.org/Public/UCA/16.0.0/allkeys.txt"
           python3 -I scripts/unicode/generate_collation.py "$RUNNER_TEMP/ucd/allkeys.txt" "$RUNNER_TEMP/ducet.bin"
           cmp crates/eggdb-text/src/ducet.bin "$RUNNER_TEMP/ducet.bin"
+          for language in zh ja ko; do
+            curl --retry 3 -fsSL -o "$RUNNER_TEMP/ucd/$language.xml" "https://raw.githubusercontent.com/unicode-org/cldr/release-46/common/collation/$language.xml"
+          done
+          python3 -I scripts/unicode/generate_east_asian.py "$RUNNER_TEMP/ucd/zh.xml" "$RUNNER_TEMP/ucd/ja.xml" "$RUNNER_TEMP/ucd/ko.xml" "$RUNNER_TEMP/east_asian.bin"
+          cmp crates/eggdb-text/src/east_asian.bin "$RUNNER_TEMP/east_asian.bin"
           EGGDB_UNICODE_NORMALIZATION_TEST="$RUNNER_TEMP/ucd/NormalizationTest.txt" cargo test -p eggdb-text
 
   compatibility:

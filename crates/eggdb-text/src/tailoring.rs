@@ -8,9 +8,12 @@
 //! point, whose implicit weight is above every letter's, so it sorts after every word that
 //! goes on with the base letter and before the next letter; letters the rules make equal at
 //! the first level keep their difference at the second. Turkish and Azerbaijani also map case
-//! by their dotted and dotless i.
+//! by their dotted and dotless i. Chinese, Japanese and Korean have orders of their own, in the
+//! `east_asian` module.
 
-use crate::{Form, normalize};
+use crate::collation::key_of;
+use crate::east_asian::EastAsian;
+use crate::{Form, Strength, normalize, sort_key};
 
 /// A language whose collation differs from the root one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -54,6 +57,20 @@ pub enum Tailoring {
     Estonian,
     /// Latvian.
     Latvian,
+    /// Chinese by pinyin.
+    ChinesePinyin,
+    /// Chinese by the number of strokes.
+    ChineseStroke,
+    /// Chinese by zhuyin (bopomofo).
+    ChineseZhuyin,
+    /// Chinese in the order of the GB 2312 character set.
+    ChineseGb2312,
+    /// Chinese in the order of the Big5 character set.
+    ChineseBig5,
+    /// Japanese.
+    Japanese,
+    /// Korean.
+    Korean,
 }
 
 const MARK: u32 = 0xE000;
@@ -316,13 +333,61 @@ impl Tailoring {
             "is" => Self::Icelandic,
             "et" => Self::Estonian,
             "lv" => Self::Latvian,
+            "zh" => Self::ChinesePinyin,
+            "yue" => Self::ChineseStroke,
+            "ja" => Self::Japanese,
+            "ko" => Self::Korean,
             _ => return None,
         })
     }
 
+    /// This language's order that CLDR calls `order` (`pinyin`, `stroke`, `phonebk`, ...), or
+    /// `None` when the language has no such order.
+    pub fn with_order(self, order: &str) -> Option<Self> {
+        let is_chinese = matches!(self, Self::ChinesePinyin | Self::ChineseStroke);
+        Some(match order {
+            "standard" => self,
+            "pinyin" if is_chinese => Self::ChinesePinyin,
+            "stroke" if is_chinese => Self::ChineseStroke,
+            "zhuyin" if is_chinese => Self::ChineseZhuyin,
+            "gb2312" | "gb2312han" if is_chinese => Self::ChineseGb2312,
+            "big5han" if is_chinese => Self::ChineseBig5,
+            _ => return None,
+        })
+    }
+
+    fn east_asian(self) -> Option<EastAsian> {
+        Some(match self {
+            Self::ChinesePinyin => EastAsian::Pinyin,
+            Self::ChineseStroke => EastAsian::Stroke,
+            Self::ChineseZhuyin => EastAsian::Zhuyin,
+            Self::ChineseGb2312 => EastAsian::Gb2312,
+            Self::ChineseBig5 => EastAsian::Big5,
+            Self::Japanese => EastAsian::Japanese,
+            Self::Korean => EastAsian::Korean,
+            _ => return None,
+        })
+    }
+
+    /// The sort key of `text` in this language's order at `strength`: comparing keys bytewise
+    /// orders texts as the language does.
+    pub fn sort_key(self, text: &str, strength: Strength) -> Vec<u8> {
+        match self.east_asian().and_then(|order| order.elements(text)) {
+            Some(found) => key_of(&found, strength),
+            None => sort_key(&self.rewritten(text), strength),
+        }
+    }
+
     fn letters(self) -> &'static [Letter] {
         match self {
-            Self::Root => &[],
+            Self::Root
+            | Self::ChinesePinyin
+            | Self::ChineseStroke
+            | Self::ChineseZhuyin
+            | Self::ChineseGb2312
+            | Self::ChineseBig5
+            | Self::Japanese
+            | Self::Korean => &[],
             Self::Swedish | Self::Finnish => &NORDIC_SWEDISH,
             Self::Danish | Self::Norwegian => &NORDIC_DANISH,
             Self::Spanish => &SPANISH,
@@ -375,9 +440,8 @@ impl Tailoring {
         matches!(self, Self::Czech | Self::Slovak)
     }
 
-    /// `text` rewritten so that the root collation orders it as this language does.
-    pub fn rewritten(self, text: &str) -> String {
-        if self == Self::Root {
+    fn rewritten(self, text: &str) -> String {
+        if self.letters().is_empty() {
             return text.to_owned();
         }
         let composed = normalize(text, Form::Nfc);
@@ -462,11 +526,11 @@ impl Tailoring {
 #[cfg(test)]
 mod tests {
     use super::Tailoring;
-    use crate::{Strength, sort_key};
+    use crate::Strength;
 
     fn sorted(tailoring: Tailoring, words: &[&str]) -> Vec<String> {
         let mut words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
-        words.sort_by_key(|word| sort_key(&tailoring.rewritten(word), Strength::Tertiary));
+        words.sort_by_key(|word| tailoring.sort_key(word, Strength::Tertiary));
         words
     }
 

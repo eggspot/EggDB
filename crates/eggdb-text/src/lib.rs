@@ -6,6 +6,7 @@
 //! Algorithm over the default table ([`compare_collated`], [`sort_key`], D1345).
 
 mod collation;
+mod east_asian;
 mod tailoring;
 mod tables;
 

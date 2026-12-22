@@ -2437,7 +2437,14 @@ hold at most 2^27 elements (`54000`) and counts against the session's value limi
   of Swedish, Finnish, Danish, Norwegian, Spanish, Turkish, Azerbaijani, Polish, Czech, Slovak,
   Lithuanian, Hungarian, Croatian, Bosnian, Romanian, Icelandic, Estonian and Latvian
   (`"sv-SE-x-icu"` sorts `å`, `ä`, `ö` after `z`, `"cs-CZ-x-icu"` puts `ch` after `h`, `"hu-x-icu"`
-  puts `cs` after `c`), and German's phone book order `"de-u-co-phonebk-x-icu"` (`ä` as `ae`); `upper` and `lower` of a Turkish or Azerbaijani value map `i` to `İ` and `I` to `ı`;
+  puts `cs` after `c`), German's phone book order `"de-u-co-phonebk-x-icu"` (`ä` as `ae`), and
+  the East Asian orders: Chinese by pinyin (`"zh-x-icu"`, `"zh-Hans-CN-x-icu"`), by strokes
+  (`"zh-Hant-TW-x-icu"`, `"zh_TW.utf8"`, `"zh-u-co-stroke"`), by zhuyin (`"zh-u-co-zhuyin"`) or
+  in the order of a character set (`-u-co-gb2312`, `-u-co-big5han`), Japanese (`"ja-JP-x-icu"`:
+  kana as JIS X 4061 sorts them, `ー` as the vowel it lengthens, then kanji in JIS order) and
+  Korean (`"ko-KR-x-icu"`: a hanja right after the syllable that reads it); an ideograph CLDR's
+  lists leave out sorts after the listed ones. `upper` and `lower` of a Turkish or Azerbaijani value map
+  `i` to `İ` and `I` to `ı`;
   any other collation is `42704`, a non-text operand `42804`; and type names written
   `pg_catalog.int4` (another schema is `42704`). An index column may name a linguistic
   collation (`CREATE UNIQUE INDEX ON users (email COLLATE "und-u-ks-level2")`): its entries
