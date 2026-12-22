@@ -567,8 +567,17 @@ impl ColumnGrant {
 
 /// Every stored column grant, in table, grantee and then column order.
 pub(crate) fn every_column_grant(reader: &dyn KeyValueRead) -> SqlResult<Vec<ColumnGrant>> {
+    every_column_record(reader, COLUMN_GRANT_SPACE)
+}
+
+/// Every stored column denial (SQL Server's `DENY`), its `privileges` the denied ones.
+pub(crate) fn every_column_denial(reader: &dyn KeyValueRead) -> SqlResult<Vec<ColumnGrant>> {
+    every_column_record(reader, COLUMN_DENY_SPACE)
+}
+
+fn every_column_record(reader: &dyn KeyValueRead, space: u8) -> SqlResult<Vec<ColumnGrant>> {
     let mut prefix = NAMESPACE.to_vec();
-    prefix.push(COLUMN_GRANT_SPACE);
+    prefix.push(space);
     let mut grants = Vec::new();
     let mut damaged = false;
     reader.scan(

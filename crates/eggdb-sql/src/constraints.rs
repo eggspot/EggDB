@@ -1165,6 +1165,11 @@ pub(crate) fn define_check(
     text: &str,
     dialect: Dialect,
 ) -> SqlResult<usize> {
+    let carried = crate::foreign_expressions::unwrapped(expr)?;
+    let (expr, text, dialect) = match &carried {
+        Some((expr, text, dialect)) => (expr, text.as_str(), *dialect),
+        None => (expr, text, dialect),
+    };
     if let Some(name) = &spec.name {
         check_identifier(name)?;
     }

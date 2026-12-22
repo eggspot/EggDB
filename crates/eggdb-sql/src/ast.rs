@@ -239,6 +239,9 @@ pub(crate) struct CallRoutine {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DoBlock {
     pub(crate) code: String,
+    /// The dialect `DO LANGUAGE mysql` and the like run the code in, as a script of that
+    /// dialect's own statements.
+    pub(crate) dialect: Option<crate::dialect::Dialect>,
     pub(crate) position: usize,
 }
 
@@ -1125,6 +1128,10 @@ pub(crate) enum AlterAction {
     /// `SET (name = value, ...)` (a value) or `RESET (name, ...)` (none) of the table's own
     /// settings (#143).
     TableSettings(Vec<(String, Option<String>)>),
+    EngineColumnOption {
+        column: Name,
+        option: EngineColumnOption,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1589,12 +1596,27 @@ pub(crate) struct ColumnDefinition {
     pub(crate) generated: Option<GenerationSpec>,
 }
 
+/// What `ALTER TABLE ... ALTER COLUMN ... SET (eggdb.<option> = ...)` gives a column: what other
+/// dialects declare with the column and PostgreSQL has no words for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum EngineColumnOption {
+    /// `eggdb.auto_increment = '<seed> <increment> [always | by default | by default on null]'`.
+    AutoIncrement {
+        seed: crate::encoding::IdentitySeed,
+        generation: Option<crate::encoding::IdentityGeneration>,
+    },
+    /// `eggdb.on_update_current_timestamp = true`.
+    StampOnUpdate(bool),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GenerationSpec {
     pub(crate) expr: Expr,
     pub(crate) text: String,
     pub(crate) stored: bool,
     pub(crate) type_given: bool,
+    /// The dialect the expression is written in, when it is not the statement's own.
+    pub(crate) dialect: Option<crate::dialect::Dialect>,
     pub(crate) position: usize,
 }
 

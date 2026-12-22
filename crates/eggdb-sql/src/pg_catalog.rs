@@ -42,6 +42,7 @@ pub(crate) use oids::{
 };
 pub(crate) use privilege_inquiry::is_inquiry as is_privilege_inquiry;
 pub(crate) use relations::{generated_rows, hashed_oid};
+pub(crate) use routines::{definition_text as routine_definition_text, dollar_quote_tag, setting_value};
 pub(crate) use relations::{index_columns, index_is_unique, index_sort_options};
 pub(crate) use snapshot::{
     CatalogSnapshot, ConstraintSource, IndexSource, PackageEntry, RelationEntry, RelationKind,

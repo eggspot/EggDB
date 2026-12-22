@@ -234,9 +234,14 @@ impl<'t> Parser<'t> {
         let start = self.position();
         self.at += 1;
         let mut language = None;
+        let mut dialect = None;
         let mut code = None;
         loop {
-            if language.is_none() && self.take_word("language") {
+            if language.is_none() && dialect.is_none() && self.take_word("language") {
+                dialect = self.script_dialect();
+                if dialect.is_some() {
+                    continue;
+                }
                 language = Some((self.position(), self.routine_language()?));
                 continue;
             }
@@ -258,7 +263,18 @@ impl<'t> Parser<'t> {
         let Some((code, position)) = code else {
             return Err(SqlError::syntax("no inline code specified", start));
         };
-        Ok(Statement::Do(DoBlock { code, position }))
+        Ok(Statement::Do(DoBlock { code, dialect, position }))
+    }
+
+    fn script_dialect(&mut self) -> Option<Dialect> {
+        let dialect = match self.peek_kind() {
+            TokenKind::Word(word) => Dialect::named(word.as_ref()),
+            TokenKind::String(text) => Dialect::named(text.as_ref()),
+            _ => None,
+        }
+        .filter(|dialect| *dialect != Dialect::PostgreSql)?;
+        self.at += 1;
+        Some(dialect)
     }
 
     fn names_routine_kind_at(&self, ahead: usize) -> bool {

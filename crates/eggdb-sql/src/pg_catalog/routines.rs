@@ -154,7 +154,8 @@ fn return_type_name(returned: &ReturnType) -> String {
         ReturnType::EventTrigger => "event_trigger".to_owned(),
         ReturnType::Record => "record".to_owned(),
         ReturnType::Type(sql_type) => type_shown(*sql_type),
-        ReturnType::Relation(name) => crate::schemas::display(name),
+        ReturnType::Relation(name) if crate::schemas::is_qualified(name) => crate::schemas::sql_name(name),
+        ReturnType::Relation(name) => quote_ident(name),
     }
 }
 
@@ -214,7 +215,7 @@ pub(crate) fn function_arguments(definition: &RoutineDefinition, list: ArgumentL
         .join(", ")
 }
 
-fn dollar_quote_tag(body: &str, base: &str) -> String {
+pub(crate) fn dollar_quote_tag(body: &str, base: &str) -> String {
     let mut tag = base.to_owned();
     let mut suffix = 0usize;
     while body.contains(&format!("${tag}$")) {
@@ -224,21 +225,47 @@ fn dollar_quote_tag(body: &str, base: &str) -> String {
     tag
 }
 
-fn setting_values(value: &str) -> String {
-    value
-        .split(',')
-        .map(|item| format!("'{}'", item.trim().replace('\'', "''")))
+const LIST_SETTINGS: [&str; 6] = [
+    "search_path",
+    "datestyle",
+    "temp_tablespaces",
+    "session_preload_libraries",
+    "shared_preload_libraries",
+    "local_preload_libraries",
+];
+
+fn list_item(item: &str) -> String {
+    let item = item.trim();
+    match item.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => item.to_owned(),
+    }
+}
+
+/// `value` as `SET name TO` takes it: one string, or a list of them for a setting that is one.
+pub(crate) fn setting_value(name: &str, value: &str) -> String {
+    let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    if !LIST_SETTINGS.iter().any(|list| name.eq_ignore_ascii_case(list)) {
+        return literal(value);
+    }
+    crate::incremental_views::split_top_level(value)
+        .iter()
+        .map(|item| literal(&list_item(item)))
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 pub(crate) fn function_definition(routine: &RoutineEntry) -> String {
-    let definition = &routine.definition;
+    definition_text(&routine.definition, &routine.schema, &routine.name)
+}
+
+/// The `CREATE OR REPLACE` statement that makes the routine `name` of `schema`.
+pub(crate) fn definition_text(definition: &RoutineDefinition, schema: &str, name: &str) -> String {
     let mut text = format!(
         "CREATE OR REPLACE {} {}.{}({})\n",
         definition.kind.keyword(),
-        quote_ident(&routine.schema),
-        quote_ident(&routine.name),
+        quote_ident(schema),
+        quote_ident(name),
         function_arguments(definition, ArgumentList::WithDefaults)
     );
     if let Some(result) = function_result(definition) {
@@ -255,7 +282,7 @@ pub(crate) fn function_definition(routine: &RoutineEntry) -> String {
         text.push_str(" SECURITY DEFINER\n");
     }
     for (name, value) in &definition.settings {
-        text.push_str(&format!(" SET {name} TO {}\n", setting_values(value)));
+        text.push_str(&format!(" SET {name} TO {}\n", setting_value(name, value)));
     }
     let tag = dollar_quote_tag(&definition.body, definition.kind.noun());
     text.push_str(&format!("AS ${tag}${}${tag}$\n", definition.body));

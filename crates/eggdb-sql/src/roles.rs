@@ -1081,6 +1081,30 @@ pub(crate) fn every_grant(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableGrant
     Ok(grants)
 }
 
+/// Every table denial (SQL Server's `DENY`), its `privileges` the denied ones.
+pub(crate) fn every_denial(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableGrant>> {
+    let mut prefix = NAMESPACE.to_vec();
+    prefix.push(DENY_SPACE);
+    let mut denials = Vec::new();
+    reader.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |key, value| {
+        let rest = key.get(prefix.len()..).unwrap_or_default();
+        let Some(split) = rest.iter().rposition(|byte| *byte == 0) else {
+            return Err(crate::encoding::corrupt("denied privileges"));
+        };
+        let [RECORD_VERSION, denied] = value else {
+            return Err(crate::encoding::corrupt("denied privileges"));
+        };
+        denials.push(TableGrant {
+            table: String::from_utf8_lossy(&rest[..split]).into_owned(),
+            grantee: String::from_utf8_lossy(&rest[split + 1..]).into_owned(),
+            privileges: *denied,
+            grantable: 0,
+        });
+        Ok(true)
+    })?;
+    Ok(denials)
+}
+
 /// What a `GRANT` or `REVOKE` of table privileges does: grants them (with the right to grant
 /// them on when `grant_option`), revokes them, or (`REVOKE GRANT OPTION FOR`) revokes only the
 /// right to grant them on.
@@ -1514,11 +1538,11 @@ pub(crate) use role_settings::{
 };
 pub(crate) use object_grants::{
     OBJECT_GRANT_SPACE, ObjectChange, ObjectKind, ObjectPrivilege, forget as forget_object_grants,
-    check_execute, grants_on as object_grants_on, holds as holds_object_grant, sequence_privileges,
+    check_execute, every_object_grant, grants_on as object_grants_on, holds as holds_object_grant, sequence_privileges,
 };
 pub(crate) use columns::{
     COLUMN_DENY_SPACE, COLUMN_GRANT_SPACE, COLUMN_PRIVILEGES, ColumnGrant, ColumnReach, check_columns,
-    column_grant_target, column_privilege_reach, column_reach, every_column_grant, forget_column,
+    column_grant_target, column_privilege_reach, column_reach, every_column_denial, every_column_grant, forget_column,
     move_column, move_table, relation_columns,
 };
 

@@ -269,7 +269,7 @@ fn references(reader: &dyn KeyValueRead, tables: &mut TableCache, view: &Materia
     }
 }
 
-fn every_with_references(reader: &dyn KeyValueRead, tables: &mut TableCache) -> SqlResult<Vec<(MaterializedView, Vec<String>)>> {
+pub(crate) fn every_with_references(reader: &dyn KeyValueRead, tables: &mut TableCache) -> SqlResult<Vec<(MaterializedView, Vec<String>)>> {
     every(reader)?
         .into_iter()
         .map(|view| references(reader, tables, &view).map(|references| (view, references)))
@@ -338,7 +338,7 @@ pub(crate) fn readers_of(reader: &dyn KeyValueRead, tables: &mut TableCache, tab
     Ok(readers)
 }
 
-fn is_incremental(reader: &dyn KeyValueRead, internal: &str) -> SqlResult<bool> {
+pub(crate) fn is_incremental(reader: &dyn KeyValueRead, internal: &str) -> SqlResult<bool> {
     let in_public = schema_of(internal) == DEFAULT_SCHEMA;
     let names = [sql_name(internal), base_name(internal).to_owned()];
     let names = if in_public { &names[..] } else { &names[..1] };

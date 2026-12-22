@@ -229,6 +229,17 @@ pub(crate) fn drop_mask(writer: &mut dyn KeyValueWrite, table: &str, column: &st
 }
 
 /// Every mask of every table.
+/// The roles `GRANT UNMASK` lets read masked columns as they are.
+pub(crate) fn every_unmasked_role(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
+    let start = space(UNMASK_RECORDS);
+    let mut roles = Vec::new();
+    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, _| {
+        roles.push(String::from_utf8_lossy(&key[start.len()..]).into_owned());
+        Ok(true)
+    })?;
+    Ok(roles)
+}
+
 pub(crate) fn every_mask(reader: &dyn KeyValueRead) -> SqlResult<Vec<ColumnMask>> {
     let start = space(MASK_RECORDS);
     let end = prefix_end(&start);

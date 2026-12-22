@@ -620,6 +620,59 @@ impl Catalog {
     }
 }
 
+impl Catalog {
+    /// The statements that make every dictionary and configuration the database defines, each
+    /// after the ones it uses.
+    pub(crate) fn creation_statements(&self) -> Vec<String> {
+        use crate::dump::sql_string;
+        use crate::pg_keywords::quote_ident;
+        let (thesauruses, plain): (Vec<_>, Vec<_>) = self
+            .dictionaries
+            .iter()
+            .partition(|(_, stored)| stored.template == Template::Thesaurus);
+        let mut statements: Vec<String> = plain
+            .into_iter()
+            .chain(thesauruses)
+            .map(|(name, stored)| {
+                let options: String = stored
+                    .options
+                    .iter()
+                    .map(|(option, value)| format!(", {} = {}", quote_ident(option), sql_string(value)))
+                    .collect();
+                format!(
+                    "CREATE TEXT SEARCH DICTIONARY {} (TEMPLATE = {}{options});",
+                    quote_ident(name),
+                    stored.template.name()
+                )
+            })
+            .collect();
+        for (name, stored) in &self.configurations {
+            let name = quote_ident(name);
+            if stored.segments {
+                statements.push(format!("CREATE TEXT SEARCH CONFIGURATION {name} (COPY = cjk);"));
+                let copied = built_in_configuration("cjk").unwrap_or_default();
+                for token_type in copied.mappings.keys() {
+                    statements.push(format!(
+                        "ALTER TEXT SEARCH CONFIGURATION {name} DROP MAPPING IF EXISTS FOR {};",
+                        quote_ident(token_type)
+                    ));
+                }
+            } else {
+                statements.push(format!("CREATE TEXT SEARCH CONFIGURATION {name} (PARSER = \"default\");"));
+            }
+            for (token_type, dictionaries) in &stored.mappings {
+                let dictionaries: Vec<String> = dictionaries.iter().map(|dictionary| quote_ident(base(dictionary))).collect();
+                statements.push(format!(
+                    "ALTER TEXT SEARCH CONFIGURATION {name} ADD MAPPING FOR {} WITH {};",
+                    quote_ident(token_type),
+                    dictionaries.join(", ")
+                ));
+            }
+        }
+        statements
+    }
+}
+
 fn missing(kind: TextSearchKind, name: &str) -> SqlError {
     SqlError::new(
         SqlState::UNDEFINED_OBJECT,

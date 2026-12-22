@@ -414,8 +414,8 @@ fn the_text_report_counts_lists_and_gives_a_verdict() {
         "  skipped         1 (function 1)\n",
         "  ignored         4 (OWNER TO 1, GRANT 1, SET 1, meta-commands 1)\n",
         "rows per table\n  app.t  2\n",
-        "skipped (not in EggDB yet; docs/roadmap.md)\n  line 9  function f()   routines in languages other than SQL and PL/pgSQL come later\n",
-        "  OWNER TO    1 statement (EggDB has no roles yet)\n",
+        "skipped (EggDB does not have them)\n  line 9  function f()   EggDB runs routines in SQL, PL/pgSQL and WebAssembly\n",
+        "  OWNER TO    1 statement (--roles restores roles, owners and grants)\n",
         "  \\connect    line 1 (one database per file)\n",
         "ok: every table and row of the dump is in ",
     ] {

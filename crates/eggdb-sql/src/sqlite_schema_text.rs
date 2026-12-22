@@ -329,6 +329,7 @@ impl AlteredTexts {
                 AlterAction::Accepted
                 | AlterAction::OwnerTo(_)
                 | AlterAction::TableSettings(_)
+                | AlterAction::EngineColumnOption { .. }
                 | AlterAction::SystemVersioning(_)
                 | AlterAction::SystemPeriod { .. }
                 | AlterAction::SystemVersioningOn { .. } => {}

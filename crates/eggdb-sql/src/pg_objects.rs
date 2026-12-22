@@ -977,6 +977,8 @@ pub(crate) struct StoredOperator {
     pub(crate) left: Option<String>,
     pub(crate) right: Option<String>,
     pub(crate) function: String,
+    pub(crate) commutator: Option<String>,
+    pub(crate) negator: Option<String>,
 }
 
 pub(crate) fn every_operator(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredOperator>> {
@@ -992,6 +994,68 @@ pub(crate) fn every_operator(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredO
                 left,
                 right,
                 function: parts.first().cloned().unwrap_or_default(),
+                commutator: parts.get(1).filter(|symbol| !symbol.is_empty()).cloned(),
+                negator: parts.get(2).filter(|symbol| !symbol.is_empty()).cloned(),
+            })
+        })
+        .collect())
+}
+
+/// The operator families made by a statement of their own, as `(name, access method)`.
+pub(crate) fn every_operator_family(reader: &dyn KeyValueRead) -> SqlResult<Vec<(String, String)>> {
+    Ok(entries(reader, OPERATOR_FAMILY)?
+        .into_iter()
+        .filter_map(|(key, _)| {
+            let (method, name) = key.split_once('\0')?;
+            Some((name.to_owned(), method.to_owned()))
+        })
+        .collect())
+}
+
+/// A user conversion between two encodings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredConversion {
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) target: String,
+    pub(crate) function: String,
+    pub(crate) default: bool,
+}
+
+pub(crate) fn every_conversion(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredConversion>> {
+    Ok(entries(reader, CONVERSION)?
+        .into_iter()
+        .map(|(name, parts)| StoredConversion {
+            name,
+            source: parts.first().cloned().unwrap_or_default(),
+            target: parts.get(1).cloned().unwrap_or_default(),
+            function: parts.get(2).cloned().unwrap_or_default(),
+            default: parts.get(3).map(String::as_str) == Some("t"),
+        })
+        .collect())
+}
+
+/// A user transform; its functions are kept as `CREATE TRANSFORM` named them, with their
+/// argument types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredTransform {
+    pub(crate) type_name: String,
+    pub(crate) language: String,
+    pub(crate) from_sql: Option<String>,
+    pub(crate) to_sql: Option<String>,
+}
+
+pub(crate) fn every_transform(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredTransform>> {
+    let given = |parts: &[String], at: usize| parts.get(at).filter(|function| !function.is_empty()).cloned();
+    Ok(entries(reader, TRANSFORM)?
+        .into_iter()
+        .filter_map(|(key, parts)| {
+            let (type_name, language) = key.split_once('\0')?;
+            Some(StoredTransform {
+                type_name: type_name.to_owned(),
+                language: language.to_owned(),
+                from_sql: given(&parts, 0),
+                to_sql: given(&parts, 1),
             })
         })
         .collect())

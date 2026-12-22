@@ -529,15 +529,22 @@ pub(crate) fn every_large_object(reader: &dyn KeyValueRead) -> SqlResult<Vec<Sto
 
 /// Every page of every large object, for `pg_largeobject`.
 pub(crate) fn every_page(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredPage>> {
-    let start = prefix(PAGE);
     let mut found = Vec::new();
-    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, value| {
-        found.push(StoredPage {
-            oid: decode_number(key, start.len()),
-            page: decode_number(key, start.len() + 4),
-            bytes: value.to_vec(),
-        });
-        Ok(true)
+    visit_pages(reader, &mut |oid, page, bytes| {
+        found.push(StoredPage { oid, page, bytes: bytes.to_vec() });
+        Ok(())
     })?;
     Ok(found)
+}
+
+/// Hands every page of every large object to `visit`, one at a time: the object, the page's
+/// number and its bytes.
+pub(crate) fn visit_pages(
+    reader: &dyn KeyValueRead,
+    visit: &mut dyn FnMut(u32, u32, &[u8]) -> SqlResult<()>,
+) -> SqlResult<()> {
+    let start = prefix(PAGE);
+    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, value| {
+        visit(decode_number(key, start.len()), decode_number(key, start.len() + 4), value).map(|()| true)
+    })
 }

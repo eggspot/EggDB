@@ -1,7 +1,7 @@
 use super::Parser;
 use crate::ast::{
     AlterAction, AlterSequence, AlterTable, ColumnDefinition, ColumnPlacement, ConstraintKind,
-    ConstraintSpec, CreateSequence, ForeignKeySpec, Name, ReferentialAction, SequenceOptions,
+    ConstraintSpec, CreateSequence, EngineColumnOption, ForeignKeySpec, Name, ReferentialAction, SequenceOptions,
     Statement,
 };
 use crate::encoding::{IdentityGeneration, IdentitySeed, integer_type_range};
@@ -34,6 +34,23 @@ impl ConstraintTail {
 pub(super) enum PostgresqlIdentity {
     Counted(Option<IdentitySeed>),
     OwnedSequence,
+}
+
+fn auto_increment_option(value: &str) -> Option<EngineColumnOption> {
+    let mut words = value.splitn(3, ' ');
+    let seed = words.next()?.parse().ok()?;
+    let increment = words.next()?.parse().ok().filter(|increment| *increment != 0)?;
+    let generation = match words.next() {
+        None => None,
+        Some("always") => Some(IdentityGeneration::Always),
+        Some("by default") => Some(IdentityGeneration::ByDefault),
+        Some("by default on null") => Some(IdentityGeneration::ByDefaultOnNull),
+        Some(_) => return None,
+    };
+    Some(EngineColumnOption::AutoIncrement {
+        seed: crate::encoding::IdentitySeed { seed, increment },
+        generation,
+    })
 }
 
 pub(super) fn postgresql_identity(
@@ -1302,6 +1319,9 @@ impl Parser<'_> {
             if self.postgresql() && self.at_identity_option() {
                 return self.alter_identity_action(column, true);
             }
+            if self.postgresql() && self.peek_kind() == &TokenKind::LeftParen && self.is_word_at(1, "eggdb") {
+                return self.engine_column_option(column);
+            }
             if self.postgresql() && self.take_word("expression") {
                 self.expect_word("as")?;
                 let position = self.position();
@@ -1321,6 +1341,7 @@ impl Parser<'_> {
                         text,
                         stored: true,
                         type_given: true,
+                        dialect: None,
                         position,
                     },
                 });
@@ -1372,6 +1393,38 @@ impl Parser<'_> {
             return self.add_identity_action(column);
         }
         Err(self.unexpected())
+    }
+
+    fn engine_column_option(&mut self, column: Name) -> SqlResult<AlterAction> {
+        self.expect(&TokenKind::LeftParen)?;
+        self.expect_word("eggdb")?;
+        self.expect(&TokenKind::Dot)?;
+        let position = self.position();
+        let name = self.label()?.to_ascii_lowercase();
+        if !self.take_operator("=") {
+            return Err(self.unexpected());
+        }
+        let value = match self.peek_kind() {
+            TokenKind::String(text) | TokenKind::Word(text) => text.to_string(),
+            _ => return Err(self.unexpected()),
+        };
+        self.at += 1;
+        self.expect(&TokenKind::RightParen)?;
+        let option = match (name.as_str(), value.to_ascii_lowercase().as_str()) {
+            ("auto_increment", value) => auto_increment_option(value),
+            ("on_update_current_timestamp", "true" | "on") => Some(EngineColumnOption::StampOnUpdate(true)),
+            ("on_update_current_timestamp", "false" | "off") => Some(EngineColumnOption::StampOnUpdate(false)),
+            _ => None,
+        };
+        let option = option.ok_or_else(|| {
+            SqlError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("\"{value}\" is not a value of the column option eggdb.{name}"),
+            )
+            .with_hint("EggDB has eggdb.auto_increment = '<seed> <increment> [always | by default | by default on null]' and eggdb.on_update_current_timestamp = true or false.")
+            .at(position)
+        })?;
+        Ok(AlterAction::EngineColumnOption { column, option })
     }
 
     fn add_identity_action(&mut self, column: Name) -> SqlResult<AlterAction> {

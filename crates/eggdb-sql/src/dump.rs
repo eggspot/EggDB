@@ -6,6 +6,8 @@ use crate::session::Session;
 use crate::types::{SqlType, Value};
 use std::io::Write;
 
+mod postgresql;
+
 const ROWS_PER_INSERT: usize = 100;
 
 /// Whether `key` is one of the keys SQL keeps its catalog, rows and indexes under in a
@@ -24,7 +26,7 @@ pub struct DumpReport {
     pub rows: u64,
     /// Secondary indexes written.
     pub indexes: u64,
-    /// Views not written: the catalog does not keep a view's text in a form to write back yet.
+    /// Views left out of a dump in another dialect than PostgreSQL's.
     pub views_skipped: u64,
     /// Sequences written.
     pub sequences: u64,
@@ -40,99 +42,42 @@ pub struct DumpReport {
     pub routines: u64,
     /// Triggers written, after the rows so loading fires none.
     pub triggers: u64,
+    /// Schemas written, other than `public`.
+    pub schemas: u64,
+    /// User types written: enums, composites, ranges and domains.
+    pub types: u64,
+    /// Materialized views written, by their queries.
+    pub materialized_views: u64,
+    /// Row security policies written.
+    pub policies: u64,
+    /// Every other object written, such as operators, collations, publications and large objects.
+    pub objects: u64,
+    /// What the database holds that no statement can say, each a `-- not written:` line.
+    pub notes: u64,
 }
 
-fn sql_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
-
-fn write_roles(session: &mut Session<'_>, out: &mut dyn Write, report: &mut DumpReport) -> SqlResult<()> {
-    let roles = session.read(|reader, _| crate::roles::stored_roles(reader))?;
-    for role in &roles {
-        let mut options = Vec::new();
-        if role.superuser {
-            options.push("SUPERUSER".to_owned());
-        }
-        if role.create_database {
-            options.push("CREATEDB".to_owned());
-        }
-        options.push(if role.login { "LOGIN" } else { "NOLOGIN" }.to_owned());
-        if let Some(verifier) = &role.scram_verifier {
-            options.push(format!("PASSWORD {}", sql_literal(verifier)));
-        }
-        writeln!(out, "CREATE ROLE {} {};", name_in(Dialect::PostgreSql, &role.name), options.join(" ")).map_err(io_error)?;
-        report.roles += 1;
-    }
-    for role in &roles {
-        for parent in &role.member_of {
-            writeln!(out, "GRANT {} TO {};", name_in(Dialect::PostgreSql, parent), name_in(Dialect::PostgreSql, &role.name)).map_err(io_error)?;
-        }
-    }
-    Ok(())
-}
-
-fn write_grants(session: &mut Session<'_>, out: &mut dyn Write, report: &mut DumpReport) -> SqlResult<()> {
-    let rows = query_rows(
-        session,
-        "SELECT grantee, table_schema, table_name, privilege_type FROM information_schema.role_table_grants WHERE table_schema NOT IN ('pg_catalog', 'information_schema') ORDER BY table_schema, table_name, grantee, privilege_type",
-    )?;
-    let roles: Vec<String> = session.read(|reader, _| crate::roles::stored_roles(reader))?.into_iter().map(|role| role.name).collect();
-    for row in rows {
-        let grantee = text_at(&row, 0);
-        if !roles.contains(&grantee) && grantee != "PUBLIC" {
-            continue;
-        }
-        let schema = text_at(&row, 1);
-        let table = if schema == crate::schemas::DEFAULT_SCHEMA {
-            name_in(Dialect::PostgreSql, &text_at(&row, 2))
-        } else {
-            format!("{}.{}", name_in(Dialect::PostgreSql, &schema), name_in(Dialect::PostgreSql, &text_at(&row, 2)))
-        };
-        let grantee = if grantee == "PUBLIC" { grantee } else { name_in(Dialect::PostgreSql, &grantee) };
-        writeln!(out, "GRANT {} ON {table} TO {grantee};", text_at(&row, 3)).map_err(io_error)?;
-        report.grants += 1;
-    }
-    Ok(())
-}
-
-fn statement_text(text: &str) -> String {
-    let trimmed = text.trim().trim_end_matches(';').trim_end();
-    format!("{trimmed};")
-}
-
-fn write_routines(session: &mut Session<'_>, out: &mut dyn Write, report: &mut DumpReport) -> SqlResult<()> {
-    let named = session.read(|reader, _| crate::routines::every_routine(reader))?;
-    for routines in named {
-        for routine in routines.routines.iter().filter(|routine| routine.dialect == Dialect::PostgreSql) {
-            writeln!(out, "\n{}", statement_text(&routine.text)).map_err(io_error)?;
-            report.routines += 1;
+impl DumpReport {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            tables: self.tables + other.tables,
+            rows: self.rows + other.rows,
+            indexes: self.indexes + other.indexes,
+            views_skipped: self.views_skipped + other.views_skipped,
+            sequences: self.sequences + other.sequences,
+            constraints: self.constraints + other.constraints,
+            views: self.views + other.views,
+            roles: self.roles + other.roles,
+            grants: self.grants + other.grants,
+            routines: self.routines + other.routines,
+            triggers: self.triggers + other.triggers,
+            schemas: self.schemas + other.schemas,
+            types: self.types + other.types,
+            materialized_views: self.materialized_views + other.materialized_views,
+            policies: self.policies + other.policies,
+            objects: self.objects + other.objects,
+            notes: self.notes + other.notes,
         }
     }
-    Ok(())
-}
-
-fn write_triggers(session: &mut Session<'_>, out: &mut dyn Write, report: &mut DumpReport) -> SqlResult<()> {
-    let tables = session.read(|reader, _| crate::triggers::every_trigger(reader))?;
-    for table in tables {
-        for trigger in table.triggers.iter().filter(|trigger| trigger.dialect == Dialect::PostgreSql) {
-            writeln!(out, "\n{}", statement_text(&trigger.text)).map_err(io_error)?;
-            report.triggers += 1;
-        }
-    }
-    Ok(())
-}
-
-fn query_rows(session: &mut Session<'_>, text: &str) -> SqlResult<Vec<Vec<Value>>> {
-    let mut rows = Vec::new();
-    session.execute(text, &mut |result| rows.extend(result.rows))?;
-    Ok(rows)
-}
-
-fn text_at(row: &[Value], at: usize) -> String {
-    row.get(at)
-        .and_then(Value::character_text)
-        .map(str::to_owned)
-        .unwrap_or_default()
 }
 
 fn qualified_in_postgresql(internal: &str) -> String {
@@ -147,94 +92,6 @@ fn qualified_in_postgresql(internal: &str) -> String {
             name_in(Dialect::PostgreSql, base)
         )
     }
-}
-
-fn write_sequences(
-    session: &mut Session<'_>,
-    out: &mut dyn Write,
-    report: &mut DumpReport,
-) -> SqlResult<()> {
-    let sequences = session.read(|reader, _| crate::sequences::every_sequence(reader))?;
-    for (name, sequence) in sequences {
-        let shown = qualified_in_postgresql(&name);
-        writeln!(
-            out,
-            "CREATE SEQUENCE {shown} AS {} INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {} CACHE {}{};",
-            sequence.sql_type.name(),
-            sequence.increment,
-            sequence.min,
-            sequence.max,
-            sequence.start,
-            sequence.cache.max(1),
-            if sequence.cycle { " CYCLE" } else { "" }
-        )
-        .map_err(io_error)?;
-        writeln!(
-            out,
-            "SELECT pg_catalog.setval({}, {}, {});",
-            sql_string(&shown),
-            sequence.last_value,
-            sequence.is_called
-        )
-        .map_err(io_error)?;
-        report.sequences += 1;
-    }
-    Ok(())
-}
-
-fn write_constraints(
-    session: &mut Session<'_>,
-    out: &mut dyn Write,
-    report: &mut DumpReport,
-) -> SqlResult<()> {
-    let rows = query_rows(
-        session,
-        "SELECT conrelid::regclass::text, conname, pg_catalog.pg_get_constraintdef(oid), contype FROM pg_catalog.pg_constraint WHERE contype IN ('c', 'f') ORDER BY contype, conname",
-    )?;
-    for row in rows {
-        writeln!(
-            out,
-            "ALTER TABLE {} ADD CONSTRAINT {} {};",
-            text_at(&row, 0),
-            name_in(Dialect::PostgreSql, &text_at(&row, 1)),
-            text_at(&row, 2)
-        )
-        .map_err(io_error)?;
-        report.constraints += 1;
-    }
-    Ok(())
-}
-
-fn write_views(
-    session: &mut Session<'_>,
-    out: &mut dyn Write,
-    report: &mut DumpReport,
-) -> SqlResult<()> {
-    let rows = query_rows(
-        session,
-        "SELECT schemaname, viewname, definition FROM pg_catalog.pg_views WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
-    )?;
-    for row in rows {
-        let schema = text_at(&row, 0);
-        let name = if schema == crate::schemas::DEFAULT_SCHEMA {
-            name_in(Dialect::PostgreSql, &text_at(&row, 1))
-        } else {
-            format!(
-                "{}.{}",
-                name_in(Dialect::PostgreSql, &schema),
-                name_in(Dialect::PostgreSql, &text_at(&row, 1))
-            )
-        };
-        let definition = text_at(&row, 2);
-        writeln!(
-            out,
-            "\nCREATE VIEW {name} AS\n{};",
-            definition.trim().trim_end_matches(';')
-        )
-        .map_err(io_error)?;
-        report.views += 1;
-    }
-    Ok(())
 }
 
 fn write_comments(
@@ -502,14 +359,18 @@ fn write_rows(
     Ok(())
 }
 
-/// Writes every table of the database as plain SQL in `dialect`: `CREATE TABLE`, the rows as
-/// `INSERT` statements, then the secondary indexes, so that dialect's own client, or `eggdb
-/// restore`, loads it into an empty database. Views are counted, not written.
+/// Writes the database as plain SQL in `dialect`, so that dialect's own client, or `eggdb
+/// restore`, loads it into an empty database. In PostgreSQL's dialect it holds every object of
+/// the database, read from one snapshot; in the others the tables, their rows and their
+/// secondary indexes, with the views counted in the report.
 pub fn dump_sql(
     session: &mut Session<'_>,
     dialect: Dialect,
     out: &mut dyn Write,
 ) -> SqlResult<DumpReport> {
+    if dialect == Dialect::PostgreSql {
+        return postgresql::write(session, out);
+    }
     let mut report = DumpReport::default();
     let relations = session.relations()?;
     writeln!(
@@ -525,22 +386,10 @@ pub fn dump_sql(
     if dialect == Dialect::MySql {
         writeln!(out, "SET FOREIGN_KEY_CHECKS=0;").map_err(io_error)?;
     }
-    if dialect == Dialect::PostgreSql {
-        write_roles(session, out, &mut report)?;
-        write_sequences(session, out, &mut report)?;
-    }
     for relation in &relations {
         let RelationKind::Table(table) = &relation.kind else {
             continue;
         };
-        if dialect == Dialect::PostgreSql && table.schema != crate::schemas::DEFAULT_SCHEMA {
-            writeln!(
-                out,
-                "CREATE SCHEMA IF NOT EXISTS {};",
-                name_in(dialect, &table.schema)
-            )
-            .map_err(io_error)?;
-        }
         writeln!(out, "\n{}", create_table(dialect, table)).map_err(io_error)?;
         report.tables += 1;
         let mut batch: Vec<Vec<Value>> = Vec::new();
@@ -582,19 +431,11 @@ pub fn dump_sql(
             report.indexes += 1;
         }
     }
-    if dialect == Dialect::PostgreSql {
-        write_constraints(session, out, &mut report)?;
-        write_routines(session, out, &mut report)?;
-        write_views(session, out, &mut report)?;
-        write_grants(session, out, &mut report)?;
-        write_triggers(session, out, &mut report)?;
-    } else {
-        report.views_skipped = relations
-            .iter()
-            .filter(|relation| matches!(relation.kind, RelationKind::View(_)))
-            .count() as u64;
-    }
-    if matches!(dialect, Dialect::PostgreSql | Dialect::Oracle) {
+    report.views_skipped = relations
+        .iter()
+        .filter(|relation| matches!(relation.kind, RelationKind::View(_)))
+        .count() as u64;
+    if dialect == Dialect::Oracle {
         write_comments(out, dialect, &relations)?;
     }
     if dialect == Dialect::MySql {

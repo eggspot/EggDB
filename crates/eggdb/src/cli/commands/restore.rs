@@ -1172,7 +1172,7 @@ fn text_report(out: &mut Output<'_>, outcome: &Outcome<'_>) {
         }
     }
     if !report.skipped.is_empty() {
-        out.text("skipped (not in EggDB yet; docs/roadmap.md)\n");
+        out.text("skipped (EggDB does not have them)\n");
         let rows: Vec<(String, String, String)> = report
             .skipped
             .iter()
@@ -1258,7 +1258,7 @@ fn ignored_lines(out: &mut Output<'_>, report: &RestoreReport, dialect: Dialect)
     if ignored.owner_to > 0 {
         lines.push((
             "OWNER TO".to_owned(),
-            format!("{} (EggDB has no roles yet)", statements(ignored.owner_to)),
+            format!("{} (--roles restores roles, owners and grants)", statements(ignored.owner_to)),
         ));
     }
     if ignored.grant > 0 {

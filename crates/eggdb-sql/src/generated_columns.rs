@@ -158,14 +158,14 @@ pub(crate) fn define(
         }
         table.generated.push(GeneratedColumn {
             column,
-            dialect,
+            dialect: spec.dialect.unwrap_or(dialect),
             expression: spec.text.clone(),
             stored: spec.stored,
         });
     }
     table.generated.sort_by_key(|entry| entry.column);
     for &(column, spec) in specs {
-        check_expression(table, column, spec, dialect)?;
+        check_expression(table, column, spec, spec.dialect.unwrap_or(dialect))?;
         if !spec.type_given {
             let inferred = crate::typing::static_type(&spec.expr, table_scope(table))
                 .or_else(|| (dialect == Dialect::Oracle).then_some(SqlType::Numeric(None)))

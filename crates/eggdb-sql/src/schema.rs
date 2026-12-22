@@ -324,7 +324,8 @@ pub fn quoted(name: &str) -> String {
     }
 }
 
-pub(crate) fn read_tables(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableSchema>> {
+/// Every table the catalog holds, by internal name.
+pub(crate) fn every_definition(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableDefinition>> {
     let prefix = table_key("");
     let end = prefix_end(&prefix);
     let mut tables = Vec::new();
@@ -335,7 +336,7 @@ pub(crate) fn read_tables(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableSchem
         }
         let name = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
         match TableDefinition::decode(&name, value) {
-            Ok(definition) => tables.push(schema_of(&definition)),
+            Ok(definition) => tables.push(definition),
             Err(error) => {
                 failure = Some(error);
                 return Ok(false);
@@ -343,9 +344,14 @@ pub(crate) fn read_tables(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableSchem
         }
         Ok(true)
     })?;
-    if let Some(error) = failure {
-        return Err(error);
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(tables),
     }
+}
+
+pub(crate) fn read_tables(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableSchema>> {
+    let mut tables: Vec<TableSchema> = every_definition(reader)?.iter().map(schema_of).collect();
     for table in &mut tables {
         let internal = if table.schema == crate::schemas::DEFAULT_SCHEMA {
             table.name.clone()

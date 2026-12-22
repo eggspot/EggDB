@@ -476,7 +476,15 @@ impl Session<'_> {
             render::count(report.rows),
             dialect.name(),
             if report.views_skipped > 0 {
-                format!("; {} views were not written yet", report.views_skipped)
+                format!(
+                    "; {} views were left out: only --sql postgresql writes views, routines and the other objects",
+                    render::count(report.views_skipped)
+                )
+            } else if report.notes > 0 {
+                format!(
+                    "; {} objects no statement can make are listed in it as \"-- not written:\"",
+                    render::count(report.notes)
+                )
             } else {
                 String::new()
             }
@@ -488,7 +496,11 @@ impl Session<'_> {
                         .number("tables", report.tables)
                         .number("rows", report.rows)
                         .number("indexes", report.indexes)
+                        .number("views", report.views + report.materialized_views)
                         .number("views_skipped", report.views_skipped)
+                        .number("routines", report.routines)
+                        .number("triggers", report.triggers)
+                        .number("not_written", report.notes)
                         .line(),
                 ),
                 _ => self.out.text(&summary),

@@ -4159,6 +4159,13 @@ impl<'s> Session<'s> {
                         .map(|(result, _)| result)
                 })
             }
+            Statement::Do(crate::ast::DoBlock { code, dialect: Some(script_dialect), .. }) => {
+                let own = self.dialect;
+                self.dialect = script_dialect;
+                let outcome = self.run_quietly(&code);
+                self.dialect = own;
+                outcome.map(|_| QueryResult::command("DO"))
+            }
             Statement::Do(block) if self.runs_procedures_nonatomic() => {
                 self.write_nonatomic("DO", |control, tables| {
                     crate::routines::run_do_nonatomic(control, tables, &settings, &block.code)

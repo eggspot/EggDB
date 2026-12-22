@@ -163,6 +163,11 @@ fn validated_key(
                 text,
                 position,
             } => {
+                let carried = crate::foreign_expressions::unwrapped(expr)?;
+                let (expr, text, dialect) = match &carried {
+                    Some((expr, text, dialect)) => (expr, text, *dialect),
+                    None => (expr, text, dialect),
+                };
                 crate::partitions::check_key_expression(
                     table,
                     expr,

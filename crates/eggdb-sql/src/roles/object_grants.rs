@@ -18,6 +18,15 @@ pub(crate) enum ObjectKind {
 }
 
 impl ObjectKind {
+    const ALL: [Self; 6] = [
+        Self::Schema,
+        Self::Type,
+        Self::Parameter,
+        Self::Tablespace,
+        Self::Routine,
+        Self::Sequence,
+    ];
+
     fn byte(self) -> u8 {
         match self {
             Self::Schema => 1,
@@ -202,6 +211,33 @@ fn read_held(reader: &dyn KeyValueRead, kind: ObjectKind, object: &str, grantee:
         return Ok((ObjectPrivilege::Execute.bit(), 0));
     }
     read(reader, &key)
+}
+
+/// Every stored grant on an object other than a table, by kind, object and then grantee.
+pub(crate) fn every_object_grant(reader: &dyn KeyValueRead) -> SqlResult<Vec<(ObjectKind, String, ObjectGrant)>> {
+    let mut start = NAMESPACE.to_vec();
+    start.push(OBJECT_GRANT_SPACE);
+    let corrupt = || crate::encoding::corrupt("object grant");
+    let mut grants = Vec::new();
+    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, value| {
+        let (kind, rest) = key.get(start.len()..).and_then(<[u8]>::split_first).ok_or_else(corrupt)?;
+        let kind = ObjectKind::ALL.into_iter().find(|known| known.byte() == *kind).ok_or_else(corrupt)?;
+        let split = rest.iter().rposition(|byte| *byte == 0).ok_or_else(corrupt)?;
+        let [RECORD_VERSION, held, grantable] = value else {
+            return Err(corrupt());
+        };
+        grants.push((
+            kind,
+            String::from_utf8_lossy(&rest[..split]).into_owned(),
+            ObjectGrant {
+                grantee: String::from_utf8_lossy(&rest[split + 1..]).into_owned(),
+                privileges: *held,
+                grantable: *grantable,
+            },
+        ));
+        Ok(true)
+    })?;
+    Ok(grants)
 }
 
 /// Every grant stored on `object`, in grantee order.

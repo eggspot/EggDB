@@ -29,6 +29,7 @@ fn action_refused_on_view(action: &AlterAction) -> Option<&'static str> {
         | AlterAction::RenameTable(_)
         | AlterAction::SetSchema(_)
         | AlterAction::TableSettings(_) => return None,
+        AlterAction::EngineColumnOption { .. } => "ALTER COLUMN ... SET",
         AlterAction::AddColumn { .. } => "ADD COLUMN",
         AlterAction::DropColumn { .. } => "DROP COLUMN",
         AlterAction::SetType { .. } => "ALTER COLUMN ... SET DATA TYPE",

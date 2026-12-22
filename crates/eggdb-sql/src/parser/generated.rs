@@ -62,6 +62,7 @@ impl Parser<'_> {
                 text,
                 stored,
                 type_given,
+                dialect: None,
                 position,
             },
         )
@@ -81,7 +82,15 @@ impl Parser<'_> {
         if column.default.is_some() || column.auto_increment {
             return Err(both_default_and_generation(&column.name.text).at(spec.position));
         }
-        column.generated = Some(spec);
+        column.generated = Some(match crate::foreign_expressions::unwrapped(&spec.expr)? {
+            Some((expr, text, dialect)) => GenerationSpec {
+                expr,
+                text,
+                dialect: Some(dialect),
+                ..spec
+            },
+            None => spec,
+        });
         Ok(())
     }
 
@@ -110,6 +119,7 @@ impl Parser<'_> {
                 text,
                 stored,
                 type_given: false,
+                dialect: None,
                 position,
             },
         )

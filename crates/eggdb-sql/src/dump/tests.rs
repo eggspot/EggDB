@@ -158,12 +158,197 @@ fn a_postgresql_dump_carries_roles_grants_routines_and_triggers() {
         "CREATE ROLE reader NOLOGIN;",
         "CREATE ROLE ada LOGIN PASSWORD 'SCRAM-SHA-256$",
         "GRANT reader TO ada;",
-        "GRANT SELECT ON notes TO reader;",
-        "CREATE FUNCTION touch()",
+        "GRANT SELECT ON public.notes TO reader;",
+        "CREATE OR REPLACE FUNCTION public.touch()",
         "CREATE TRIGGER notes_touch",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
-    assert!(text.find("INSERT INTO notes").unwrap() < text.find("CREATE TRIGGER notes_touch").unwrap());
+    assert!(text.find("INSERT INTO public.notes").unwrap() < text.find("CREATE TRIGGER notes_touch").unwrap());
     assert!(!text.contains("secret"));
+}
+
+fn dumped(session: &mut Session<'_>) -> String {
+    let mut dump = Vec::new();
+    dump_sql(session, Dialect::PostgreSql, &mut dump).unwrap();
+    String::from_utf8(dump).unwrap()
+}
+
+/// Dumps what `sql` makes, restores it with its roles into an empty database and checks that a
+/// dump of that one is the same text.
+fn round_trip(sql: &str) -> (MemoryStore, String) {
+    let source = MemoryStore::default();
+    let mut session = Session::new(&source);
+    run(&mut session, sql);
+    let first = dumped(&mut session);
+    let restored = MemoryStore::default();
+    let mut target = Session::new(&restored);
+    let mut input = first.as_bytes();
+    let options = RestoreOptions { roles: true, ..RestoreOptions::default() };
+    let outcome = restore_dump(&mut target, &mut input, options, &mut |_| {});
+    assert!(outcome.error.is_none(), "{:?}\n{first}", outcome.error);
+    assert!(outcome.skipped.is_empty(), "{:?}\n{first}", outcome.skipped);
+    assert!(outcome.consequences.is_empty(), "{:?}\n{first}", outcome.consequences);
+    let second = dumped(&mut target);
+    assert_eq!(first, second);
+    let _ = target.close();
+    (restored, first)
+}
+
+#[test]
+fn types_domains_and_generated_and_identity_columns_come_back() {
+    let (store, text) = round_trip(
+        "CREATE SCHEMA shop;
+         CREATE SCHEMA empty;
+         CREATE TYPE shop.mood AS ENUM ('calm', 'it''s busy');
+         CREATE TYPE pair AS (a integer, feeling shop.mood);
+         CREATE DOMAIN positive AS integer DEFAULT 1 NOT NULL CONSTRAINT above_zero CHECK (VALUE > 0);
+         CREATE TABLE shop.\"Order\" (
+             id bigint GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 5),
+             \"select\" shop.mood DEFAULT 'calm',
+             n positive,
+             both_of pair,
+             ratio double precision,
+             twice integer GENERATED ALWAYS AS (n * 2) STORED,
+             CONSTRAINT order_key PRIMARY KEY (id),
+             CONSTRAINT small CHECK (n < 100),
+             CONSTRAINT one_mood UNIQUE NULLS NOT DISTINCT (\"select\")
+         );
+         INSERT INTO shop.\"Order\" (\"select\", n, both_of, ratio) VALUES ('it''s busy', 3, ROW(1, 'calm'), '-0'), ('calm', 4, NULL, 'NaN');",
+    );
+    assert!(text.contains("CREATE SCHEMA IF NOT EXISTS empty;"), "{text}");
+    assert!(text.contains("CONSTRAINT order_key PRIMARY KEY (id)"), "{text}");
+    assert!(text.contains("OVERRIDING SYSTEM VALUE"), "{text}");
+    let mut session = Session::new(&store);
+    assert_eq!(
+        run(&mut session, "INSERT INTO shop.\"Order\" (\"select\", n) VALUES (NULL, 5) RETURNING id, twice"),
+        "id|twice\n20|10\nINSERT 0 1"
+    );
+    assert!(session.execute("SELECT 0::positive", &mut |_| {}).is_err());
+}
+
+#[test]
+fn partitions_foreign_keys_and_views_come_back_in_an_order_that_loads() {
+    let (store, text) = round_trip(
+        "CREATE TABLE events (id integer NOT NULL, day date NOT NULL, note text, CONSTRAINT events_pkey PRIMARY KEY (id, day)) PARTITION BY RANGE (day);
+         CREATE TABLE events_2024 PARTITION OF events FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+         CREATE TABLE events_rest PARTITION OF events DEFAULT;
+         CREATE INDEX events_note ON events (note);
+         INSERT INTO events VALUES (1, '2024-05-05', 'a'), (2, '2030-01-01', 'b');
+         CREATE TABLE a (id integer PRIMARY KEY, b_id integer);
+         CREATE TABLE b (id integer PRIMARY KEY, a_id integer CONSTRAINT b_a REFERENCES a (id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);
+         ALTER TABLE a ADD CONSTRAINT a_b FOREIGN KEY (b_id) REFERENCES b (id) NOT VALID;
+         CREATE VIEW zz AS SELECT id FROM a;
+         CREATE VIEW aa (first) AS SELECT id FROM zz WHERE id > 0 WITH LOCAL CHECK OPTION;",
+    );
+    assert!(text.find("CREATE VIEW public.zz").unwrap() < text.find("CREATE VIEW public.aa").unwrap());
+    assert!(!text.contains("INSERT INTO public.events ("), "{text}");
+    let mut session = Session::new(&store);
+    assert_eq!(
+        run(&mut session, "SELECT tableoid::regclass::text AS part, id FROM events ORDER BY id"),
+        "part|id\nevents_2024|1\nevents_rest|2\nSELECT 2"
+    );
+    assert!(session.execute("INSERT INTO aa VALUES (-1)", &mut |_| {}).is_err());
+}
+
+#[test]
+fn materialized_views_come_back_filled_or_not_and_stay_read_only() {
+    let (store, text) = round_trip(
+        "CREATE TABLE t (id integer PRIMARY KEY, n integer);
+         INSERT INTO t VALUES (1, 10), (2, 20);
+         CREATE MATERIALIZED VIEW filled (total) AS SELECT sum(n) FROM t;
+         CREATE MATERIALIZED VIEW waiting AS SELECT id FROM t WITH NO DATA;
+         CREATE UNIQUE INDEX waiting_id ON waiting (id);",
+    );
+    assert!(!text.contains("eggdb_internal"), "{text}");
+    let mut session = Session::new(&store);
+    assert_eq!(run(&mut session, "SELECT total FROM filled"), "total\n30\nSELECT 1");
+    let unfilled = session.execute("SELECT * FROM waiting", &mut |_| {}).unwrap_err();
+    assert_eq!(unfilled.state().code(), "55000");
+    let changed = session.execute("DELETE FROM filled", &mut |_| {}).unwrap_err();
+    assert_eq!(changed.state().code(), "42809");
+}
+
+#[test]
+fn rules_triggers_policies_comments_and_grants_come_back() {
+    let (store, text) = round_trip(
+        "CREATE ROLE reader;
+         CREATE ROLE ada LOGIN CONNECTION LIMIT 3;
+         CREATE TABLE notes (id integer PRIMARY KEY, body text, touched integer DEFAULT 0);
+         COMMENT ON TABLE notes IS 'what''s written';
+         COMMENT ON COLUMN notes.body IS 'the text';
+         CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.touched := 1; RETURN NEW; END $$;
+         CREATE TRIGGER notes_touch BEFORE INSERT OR UPDATE OF body ON notes FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION touch();
+         ALTER TABLE notes DISABLE TRIGGER notes_touch;
+         CREATE RULE keep AS ON DELETE TO notes DO INSTEAD NOTHING;
+         CREATE POLICY own ON notes AS RESTRICTIVE FOR SELECT TO reader USING (id > 1);
+         ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE notes OWNER TO ada;
+         GRANT SELECT, INSERT ON notes TO reader WITH GRANT OPTION;
+         GRANT UPDATE (body) ON notes TO reader;
+         GRANT DELETE ON notes TO PUBLIC;
+         INSERT INTO notes (id, body) VALUES (1, 'hi');",
+    );
+    for expected in [
+        "CREATE ROLE ada LOGIN CONNECTION LIMIT 3;",
+        "CREATE TRIGGER notes_touch BEFORE INSERT OR UPDATE OF body ON public.notes FOR EACH ROW WHEN (NEW.id > 0) EXECUTE FUNCTION touch();",
+        "GRANT SELECT, INSERT ON public.notes TO reader WITH GRANT OPTION;",
+        "GRANT UPDATE (body) ON public.notes TO reader;",
+        "GRANT DELETE ON public.notes TO PUBLIC;",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    assert!(!text.contains("eggdb_rule_"), "{text}");
+    let mut session = Session::new(&store);
+    assert_eq!(run(&mut session, "DELETE FROM notes; SELECT touched FROM notes"), "DELETE 0\ntouched\n0\nSELECT 1");
+}
+
+#[test]
+fn what_other_dialects_made_comes_back_in_their_dialect() {
+    let source = MemoryStore::default();
+    let mut mysql = Session::with_dialect(&source, Dialect::MySql);
+    run(
+        &mut mysql,
+        "CREATE TABLE seen (id int PRIMARY KEY AUTO_INCREMENT, label varchar(20) DEFAULT 'a\\'b', n int, twice int AS (n * 2) STORED, at timestamp DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, CONSTRAINT short CHECK (char_length(label) < 10));
+         INSERT INTO seen (n) VALUES (4), (5);
+         CREATE VIEW labels AS SELECT concat(label, '!') AS shouted FROM seen;",
+    );
+    let _ = mysql.close();
+    let mut session = Session::new(&source);
+    let text = dumped(&mut session);
+    assert!(text.contains("DO LANGUAGE mysql"), "{text}");
+    assert!(text.contains("eggdb_expression('mysql', "), "{text}");
+    let restored = MemoryStore::default();
+    let mut target = Session::new(&restored);
+    let mut input = text.as_bytes();
+    let outcome = restore_dump(&mut target, &mut input, RestoreOptions::default(), &mut |_| {});
+    assert!(outcome.error.is_none(), "{:?}\n{text}", outcome.error);
+    assert_eq!(dumped(&mut target), text);
+    let _ = target.close();
+    let mut mysql = Session::with_dialect(&restored, Dialect::MySql);
+    run(&mut mysql, "INSERT INTO seen (n) VALUES (6)");
+    assert_eq!(
+        run(&mut mysql, "SELECT id, twice FROM seen ORDER BY id DESC LIMIT 1"),
+        run(&mut mysql, "SELECT 3 AS id, 12 AS twice")
+    );
+    assert_eq!(
+        run(&mut mysql, "SELECT shouted FROM labels LIMIT 1"),
+        run(&mut mysql, "SELECT 'a\\'b!' AS shouted")
+    );
+}
+
+#[test]
+fn an_event_trigger_fires_and_comes_back_after_everything_it_would_fire_on() {
+    let (store, text) = round_trip(
+        "CREATE TABLE log (tag text);
+         CREATE FUNCTION note() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO public.log VALUES (tg_tag); END $$;
+         CREATE EVENT TRIGGER watch ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION note();
+         CREATE TABLE first (id integer);",
+    );
+    assert!(text.rfind("CREATE EVENT TRIGGER watch").unwrap() > text.rfind("CREATE TABLE").unwrap());
+    let mut session = Session::new(&store);
+    assert_eq!(
+        run(&mut session, "CREATE TABLE second (id integer); SELECT count(*) FROM log"),
+        "CREATE TABLE\ncount\n2\nSELECT 1"
+    );
 }

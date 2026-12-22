@@ -165,6 +165,62 @@ pub(crate) struct TriggerDefinition {
 }
 
 impl TriggerDefinition {
+    /// The `CREATE TRIGGER` statement that makes this trigger on `table`, by its internal name;
+    /// for another dialect's trigger, the statement as it was written.
+    pub(crate) fn statement(&self, table: &str) -> String {
+        use crate::pg_keywords::quote_ident;
+        let TriggerAction::Function { name, arguments } = &self.action else {
+            return self.text.clone();
+        };
+        let timing = match self.timing {
+            TriggerTiming::Before => "BEFORE",
+            TriggerTiming::After => "AFTER",
+            TriggerTiming::InsteadOf => "INSTEAD OF",
+        };
+        let events: Vec<String> = self
+            .events
+            .listed()
+            .into_iter()
+            .map(|event| {
+                if event == TriggerEvent::Update && !self.columns.is_empty() {
+                    let columns: Vec<String> = self.columns.iter().map(|column| quote_ident(column)).collect();
+                    format!("UPDATE OF {}", columns.join(", "))
+                } else {
+                    event.keyword().to_owned()
+                }
+            })
+            .collect();
+        let mut text = format!(
+            "CREATE TRIGGER {} {timing} {} ON {}",
+            quote_ident(&self.name),
+            events.join(" OR "),
+            crate::schemas::sql_name(table)
+        );
+        if self.old_table.is_some() || self.new_table.is_some() {
+            text.push_str(" REFERENCING");
+            for (rows, transition) in [("OLD", &self.old_table), ("NEW", &self.new_table)] {
+                if let Some(transition) = transition {
+                    text.push_str(&format!(" {rows} TABLE AS {}", quote_ident(transition)));
+                }
+            }
+        }
+        text.push_str(match self.level {
+            TriggerLevel::Row => " FOR EACH ROW",
+            TriggerLevel::Statement => " FOR EACH STATEMENT",
+        });
+        if let Some(condition) = &self.condition {
+            text.push_str(&format!(" WHEN ({condition})"));
+        }
+        let function = if crate::schemas::is_qualified(name) {
+            crate::schemas::sql_name(name)
+        } else {
+            quote_ident(name)
+        };
+        let arguments: Vec<String> = arguments.iter().map(|argument| crate::dump::sql_string(argument)).collect();
+        text.push_str(&format!(" EXECUTE FUNCTION {function}({})", arguments.join(", ")));
+        text
+    }
+
     pub(crate) fn is_consistent(&self) -> bool {
         let action_fits = matches!(
             (&self.action, self.dialect),

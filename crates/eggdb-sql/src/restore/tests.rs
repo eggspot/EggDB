@@ -562,14 +562,20 @@ fn a_pg_dump_restores_what_eggdb_has_and_reports_the_rest() {
             )
         })
         .collect();
+    assert_eq!(skipped, []);
     assert_eq!(
-        skipped,
-        [
-            (26, "extension", "pg_trgm", None),
-            (101, "materialized view", "public.counts", None),
-            (137, "policy", "people_own on public.people", None),
-            (138, "row-level security", "public.people", None),
-        ]
+        query(&store, "SELECT count(*) FROM public.counts"),
+        query(
+            &store,
+            "SELECT count(*) AS count FROM (SELECT DISTINCT status FROM public.people) AS statuses"
+        )
+    );
+    assert_eq!(
+        query(
+            &store,
+            "SELECT polname, relrowsecurity FROM pg_policy JOIN pg_class ON pg_class.oid = polrelid"
+        ),
+        "polname|relrowsecurity\npeople_own|t\nSELECT 1"
     );
     assert_eq!(report.tables_skipped, 0);
     assert_eq!(report.rows_skipped, 0);
@@ -578,7 +584,7 @@ fn a_pg_dump_restores_what_eggdb_has_and_reports_the_rest() {
         .iter()
         .map(|consequence| (consequence.line, consequence.uses.as_str()))
         .collect();
-    assert_eq!(consequences, [(139, "materialized view public.counts")]);
+    assert_eq!(consequences, []);
     let ignored = &report.ignored;
     assert_eq!((ignored.owner_to, ignored.grant, ignored.revoke), (5, 1, 1));
     assert_eq!(ignored.set, ["default_toast_compression"]);
@@ -747,7 +753,7 @@ fn every_kind_eggdb_cannot_create_yet_is_reported_with_its_name() {
             "p()",
         ),
         (
-            "CREATE AGGREGATE public.total(integer) (SFUNC = int4pl, STYPE = integer);",
+            "CREATE AGGREGATE public.total(integer) (SFUNC = public.not_there, STYPE = integer);",
             "aggregate",
             "public.total(…)",
         ),
@@ -762,34 +768,19 @@ fn every_kind_eggdb_cannot_create_yet_is_reported_with_its_name() {
             "r on public.t",
         ),
         (
-            "CREATE MATERIALIZED VIEW m AS SELECT 1 WITH NO DATA;",
-            "materialized view",
-            "m",
-        ),
-        (
-            "CREATE PUBLICATION pub FOR ALL TABLES;",
-            "publication",
-            "pub",
-        ),
-        (
             "CREATE SUBSCRIPTION sub CONNECTION 'x' PUBLICATION pub;",
             "subscription",
             "sub",
         ),
         (
-            "CREATE EXTENSION IF NOT EXISTS hstore WITH SCHEMA public;",
+            "CREATE EXTENSION IF NOT EXISTS plperlu WITH SCHEMA public;",
             "extension",
-            "hstore",
+            "plperlu",
         ),
         (
             "CREATE TABLE public.child (b integer) INHERITS (public.parent);",
             "table",
             "public.child",
-        ),
-        (
-            "CREATE COLLATION public.c (provider = icu, locale = 'und');",
-            "collation",
-            "public.c",
         ),
         (
             "CREATE FOREIGN TABLE public.f (a integer) SERVER s;",
@@ -1329,4 +1320,70 @@ fn a_dump_is_read_in_the_encoding_it_names() {
     assert_eq!(query(&store, "SELECT name FROM cities"), "name\n能\n東\n京\nSELECT 3");
     let broken = items_of(b"SET client_encoding TO 'EUC_KR';\nSELECT '\xc7a';\n").unwrap_err();
     assert_eq!(broken.state().code(), "22021");
+}
+
+#[test]
+fn objects_of_every_kind_are_created_from_a_pg_dump() {
+    let store = MemoryStore::default();
+    let dump = "CREATE TABLE public.t (id integer NOT NULL, owner text);
+INSERT INTO public.t VALUES (1, 'ann'), (2, 'bo');
+CREATE FUNCTION public.add_up(a integer, b integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT a + b $$;
+CREATE AGGREGATE public.total(integer) (SFUNC = public.add_up, STYPE = integer, INITCOND = '0');
+CREATE COLLATION public.c (provider = icu, locale = 'und');
+CREATE MATERIALIZED VIEW public.m AS SELECT id FROM public.t WITH NO DATA;
+CREATE PUBLICATION pub FOR ALL TABLES;
+CREATE RULE keep AS ON DELETE TO public.t DO INSTEAD NOTHING;
+CREATE POLICY own ON public.t USING ((owner = CURRENT_USER));
+CREATE POLICY gone ON public.t TO nobody_here USING (true);
+ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;
+ALTER TABLE ONLY public.t FORCE ROW LEVEL SECURITY;
+REFRESH MATERIALIZED VIEW public.m;
+DELETE FROM public.t;
+";
+    let report = restore(&store, dump, false);
+    assert!(report.succeeded(), "{report:#?}");
+    let skipped: Vec<(u64, &str, &str)> = report
+        .skipped
+        .iter()
+        .map(|object| (object.line, object.kind.as_str(), object.name.as_str()))
+        .collect();
+    assert_eq!(skipped, [(10, "policy", "gone on public.t")]);
+    assert_eq!(
+        query(&store, "SELECT public.total(id) AS total, (SELECT count(*) FROM public.m) AS copied FROM public.t"),
+        "total|copied\n3|2\nSELECT 1"
+    );
+    assert_eq!(
+        query(&store, "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 't'"),
+        "relrowsecurity|relforcerowsecurity\nt|t\nSELECT 1"
+    );
+}
+
+#[test]
+fn a_script_of_another_dialect_runs_and_its_grants_wait_for_roles() {
+    let script = "CREATE TABLE t (id integer);
+CREATE ROLE reader;
+DO LANGUAGE sqlserver $eggdb$DENY SELECT ON [t] TO [reader];$eggdb$;
+DO LANGUAGE mysql $eggdb$CREATE TABLE `m` (`id` int PRIMARY KEY AUTO_INCREMENT, `s` varchar(9) DEFAULT 'x');$eggdb$;
+ALTER TABLE t OWNER TO reader;
+";
+    let plain = MemoryStore::default();
+    let report = restore(&plain, script, false);
+    assert!(report.succeeded(), "{report:#?}");
+    assert_eq!((report.ignored.grant, report.ignored.owner_to), (1, 1));
+    assert_eq!(
+        query(&plain, "INSERT INTO m (s) VALUES ('a') RETURNING id"),
+        "id\n1\nINSERT 0 1"
+    );
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    let mut input = script.as_bytes();
+    let options = RestoreOptions { roles: true, ..RestoreOptions::default() };
+    let report = restore_dump(&mut session, &mut input, options, &mut |_| {});
+    assert!(report.succeeded(), "{report:#?}");
+    assert_eq!((report.ignored.grant, report.ignored.owner_to), (0, 0));
+    let _ = session.close();
+    assert_eq!(
+        query(&store, "SELECT tableowner FROM pg_tables WHERE tablename = 't'"),
+        "tableowner\nreader\nSELECT 1"
+    );
 }

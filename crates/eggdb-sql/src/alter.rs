@@ -189,6 +189,9 @@ fn apply(
             crate::table_settings::change(writer, &table.name, changes)?;
             Ok(None)
         }
+        AlterAction::EngineColumnOption { column, option } => {
+            set_engine_column_option(writer, tables, name, column, *option).map(|()| None)
+        }
         AlterAction::RenameTable(to) => {
             let target = Name {
                 text: crate::schemas::qualified(crate::schemas::schema_of(name), &to.text),
@@ -3327,3 +3330,56 @@ fn add_serial_column(
     Ok(notice)
 }
 
+fn set_engine_column_option(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    name: &str,
+    column: &Name,
+    option: crate::ast::EngineColumnOption,
+) -> SqlResult<()> {
+    let mut table = current(writer, tables, name)?;
+    let index = table.column_index(&column.text).ok_or_else(|| {
+        SqlError::new(
+            SqlState::UNDEFINED_COLUMN,
+            format!(
+                "column \"{}\" of relation \"{}\" does not exist",
+                column.text,
+                crate::schemas::base_name(&table.name)
+            ),
+        )
+        .at(column.position)
+    })?;
+    match option {
+        crate::ast::EngineColumnOption::StampOnUpdate(stamped) => {
+            let sql_type = table.columns[index].sql_type;
+            if stamped && !matches!(sql_type, SqlType::Timestamp(_) | SqlType::TimestampTz(_)) {
+                return Err(SqlError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("column \"{}\" of type {} cannot be stamped with the time of an update", column.text, sql_type.name()),
+                )
+                .at(column.position));
+            }
+            table.set_on_update_current_timestamp(index, stamped);
+        }
+        crate::ast::EngineColumnOption::AutoIncrement { seed, generation } => {
+            let numbered = table.auto_increment_column().is_some_and(|numbered| numbered != index);
+            let found = &table.columns[index];
+            if numbered || !found.sql_type.is_numeric() || found.default.is_some() || table.is_generated(index) {
+                return Err(SqlError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("column \"{}\" cannot number the rows of \"{}\"", column.text, crate::schemas::base_name(&table.name)),
+                )
+                .with_hint("It must be a number without a default, in a table with no other numbered column.")
+                .at(column.position));
+            }
+            if !found.not_null {
+                set_not_null(writer, tables, name, column, true, crate::dialect::Dialect::PostgreSql)?;
+                table = current(writer, tables, name)?;
+            }
+            table.columns[index].auto_increment = true;
+            table.identity_seed = Some(seed);
+            table.set_identity(index, generation);
+        }
+    }
+    save(writer, &table)
+}

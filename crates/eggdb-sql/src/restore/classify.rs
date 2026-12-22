@@ -85,6 +85,10 @@ pub(crate) enum Effect {
         kind: &'static str,
         name: String,
     },
+    Named {
+        kind: &'static str,
+        name: String,
+    },
     Drop,
     Data,
     OtherDdl,
@@ -107,6 +111,7 @@ impl Effect {
                 | Self::SetDefault { .. }
                 | Self::Comment
                 | Self::Routine { .. }
+                | Self::Named { .. }
                 | Self::Drop
                 | Self::OtherDdl
         )
@@ -121,7 +126,7 @@ impl Effect {
             Self::Index(name) if !name.is_empty() => Some(("index", name)),
             Self::Type(name) => Some(("type", name)),
             Self::Domain(name) => Some(("domain", name)),
-            Self::Routine { kind, name } => Some((kind, name)),
+            Self::Routine { kind, name } | Self::Named { kind, name } => Some((kind, name)),
             _ => None,
         }
     }
@@ -142,7 +147,11 @@ pub(crate) fn classify(text: &str, known_parameter: &dyn Fn(&str) -> bool) -> Ac
     match first.as_str() {
         "grant" => Action::Ignore(Ignored::Grant),
         "revoke" => Action::Ignore(Ignored::Revoke),
-        "security" => Action::Ignore(Ignored::Other("SECURITY LABEL")),
+        "security" => security_label(&words.take(4).collect::<Vec<_>>()),
+        "do" => match dialect_script(text) {
+            Some(script) => dialect_statement(script),
+            None => Action::Run(Effect::Other),
+        },
         "begin" | "commit" | "end" | "rollback" | "abort" | "start" => {
             Action::Ignore(Ignored::Other("BEGIN and COMMIT"))
         }
@@ -174,6 +183,51 @@ pub(crate) fn classify(text: &str, known_parameter: &dyn Fn(&str) -> bool) -> Ac
         },
         "delete" | "truncate" | "with" | "values" => Action::Run(Effect::Data),
         _ => Action::Run(Effect::Other),
+    }
+}
+
+/// The script a `DO LANGUAGE <dialect> $tag$...$tag$` runs in another dialect than PostgreSQL's.
+pub(crate) fn dialect_script(text: &str) -> Option<&str> {
+    let mut words = Words::new(text);
+    if !words.next()?.is_word("do") || !words.next()?.is_word("language") {
+        return None;
+    }
+    let Token::Word(language) = words.next()? else {
+        return None;
+    };
+    crate::dialect::Dialect::named(&language).filter(|dialect| *dialect != crate::dialect::Dialect::PostgreSql)?;
+    let opening = text.find('$')?;
+    let body = opening + 1 + text[opening + 1..].find('$')? + 1;
+    let script = &text[body..];
+    script.rfind(&text[opening..body]).map(|end| &script[..end])
+}
+
+fn dialect_statement(script: &str) -> Action {
+    let mut words = Words::new(script);
+    let (first, second) = (words.next(), words.next());
+    let first_is = |word: &str| first.as_ref().is_some_and(|token| token.is_word(word));
+    let second_is = |word: &str| second.as_ref().is_some_and(|token| token.is_word(word));
+    if first_is("grant") || first_is("deny") {
+        Action::Ignore(Ignored::Grant)
+    } else if first_is("revoke") {
+        Action::Ignore(Ignored::Revoke)
+    } else if first_is("alter") && (second_is("user") || second_is("role")) {
+        Action::Ignore(Ignored::Other("ALTER DATABASE and ALTER ROLE"))
+    } else {
+        Action::Run(Effect::OtherDdl)
+    }
+}
+
+fn security_label(tokens: &[Token]) -> Action {
+    let ours = !starts_with_words(tokens, &["label", "for"])
+        || tokens
+            .get(2)
+            .and_then(Token::name_part)
+            .is_some_and(|provider| provider == crate::pg_objects::LABEL_PROVIDER);
+    if ours {
+        Action::Run(Effect::OtherDdl)
+    } else {
+        Action::Ignore(Ignored::Other("SECURITY LABEL"))
     }
 }
 
@@ -324,13 +378,17 @@ fn routine_language(tokens: &[Token]) -> Option<&str> {
 fn routine(tokens: &[Token], mut at: usize, kind: &'static str) -> Action {
     let name = routine_name(tokens, &mut at);
     match routine_language(tokens) {
-        Some(language) if !matches!(language, "sql" | "plpgsql") => skip(
-            kind,
-            name,
-            "routines in languages other than SQL and PL/pgSQL come later",
-        ),
+        Some(language)
+            if !matches!(language, "sql" | "plpgsql" | "wasm" | "mysql" | "tsql" | "plsql") =>
+        {
+            skip(kind, name, "EggDB runs routines in SQL, PL/pgSQL and WebAssembly")
+        }
         _ => Action::Run(Effect::Routine { kind, name }),
     }
+}
+
+fn named(kind: &'static str, name: String) -> Action {
+    Action::Run(Effect::Named { kind, name })
 }
 
 fn skip(kind: &'static str, name: String, reason: &'static str) -> Action {
@@ -384,6 +442,7 @@ fn create(tokens: &[Token]) -> Action {
             "procedural",
             "default",
             "recursive",
+            "incremental",
         ],
     );
     let Some(Token::Word(kind)) = tokens.get(at) else {
@@ -419,26 +478,14 @@ fn create(tokens: &[Token]) -> Action {
         "extension" => {
             skip_if_not_exists(tokens, &mut at);
             let name = name_at(tokens, &mut at);
-            if name == "plpgsql" {
-                Action::Run(Effect::OtherDdl)
-            } else {
-                skip(
-                    "extension",
-                    name,
-                    "extensions other than plpgsql come later",
-                )
-            }
+            named("extension", name)
         }
         "function" => routine(tokens, at, "function"),
         "procedure" => routine(tokens, at, "procedure"),
-        "aggregate" => skip(
-            "aggregate",
-            routine_name(tokens, &mut at),
-            "user-defined aggregates come later",
-        ),
+        "aggregate" => named("aggregate", routine_name(tokens, &mut at)),
         "trigger" => Action::Run(Effect::OtherDdl),
         "constraint" if tokens.get(at).is_some_and(|token| token.is_word("trigger")) => {
-            on_table(tokens, at + 1, "trigger", "on", "triggers come later")
+            on_table(tokens, at + 1, "trigger", "on")
         }
         "event" if tokens.get(at).is_some_and(|token| token.is_word("trigger")) => {
             Action::Run(Effect::OtherDdl)
@@ -451,61 +498,40 @@ fn create(tokens: &[Token]) -> Action {
         {
             Action::Run(Effect::OtherDdl)
         }
-        "rule" => on_table(tokens, at, "rule", "to", "rules come later"),
-        "policy" => on_table(
-            tokens,
-            at,
-            "policy",
-            "on",
-            "row-level security policies come later",
-        ),
+        "rule" => on_table(tokens, at, "rule", "to"),
+        "policy" => on_table(tokens, at, "policy", "on"),
         "materialized" => {
             at += 1;
             skip_if_not_exists(tokens, &mut at);
-            skip(
-                "materialized view",
-                name_at(tokens, &mut at),
-                "materialized views come later",
-            )
+            named("materialized view", name_at(tokens, &mut at))
         }
         "type" => Action::Run(Effect::Type(name_at(tokens, &mut at))),
         "domain" => Action::Run(Effect::Domain(name_at(tokens, &mut at))),
-        "publication" | "subscription" => skip(
-            if kind == "publication" {
-                "publication"
-            } else {
-                "subscription"
-            },
+        "publication" => named("publication", name_at(tokens, &mut at)),
+        "subscription" => skip(
+            "subscription",
             name_at(tokens, &mut at),
-            "logical replication comes later",
+            "a restored database follows no other server; eggdb follow does",
         ),
         "foreign" => {
             let table = tokens.get(at).is_some_and(|token| token.is_word("table"));
             skip_words(tokens, &mut at, &["table", "data", "wrapper"]);
             skip_if_not_exists(tokens, &mut at);
-            skip(
-                if table {
-                    "foreign table"
-                } else {
-                    "foreign-data wrapper"
-                },
-                name_at(tokens, &mut at),
-                "foreign data comes later",
-            )
+            let kind = if table { "foreign table" } else { "foreign-data wrapper" };
+            named(kind, name_at(tokens, &mut at))
         }
         "server" => {
             skip_if_not_exists(tokens, &mut at);
-            skip(
-                "server",
-                name_at(tokens, &mut at),
-                "foreign data comes later",
-            )
+            named("server", name_at(tokens, &mut at))
         }
         "user" if tokens.get(at).is_some_and(|token| token.is_word("mapping")) => {
-            skip("user mapping", String::new(), "foreign data comes later")
+            at += 1;
+            skip_if_not_exists(tokens, &mut at);
+            skip_words(tokens, &mut at, &["for"]);
+            named("user mapping", name_at(tokens, &mut at))
         }
         "collation" | "conversion" | "cast" | "operator" | "text" | "language" | "access"
-        | "statistics" | "transform" | "tablespace" | "role" | "user" | "group" | "database" => {
+        | "statistics" | "transform" | "tablespace" => {
             let kind = other_kind(kind);
             skip_words(tokens, &mut at, &["search", "class", "family", "method"]);
             skip_words(
@@ -514,7 +540,11 @@ fn create(tokens: &[Token]) -> Action {
                 &["parser", "dictionary", "template", "configuration"],
             );
             skip_if_not_exists(tokens, &mut at);
-            skip(kind, name_at(tokens, &mut at), other_reason(kind))
+            named(kind, name_at(tokens, &mut at))
+        }
+        "database" => skip("database", name_at(tokens, &mut at), "one database per file"),
+        "role" | "user" | "group" => {
+            skip("role", name_at(tokens, &mut at), "roles are restored with --roles")
         }
         _ => Action::Run(Effect::OtherDdl),
     }
@@ -531,19 +561,7 @@ fn other_kind(word: &str) -> &'static str {
         "access" => "access method",
         "statistics" => "statistics",
         "transform" => "transform",
-        "tablespace" => "tablespace",
-        "database" => "database",
-        _ => "role",
-    }
-}
-
-fn other_reason(kind: &str) -> &'static str {
-    match kind {
-        "role" => "roles come later; EggDB has one user per server",
-        "database" => "one database per file",
-        "tablespace" => "EggDB keeps a database in one file",
-        "language" => "procedural languages come later",
-        _ => "not in EggDB yet",
+        _ => "tablespace",
     }
 }
 
@@ -552,7 +570,6 @@ fn on_table(
     mut at: usize,
     kind: &'static str,
     keyword: &str,
-    reason: &'static str,
 ) -> Action {
     let name = name_at(tokens, &mut at);
     let table = tokens
@@ -567,7 +584,7 @@ fn on_table(
         Some(table) => format!("{name} on {table}"),
         None => name,
     };
-    skip(kind, shown, reason)
+    named(kind, shown)
 }
 
 fn create_table(tokens: &[Token], mut at: usize) -> Action {
@@ -596,7 +613,7 @@ fn create_table(tokens: &[Token], mut at: usize) -> Action {
         } else if depth == 1 && token.is_word("constraint") {
             constraints += 1;
         } else if depth == 0 && token.is_word("inherits") {
-            return skipped_table(name, "inherited", "table inheritance comes later");
+            return skipped_table(name, "inherited", "EggDB has no table inheritance; partitions replace it");
         }
     }
     Action::Run(Effect::Table { name, constraints })
@@ -631,7 +648,6 @@ fn alter(tokens: &[Token]) -> Action {
 enum AlterKind {
     Storage,
     Trigger,
-    RowSecurity,
     Partition,
     Inheritance,
     Change,
@@ -659,6 +675,7 @@ fn action_kind(action: &[Token]) -> AlterKind {
             .first()
             .is_some_and(|token| token.is_word("set") || token.is_word("reset")))
             && rest.get(1).is_some_and(|token| token.is_symbol(b'('))
+            && !rest.get(2).is_some_and(|token| token.is_word("eggdb"))
     };
     if starts_with_words(action, &["replica", "identity"])
         || starts_with_words(action, &["cluster", "on"])
@@ -695,16 +712,6 @@ fn action_kind(action: &[Token]) -> AlterKind {
             || starts_with_words(switched, &["replica", "rule"]))
     {
         return AlterKind::Trigger;
-    }
-    let forced = if starts_with_words(action, &["no", "force"]) {
-        &action[2..]
-    } else if starts_with_words(action, &["force"]) {
-        &action[1..]
-    } else {
-        switched
-    };
-    if starts_with_words(forced, &["row", "level", "security"]) {
-        return AlterKind::RowSecurity;
     }
     if starts_with_words(action, &["attach", "partition"])
         || starts_with_words(action, &["detach", "partition"])
@@ -764,13 +771,6 @@ fn alter_table(tokens: &[Token]) -> Action {
     }
     actions.retain(|action| !action.is_empty());
     let kinds: Vec<AlterKind> = actions.iter().map(|action| action_kind(action)).collect();
-    if kinds.contains(&AlterKind::RowSecurity) {
-        return skip_change(
-            "row-level security",
-            table,
-            "row-level security policies come later",
-        );
-    }
     if kinds.contains(&AlterKind::Inheritance) {
         return skip_change("inheritance", table, "table inheritance comes later");
     }

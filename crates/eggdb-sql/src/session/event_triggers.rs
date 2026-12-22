@@ -52,12 +52,15 @@ impl Session<'_> {
     fn event_triggers_stored(&mut self) -> SqlResult<bool> {
         self.read(|reader, _| {
             Ok(reader
-                .get(&crate::encoding::table_key(EVENT_TRIGGERS_TABLE))?
+                .get(&crate::encoding::table_key(&crate::schemas::qualified(
+                    crate::incremental_views::INTERNAL_SCHEMA,
+                    "pg_event_triggers",
+                )))?
                 .is_some())
         })
     }
 
-    pub(super) fn stored_event_triggers(&mut self) -> SqlResult<Vec<EventTrigger>> {
+    pub(crate) fn stored_event_triggers(&mut self) -> SqlResult<Vec<EventTrigger>> {
         if !self.event_triggers_stored()? {
             return Ok(Vec::new());
         }

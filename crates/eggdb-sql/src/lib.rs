@@ -62,6 +62,7 @@ mod geotiff;
 mod dml_row_limit;
 mod dialect;
 mod dump;
+mod foreign_expressions;
 mod encoding;
 mod encoding_functions;
 mod enums;

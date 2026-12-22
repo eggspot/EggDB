@@ -97,14 +97,35 @@ pub struct RestoreOptions<'a> {
     /// them.
     pub defines: &'a [(String, String)],
     /// Run the script's roles and privileges (`CREATE`, `ALTER` and `DROP ROLE`, `USER` and
-    /// `GROUP`, `GRANT` and `REVOKE`, as `pg_dumpall` writes them) instead of passing over them.
+    /// `GROUP`, `GRANT` and `REVOKE`, as `pg_dumpall` writes them, and `ALTER ... OWNER TO` of
+    /// relations) instead of passing over them.
     pub roles: bool,
 }
 
+/// Whether `text` gives a relation or a tablespace its owner, `ALTER ... OWNER TO`.
+fn changes_owner(text: &str) -> bool {
+    let words: Vec<String> = text
+        .trim_end_matches(|character: char| character == ';' || character.is_whitespace())
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let [alter, kind, .., owner, to, _] = words.as_slice() else {
+        return false;
+    };
+    alter == "alter"
+        && matches!(kind.as_str(), "table" | "view" | "materialized" | "sequence" | "tablespace")
+        && owner == "owner"
+        && to == "to"
+}
+
 fn role_statement(text: &str) -> bool {
+    let text = classify::dialect_script(text).unwrap_or(text);
+    if changes_owner(text) {
+        return true;
+    }
     let mut words = text.split_whitespace().map(str::to_ascii_lowercase);
     match words.next().as_deref() {
-        Some("grant" | "revoke") => true,
+        Some("grant" | "revoke" | "deny") => true,
         Some("create" | "alter" | "drop") => matches!(words.next().as_deref(), Some("role" | "user" | "group")),
         _ => false,
     }
@@ -120,6 +141,12 @@ impl std::fmt::Debug for RestoreOptions<'_> {
             .field("roles", &self.roles)
             .finish()
     }
+}
+
+/// Whether an object other than a table fails with `code` because it is built on something the
+/// database does not have: a C function, a wrapper, a language, a role or a skipped relation.
+fn names_what_is_missing(code: &str) -> bool {
+    matches!(code, "42704" | "42883" | "42P01" | "3F000" | "42809" | "42P13" | "42P17" | "22023" | "58P01")
 }
 
 /// Where an included script's name is resolved from.
@@ -223,7 +250,7 @@ pub struct IgnoredMetaCommand {
 /// The statements and meta-commands a restore read and deliberately did not run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IgnoredStatements {
-    /// `ALTER ... OWNER TO` statements: EggDB has no roles yet.
+    /// `ALTER ... OWNER TO` statements, run only with [`RestoreOptions::roles`].
     pub owner_to: u64,
     /// `GRANT` statements.
     pub grant: u64,
@@ -1517,6 +1544,7 @@ impl<'a, 's> Restore<'a, 's> {
             | Effect::ToggleConstraint { .. }
             | Effect::DisabledConstraint { .. }
             | Effect::Routine { .. }
+            | Effect::Named { .. }
             | Effect::Drop
             | Effect::Data
             | Effect::OtherDdl
@@ -1562,7 +1590,8 @@ impl<'a, 's> Restore<'a, 's> {
         let code = state.code();
         let missing_object = matches!(code, "42704" | "42883" | "42P01" | "3F000");
         let refused_definition = matches!(code, "0A000" | "42601" | "42809");
-        let not_supported = (self.rules.not_supported)(&error);
+        let not_supported = (self.rules.not_supported)(&error)
+            || (matches!(effect, Effect::Named { .. }) && names_what_is_missing(code));
         if let Effect::Drop = effect
             && matches!(code, "42P01" | "42704")
         {

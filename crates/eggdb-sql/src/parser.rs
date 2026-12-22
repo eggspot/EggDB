@@ -2511,6 +2511,8 @@ impl<'t> Parser<'t> {
                 } else {
                     (written.to_owned(), Dialect::PostgreSql)
                 };
+                let (expr, source, dialect) =
+                    crate::foreign_expressions::unwrapped(&expr)?.unwrap_or((expr, source, dialect));
                 column.default = Some((expr, source));
                 column.default_dialect = dialect;
             } else if self.oracle() && self.is_word("generated") {

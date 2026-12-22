@@ -3378,6 +3378,24 @@ calls don't see them. As in PostgreSQL, `OLD TABLE` needs `DELETE` or `UPDATE` a
 needs `INSERT` or `UPDATE` among the events (`42P17`), and `TRUNCATE` triggers can't have them
 (`0A000`).
 
+### Scripts of another dialect in PostgreSQL's
+
+One database holds what several dialects made, and a dump of it is one PostgreSQL script. Three
+forms carry what PostgreSQL's SQL has no words for; `eggdb export --sql postgresql` writes them and
+anyone may use them:
+
+- `DO LANGUAGE {mysql | sqlite | oracle | sqlserver} $$ ... $$` runs the statements between the
+  quotes in that dialect, each as if a client of that dialect had sent it, with the session's own
+  permissions. Rows they return are dropped. It is refused inside a function (`0A000`).
+- `eggdb_expression('<dialect>', '<text>')` as the whole expression of a `DEFAULT`, a `CHECK`, a
+  generated column or a partition key stores that expression in that dialect, as if `CREATE TABLE`
+  had been written in it.
+- `ALTER TABLE t ALTER COLUMN c SET (eggdb.auto_increment = '<seed> <increment> [always | by default
+  | by default on null]')` makes a numeric column number its rows, as MySQL's `AUTO_INCREMENT`, SQL
+  Server's `IDENTITY(seed, increment)` and Oracle's identity columns do, and `SET
+  (eggdb.on_update_current_timestamp = true)` stamps a timestamp column on every update, as MySQL's
+  `ON UPDATE CURRENT_TIMESTAMP` does.
+
 ### Event triggers
 
 In PostgreSQL's dialect `CREATE EVENT TRIGGER name ON ddl_command_start | ddl_command_end | sql_drop
@@ -4820,7 +4838,8 @@ In the PostgreSQL dialect (D158), users create and call their own functions and 
   (owner and attribute changes are accepted and change nothing).
 - Calls: `SELECT f(...)` and `f(...)` anywhere in an expression, `SELECT * FROM f(...) [WITH
   ORDINALITY] [AS alias(columns)]` for set-returning functions, `CALL p(...)` (its result row is
-  the `OUT` and `INOUT` values), `DO [LANGUAGE plpgsql] $$...$$`, named arguments (`a => 1`),
+  the `OUT` and `INOUT` values), `DO [LANGUAGE plpgsql] $$...$$` (another dialect's name runs a script of that dialect, below),
+  named arguments (`a => 1`),
   defaults and `VARIADIC`. Overloads are chosen by argument types (`42725` when ambiguous,
   `42883` when none fits, `42809` for a procedure called as a function and back).
 - PL/pgSQL: `DECLARE` (types, `%TYPE`, `%ROWTYPE`, `record`, `CONSTANT`, `NOT NULL`, defaults,

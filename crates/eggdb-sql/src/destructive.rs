@@ -1171,6 +1171,7 @@ fn altered(table: &Name, actions: &[AlterAction]) -> Option<DestructiveStatement
             | AlterAction::SystemVersioningOn { .. }
             | AlterAction::OwnerTo(_)
             | AlterAction::TableSettings(_)
+            | AlterAction::EngineColumnOption { .. }
             | AlterAction::Accepted => continue,
         };
         match &mut found {

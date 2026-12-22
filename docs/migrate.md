@@ -87,19 +87,19 @@ restored app.sql into app.db (1,204 statements, 2.3 s)
   indexes         21
   constraints     17
   comments        4
-  skipped         2 (function 1, materialized view 1)
+  skipped         2 (function 1, extension 1)
   consequences    1
   ignored         61 (OWNER TO 38, GRANT 20, SET 3)
 rows per table
   public.orders  1,180,002
   public.users      12,480
-skipped (not in EggDB yet; docs/roadmap.md)
-  line 23     function public.slugify(text)             routines in languages other than SQL and PL/pgSQL come later
-  line 2,114  materialized view public.daily            materialized views come later
+skipped (EggDB does not have them)
+  line 19     extension postgres_fdw                    extension "postgres_fdw" is not supported
+  line 23     function public.slugify(text)             EggDB runs routines in SQL, PL/pgSQL and WebAssembly
 consequences (fail only because of a skipped object)
-  line 2,240  REFRESH MATERIALIZED VIEW public.daily;   uses materialized view public.daily
+  line 2,240  CREATE VIEW public.slugs AS …             uses function public.slugify(text)
 ignored
-  OWNER TO    38 statements (EggDB has no roles yet)
+  OWNER TO    38 statements (--roles restores roles, owners and grants)
   GRANT       20 statements
   SET         3 statements: default_toast_compression (not EggDB parameters)
 ok: every table and row of the dump is in app.db; 2 objects skipped and 1 consequence, listed above.
@@ -109,18 +109,21 @@ ok: every table and row of the dump is in app.db; 2 objects skipped and 1 conseq
   indexes, constraints (primary keys, unique, check and foreign keys with their actions,
   `DEFERRABLE INITIALLY DEFERRED` and `NOT VALID` ones kept as such), enum, composite and range
   types, domains with their checks and defaults, array columns, comments, functions and
-  procedures in `sql` and `plpgsql` (D158), and triggers, which then run as on PostgreSQL.
+  procedures in `sql` and `plpgsql` (D158), triggers, which then run as on PostgreSQL,
+  partitioned tables and their partitions, materialized views (filled by the dump's `REFRESH`),
+  rules, row security policies, event triggers, aggregates, operators and their classes, casts,
+  conversions, collations, text search dictionaries and configurations, publications, foreign
+  servers and tables, extended statistics and the extensions EggDB has.
 - **Skipped**: what EggDB cannot create yet, each with its line in the dump (`sed -n '23p'
   app.sql` shows it) and the reason: functions and procedures in other languages (C, Python,
-  Perl), aggregates, constraint and event triggers, rules, row-level security policies, base and shell types (`CREATE TYPE name` and
-  `CREATE TYPE ... (INPUT = ...)`), materialized views, partitioned tables (and their rows; partitions dumped as tables of their
-  own are restored), tables with inheritance, publications and subscriptions, extensions other
-  than `plpgsql`, collations, text search objects, operators, casts, foreign data, roles and
-  tablespaces. They come with later items of the [roadmap](roadmap.md).
-- **Consequences**: statements that failed only because they use a skipped object, such as a
-  `REFRESH` of a skipped materialized view or the identity of a skipped partitioned table (a
-  table whose `CREATE TABLE` failed this way has its rows counted as not restored).
-- **Ignored**: `GRANT`, `REVOKE` and `OWNER TO` (EggDB has one user per server and no roles yet),
+  Perl), constraint triggers, base and shell types (`CREATE TYPE name` and
+  `CREATE TYPE ... (INPUT = ...)`), typed tables and tables with inheritance (and their rows),
+  subscriptions, extensions EggDB does not have, and any other object built on something that is
+  not there, such as an aggregate over a C function or a policy for a role that was not restored.
+- **Consequences**: statements that failed only because they use a skipped object, such as a view
+  over a skipped function or the identity of a skipped table (a table whose `CREATE TABLE` failed
+  this way has its rows counted as not restored).
+- **Ignored**: roles, `GRANT`, `REVOKE` and `OWNER TO`, unless `--roles` asks for them,
   `ALTER DEFAULT PRIVILEGES`, `SET` of parameters EggDB does not have, storage settings with no
   meaning in EggDB (`REPLICA IDENTITY`, `SET STATISTICS`, `CLUSTER ON`), and psql meta-commands:
   `\connect` (one database per file) and anything else, which is never run.

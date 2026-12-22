@@ -198,6 +198,12 @@ impl Registry {
         self.types.push(user_type);
     }
 
+    /// The registry with an empty `search_path`, under which every user type is shown with its
+    /// schema.
+    pub(crate) fn always_qualified(self) -> Self {
+        Self { path: Vec::new(), ..self }
+    }
+
     pub(crate) fn types(&self) -> &[UserType] {
         &self.types
     }

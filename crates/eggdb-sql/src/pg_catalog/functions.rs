@@ -427,7 +427,7 @@ fn with_snapshot(name: &str, values: &[Value], first: Option<u32>) -> SqlResult<
         ("pg_get_triggerdef", _) => text(
             snapshot
                 .trigger(object)
-                .map(|trigger| trigger.definition.text.clone()),
+                .map(|trigger| trigger.definition.statement(&trigger.table)),
         ),
         ("pg_function_is_visible", [_]) => match snapshot.routine(object) {
             Some(routine) => Value::Boolean(snapshot.routine_is_visible(routine)),
