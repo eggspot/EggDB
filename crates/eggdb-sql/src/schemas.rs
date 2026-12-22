@@ -100,7 +100,7 @@ pub(crate) fn schema_named(text: &str, position: usize) -> SqlResult<Name> {
     })
 }
 
-type SharedPath = Arc<[String]>;
+pub(crate) type SharedPath = Arc<[String]>;
 
 struct PathState {
     settings: Option<Arc<Settings>>,
@@ -335,6 +335,13 @@ fn shared_path(reader: &dyn KeyValueRead) -> SqlResult<SharedPath> {
 
 pub(crate) fn effective_path(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
     Ok(shared_path(reader)?.to_vec())
+}
+
+/// The schemas `settings`' own `search_path` names that exist, in order.
+pub(crate) fn path_under(reader: &dyn KeyValueRead, settings: &Settings) -> SqlResult<SharedPath> {
+    let settings = Arc::new(settings.clone());
+    let _entered = enter(&settings, Dialect::PostgreSql, &PathCache::default());
+    shared_path(reader)
 }
 
 pub(crate) fn shared_relation_path(reader: &dyn KeyValueRead) -> SqlResult<SharedPath> {

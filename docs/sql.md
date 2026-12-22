@@ -3739,9 +3739,12 @@ subqueries, `RIGHT` and `FULL` joins, `DISTINCT`, `HAVING`, set operations, wind
 `ORDER BY` and `LIMIT`. `DROP MATERIALIZED VIEW` removes the view with everything that kept it.
 
 The view is kept with its creator's rights, so whoever may change the tables needs none on the
-view. Transactions at `REPEATABLE READ` or `SERIALIZABLE` that run side by side and both change
-the tables of one view with a join or a `GROUP BY` conflict, even on different rows: neither sees
-the other's row, so the one that commits second fails with `40001` and is to be run again.
+view. Its query's names keep meaning what they meant when the view was created: a writer's
+`search_path` or temporary tables of the same name change nothing.
+
+Transactions at `REPEATABLE READ` or `SERIALIZABLE` that run side by side and both change the
+tables of one view with a join or a `GROUP BY` conflict, even on different rows: neither sees the
+other's row, so the one that commits second fails with `40001` and is to be run again.
 
 ## Compacting the file
 
@@ -4855,7 +4858,8 @@ search_path [TO | =] app, public`, `RESET search_path`, `SHOW search_path`, `SEL
 pg_catalog.set_config('search_path', '', false)` (constants or parameters; `true` for a
 transaction's setting, D301), `current_schema()`
 and `current_schemas(bool)` (shown as `{pg_catalog,app,public}`). A name is looked up in each
-schema of the path that exists, in order; `pg_catalog` is searched first for functions
+schema of the path that exists, in order, a session's temporary tables before them unless the path
+puts `pg_temp` somewhere else, and functions never in `pg_temp`; `pg_catalog` is searched first for functions
 (`pg_catalog.nextval`, `pg_catalog.set_config` and the other functions that exist). New objects
 are created in the first schema of the path that exists (`3F000 no schema has been selected to
 create in` when there is none). The other dialects have one schema: SQLite's `main.t` (`temp.t`

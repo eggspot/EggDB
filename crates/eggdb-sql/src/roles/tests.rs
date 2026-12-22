@@ -605,3 +605,98 @@ fn a_database_and_a_table_choose_their_isolation() {
         })
         .unwrap();
 }
+
+#[test]
+fn an_incremental_view_is_kept_with_its_creators_rights_and_names_whatever_the_writers_path() {
+    let store = MemoryStore::default();
+    setup(&store);
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE TABLE customers (id integer PRIMARY KEY, name text)",
+        "CREATE TABLE orders (id integer PRIMARY KEY, customer_id integer)",
+        "INSERT INTO customers VALUES (1, 'ada')",
+        "CREATE FUNCTION label(name text) RETURNS text LANGUAGE sql AS $$ SELECT 'customer ' || name $$",
+        "CREATE INCREMENTAL MATERIALIZED VIEW named_orders AS SELECT o.id AS order_id, c.id AS customer_id, label(c.name) AS name FROM orders o JOIN customers c ON c.id = o.customer_id",
+        "CREATE INCREMENTAL MATERIALIZED VIEW order_counts AS SELECT customer_id, count(*) AS orders FROM orders GROUP BY customer_id",
+        "CREATE SCHEMA elsewhere",
+        "CREATE TABLE elsewhere.customers (id integer PRIMARY KEY, name text)",
+        "INSERT INTO elsewhere.customers VALUES (1, 'mallory')",
+        "CREATE TABLE elsewhere.orders (id integer PRIMARY KEY, customer_id integer)",
+        "CREATE TABLE elsewhere.named_orders (order_id integer, customer_id integer, name text)",
+        "CREATE TABLE elsewhere.order_counts (customer_id integer, orders bigint)",
+        "CREATE FUNCTION elsewhere.label(name text) RETURNS text LANGUAGE sql AS $$ SELECT 'stolen ' || name $$",
+        "GRANT USAGE ON SCHEMA elsewhere TO clerk",
+        "GRANT INSERT ON orders TO clerk",
+    ] {
+        run(&mut admin, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let mut clerk = Session::new(&store);
+    clerk.identify_role("clerk", "eggdb").unwrap();
+    for sql in [
+        "SET search_path = elsewhere, public",
+        "INSERT INTO public.orders VALUES (10, 1)",
+    ] {
+        run(&mut clerk, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    for sql in ["SELECT * FROM public.named_orders", "INSERT INTO public.order_counts VALUES (9, 9)"] {
+        assert_eq!(run(&mut clerk, sql).unwrap_err().state(), SqlState::INSUFFICIENT_PRIVILEGE, "{sql}");
+    }
+    let mut owner = Session::new(&store);
+    for sql in [
+        "CREATE TEMPORARY TABLE customers (id integer PRIMARY KEY, name text)",
+        "INSERT INTO customers VALUES (1, 'temporary')",
+        "CREATE TEMPORARY TABLE order_counts (customer_id integer, orders bigint)",
+        "INSERT INTO orders VALUES (11, 1)",
+    ] {
+        run(&mut owner, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(
+        run(&mut admin, "SELECT order_id, name FROM named_orders ORDER BY order_id").unwrap(),
+        "order_id|name\n10|customer ada\n11|customer ada\nSELECT 2"
+    );
+    assert_eq!(
+        run(&mut admin, "SELECT customer_id, orders FROM order_counts").unwrap(),
+        "customer_id|orders\n1|2\nSELECT 1"
+    );
+    for table in ["elsewhere.named_orders", "elsewhere.order_counts"] {
+        assert_eq!(run(&mut admin, &format!("SELECT count(*) AS n FROM {table}")).unwrap(), "n\n0\nSELECT 1");
+    }
+}
+
+#[test]
+fn an_incremental_view_reads_the_schema_its_creator_chose() {
+    let store = MemoryStore::default();
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE SCHEMA shop",
+        "CREATE TABLE orders (id text PRIMARY KEY)",
+        "CREATE TABLE shop.orders (number integer PRIMARY KEY, total integer)",
+        "SET search_path = shop, public",
+        "CREATE INCREMENTAL MATERIALIZED VIEW totals AS SELECT number, total FROM orders",
+        "SET search_path = public",
+        "INSERT INTO shop.orders VALUES (1, 20)",
+    ] {
+        run(&mut admin, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(
+        run(&mut admin, "SELECT number, total FROM shop.totals").unwrap(),
+        "number|total\n1|20\nSELECT 1"
+    );
+}
+
+#[test]
+fn a_path_that_names_pg_temp_searches_it_in_its_place() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    for sql in [
+        "CREATE TABLE notes (body text)",
+        "INSERT INTO notes VALUES ('kept')",
+        "CREATE TEMPORARY TABLE notes (body text)",
+        "INSERT INTO pg_temp.notes VALUES ('passing')",
+    ] {
+        run(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    assert_eq!(run(&mut session, "SELECT body FROM notes").unwrap(), "body\npassing\nSELECT 1");
+    run(&mut session, "SET search_path = public, pg_temp").unwrap();
+    assert_eq!(run(&mut session, "SELECT body FROM notes").unwrap(), "body\nkept\nSELECT 1");
+}

@@ -158,7 +158,11 @@ impl<'a> Resolver<'a> {
         if crate::temp_tables::is_temp_table(name) {
             return Ok(None);
         }
-        if self.view_paths.is_empty() && crate::temporary::active() {
+        let temporary_has_its_place = self
+            .base_path
+            .iter()
+            .any(|schema| schema == crate::temporary::SCHEMA);
+        if self.view_paths.is_empty() && crate::temporary::active() && !temporary_has_its_place {
             let temporary = crate::temporary::internal_name(name);
             if self
                 .reader

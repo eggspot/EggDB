@@ -70,6 +70,13 @@ pub(crate) fn enter_with_dialect(dialect: Dialect) -> ContextGuard {
     ContextGuard(CONTEXT.with(|current| current.borrow_mut().replace(context)))
 }
 
+/// Runs what follows with a superuser's rights until the guard drops.
+pub(crate) fn enter_with_every_right() -> ContextGuard {
+    let mut context = context();
+    context.checked_role = None;
+    ContextGuard(CONTEXT.with(|current| current.borrow_mut().replace(context)))
+}
+
 fn context() -> Context {
     CONTEXT.with(|context| {
         context.borrow().clone().unwrap_or(Context {

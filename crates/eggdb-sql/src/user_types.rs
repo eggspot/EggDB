@@ -213,10 +213,12 @@ impl Registry {
     }
 
     pub(crate) fn resolve(&self, schema: Option<&str>, name: &str) -> Option<&UserType> {
+        let routine_path = ROUTINE_PATH.with(|path| path.borrow().clone());
         match schema {
             Some(schema) => self.named(&crate::schemas::qualified(schema, name)),
-            None => self
-                .path
+            None => routine_path
+                .as_deref()
+                .unwrap_or(&self.path)
                 .iter()
                 .filter(|schema| {
                     schema.as_str() != crate::schemas::CATALOG_SCHEMA
@@ -298,6 +300,25 @@ impl Registry {
 thread_local! {
     static FRAMES: RefCell<Vec<Option<Arc<Registry>>>> = const { RefCell::new(Vec::new()) };
     static WANTED: Cell<bool> = const { Cell::new(false) };
+    static ROUTINE_PATH: RefCell<Option<crate::schemas::SharedPath>> = const { RefCell::new(None) };
+}
+
+/// Types written without a schema are looked up along a routine's own `search_path` until it
+/// drops.
+pub(crate) struct EnteredRoutinePath {
+    previous: Option<crate::schemas::SharedPath>,
+}
+
+impl Drop for EnteredRoutinePath {
+    fn drop(&mut self) {
+        ROUTINE_PATH.with(|path| *path.borrow_mut() = self.previous.take());
+    }
+}
+
+pub(crate) fn enter_path(path: crate::schemas::SharedPath) -> EnteredRoutinePath {
+    EnteredRoutinePath {
+        previous: ROUTINE_PATH.with(|current| current.borrow_mut().replace(path)),
+    }
 }
 
 pub(crate) struct EnteredFrame {

@@ -176,6 +176,22 @@ pub(crate) fn plan(query: &str, key_columns_of: &mut dyn FnMut(&str) -> SqlResul
     Ok(IncrementalPlan { base_table, alias, select_list, filter, group_by_text, shape })
 }
 
+/// The schema of everything that keeps incremental views, and how its trigger functions' names
+/// begin.
+pub(crate) const INTERNAL_SCHEMA: &str = "eggdb_internal";
+pub(crate) const FUNCTION_PREFIX: &str = "ivm_";
+
+/// Whether `routine` is a trigger function that keeps an incremental view. Those run with their
+/// creator's rights, which are a superuser's, so that whoever may change a base table needs no
+/// rights on the view.
+pub(crate) fn keeps_a_view(routine: &crate::routines::RoutineDefinition) -> bool {
+    routine.security_definer
+        && !routine.settings.is_empty()
+        && crate::plpgsql::is_trigger_function(routine)
+        && crate::schemas::schema_of(&routine.name) == INTERNAL_SCHEMA
+        && crate::schemas::base_name(&routine.name).starts_with(FUNCTION_PREFIX)
+}
+
 pub(crate) fn quoted(name: &str) -> String {
     crate::schema::quoted(name)
 }

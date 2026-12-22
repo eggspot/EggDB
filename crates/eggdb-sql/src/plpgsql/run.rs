@@ -222,16 +222,34 @@ fn invoke_in(
     } else {
         None
     };
-    let (clause, clause_settings) = clause.unzip();
+    let (clause, mut clause_settings) = clause.unzip();
+    let every_right = crate::incremental_views::keeps_a_view(&definition);
+    if every_right && let Some(applied) = &mut clause_settings {
+        applied.take_every_right();
+    }
+    let _rights = every_right.then(crate::constraints::enter_with_every_right);
+    let type_path = match &clause_settings {
+        Some(applied) if sets_search_path(&definition) => {
+            crate::schemas::path_under(writer.read(), applied).map(|path| Some(crate::user_types::enter_path(path)))
+        }
+        _ => Ok(None),
+    };
     let mut run = Run::over(writer.reborrow(), tables, settings, &definition, label);
     if let Some(applied) = clause_settings {
         run.settings = RoutineSettings::Changed(Arc::new(applied));
     }
-    let outcome = run_definition(&mut run, &definition, call);
+    let outcome = type_path.and_then(|_types| run_definition(&mut run, &definition, call));
     if let Some(clause) = clause {
         crate::routine_settings::leave_clause(clause);
     }
     outcome
+}
+
+fn sets_search_path(definition: &RoutineDefinition) -> bool {
+    definition
+        .settings
+        .iter()
+        .any(|(name, _)| Settings::name_of(name) == "search_path")
 }
 
 fn run_definition(
@@ -1092,9 +1110,10 @@ impl<'r> Run<'r> {
     }
 
     fn sync_settings(&mut self) {
-        if let Some(effective) =
+        if let Some(mut effective) =
             crate::routine_settings::effective_if_changed(&mut self.settings_version)
         {
+            effective.take_rights_of(&self.settings);
             self.settings = RoutineSettings::Changed(Arc::new(effective));
         }
     }

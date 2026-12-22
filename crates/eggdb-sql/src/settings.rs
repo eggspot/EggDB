@@ -740,6 +740,18 @@ impl Settings {
         self.values.insert("is_superuser", shown.to_owned());
     }
 
+    /// Acts with a superuser's rights from now on.
+    pub(crate) fn take_every_right(&mut self) {
+        self.checked_role = None;
+        self.set_superuser(true);
+    }
+
+    /// Acts with the rights `other` acts with, whoever's settings these are.
+    pub(crate) fn take_rights_of(&mut self, other: &Self) {
+        self.checked_role.clone_from(&other.checked_role);
+        self.set_superuser(other.is_superuser());
+    }
+
     pub(crate) fn set_session_user(&mut self, user: &str) {
         self.values.insert("session_authorization", user.to_owned());
     }

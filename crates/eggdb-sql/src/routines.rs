@@ -407,6 +407,9 @@ pub(crate) fn resolve(
         return crate::plsql::package_member_routines(reader, tables, plain);
     }
     for schema in crate::schemas::relation_path(reader)? {
+        if schema == crate::temporary::SCHEMA {
+            continue;
+        }
         if let Some(found) = of_name(reader, tables, &qualified(&schema, name))? {
             return Ok(Some(found));
         }

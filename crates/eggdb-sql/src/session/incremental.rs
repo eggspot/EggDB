@@ -3,7 +3,8 @@ use crate::dialect::Dialect;
 use crate::dump::sql_string;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::incremental_joins::{joins_tables, plan_join};
-use crate::incremental_views::{VIEW_CHANGES, plan, trigger_body, truncate_body};
+use crate::incremental_views::{FUNCTION_PREFIX, INTERNAL_SCHEMA, VIEW_CHANGES, plan, trigger_body, truncate_body};
+use std::sync::Arc;
 
 const ONE_TABLE_REGISTRY: &str = "incremental_views";
 const REGISTRY: &str = "incremental_view_triggers";
@@ -78,12 +79,28 @@ impl Session<'_> {
         outcome
     }
 
+    /// The `search_path` that finds what the creator's finds now, whoever's statement runs it:
+    /// the schemas that exist, then the temporary one, which would come first if it were left out.
+    fn creation_search_path(&mut self) -> SqlResult<String> {
+        let settings = Arc::clone(&self.settings);
+        let path = self.read(|reader, _| crate::schemas::path_under(reader, &settings))?;
+        let mut entries: Vec<String> = path
+            .iter()
+            .filter(|schema| schema.as_str() != crate::temporary::SCHEMA)
+            .map(|schema| format!("\"{}\"", schema.replace('"', "\"\"")))
+            .collect();
+        entries.push(crate::temporary::SCHEMA.to_owned());
+        Ok(sql_string(&entries.join(", ")))
+    }
+
     fn primary_key_columns(&mut self, table: &str) -> SqlResult<Vec<String>> {
-        let internal = match table.split_once('.') {
-            Some((schema, name)) => crate::schemas::qualified(&schema.to_ascii_lowercase(), &name.to_ascii_lowercase()),
-            None => table.to_ascii_lowercase(),
-        };
+        let settings = Arc::clone(&self.settings);
+        let _entered = crate::schemas::enter(&settings, Dialect::PostgreSql, &crate::schemas::PathCache::default());
         self.read(|reader, _| {
+            let internal = match table.split_once('.') {
+                Some((schema, name)) => crate::schemas::qualified(&schema.to_ascii_lowercase(), &name.to_ascii_lowercase()),
+                None => crate::schemas::resolve_relation(reader, &table.to_ascii_lowercase())?,
+            };
             let Some(stored) = reader.get(&crate::encoding::table_key(&internal))? else {
                 return Err(SqlError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{table}\" does not exist")));
             };
@@ -136,12 +153,15 @@ impl Session<'_> {
             for statement in &parts.tables_and_indexes {
                 session.incremental_sql(statement)?;
             }
-            let define = |function: &str, body: &str| format!("CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $eggdb_ivm$ {body} $eggdb_ivm$");
-            let truncate = format!("eggdb_internal.ivm_{suffix}_truncate");
+            let search_path = session.creation_search_path()?;
+            let define = |function: &str, body: &str| {
+                format!("CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = {search_path} AS $eggdb_ivm$ {body} $eggdb_ivm$")
+            };
+            let truncate = format!("{INTERNAL_SCHEMA}.{FUNCTION_PREFIX}{suffix}_truncate");
             session.incremental_sql(&define(&truncate, &parts.truncate_body))?;
             let mut truncated: Vec<&str> = Vec::new();
             for (at, (base, body)) in parts.row_triggers.iter().enumerate() {
-                let function = format!("eggdb_internal.ivm_{suffix}_{at}");
+                let function = format!("{INTERNAL_SCHEMA}.{FUNCTION_PREFIX}{suffix}_{at}");
                 session.incremental_sql(&define(&function, body))?;
                 session.create_incremental_trigger(
                     &name,
