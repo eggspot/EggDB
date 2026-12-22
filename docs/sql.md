@@ -3362,7 +3362,11 @@ database to clone or unplug.
 In SQL Server's dialect, `CREATE ENDPOINT name [AUTHORIZATION login] [STATE = STARTED | STOPPED | DISABLED] AS TCP
 (LISTENER_PORT = n, ...) FOR TSQL | SERVICE_BROKER | DATABASE_MIRRORING (...)`, `ALTER ENDPOINT ... STATE = ...` and
 `DROP ENDPOINT` keep endpoint definitions, and server DDL triggers fire on `CREATE_ENDPOINT`, `ALTER_ENDPOINT`,
-`DROP_ENDPOINT` and `DDL_ENDPOINT_EVENTS`. `eggdb serve` listens on the ports its own options give.
+`DROP_ENDPOINT` and `DDL_ENDPOINT_EVENTS`. `eggdb serve` opens a TDS listener for every started `FOR TSQL` endpoint
+of the database it serves, on its `LISTENER_PORT` and `LISTENER_IP` (`ALL` by default, which without `--tls-cert`
+means this machine only), about a second after the endpoint is created or started, and closes it when the endpoint is
+stopped or dropped; a port it cannot open is reported in the log. `sys.endpoints` and `sys.tcp_endpoints` list them
+beside the built-in ones.
 
 ## Geometry (PostGIS-compatible functions)
 
@@ -3477,10 +3481,14 @@ type, SFUNC = ..., STYPE = ...)`, make an aggregate from a state function and a 
 in PostgreSQL. The state and final functions may be your own SQL or PL/pgSQL functions or
 built-in ones, PostgreSQL's internal names such as `int4pl`, `float8mul`, `int4larger` and
 `textcat` included. A strict state function skips rows with a NULL input and, with no initial
-condition, starts from the first value. Aggregates work with `GROUP BY` and in any expression;
-they are told apart by their number of arguments, and the other options (`COMBINEFUNC`,
-`MSFUNC`, `SORTOP`, `PARALLEL` and the rest) are kept with the definition. `DROP AGGREGATE
-[IF EXISTS] name (argument types)` removes one.
+condition, starts from the first value. Aggregates work with `GROUP BY`, `FILTER (WHERE ...)` and in
+any expression, and with `OVER (...)` as window functions. Several aggregates may share a name with
+different argument types: a call picks the one its arguments' types fit best (`42725` when two fit
+equally well, `42883` when none does). `MSFUNC`, `MINVFUNC` and `MSTYPE`, given together (with
+`MINITCOND` and `MFINALFUNC` if needed), let a window whose start moves take rows out of the state
+instead of adding the frame up again for every row. The other options (`COMBINEFUNC`, `SORTOP`,
+`PARALLEL` and the rest) are kept with the definition. `DROP AGGREGATE [IF EXISTS] name (argument
+types)` removes one.
 
 ## Other catalog objects
 
@@ -3492,7 +3500,10 @@ they are told apart by their number of arguments, and the other options (`COMBIN
   [, NEGATOR = op] ...)` adds a binary or (without `LEFTARG`) prefix operator that calls its
   function; `pg_operator` lists it and `DROP OPERATOR symbol (left | NONE, right)` removes it.
   An operator nothing defines answers `42883` when the statement runs. Operators overload by
-  being binary or prefix. The prefix operators `@` (absolute value), `|/` (square root) and
+  their operand types, and the one that fits best runs. An operator may share a built-in symbol
+  such as `+`: it runs for operands of your own types and where the built-in operator does not
+  take the operands. The comparisons `=`, `<>`, `<`, `<=`, `>` and `>=` keep their built-in
+  meaning. The prefix operators `@` (absolute value), `|/` (square root) and
   `||/` (cube root) are built in.
 - `CREATE OPERATOR CLASS ... FOR TYPE ... USING method AS ...`, `CREATE OPERATOR FAMILY`, `ALTER
   OPERATOR FAMILY` and their `DROP`s are kept and `pg_opclass` lists the classes; an index
@@ -3500,7 +3511,9 @@ they are told apart by their number of arguments, and the other options (`COMBIN
 - `CREATE CAST (source AS target) WITH FUNCTION f | WITHOUT FUNCTION | WITH INOUT [AS
   ASSIGNMENT | AS IMPLICIT]` makes `value::target` and `CAST(value AS target)` call the
   function when the value is of the source type; other types keep the built-in conversion.
-  `pg_cast` lists user casts. Assignment and implicit casts apply to explicit casts only.
+  `pg_cast` lists user casts. With `AS ASSIGNMENT` or `AS IMPLICIT` the cast also converts values
+  that `INSERT` and `UPDATE` store in a column of the target type, and with `AS IMPLICIT` the
+  arguments of functions and operators that have no version for the value's own type.
 - `CREATE COLLATION name (LOCALE = '...' [, PROVIDER = icu | libc] [, DETERMINISTIC = false])` and
   `CREATE COLLATION name FROM existing` name one of EggDB's linguistic collations (the Unicode
   root collation, the languages that use it and the tailored languages above) or byte order
@@ -3543,8 +3556,9 @@ files on the server, which EggDB never does: they answer `42501`, and the client
 
 `CREATE EXTENSION` accepts PostgreSQL's contrib extensions `pgcrypto`, `"uuid-ossp"`,
 `unaccent`, `fuzzystrmatch`, `pg_trgm`, `tsm_system_rows`, `tsm_system_time`, `ltree`,
-`intarray`, `isn`, `cube`, `earthdistance`, `amcheck`, `pg_prewarm` and `pg_buffercache`; their
-functions and types are built in and work with or without it.
+`intarray`, `isn`, `cube`, `earthdistance`, `amcheck`, `pageinspect`, `pg_prewarm` and
+`pg_buffercache`; their functions and types are built in and work with or without it. Arrays of
+their types, such as `ltree[]`, work like other arrays.
 
 - **pgcrypto**: `digest(data, type)` and `hmac(data, key, type)` for `md5`, `sha1`, `sha224`,
   `sha256`, `sha384` and `sha512`; `crypt(password, salt)` with bcrypt (`$2a$`) and MD5-crypt
@@ -3590,7 +3604,12 @@ functions and types are built in and work with or without it.
   (statute miles).
 - **amcheck**: `bt_index_check(index)` and `bt_index_parent_check(index)` verify every index
   entry against its row and every unique index against duplicates, and fail with the damage
-  they find.
+  they find. `verify_heapam(table)` reads every row and lists the ones that do not decode, hold a
+  NULL in a `NOT NULL` column or lie under a key that is not theirs.
+- **pageinspect**: `get_raw_page(relation, block)`, `page_header(page)`, `bt_metap(relation)`,
+  `bt_page_stats(relation, block)` and `bt_page_items(relation, block)`, for superusers. EggDB
+  keeps every table and index in one B-tree, so a block number is a page number of the database
+  file whichever relation is named, and `bt_metap` gives the tree's root page.
 - **pg_prewarm**: `pg_prewarm(table)` reads a table's rows and index entries into the page cache
   and answers how many entries it read.
 - **pg_buffercache**: the `pg_buffercache` view has one row per page of the page cache, with

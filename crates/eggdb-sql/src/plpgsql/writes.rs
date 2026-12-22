@@ -155,6 +155,10 @@ impl KeyValueRead for ReadOnlyWrite<'_> {
         self.inner.scan(start, end, direction, visit)
     }
 
+    fn inspect_page(&self, page: Option<u64>) -> SqlResult<Option<eggdb_storage::PageInspection>> {
+        self.inner.inspect_page(page)
+    }
+
     fn committed_version(&self) -> Option<u64> {
         self.inner.committed_version()
     }

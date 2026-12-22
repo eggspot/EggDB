@@ -1,4 +1,5 @@
 use crate::ast::{Expr, ExprKind, Literal};
+use crate::contrib_types::ContribKind;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{Concatenated, Evaluator, Scope, and, compare_truth, or, truth_value};
 use crate::pg_catalog::CatalogType;
@@ -75,7 +76,11 @@ pub enum ArrayElement {
     /// `record[]`: rows of any fields, as a recursive query's `SEARCH DEPTH FIRST` and `CYCLE`
     /// columns hold them; no table column holds one.
     Record,
+    /// An array of a contrib type, such as `ltree[]`, `lquery[]`, `cube[]` or `isbn[]`.
+    Contrib(ContribKind),
 }
+
+const FIRST_CONTRIB_CODE: u8 = 31;
 
 const ELEMENT_CODES: [(ArrayElement, u8); 30] = [
     (ArrayElement::SmallInt, 1),
@@ -135,6 +140,7 @@ impl ArrayElement {
             Self::Time => SqlType::Time(None),
             Self::TimeTz => SqlType::TimeTz(None),
             Self::Interval => SqlType::INTERVAL,
+            Self::Contrib(kind) => SqlType::Defined(kind.defined_type()),
             Self::Uuid => SqlType::Uuid,
             Self::Json => SqlType::Json,
             Self::Jsonb => SqlType::Jsonb,
@@ -147,6 +153,9 @@ impl ArrayElement {
     }
 
     pub(crate) fn code(self) -> u8 {
+        if let Self::Contrib(kind) = self {
+            return FIRST_CONTRIB_CODE + kind as u8;
+        }
         ELEMENT_CODES
             .iter()
             .find(|(element, _)| *element == self)
@@ -158,6 +167,10 @@ impl ArrayElement {
             .iter()
             .find(|(_, known)| *known == code)
             .map(|(element, _)| *element)
+            .or_else(|| {
+                let index = usize::from(code.checked_sub(FIRST_CONTRIB_CODE)?);
+                ContribKind::ALL.get(index).map(|kind| Self::Contrib(*kind))
+            })
     }
 
     /// The element type of the array type PostgreSQL numbers `oid`, such as `Integer` for
@@ -166,6 +179,7 @@ impl ArrayElement {
         ELEMENT_CODES
             .iter()
             .map(|(element, _)| *element)
+            .chain(ContribKind::ALL.into_iter().map(Self::Contrib))
             .filter(|element| element.is_storable())
             .find(|element| crate::pg_catalog::type_oid(SqlType::Array(*element)) == oid)
     }
@@ -207,6 +221,9 @@ impl ArrayElement {
             SqlType::Time(_) => Self::Time,
             SqlType::TimeTz(_) => Self::TimeTz,
             SqlType::Interval { .. } => Self::Interval,
+            SqlType::Defined(defined) if crate::contrib_types::kind_of(defined).is_some() => {
+                Self::Contrib(crate::contrib_types::kind_of(defined)?)
+            }
             SqlType::Uuid => Self::Uuid,
             SqlType::Json => Self::Json,
             SqlType::Jsonb => Self::Jsonb,

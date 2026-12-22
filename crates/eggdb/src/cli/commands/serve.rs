@@ -917,21 +917,16 @@ impl Session<'_> {
         let mysql_credentials = mysql_listener
             .as_ref()
             .map(|_| eggdb_mysqlwire::MySqlCredentials::derive(password.as_bytes()));
-        let tds_credentials = match &tds_listener {
-            Some(_) => Some(
-                eggdb_tdswire::TdsCredentials::derive(
-                    password.as_bytes(),
-                    eggdb_tdswire::DEFAULT_ITERATIONS,
-                )
-                .map_err(|error| {
-                    Failure::database(
-                        format!("cannot get random bytes from the operating system: {error}"),
-                        Exit::DatabaseError,
-                    )
-                })?,
-            ),
-            None => None,
-        };
+        let tds_credentials = eggdb_tdswire::TdsCredentials::derive(
+            password.as_bytes(),
+            eggdb_tdswire::DEFAULT_ITERATIONS,
+        )
+        .map_err(|error| {
+            Failure::database(
+                format!("cannot get random bytes from the operating system: {error}"),
+                Exit::DatabaseError,
+            )
+        })?;
         if let Some(address) = &options.replica_of
             && std::fs::symlink_metadata(&self.request.file).is_err()
         {
@@ -1026,12 +1021,12 @@ impl Session<'_> {
             auth_rules: config.auth_rules.clone(),
             fips_only: fips_requested(&options),
         });
-        let tds_coordinator = tds_credentials
+        let tds_coordinator = tds_listener
             .as_ref()
             .and_then(|_| ms_dtc_coordinator(&self.request.file));
-        let tds_config = tds_credentials.map(|credentials| eggdb_tdswire::ServerConfig {
+        let tds_config = eggdb_tdswire::ServerConfig {
             user: config.user.clone(),
-            credentials,
+            credentials: tds_credentials,
             database: config.database.clone(),
             max_connections: config.max_connections,
             authentication_timeout: eggdb_tdswire::DEFAULT_AUTHENTICATION_TIMEOUT,
@@ -1041,7 +1036,11 @@ impl Session<'_> {
             tls: tls.as_ref().map(|setup| Arc::clone(&setup.tds)),
             auth_rules: config.auth_rules.clone(),
             coordinator: tds_coordinator,
-        });
+        };
+        let endpoint_config = eggdb_tdswire::ServerConfig {
+            coordinator: None,
+            ..tds_config.clone()
+        };
         let sockets = Sockets {
             postgresql: socket_path.clone(),
             mysql: options.mysql_socket.clone(),
@@ -1131,6 +1130,7 @@ impl Session<'_> {
         let (events, received) = std::sync::mpsc::channel::<String>();
         let mysql_events = events.clone();
         let tds_events = events.clone();
+        let endpoint_events = events.clone();
         let syslog_events = events.clone();
         let opcua_events = events.clone();
         let imip_events = events.clone();
@@ -2223,8 +2223,25 @@ impl Session<'_> {
                 .map(|_| ()),
                 None => Ok(()),
             });
-            let tds_server = scope.spawn(|| match (&tds_listener, &tds_config) {
-                (Some(listener), Some(config)) => {
+            let endpoint_server = scope.spawn(|| {
+                if endpoint_config.credentials.is_for_empty_password() {
+                    drop(endpoint_events);
+                    return;
+                }
+                let log = move |line: &str| {
+                    let _ = endpoint_events.send(stamped(&format!("tds {line}")));
+                };
+                super::serve_endpoints::EndpointListeners {
+                    store: &store,
+                    directory: &served_databases,
+                    config: &endpoint_config,
+                    stop: &stop_signals::requested,
+                    log: &log,
+                }
+                .run();
+            });
+            let tds_server = scope.spawn(|| match &tds_listener {
+                Some(listener) => {
                     let log = move |line: &str| {
                         let _ = tds_events.send(stamped(&format!("tds {line}")));
                     };
@@ -2232,12 +2249,12 @@ impl Session<'_> {
                         &served_databases,
                         listener,
                         tds_local_listener.as_ref(),
-                        config,
+                        &tds_config,
                         &stop_signals::requested,
                         &log,
                     )
                 }
-                _ => {
+                None => {
                     drop(tds_events);
                     Ok(0)
                 }
@@ -2257,6 +2274,7 @@ impl Session<'_> {
             let postgresql = server.join().unwrap_or_else(|_| unexpected());
             let mysql = mysql_server.join().unwrap_or_else(|_| unexpected());
             let tds = tds_server.join().unwrap_or_else(|_| unexpected());
+            let _ = endpoint_server.join();
             let _ = metrics_server.join();
             let _ = mcp_server.join();
             let _ = resp_server.join();

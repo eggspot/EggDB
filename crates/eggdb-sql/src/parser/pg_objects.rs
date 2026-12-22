@@ -373,7 +373,7 @@ impl Parser<'_> {
             loop {
                 let name = self.object_name()?;
                 let arguments = if self.peek_kind() == &TokenKind::LeftParen {
-                    Some(self.aggregate_arguments()?.0.len())
+                    Some(self.aggregate_arguments()?.0)
                 } else {
                     None
                 };

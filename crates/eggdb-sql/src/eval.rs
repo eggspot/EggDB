@@ -356,7 +356,20 @@ fn name_and_whether_it_names_a_value(expr: &Expr) -> (String, bool) {
         ExprKind::Function { name, .. } if crate::row_values::is_internal_call(name) => {
             ("?column?".into(), false)
         }
-        ExprKind::Function { name, arguments } if name == crate::routines::ROUTINE_CALL => {
+        ExprKind::Function { name, arguments }
+            if name == crate::pg_objects::USER_CAST || name == crate::user_expressions::BUILT_IN_CHOICE =>
+        {
+            arguments
+                .iter()
+                .find(|argument| !matches!(argument.kind, ExprKind::Literal(_)))
+                .map_or_else(|| ("?column?".into(), false), name_and_whether_it_names_a_value)
+        }
+        ExprKind::Function { name, .. } if name == crate::user_expressions::OPERATOR_CHOICE => {
+            ("?column?".into(), false)
+        }
+        ExprKind::Function { name, arguments }
+            if name == crate::routines::ROUTINE_CALL || name == crate::user_aggregates::FOLD_FUNCTION =>
+        {
             (crate::routines::called_name(arguments), true)
         }
         ExprKind::Function { name, .. } if crate::schemas::is_qualified(name) => {
@@ -1573,6 +1586,12 @@ impl Evaluator<'_> {
                 return Err(crate::pg_objects::missing_operator(arguments));
             }
             crate::pg_objects::USER_CAST => return crate::pg_objects::user_cast(self, arguments),
+            crate::user_expressions::OPERATOR_CHOICE => {
+                return crate::user_expressions::chosen_operator(self, arguments);
+            }
+            crate::user_expressions::BUILT_IN_CHOICE => {
+                return crate::user_expressions::built_in_or_user(self, arguments);
+            }
             crate::table_sample::ORDER_FUNCTION => {
                 return crate::table_sample::order(&self.arguments(arguments)?);
             }

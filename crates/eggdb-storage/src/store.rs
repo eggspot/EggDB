@@ -3,10 +3,11 @@ use crate::cursor::{Cursor, KeyAndValue, KeyAndValueLen};
 use crate::error::StorageError;
 use crate::format::{Features, NO_PAGE, PageSize, Superblock};
 use crate::hybrid_clock::{CommitStamp, HybridClock};
+use crate::inspect::PageInspection;
 use crate::log::{Durability, LogStats};
 use crate::lsm::{LsmCursor, LsmReport, LsmTree};
 use crate::overflow::{ChainReader, ChainWriter};
-use crate::page_cache::{CacheSize, CacheStats, PageCache, PageSource, Snapshot};
+use crate::page_cache::{CacheSize, CacheStats, PageCache, PageSource, Snapshot, TreePage};
 use crate::page_set::PageSet;
 use crate::tree_page::StoredValue;
 use eggdb_platform_core::{Clock, File};
@@ -424,6 +425,25 @@ impl<'s, F: File> ReadTransaction<'s, F> {
     /// keeps (D187).
     pub fn page_cipher(&self) -> Result<Option<crate::page_cipher::PageCipher>, StorageError> {
         Ok(self.store.lock()?.cache.page_cipher())
+    }
+
+    /// What page `page` holds as of the snapshot, or `None` when the file has no such data
+    /// page.
+    ///
+    /// # Errors
+    ///
+    /// When the page cannot be read or is damaged.
+    pub fn inspect_page(&self, page: u64) -> Result<Option<PageInspection>, StorageError> {
+        let state = self.store.lock()?;
+        let snapshot = Snapshot {
+            cache: &state.cache,
+            version: self.version,
+        };
+        if page < self.page_size.first_data_page() || page >= snapshot.page_count() {
+            return Ok(None);
+        }
+        let found = snapshot.page(page)?;
+        Ok(Some(PageInspection::of(page, found.header(), &found)?))
     }
 
     /// Opens the tree whose root is page `root` as of the snapshot (see [`BTree::open`]).

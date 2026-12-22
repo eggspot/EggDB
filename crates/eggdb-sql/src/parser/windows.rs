@@ -125,6 +125,14 @@ impl Parser<'_> {
                 position,
             });
         }
+        if !grouped
+            && self.postgresql()
+            && let ExprKind::Function { name: called, .. } = &expr.kind
+            && !called.starts_with('*')
+            && !super::is_internal_function(called)
+        {
+            return self.user_aggregate_clauses(expr, filtered);
+        }
         if !matches!(expr.kind, ExprKind::Aggregate { .. }) {
             let message = if windowed {
                 format!(
@@ -153,6 +161,32 @@ impl Parser<'_> {
         }
         Ok(match filter {
             Some(condition) => crate::aggregate::filtered(expr, condition),
+            None => expr,
+        })
+    }
+
+    fn user_aggregate_clauses(&mut self, expr: Expr, filtered: bool) -> SqlResult<Expr> {
+        let position = expr.position;
+        let filter = if filtered {
+            Some(self.aggregate_filter()?)
+        } else {
+            None
+        };
+        if self.over_follows() {
+            let window = self.window_reference()?;
+            let ExprKind::Function { name, arguments } = expr.kind else {
+                return Err(self.unexpected());
+            };
+            return Ok(crate::window::user_aggregate_call(name, arguments, filter, window, position));
+        }
+        Ok(match filter {
+            Some(condition) => Expr {
+                kind: ExprKind::Function {
+                    name: crate::routines::FILTERED_CALL.to_owned(),
+                    arguments: vec![condition, expr],
+                },
+                position,
+            },
             None => expr,
         })
     }

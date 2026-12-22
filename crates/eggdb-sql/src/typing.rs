@@ -335,6 +335,19 @@ fn defined_function_type(
 }
 
 fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<SqlType> {
+    if name == crate::pg_objects::USER_CAST {
+        return arguments.get(2).and_then(|cast| static_type(cast, scope));
+    }
+    if name == crate::user_aggregates::FOLD_FUNCTION {
+        return crate::user_aggregates::static_type(arguments);
+    }
+    if name == crate::user_expressions::BUILT_IN_CHOICE {
+        let original = arguments.get(3)?;
+        let built_in = crate::eval::children(original)
+            .into_iter()
+            .all(|operand| static_type(operand, scope).is_some_and(|own| !matches!(own, SqlType::Defined(_))));
+        return built_in.then(|| static_type(original, scope)).flatten();
+    }
     if name == crate::bit_strings::FIT_FUNCTION {
         return Some(crate::bit_strings::fitted_type(arguments));
     }

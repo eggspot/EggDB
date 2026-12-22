@@ -41,7 +41,7 @@ pub(crate) use oids::{
     PREDEFINED_ROLES, builtin_type, builtin_type_named, format_type, type_modifier, type_oid,
 };
 pub(crate) use privilege_inquiry::is_inquiry as is_privilege_inquiry;
-pub(crate) use relations::generated_rows;
+pub(crate) use relations::{generated_rows, hashed_oid};
 pub(crate) use relations::{index_columns, index_is_unique, index_sort_options};
 pub(crate) use snapshot::{
     CatalogSnapshot, ConstraintSource, IndexSource, PackageEntry, RelationEntry, RelationKind,
@@ -51,6 +51,11 @@ pub(crate) use snapshot::{
     snapshot_for, statement_settings, text_needs_catalog,
 };
 pub use types::{CatalogType, PseudoType, RegKind, RegValue};
+
+/// The name `format_type` shows for the built-in type `oid`.
+pub(crate) fn builtin_type_name(oid: u32) -> Option<&'static str> {
+    oids::builtin_type(oid).map(|found| found.shown)
+}
 
 pub(crate) fn is_extension_type(oid: u32) -> bool {
     oids::EXTENSION_TYPES.contains(&oid)

@@ -427,6 +427,10 @@ const INTERNAL_FUNCTIONS: [&str; 37] = [
     crate::aggregate::MYSQL_ANY_VALUE,
 ];
 
+pub(crate) fn is_internal_function(name: &str) -> bool {
+    INTERNAL_FUNCTIONS.contains(&name)
+}
+
 const NOT_IN_MYSQL: [&str; 1] = ["trunc"];
 
 const NOT_IN_SQLITE: [&str; 6] = ["trunc", "ceil", "ceiling", "floor", "greatest", "least"];

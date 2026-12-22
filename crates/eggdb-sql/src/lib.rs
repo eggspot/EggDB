@@ -77,8 +77,10 @@ mod column_lineage;
 mod compiled_filter;
 mod fuzzy_functions;
 mod diagnostics;
+mod page_inspection;
 mod pg_objects;
 mod user_aggregates;
+mod user_expressions;
 mod large_objects;
 mod contrib_types;
 mod cube;
@@ -507,6 +509,7 @@ pub use parser::{
 };
 pub use copy::ClientEncoding;
 pub use pg_binary::{decode_pg_binary_text, encode_pg_binary};
+pub use pg_objects::{TsqlEndpoint, started_tsql_endpoints};
 pub use pg_catalog::{CatalogType, RegKind, RegValue, type_oid};
 pub use plsql::ServerOutputReader;
 pub use random::{RandomSource, set_random_source};

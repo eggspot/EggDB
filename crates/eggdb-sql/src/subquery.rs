@@ -1327,7 +1327,7 @@ pub(crate) fn mentions_subquery(expr: &Expr) -> bool {
     let any = |exprs: &[Expr]| exprs.iter().any(mentions_subquery);
     match &expr.kind {
         ExprKind::Subquery(_) => true,
-        ExprKind::Function { name, .. } if name == crate::routines::ROUTINE_CALL => true,
+        ExprKind::Function { name, .. } if crate::routines::is_routine_call(name) => true,
         ExprKind::Literal(_)
         | ExprKind::Column { .. }
         | ExprKind::Slot { .. }
@@ -1374,7 +1374,7 @@ pub(crate) fn mentions_correlated(expr: &Expr) -> bool {
     matches!(
         &expr.kind,
         ExprKind::Subquery(subquery) if matches!(subquery.state, SubqueryState::Correlated { .. })
-    ) || matches!(&expr.kind, ExprKind::Function { name, .. } if name == crate::routines::ROUTINE_CALL)
+    ) || matches!(&expr.kind, ExprKind::Function { name, .. } if crate::routines::is_routine_call(name))
         || children(expr).into_iter().any(mentions_correlated)
 }
 
@@ -1534,6 +1534,23 @@ impl RowSubqueries {
         };
         Correlation::new(&env, &self.templates)
     }
+}
+
+/// The value of an expression that reads no row but may call routines.
+pub(crate) fn value_alone(reader: &dyn KeyValueRead, expr: &Expr) -> SqlResult<Value> {
+    let names = TempTableNames::default();
+    let env = Env {
+        reader,
+        names: &names,
+        columns_only: false,
+    };
+    let correlation = Correlation::new(&env, &[]);
+    let evaluator = Evaluator {
+        scope: Scope::empty(),
+        row: &[],
+        correlation: Some(&correlation),
+    };
+    evaluator.eval(expr, None)
 }
 
 pub(crate) fn prepare_in_place(
@@ -3104,7 +3121,7 @@ fn prepare_generated(
                     error
                 }
             })?;
-            Filling::Rows(crate::set_returning::expanded(expansion, inner)?)
+            Filling::Rows(crate::set_returning::expanded(expansion, inner, &Correlation::new(env, &[]))?)
         }
         GeneratedTable::Catalog(relation) => Filling::Rows(crate::pg_catalog::generated_rows(
             env.reader,

@@ -217,6 +217,19 @@ impl KeyValueRead for SqlSnapshot<'_> {
         Some(self.0.stamp().bits())
     }
 
+    fn inspect_page(&self, page: Option<u64>) -> SqlResult<Option<eggdb_storage::PageInspection>> {
+        match self.0.inspect_page(page).map_err(store_error)? {
+            Some(found) => Ok(Some(found)),
+            None => Err(SqlError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                match page {
+                    Some(page) => format!("block number {page} is out of range"),
+                    None => "the database has no pages yet".to_owned(),
+                },
+            )),
+        }
+    }
+
     fn snapshot_handle(&self) -> Option<eggdb_sql::SnapshotHandle> {
         Some(eggdb_sql::SnapshotHandle::new(SnapshotOf {
             database: self.0.database_address(),

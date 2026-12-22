@@ -117,3 +117,20 @@ fn ltree_intarray_isn_cube_and_trigram_operators_answer_as_in_postgresql() {
     assert_eq!(answer(&mut session, "SELECT 'word' <-> 'word' AS d"), "d\n0\nSELECT 1");
     assert_eq!(answer(&mut session, "SELECT 'word' <% 'two words' AS w"), "w\nt\nSELECT 1");
 }
+
+#[test]
+fn arrays_of_contrib_types_keep_their_element_type() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE TABLE routes (id int, paths ltree[])");
+    answer(&mut session, "INSERT INTO routes VALUES (1, '{a.b,c}'), (2, ARRAY['x.y'::ltree])");
+    assert_eq!(
+        answer(&mut session, "SELECT paths, pg_typeof(paths) AS t FROM routes ORDER BY id"),
+        "paths|t\n{a.b,c}|ltree[]\n{x.y}|ltree[]\nSELECT 2"
+    );
+    assert_eq!(
+        answer(&mut session, "SELECT nlevel(paths[1]) AS n FROM routes WHERE id = 1"),
+        "n\n2\nSELECT 1"
+    );
+    assert!(run(&mut session, "SELECT '{a..b}'::ltree[]").is_err());
+}

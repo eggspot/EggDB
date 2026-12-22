@@ -197,3 +197,107 @@ fn tailored_collations_order_map_case_and_key_unique_indexes() {
     );
     assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM users WHERE email = 'ann@example.com'"), "n\n0\nSELECT 1");
 }
+
+#[test]
+fn user_aggregates_overload_by_type_and_run_over_windows_and_filters() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE AGGREGATE combined(int) (SFUNC = int4pl, STYPE = int)");
+    answer(&mut session, "CREATE AGGREGATE combined(text) (SFUNC = textcat, STYPE = text)");
+    answer(
+        &mut session,
+        "CREATE AGGREGATE moving_sum(int) (SFUNC = int4pl, STYPE = int, MSFUNC = int4pl, MINVFUNC = int4mi, MSTYPE = int)",
+    );
+    answer(&mut session, "CREATE TABLE parts (x int, w text)");
+    answer(&mut session, "INSERT INTO parts VALUES (1, 'a'), (2, 'b'), (3, 'c')");
+    assert_eq!(
+        answer(&mut session, "SELECT combined(x) AS n, combined(w) AS t FROM parts"),
+        "n|t\n6|abc\nSELECT 1"
+    );
+    assert_eq!(
+        answer(&mut session, "SELECT x, combined(x) OVER (ORDER BY x) AS s FROM parts ORDER BY x"),
+        "x|s\n1|1\n2|3\n3|6\nSELECT 3"
+    );
+    assert_eq!(
+        answer(
+            &mut session,
+            "SELECT x, moving_sum(x) OVER (ORDER BY x ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS s FROM parts ORDER BY x"
+        ),
+        "x|s\n1|1\n2|3\n3|5\nSELECT 3"
+    );
+    assert_eq!(
+        answer(&mut session, "SELECT combined(x) FILTER (WHERE x > 1) FROM parts"),
+        "combined\n5\nSELECT 1"
+    );
+    assert_eq!(state(&mut session, "SELECT combined(x > 1) FROM parts"), "42883");
+    assert_eq!(state(&mut session, "SELECT lower(w) FILTER (WHERE x > 1) FROM parts"), "42809");
+    assert_eq!(state(&mut session, "SELECT lower(w) OVER () FROM parts"), "42809");
+    assert_eq!(
+        state(&mut session, "CREATE AGGREGATE half_moving(int) (SFUNC = int4pl, STYPE = int, MSTYPE = int)"),
+        "42P13"
+    );
+    assert_eq!(state(&mut session, "CREATE AGGREGATE combined(text) (SFUNC = textcat, STYPE = text)"), "42723");
+    answer(&mut session, "DROP AGGREGATE combined(text)");
+    assert_eq!(answer(&mut session, "SELECT combined(x) AS n FROM parts"), "n\n6\nSELECT 1");
+}
+
+#[test]
+fn operators_and_casts_are_picked_by_the_types_of_their_operands() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE FUNCTION int_near(int, int) RETURNS boolean LANGUAGE sql AS 'SELECT abs($1 - $2) < 2'");
+    answer(&mut session, "CREATE FUNCTION text_near(text, text) RETURNS boolean LANGUAGE sql AS 'SELECT lower($1) = lower($2)'");
+    answer(&mut session, "CREATE OPERATOR ~== (FUNCTION = int_near, LEFTARG = int, RIGHTARG = int)");
+    answer(&mut session, "CREATE OPERATOR ~== (FUNCTION = text_near, LEFTARG = text, RIGHTARG = text)");
+    assert_eq!(
+        answer(&mut session, "SELECT 1 ~== 2 AS n, 'A'::text ~== 'a' AS t, 1 ~== 5 AS far"),
+        "n|t|far\nt|t|f\nSELECT 1"
+    );
+    assert_eq!(state(&mut session, "SELECT true ~== false"), "42883");
+
+    answer(&mut session, "CREATE TYPE mood AS ENUM ('sad', 'happy')");
+    answer(&mut session, "CREATE FUNCTION both_moods(mood, mood) RETURNS text LANGUAGE sql AS 'SELECT $1::text || $2::text'");
+    answer(&mut session, "CREATE OPERATOR + (FUNCTION = both_moods, LEFTARG = mood, RIGHTARG = mood)");
+    assert_eq!(
+        answer(&mut session, "SELECT 'sad'::mood + 'happy'::mood AS m, 1 + 2 AS n"),
+        "m|n\nsadhappy|3\nSELECT 1"
+    );
+
+    answer(
+        &mut session,
+        "CREATE FUNCTION mood_rank(mood) RETURNS int LANGUAGE sql AS 'SELECT CASE WHEN $1 = ''happy'' THEN 2 ELSE 1 END'",
+    );
+    answer(&mut session, "CREATE FUNCTION doubled(int) RETURNS int LANGUAGE sql AS 'SELECT $1 * 2'");
+    assert_eq!(state(&mut session, "SELECT doubled('happy'::mood)"), "42883");
+    answer(&mut session, "CREATE CAST (mood AS int) WITH FUNCTION mood_rank(mood) AS IMPLICIT");
+    assert_eq!(
+        answer(&mut session, "SELECT doubled('happy'::mood) AS d, 'happy'::mood * 10 AS t"),
+        "d|t\n4|20\nSELECT 1"
+    );
+
+    answer(
+        &mut session,
+        "CREATE FUNCTION mood_of(int) RETURNS mood LANGUAGE sql AS 'SELECT CASE WHEN $1 > 0 THEN ''happy''::mood ELSE ''sad''::mood END'",
+    );
+    answer(&mut session, "CREATE CAST (int AS mood) WITH FUNCTION mood_of(int) AS ASSIGNMENT");
+    answer(&mut session, "CREATE TABLE days (id int, m mood)");
+    answer(&mut session, "INSERT INTO days VALUES (1, 5), (2, 0), (3, 'sad')");
+    answer(&mut session, "INSERT INTO days SELECT 4, 7");
+    answer(&mut session, "UPDATE days SET m = id - 1 WHERE id = 1");
+    assert_eq!(
+        answer(&mut session, "SELECT id, m FROM days ORDER BY id"),
+        "id|m\n1|sad\n2|sad\n3|sad\n4|happy\nSELECT 4"
+    );
+}
+
+#[test]
+fn pageinspect_needs_a_database_file_and_verify_heapam_finds_a_sound_table_clean() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE EXTENSION pageinspect");
+    answer(&mut session, "CREATE TABLE sound (id int PRIMARY KEY, v text NOT NULL)");
+    answer(&mut session, "INSERT INTO sound VALUES (1, 'a'), (2, 'b')");
+    assert_eq!(answer(&mut session, "SELECT count(*) AS n FROM verify_heapam('sound')"), "n\n0\nSELECT 1");
+    assert_eq!(state(&mut session, "SELECT * FROM verify_heapam('missing')"), "42P01");
+    assert_eq!(state(&mut session, "SELECT * FROM bt_metap('sound')"), "0A000");
+}

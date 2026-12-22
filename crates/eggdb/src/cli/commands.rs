@@ -55,6 +55,7 @@ mod serve;
 mod serve_database_moves;
 #[cfg(feature = "server")]
 mod serve_databases;
+mod serve_endpoints;
 #[cfg(feature = "server")]
 mod serve_cluster;
 #[cfg(feature = "server")]

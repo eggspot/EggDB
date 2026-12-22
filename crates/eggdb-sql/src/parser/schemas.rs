@@ -600,6 +600,7 @@ impl<'t> Parser<'t> {
             "amcheck",
             "pg_prewarm",
             "pg_buffercache",
+            "pageinspect",
         ]
         .contains(&name.text.as_str())
         {
@@ -607,7 +608,7 @@ impl<'t> Parser<'t> {
                 "extension \"{}\" is not supported",
                 name.text
             ))
-            .with_hint("EggDB accepts CREATE EXTENSION plpgsql, pg_cron, eggdb_cdc, eggdb_tenancy, eggdb_ledger, eggdb_console, eggdb_bi, eggdb_catalog, eggdb_privacy, eggdb_retention, eggdb_coordination, eggdb_migration, timescaledb, eggdb_ai, eggdb_features, eggdb_pipelines, eggdb_secrets, eggdb_temporal, eggdb_finance, eggdb_cleanroom, eggdb_metering, eggdb_compliance, eggdb_marketplace, eggdb_sheets, eggdb_streams, eggdb_etl, eggdb_app_auth, eggdb_shredding, eggdb_iot, eggdb_advisor, pgrouting, vector, postgis, citext, hstore, pgcrypto, uuid-ossp, unaccent, fuzzystrmatch, pg_trgm, tsm_system_rows, tsm_system_time, ltree, intarray, isn, cube, earthdistance, amcheck, pg_prewarm and pg_buffercache only; other extensions are not available yet.")
+            .with_hint("EggDB accepts CREATE EXTENSION plpgsql, pg_cron, eggdb_cdc, eggdb_tenancy, eggdb_ledger, eggdb_console, eggdb_bi, eggdb_catalog, eggdb_privacy, eggdb_retention, eggdb_coordination, eggdb_migration, timescaledb, eggdb_ai, eggdb_features, eggdb_pipelines, eggdb_secrets, eggdb_temporal, eggdb_finance, eggdb_cleanroom, eggdb_metering, eggdb_compliance, eggdb_marketplace, eggdb_sheets, eggdb_streams, eggdb_etl, eggdb_app_auth, eggdb_shredding, eggdb_iot, eggdb_advisor, pgrouting, vector, postgis, citext, hstore, pgcrypto, uuid-ossp, unaccent, fuzzystrmatch, pg_trgm, tsm_system_rows, tsm_system_time, ltree, intarray, isn, cube, earthdistance, amcheck, pg_prewarm, pg_buffercache and pageinspect only; other extensions are not available yet.")
             .at(name.position));
         }
         self.skip_statement();

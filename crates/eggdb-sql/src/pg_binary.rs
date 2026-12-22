@@ -762,7 +762,9 @@ fn decode_text(bytes: &[u8], oid: u32, depth: usize) -> SqlResult<String> {
             let kind = crate::network_types::kind_of_oid(oid).ok_or_else(incorrect_binary)?;
             return crate::network_types::text_from_binary(bytes, kind).ok_or_else(incorrect_binary);
         }
-        oid if TEXT_INPUT_OIDS.contains(&oid) => return text_of(bytes),
+        oid if TEXT_INPUT_OIDS.contains(&oid) || crate::contrib_types::kind_of_oid(oid).is_some() => {
+            return text_of(bytes);
+        }
         oid if crate::ranges::multiranges::builtin(oid).is_some() => {
             let subtype = crate::ranges::multiranges::builtin(oid)
                 .and_then(|found| crate::ranges::builtin(found.range))

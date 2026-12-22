@@ -61,6 +61,7 @@ mod flash_file;
 use eggdb_format::{bytes, format};
 mod frames;
 mod hybrid_clock;
+mod inspect;
 mod learned;
 mod log;
 mod lsm;
@@ -113,6 +114,7 @@ pub use format::{
     PageChecksum, PageHeader, PageSize, PageType, RECYCLED_SEGMENTS, SUPERBLOCK_SIZE, Superblock,
 };
 pub use hybrid_clock::CommitStamp;
+pub use inspect::{PageInspection, PageItem, PageItemContent, TreePageInspection};
 pub use log::{Durability, LogStats};
 pub use lsm::{LsmCursor, LsmReport, LsmTree};
 pub use page_cache::{

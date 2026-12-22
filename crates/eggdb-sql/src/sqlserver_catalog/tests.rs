@@ -1028,3 +1028,23 @@ fn management_studio_reads_server_views_three_part_names_and_permissions() {
     );
     assert!(error_code(&mut session, "SELECT name FROM elsewhere.sys.tables").is_some());
 }
+
+#[test]
+fn endpoints_list_their_port_and_address() {
+    let store = MemoryStore::default();
+    let mut session = shop(&store);
+    results(
+        &mut session,
+        "CREATE ENDPOINT reports STATE = STARTED AS TCP (LISTENER_PORT = 1500, LISTENER_IP = (127.0.0.1)) FOR TSQL ()",
+    );
+    let port = |session: &mut Session<'_>| {
+        rows(session, "SELECT port FROM sys.tcp_endpoints WHERE name = 'reports' AND state = 0")
+    };
+    assert_eq!(port(&mut session), vec![vec![Value::Integer(1500)]]);
+    let started = crate::started_tsql_endpoints(&crate::KeyValueStore::begin_read(&store).unwrap()).unwrap();
+    assert_eq!(started.len(), 1);
+    assert_eq!((started[0].port, started[0].address.as_deref()), (1500, Some("127.0.0.1")));
+    results(&mut session, "ALTER ENDPOINT reports STATE = STOPPED");
+    assert!(port(&mut session).is_empty());
+    assert_eq!(rows(&mut session, "SELECT name FROM sys.endpoints WHERE name = 'reports'").len(), 1);
+}

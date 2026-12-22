@@ -93,6 +93,18 @@ pub trait KeyValueRead {
         None
     }
 
+    /// What a page of the store's file holds in this snapshot, for `pageinspect`'s functions;
+    /// `None` for `page` asks for the root page of the store's tree. The default, `Ok(None)`,
+    /// is for a store without pages, a read that may see uncommitted changes, and a read
+    /// limited to one tenant.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such page or it cannot be read.
+    fn inspect_page(&self, _page: Option<u64>) -> SqlResult<Option<eggdb_storage::PageInspection>> {
+        Ok(None)
+    }
+
     /// A handle that [`KeyValueStore::begin_read_from`] opens another read on this snapshot
     /// with, for PostgreSQL's `pg_export_snapshot()`; `None`, the default, when the store
     /// cannot share snapshots or this read is not a snapshot.
@@ -826,6 +838,10 @@ impl KeyValueRead for Box<dyn KeyValueRead + '_> {
         visit: &mut EntryVisitor<'_>,
     ) -> SqlResult<()> {
         (**self).scan(start, end, direction, visit)
+    }
+
+    fn inspect_page(&self, page: Option<u64>) -> SqlResult<Option<eggdb_storage::PageInspection>> {
+        (**self).inspect_page(page)
     }
 
     fn snapshot_handle(&self) -> Option<SnapshotHandle> {

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::arrays::ArrayValue;
 use crate::ast::{
-    CallRoutine, Delete, Expr, ExprKind, FromClause, GeneratedTable, Insert, InsertSource, Literal,
+    CallRoutine, Delete, Expr, ExprKind, FromClause, GeneratedTable, Insert, InsertSource, InsertValue, Literal,
     Name, ORACLE_COLLECTION_TABLE, Query, Select, SelectItem, SetExpr, Statement, TableFunction,
     TableReference, Update, ValuesList,
 };
@@ -22,6 +22,7 @@ use crate::session::{OutputColumn, QueryResult};
 use crate::settings::Settings;
 use crate::store::{KeyValueRead, KeyValueWrite};
 use crate::types::{Conversion, DefinedValue, SqlType, Value, convert};
+use crate::user_expressions::{self, ExpressionObjects};
 use std::sync::Arc;
 
 type BestMatch<'a> = Option<(usize, &'a Arc<RoutineDefinition>, MatchedSlots)>;
@@ -38,6 +39,8 @@ struct MatchedSlots {
 }
 
 pub(crate) const ROUTINE_CALL: &str = "*routine_call*";
+/// The internal call `f(...) FILTER (WHERE ...)` is until its aggregate is known.
+pub(crate) const FILTERED_CALL: &str = "*filtered_call*";
 pub(crate) const DEFAULT_ARGUMENT: &str = "*default*";
 const NAME_SEPARATOR: &str = "\0";
 const ORDINALITY_COLUMN: &str = "ordinality";
@@ -154,9 +157,18 @@ fn sql_type_name(expr: &Expr) -> String {
     }
 }
 
+/// Whether `name` is an internal call that may run a user routine, which needs the statement's
+/// reader.
+pub(crate) fn is_routine_call(name: &str) -> bool {
+    name == ROUTINE_CALL
+        || name == crate::user_aggregates::FOLD_FUNCTION
+        || name == crate::pg_objects::USER_CAST
+        || name == crate::user_expressions::OPERATOR_CHOICE
+        || name == crate::user_expressions::BUILT_IN_CHOICE
+}
+
 pub(crate) fn mentions_routine_call(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Function { name, .. }
-        if name == ROUTINE_CALL || name == crate::user_aggregates::FOLD_FUNCTION || name == crate::pg_objects::USER_CAST)
+    matches!(&expr.kind, ExprKind::Function { name, .. } if is_routine_call(name))
         || children(expr).into_iter().any(mentions_routine_call)
 }
 
@@ -355,6 +367,7 @@ fn chosen_procedure(
         tables: &mut *tables,
         settings,
         prefetch: Prefetch::Everything,
+        objects: None,
     }
     .exprs(arguments.iter_mut())?;
     let evaluator = constant_evaluator();
@@ -468,6 +481,7 @@ pub(crate) fn prepare_oracle_table_function(
         tables,
         settings,
         prefetch: Prefetch::NonVolatile,
+        objects: None,
     };
     if preparing.table_function(&mut from.first)? {
         select.filter = Some(and_false(select.filter.take(), from.first.name.position));
@@ -487,7 +501,7 @@ pub(crate) fn prepare_select(
         .from
         .as_ref()
         .is_some_and(|from| is_user_table_function(&from.first));
-    if !in_from && !crate::subquery::select_expressions(select).any(calls_any_function) {
+    if !in_from && !crate::subquery::select_expressions(select).any(needs_preparing) {
         return Ok(());
     }
     let mut preparing = Preparing {
@@ -499,6 +513,7 @@ pub(crate) fn prepare_select(
         } else {
             prefetch
         },
+        objects: None,
     };
     if let Some(from) = &mut select.from
         && preparing.table_function(&mut from.first)?
@@ -574,7 +589,47 @@ pub(crate) fn prepare_insert(
         settings,
         crate::execute::insert_exprs(insert),
         Prefetch::Everything,
-    )
+    )?;
+    if crate::constraints::current_dialect() != Dialect::PostgreSql {
+        return Ok(());
+    }
+    let InsertSource::Values(rows) = &insert.source else {
+        return Ok(());
+    };
+    let plain = |value: &InsertValue| {
+        matches!(
+            value,
+            InsertValue::Default
+                | InsertValue::Expr(Expr {
+                    kind: ExprKind::Literal(Literal::String(_) | Literal::Null),
+                    ..
+                })
+        )
+    };
+    if rows.iter().flatten().all(plain) {
+        return Ok(());
+    }
+    let Some((table, targets)) = crate::execute::insert_columns(&*writer, tables, insert) else {
+        return Ok(());
+    };
+    let InsertSource::Values(rows) = &mut insert.source else {
+        return Ok(());
+    };
+    let mut preparing = Preparing {
+        writer,
+        tables,
+        settings,
+        prefetch: Prefetch::Everything,
+        objects: None,
+    };
+    for row in rows {
+        for (value, &column) in row.iter_mut().zip(&targets) {
+            if let InsertValue::Expr(expr) = value {
+                preparing.assignment_cast(expr, &table, column)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_update(
@@ -589,7 +644,26 @@ pub(crate) fn prepare_update(
         settings,
         crate::execute::update_exprs(update),
         Prefetch::NonVolatile,
-    )
+    )?;
+    if crate::constraints::current_dialect() != Dialect::PostgreSql {
+        return Ok(());
+    }
+    let Ok(table) = tables.require_target(&*writer, &update.table.name, "update") else {
+        return Ok(());
+    };
+    let mut preparing = Preparing {
+        writer,
+        tables,
+        settings,
+        prefetch: Prefetch::NonVolatile,
+        objects: None,
+    };
+    for (name, value) in &mut update.assignments {
+        if let (InsertValue::Expr(expr), Some(column)) = (value, table.column_index(&name.text)) {
+            preparing.assignment_cast(expr, &table, column)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_delete(
@@ -614,7 +688,7 @@ fn prepare_exprs(
     exprs: Vec<&mut Expr>,
     prefetch: Prefetch,
 ) -> SqlResult<()> {
-    if !exprs.iter().any(|expr| calls_any_function(expr)) {
+    if !exprs.iter().any(|expr| needs_preparing(expr)) {
         return Ok(());
     }
     Preparing {
@@ -622,8 +696,41 @@ fn prepare_exprs(
         tables,
         settings,
         prefetch,
+        objects: None,
     }
     .exprs(exprs)
+}
+
+fn is_prepared(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Function { name, .. } if name != ROUTINE_CALL && is_routine_call(name))
+}
+
+fn is_operator_call(expr: &Expr) -> bool {
+    matches!(&expr.kind, ExprKind::Function { name, .. }
+        if name == crate::pg_objects::USER_OPERATOR || name == crate::pg_objects::USER_PREFIX_OPERATOR)
+}
+
+fn is_constant(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Constant { .. })
+}
+
+fn user_cast(cast: Expr, packed: String, assignment: bool) -> Expr {
+    let position = cast.position;
+    let mut arguments = vec![
+        text_literal(sql_type_name(&cast), position),
+        text_literal(packed, position),
+        cast,
+    ];
+    if assignment {
+        arguments.push(text_literal(user_expressions::ASSIGNMENT.to_owned(), position));
+    }
+    Expr {
+        kind: ExprKind::Function {
+            name: crate::pg_objects::USER_CAST.to_owned(),
+            arguments,
+        },
+        position,
+    }
 }
 
 struct Preparing<'p> {
@@ -631,6 +738,7 @@ struct Preparing<'p> {
     tables: &'p mut TableCache,
     settings: &'p Settings,
     prefetch: Prefetch,
+    objects: Option<Arc<ExpressionObjects>>,
 }
 
 impl Preparing<'_> {
@@ -642,16 +750,19 @@ impl Preparing<'_> {
     }
 
     fn expr(&mut self, expr: &mut Expr) -> SqlResult<()> {
+        if is_prepared(expr) {
+            return Ok(());
+        }
         for child in children_mut(expr) {
             self.expr(child)?;
         }
         self.user_operator_call(expr)?;
         self.user_cast_call(expr)?;
-        if self.large_object_call(expr)? || self.user_aggregate_call(expr)? {
+        if self.large_object_call(expr)? || self.filtered_call(expr)? || self.user_aggregate_call(expr)? {
             return Ok(());
         }
         let Some(call) = self.user_call(expr)? else {
-            return Ok(());
+            return self.built_in_choice(expr);
         };
         if !self.runs_now(&call) {
             mark(expr, call);
@@ -674,11 +785,24 @@ impl Preparing<'_> {
         from_less: bool,
         set_item: &mut Option<SetItem>,
     ) -> SqlResult<()> {
+        if is_prepared(expr) {
+            return Ok(());
+        }
+        let written_name = if is_operator_call(expr) {
+            alias.get_or_insert("?column?".to_owned()).clone()
+        } else {
+            crate::eval::output_name(expr)
+        };
         for child in children_mut(expr) {
             self.expr(child)?;
         }
+        let was_constant = is_constant(expr);
         self.user_operator_call(expr)?;
         self.user_cast_call(expr)?;
+        if !was_constant && is_constant(expr) {
+            alias.get_or_insert(written_name);
+            return Ok(());
+        }
         let large_object_function = match &expr.kind {
             ExprKind::Function { name, .. } => {
                 crate::large_objects::function_named(name).or_else(|| crate::diagnostics::function_named(name))
@@ -691,17 +815,20 @@ impl Preparing<'_> {
             }
             return Ok(());
         }
-        let called = match &expr.kind {
-            ExprKind::Function { name, .. } => Some(base_name(name).to_owned()),
-            _ => None,
-        };
+        if self.filtered_call(expr)? {
+            return Ok(());
+        }
         if self.user_aggregate_call(expr)? {
             if alias.is_none() {
-                *alias = called;
+                *alias = Some(written_name);
             }
             return Ok(());
         }
         let Some(call) = self.user_call(expr)? else {
+            self.built_in_choice(expr)?;
+            if !was_constant && is_constant(expr) {
+                alias.get_or_insert(written_name);
+            }
             return Ok(());
         };
         if !self.runs_now(&call) {
@@ -751,6 +878,9 @@ impl Preparing<'_> {
                 .iter()
                 .map(|argument| evaluator.eval(argument, None))
                 .collect::<SqlResult<Vec<Value>>>()?;
+            if function == "get_raw_page" {
+                crate::page_inspection::check_superuser(self.settings, function)?;
+            }
             let value = crate::diagnostics::call(&*self.writer, function, &values)?;
             *expr = constant(value, crate::diagnostics::result_type(function), expr.position);
             return Ok(true);
@@ -771,6 +901,30 @@ impl Preparing<'_> {
         Ok(true)
     }
 
+    fn objects(&mut self) -> SqlResult<Arc<ExpressionObjects>> {
+        if let Some(objects) = &self.objects {
+            return Ok(Arc::clone(objects));
+        }
+        let objects = user_expressions::objects(&*self.writer, self.tables)?;
+        self.objects = Some(Arc::clone(&objects));
+        Ok(objects)
+    }
+
+    fn settled(&mut self, expr: &mut Expr) {
+        if self.prefetch != Prefetch::Everything {
+            return;
+        }
+        let ExprKind::Function { arguments, .. } = &expr.kind else {
+            return;
+        };
+        if arguments.iter().all(is_row_independent)
+            && let Ok(value) = crate::subquery::value_alone(&*self.writer, expr)
+        {
+            let sql_type = value.sql_type();
+            *expr = constant(value, sql_type, expr.position);
+        }
+    }
+
     fn user_operator_call(&mut self, expr: &mut Expr) -> SqlResult<()> {
         let ExprKind::Function { name, arguments } = &expr.kind else {
             return Ok(());
@@ -782,19 +936,83 @@ impl Preparing<'_> {
         let Some(ExprKind::Literal(Literal::String(symbol))) = arguments.first().map(|first| &first.kind) else {
             return Ok(());
         };
-        let found = crate::pg_objects::operators_named(&*self.writer, symbol)?
-            .into_iter()
-            .find(|operator| operator.left.is_none() == prefix);
-        let Some(operator) = found else {
+        let symbol = symbol.clone();
+        let operands = if prefix { 1 } else { 2 };
+        let objects = self.objects()?;
+        let (writer, tables) = (&*self.writer, &mut *self.tables);
+        let mut is_routine = |function: &str| resolve(writer, tables, function).map(|found| found.is_some());
+        let packed = user_expressions::packed_operators(&objects, &symbol, operands, &mut is_routine)?;
+        if packed.is_empty() {
             return Err(crate::pg_objects::missing_operator(arguments).at(expr.position));
-        };
+        }
+        let casts = user_expressions::packed_implicit_casts(&objects, &mut is_routine)?;
+        let position = expr.position;
         let ExprKind::Function { arguments, .. } = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Null)) else {
             return Ok(());
         };
+        let mut candidates = objects
+            .operators
+            .iter()
+            .filter(|operator| operator.symbol == symbol && operator.left.is_none() == prefix);
+        if let (Some(only), None, true) = (candidates.next(), candidates.next(), casts.is_empty()) {
+            expr.kind = ExprKind::Function {
+                name: only.function.clone(),
+                arguments: arguments.into_iter().skip(1).collect(),
+            };
+            return Ok(());
+        }
+        let mut chosen = vec![
+            text_literal(symbol, position),
+            text_literal(packed, position),
+            text_literal(casts, position),
+        ];
+        chosen.extend(arguments.into_iter().skip(1));
         expr.kind = ExprKind::Function {
-            name: operator.function,
-            arguments: arguments.into_iter().skip(1).collect(),
+            name: user_expressions::OPERATOR_CHOICE.to_owned(),
+            arguments: chosen,
         };
+        self.settled(expr);
+        Ok(())
+    }
+
+    fn built_in_choice(&mut self, expr: &mut Expr) -> SqlResult<()> {
+        let (symbol, operands) = match &expr.kind {
+            ExprKind::Binary(operator, ..) if may_be_user_operator(expr) => (operator.symbol(), 2),
+            ExprKind::Function { name, arguments }
+                if could_be_routine(name)
+                    && name != "coalesce"
+                    && !crate::parser::is_internal_function(name)
+                    && crate::set_returning::named(name).is_none()
+                    && !arguments.iter().all(|argument| matches!(argument.kind, ExprKind::Literal(_))) =>
+            {
+                ("", 0)
+            }
+            _ => return Ok(()),
+        };
+        let objects = self.objects()?;
+        let (writer, tables) = (&*self.writer, &mut *self.tables);
+        let mut is_routine = |function: &str| resolve(writer, tables, function).map(|found| found.is_some());
+        let operators = if operands == 0 {
+            String::new()
+        } else {
+            user_expressions::packed_operators(&objects, symbol, operands, &mut is_routine)?
+        };
+        let casts = user_expressions::packed_implicit_casts(&objects, &mut is_routine)?;
+        if operators.is_empty() && casts.is_empty() {
+            return Ok(());
+        }
+        let position = expr.position;
+        let original = std::mem::replace(expr, text_literal(String::new(), position));
+        expr.kind = ExprKind::Function {
+            name: user_expressions::BUILT_IN_CHOICE.to_owned(),
+            arguments: vec![
+                text_literal(symbol.to_owned(), position),
+                text_literal(operators, position),
+                text_literal(casts, position),
+                original,
+            ],
+        };
+        self.settled(expr);
         Ok(())
     }
 
@@ -802,72 +1020,130 @@ impl Preparing<'_> {
         let ExprKind::Cast { sql_type, .. } = &expr.kind else {
             return Ok(());
         };
-        let casts = crate::pg_objects::casts_to(&*self.writer, &crate::pg_catalog::type_oid(*sql_type).to_string())?;
-        if casts.is_empty() {
+        let packed = self.packed_casts_to(*sql_type, |_| true)?;
+        if packed.is_empty() {
             return Ok(());
         }
-        let mut resolved = Vec::with_capacity(casts.len());
-        for cast in casts {
-            let routine = !cast.function.is_empty() && resolve(&*self.writer, self.tables, &cast.function)?.is_some();
-            resolved.push((cast, routine));
-        }
         let position = expr.position;
-        let original = std::mem::replace(expr, Expr {
-            kind: ExprKind::Literal(Literal::Null),
-            position,
-        });
-        *expr = Expr {
-            kind: ExprKind::Function {
-                name: crate::pg_objects::USER_CAST.to_owned(),
-                arguments: vec![
-                    text_literal(sql_type_name(&original), position),
-                    text_literal(crate::pg_objects::packed_casts(&resolved), position),
-                    original,
-                ],
-            },
-            position,
-        };
+        let original = std::mem::replace(expr, text_literal(String::new(), position));
+        *expr = user_cast(original, packed, false);
+        self.settled(expr);
         Ok(())
     }
 
+    fn packed_casts_to(
+        &mut self,
+        target: SqlType,
+        usable: impl Fn(&crate::pg_objects::StoredCast) -> bool,
+    ) -> SqlResult<String> {
+        let objects = self.objects()?;
+        if objects.casts.is_empty() {
+            return Ok(String::new());
+        }
+        let target = crate::pg_catalog::type_oid(target).to_string();
+        let mut resolved = Vec::new();
+        for cast in objects.casts.iter().filter(|cast| cast.target == target && usable(cast)) {
+            let routine = !cast.function.is_empty() && resolve(&*self.writer, self.tables, &cast.function)?.is_some();
+            resolved.push((cast.clone(), routine));
+        }
+        Ok(crate::pg_objects::packed_casts(&resolved))
+    }
+
+    fn assignment_cast(
+        &mut self,
+        expr: &mut Expr,
+        table: &crate::encoding::TableDefinition,
+        column: usize,
+    ) -> SqlResult<()> {
+        let Some(target) = table.columns.get(column).map(|column| column.sql_type) else {
+            return Ok(());
+        };
+        let column_type = |name: &str| {
+            let index = table.column_index(name)?;
+            table.columns.get(index).map(|column| column.sql_type)
+        };
+        if !user_expressions::may_need_assignment_cast(expr, target, &column_type) {
+            return Ok(());
+        }
+        let packed = self.packed_casts_to(target, |cast| cast.context != "e")?;
+        if packed.is_empty() {
+            return Ok(());
+        }
+        let position = expr.position;
+        let value = std::mem::replace(expr, text_literal(String::new(), position));
+        let stored = Expr {
+            kind: ExprKind::Cast {
+                expr: Box::new(value),
+                sql_type: target,
+            },
+            position,
+        };
+        *expr = user_cast(stored, packed, true);
+        self.settled(expr);
+        Ok(())
+    }
+
+    fn filtered_call(&mut self, expr: &mut Expr) -> SqlResult<bool> {
+        let ExprKind::Function { name, arguments } = &mut expr.kind else {
+            return Ok(false);
+        };
+        if name != FILTERED_CALL {
+            return Ok(false);
+        }
+        let position = expr.position;
+        let (Some(mut call), Some(condition)) = (arguments.pop(), arguments.pop()) else {
+            return Err(SqlError::new(SqlState::INTERNAL_ERROR, "a FILTER clause lost its call"));
+        };
+        let called = crate::eval::output_name(&call);
+        if !crate::user_aggregates::filtered(&mut call, &condition) {
+            return Err(crate::user_aggregates::not_an_aggregate(&called, false).at(position));
+        }
+        *expr = call;
+        Ok(true)
+    }
+
+    fn aggregate_plans(&mut self, name: &str, arguments: usize) -> SqlResult<Option<String>> {
+        let overloads = crate::user_aggregates::overloads(&*self.writer, name, arguments)?;
+        if overloads.is_empty() {
+            return Ok(None);
+        }
+        let mut plans = Vec::with_capacity(overloads.len());
+        for definition in &overloads {
+            plans.push(crate::user_aggregates::plan(definition, &mut |function| {
+                let found = resolve(&*self.writer, self.tables, function)?;
+                Ok(found.map(|found| {
+                    found
+                        .routines
+                        .iter()
+                        .any(|routine| routine.kind == RoutineKind::Function && routine.strict)
+                }))
+            })?);
+        }
+        Ok(Some(crate::user_aggregates::packed(&plans)))
+    }
+
     fn user_aggregate_call(&mut self, expr: &mut Expr) -> SqlResult<bool> {
+        if let Some((name, arguments)) = crate::window::unplanned_user_aggregate(expr) {
+            let Some(plans) = self.aggregate_plans(&name, arguments)? else {
+                return Err(crate::user_aggregates::not_an_aggregate(&name, true).at(expr.position));
+            };
+            crate::window::plan_user_aggregate(expr, plans);
+            return Ok(true);
+        }
         let ExprKind::Function { name, arguments } = &expr.kind else {
             return Ok(false);
         };
-        if !could_be_routine(name) {
+        if !could_be_routine(name) || name == crate::window::WINDOW_CALL {
             return Ok(false);
         }
-        let Some(definition) = crate::user_aggregates::find(&*self.writer, name, arguments.len())? else {
+        let Some(plans) = self.aggregate_plans(name, arguments.len())? else {
             return Ok(false);
-        };
-        let state_function = definition.option("sfunc").unwrap_or_default().to_owned();
-        let state_routine = resolve(&*self.writer, self.tables, &state_function)?;
-        let strict = match &state_routine {
-            Some(found) => found
-                .routines
-                .iter()
-                .any(|routine| routine.kind == RoutineKind::Function && routine.strict),
-            None => !matches!(
-                base_name(&state_function),
-                "array_append" | "array_prepend" | "array_cat" | "concat" | "concat_ws" | "coalesce" | "greatest" | "least"
-            ),
-        };
-        let final_is_routine = match definition.option("finalfunc") {
-            Some(final_function) if !final_function.is_empty() => resolve(&*self.writer, self.tables, final_function)?.is_some(),
-            _ => false,
         };
         let position = expr.position;
-        let ExprKind::Function { arguments, .. } = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Null)) else {
+        let ExprKind::Function { name, arguments } = std::mem::replace(&mut expr.kind, ExprKind::Literal(Literal::Null)) else {
             return Ok(false);
         };
-        *expr = crate::user_aggregates::rewritten_call(
-            &definition,
-            arguments,
-            state_routine.is_some(),
-            final_is_routine,
-            strict,
-            position,
-        )?;
+        *expr = crate::user_aggregates::rewritten_call(&name, &plans, arguments, position);
         Ok(true)
     }
 
@@ -942,6 +1218,9 @@ impl Preparing<'_> {
             return Ok(false);
         };
         let Some(found) = resolve(&*self.writer, self.tables, &function.name)? else {
+            if crate::page_inspection::is_table_function(&function.name) {
+                return self.inspection_table(table);
+            }
             return Ok(false);
         };
         if !found
@@ -1033,6 +1312,51 @@ impl Preparing<'_> {
         Ok(empty)
     }
 
+    fn inspection_table(&mut self, table: &mut TableReference) -> SqlResult<bool> {
+        let Some(GeneratedTable::Function(function)) = table.generated.as_deref_mut() else {
+            return Ok(false);
+        };
+        crate::page_inspection::check_superuser(self.settings, &function.name)?;
+        for argument in &mut function.arguments {
+            self.expr(argument)?;
+        }
+        let position = function.position;
+        if !function.arguments.iter().all(is_row_independent) {
+            return Err(SqlError::not_supported(format!(
+                "{} takes constant arguments, not columns of other FROM items",
+                base_name(&function.name)
+            ))
+            .at(position));
+        }
+        let evaluator = constant_evaluator();
+        let values = function
+            .arguments
+            .iter()
+            .map(|argument| evaluator.eval(argument, None))
+            .collect::<SqlResult<Vec<Value>>>()?;
+        let inspected = crate::page_inspection::table_rows(&*self.writer, &function.name, &values)
+            .map_err(|error| error.at_if_unplaced(position))?;
+        let mut types: Vec<Option<SqlType>> =
+            inspected.columns.iter().map(|(_, sql_type)| Some(*sql_type)).collect();
+        let mut names: Vec<String> =
+            inspected.columns.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let mut rows = inspected.rows;
+        if function.ordinality {
+            names.push(ORDINALITY_COLUMN.to_owned());
+            types.push(Some(SqlType::BigInt));
+            for (number, row) in (1i64..).zip(rows.iter_mut()) {
+                row.push(Value::BigInt(number));
+            }
+        }
+        for (name, renamed) in names.iter_mut().zip(&function.column_names) {
+            name.clone_from(&renamed.text);
+        }
+        let empty = rows.is_empty();
+        let replacement = values_table(table.name.text.clone(), names, rows, &types, position);
+        table.generated = replacement.generated;
+        Ok(empty)
+    }
+
     fn collection_table(&mut self, table: &mut TableReference) -> SqlResult<bool> {
         let Some(GeneratedTable::Function(function)) = table.generated.as_deref_mut() else {
             return Ok(false);
@@ -1119,6 +1443,52 @@ fn call_function(
     Ok((returned, chosen.definition))
 }
 
+thread_local! {
+    static RETRYING_WITH_CASTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CAST_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const MAX_CAST_DEPTH: usize = 8;
+
+fn choose_with_casts(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    kind: RoutineKind,
+    name: &str,
+    names: &[Option<String>],
+    values: &[Value],
+    untyped: &[bool],
+) -> SqlResult<Option<Chosen>> {
+    let depth = CAST_DEPTH.get();
+    if RETRYING_WITH_CASTS.get() || depth >= MAX_CAST_DEPTH {
+        return Ok(None);
+    }
+    CAST_DEPTH.set(depth + 1);
+    let tried = user_expressions::implicitly_cast_values(reader, tables, values);
+    CAST_DEPTH.set(depth);
+    for values in tried? {
+        RETRYING_WITH_CASTS.set(true);
+        let chosen = choose(
+            reader,
+            tables,
+            kind,
+            name,
+            NamedArguments {
+                names,
+                values,
+                untyped,
+            },
+        );
+        RETRYING_WITH_CASTS.set(false);
+        match chosen {
+            Ok(chosen) => return Ok(Some(chosen)),
+            Err(error) if error.state() == SqlState::UNDEFINED_FUNCTION => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
 fn choose(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -1169,7 +1539,8 @@ fn choose(
         if plsql {
             return Err(super::oracle::wrong_arguments(kind, name, routines));
         }
-        return Err(no_routine(kind, name, names, &values, untyped, routines));
+        let failure = no_routine(kind, name, names, &values, untyped, routines);
+        return choose_with_casts(reader, tables, kind, name, names, &values, untyped)?.ok_or(failure);
     };
     if tied && plsql {
         return Err(super::oracle::too_many_matches(name));
@@ -1730,7 +2101,7 @@ fn is_row_independent(expr: &Expr) -> bool {
         | ExprKind::Subquery(_)
         | ExprKind::Aggregate { .. } => false,
         ExprKind::Function { name, .. }
-            if name == ROUTINE_CALL
+            if is_routine_call(name)
                 || name == crate::window::WINDOW_CALL
                 || name == crate::json_functions::WHOLE_ROW
                 || name == crate::json_functions::ROW_OBJECT =>
@@ -1753,6 +2124,24 @@ fn calls_any_function(expr: &Expr) -> bool {
             || name == crate::pg_objects::USER_PREFIX_OPERATOR)
         || matches!(expr.kind, ExprKind::Cast { .. })
         || children(expr).into_iter().any(calls_any_function)
+}
+
+fn may_be_user_operator(expr: &Expr) -> bool {
+    let ExprKind::Binary(operator, left, right) = &expr.kind else {
+        return false;
+    };
+    let number = |operand: &Expr| {
+        matches!(operand.kind, ExprKind::Literal(Literal::Integer(_) | Literal::Decimal(_)))
+    };
+    !matches!(operator.symbol(), "=" | "<>" | "<" | "<=" | ">" | ">=") && !(number(left) && number(right))
+}
+
+fn needs_preparing(expr: &Expr) -> bool {
+    calls_any_function(expr) || mentions_operator(expr)
+}
+
+fn mentions_operator(expr: &Expr) -> bool {
+    may_be_user_operator(expr) || children(expr).into_iter().any(mentions_operator)
 }
 
 fn function_names<'e>(expr: &'e Expr, names: &mut Vec<&'e str>) {

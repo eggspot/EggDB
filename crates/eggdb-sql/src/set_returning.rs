@@ -1954,6 +1954,7 @@ fn prepare_item(
     span: &std::ops::Range<usize>,
     columns: &[OutputColumn],
     rows: &[Vec<Value>],
+    correlation: &crate::subquery::Correlation<'_>,
 ) -> SqlResult<PreparedItem> {
     Ok(match item {
         ExpandedItem::Columns(_) => PreparedItem::Columns,
@@ -1987,10 +1988,11 @@ fn prepare_item(
                 field.clone(),
             )
         }
-        ExpandedItem::Window { spec, .. } => PreparedItem::Window(crate::window::evaluate(
+        ExpandedItem::Window { spec, .. } => PreparedItem::Window(crate::window::evaluate_with(
             spec,
             &span_rows(rows, span),
             &span_types(columns, span),
+            Some(correlation),
         )?),
         ExpandedItem::Computed {
             expr,
@@ -2003,10 +2005,11 @@ fn prepare_item(
             let mut at = span.start + inputs;
             for (spec, keys) in windows {
                 let window_span = at..at + keys;
-                let result = crate::window::evaluate(
+                let result = crate::window::evaluate_with(
                     spec,
                     &span_rows(rows, &window_span),
                     &span_types(columns, &window_span),
+                    Some(correlation),
                 )?;
                 types.push(result.sql_type);
                 results.push(result);
@@ -2086,12 +2089,13 @@ fn sorted_by_keys(
 pub(crate) fn expanded(
     expansion: &SelectListExpansion,
     inner: QueryResult,
+    correlation: &crate::subquery::Correlation<'_>,
 ) -> SqlResult<GeneratedRows> {
     let inner_columns = inner.columns.unwrap_or_default();
     let spans = item_spans(&expansion.items, inner_columns.len());
     let mut prepared: Vec<PreparedItem> = Vec::with_capacity(expansion.items.len());
     for (item, span) in expansion.items.iter().zip(&spans) {
-        prepared.push(prepare_item(item, span, &inner_columns, &inner.rows)?);
+        prepared.push(prepare_item(item, span, &inner_columns, &inner.rows, correlation)?);
     }
     let sets_rows = prepared
         .iter()
@@ -2142,7 +2146,7 @@ pub(crate) fn expanded(
                     let evaluator = Evaluator {
                         scope: Scope::empty(),
                         row: &local,
-                        correlation: None,
+                        correlation: Some(correlation),
                     };
                     fixed.push(vec![evaluator.eval(expr, None)?]);
                     produced.push(None);

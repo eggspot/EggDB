@@ -138,8 +138,8 @@ pub(crate) struct CellRef<'a> {
     pub(crate) key: &'a [u8],
     pub(crate) payload: &'a [u8],
     pub(crate) overflow: bool,
-    offset: usize,
-    len: usize,
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,8 +150,8 @@ pub(crate) struct Shape {
     pub(crate) prefix_len: usize,
     low_len: usize,
     high_len: Option<usize>,
-    cell_start: usize,
-    garbage: usize,
+    pub(crate) cell_start: usize,
+    pub(crate) garbage: usize,
     right: u64,
     body_len: usize,
 }
@@ -297,7 +297,7 @@ impl Shape {
         FENCES + self.low_len + self.high_suffix_len()
     }
 
-    fn slots_end(&self) -> usize {
+    pub(crate) fn slots_end(&self) -> usize {
         self.slots_start() + self.count * SLOT
     }
 

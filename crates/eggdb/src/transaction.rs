@@ -59,6 +59,16 @@ impl<'db> ReadTransaction<'db> {
         Self::over(database, inner)
     }
 
+    pub(crate) fn inspect_page(
+        &self,
+        page: Option<u64>,
+    ) -> Result<Option<eggdb_storage::PageInspection>> {
+        let Some(page) = page.or_else(|| self.tree.map(|tree| tree.root())) else {
+            return Ok(None);
+        };
+        self.inner.inspect_page(page).map_err(Error::storage)
+    }
+
     pub(crate) fn snapshot_token(&self) -> eggdb_storage::SnapshotToken {
         self.inner.token()
     }

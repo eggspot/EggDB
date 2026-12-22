@@ -77,7 +77,7 @@ pub(crate) enum ObjectCommand {
         or_replace: bool,
     },
     DropAggregate {
-        aggregates: Vec<(Name, Option<usize>)>,
+        aggregates: Vec<(Name, Option<Vec<String>>)>,
         if_exists: bool,
     },
     CreateTablespace {
@@ -224,10 +224,13 @@ pub(crate) enum ObjectCommand {
         port: Option<u16>,
         payload: String,
         owner: Option<String>,
+        address: Option<String>,
     },
     AlterEndpoint {
         name: Name,
         state: Option<String>,
+        port: Option<u16>,
+        address: Option<String>,
     },
     DropEndpoint {
         name: Name,
@@ -477,7 +480,7 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
         }
         ObjectCommand::DropAggregate { aggregates, if_exists } => {
             for (name, arguments) in aggregates {
-                crate::user_aggregates::drop(writer, &name.text, *arguments, *if_exists)?;
+                crate::user_aggregates::drop(writer, &name.text, arguments.as_deref(), *if_exists)?;
             }
         }
         ObjectCommand::CreateTablespace { name, owner, location } => {
@@ -872,6 +875,7 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             port,
             payload,
             owner,
+            address,
         } => {
             let stored_key = key(ENDPOINT, &name.text.to_lowercase());
             if writer.get(&stored_key)?.is_some() {
@@ -883,9 +887,9 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             }
             let port = port.map_or_else(String::new, |port| port.to_string());
             let owner = owner.clone().unwrap_or_else(current_user);
-            writer.put(&stored_key, &joined(&[&name.text, state, protocol, &port, payload, &owner]))?;
+            writer.put(&stored_key, &joined(&[&name.text, state, protocol, &port, payload, &owner, address.as_deref().unwrap_or_default()]))?;
         }
-        ObjectCommand::AlterEndpoint { name, state } => {
+        ObjectCommand::AlterEndpoint { name, state, port, address } => {
             let stored_key = key(ENDPOINT, &name.text.to_lowercase());
             let Some(stored) = writer.get(&stored_key)? else {
                 return Err(SqlError::new(
@@ -895,7 +899,13 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 .with_vendor_code(7607));
             };
             let mut parts = split(&stored)?;
-            parts.resize(6, String::new());
+            parts.resize(7, String::new());
+            if let Some(address) = address {
+                parts[6] = address.clone();
+            }
+            if let Some(port) = port {
+                parts[3] = port.to_string();
+            }
             if let Some(state) = state {
                 parts[1] = state.clone();
             }
@@ -944,11 +954,6 @@ pub(crate) fn every_operator(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredO
             })
         })
         .collect())
-}
-
-/// The user operators written `symbol`.
-pub(crate) fn operators_named(reader: &dyn KeyValueRead, symbol: &str) -> SqlResult<Vec<StoredOperator>> {
-    Ok(every_operator(reader)?.into_iter().filter(|found| found.symbol == symbol).collect())
 }
 
 /// An operator class or family, as `pg_opclass` and `pg_opfamily` list them.
@@ -1001,11 +1006,6 @@ pub(crate) fn every_cast(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredCast>
             })
         })
         .collect())
-}
-
-/// The user casts to `target`.
-pub(crate) fn casts_to(reader: &dyn KeyValueRead, target: &str) -> SqlResult<Vec<StoredCast>> {
-    Ok(every_cast(reader)?.into_iter().filter(|cast| cast.target == target).collect())
 }
 
 /// A user collation and the linguistic collation it stands for.
@@ -1154,6 +1154,7 @@ pub(crate) fn user_cast(evaluator: &crate::eval::Evaluator<'_>, arguments: &[cra
         return evaluator.eval(original, None);
     };
     let value = evaluator.eval(expr, None)?;
+    let assignment = arguments.len() > 3;
     let constant = |value: crate::types::Value| Expr {
         kind: ExprKind::Constant {
             sql_type: value.sql_type(),
@@ -1196,6 +1197,9 @@ pub(crate) fn user_cast(evaluator: &crate::eval::Evaluator<'_>, arguments: &[cra
             _ => evaluator.eval(&cast_to(constant(value), *sql_type), None),
         };
     }
+    if assignment {
+        return Ok(value);
+    }
     evaluator.eval(&cast_to(constant(value), *sql_type), None)
 }
 
@@ -1234,6 +1238,48 @@ pub(crate) struct StoredEndpoint {
     pub(crate) port: Option<u16>,
     pub(crate) payload: String,
     pub(crate) owner: String,
+    pub(crate) address: Option<String>,
+}
+
+const FIRST_USER_ENDPOINT_ID: u32 = 65_536;
+
+impl StoredEndpoint {
+    pub(crate) fn endpoint_id(&self) -> i64 {
+        i64::from(crate::pg_catalog::hashed_oid(FIRST_USER_ENDPOINT_ID, &self.name.to_lowercase()))
+    }
+}
+
+/// A SQL Server endpoint that clients connect to with T-SQL, started with `CREATE ENDPOINT`
+/// or `ALTER ENDPOINT ... STATE = STARTED`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TsqlEndpoint {
+    /// Its name.
+    pub name: String,
+    /// The TCP port it listens on.
+    pub port: u16,
+    /// The IP address its `LISTENER_IP` names, or `None` for `ALL`.
+    pub address: Option<String>,
+}
+
+/// The started TCP endpoints for T-SQL that `reader` sees, by name.
+///
+/// # Errors
+///
+/// When the store cannot be read or an endpoint's record is damaged.
+pub fn started_tsql_endpoints(reader: &dyn KeyValueRead) -> SqlResult<Vec<TsqlEndpoint>> {
+    Ok(every_endpoint(reader)?
+        .into_iter()
+        .filter(|endpoint| {
+            endpoint.state == "STARTED" && endpoint.protocol == "TCP" && endpoint.payload == "TSQL"
+        })
+        .filter_map(|endpoint| {
+            Some(TsqlEndpoint {
+                port: endpoint.port?,
+                name: endpoint.name,
+                address: endpoint.address,
+            })
+        })
+        .collect())
 }
 
 pub(crate) fn every_endpoint(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredEndpoint>> {
@@ -1246,6 +1292,7 @@ pub(crate) fn every_endpoint(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredE
             port: parts.get(3).and_then(|port| port.parse().ok()),
             payload: parts.get(4).cloned().unwrap_or_default(),
             owner: parts.get(5).cloned().unwrap_or_default(),
+            address: parts.get(6).filter(|address| !address.is_empty()).cloned(),
         })
         .collect())
 }

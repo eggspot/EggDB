@@ -1293,14 +1293,51 @@ fn split_row_filter(filter: Option<&Expr>) -> (Option<Expr>, Option<Expr>) {
     )
 }
 
+fn cast_selected_rows(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    insert: &Insert,
+    rows: &mut [Vec<Value>],
+) -> SqlResult<()> {
+    let dialect = crate::constraints::current_dialect();
+    if dialect != Dialect::PostgreSql || rows.is_empty() {
+        return Ok(());
+    }
+    let Ok(table) = tables.require_target(reader, &insert.table.name, "insert into") else {
+        return Ok(());
+    };
+    let Ok(targets) = insert_targets(&table, insert, dialect) else {
+        return Ok(());
+    };
+    for row in rows {
+        for (value, &target) in row.iter_mut().zip(&targets) {
+            let own = std::mem::replace(value, Value::Null);
+            *value = crate::user_expressions::assigned(reader, tables, own, table.columns[target].sql_type)?;
+        }
+    }
+    Ok(())
+}
+
+/// The columns an `INSERT` in PostgreSQL's dialect gives values, when its table is known.
+pub(crate) fn insert_columns(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    insert: &Insert,
+) -> Option<(Arc<TableDefinition>, Vec<usize>)> {
+    let table = tables.require_target(reader, &insert.table.name, "insert into").ok()?;
+    let targets = insert_targets(&table, insert, Dialect::PostgreSql).ok()?;
+    Some((table, targets))
+}
+
 fn with_selected_rows(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     insert: &Insert,
     query: &crate::ast::Query,
 ) -> SqlResult<Insert> {
-    let selected = self::query(writer, tables, query, false)?;
-    let columns = selected.columns.unwrap_or_default();
+    let mut selected = self::query(writer, tables, query, false)?;
+    let columns = selected.columns.take().unwrap_or_default();
+    cast_selected_rows(&*writer, tables, insert, &mut selected.rows)?;
     let rows = selected
         .rows
         .into_iter()

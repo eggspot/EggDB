@@ -161,6 +161,10 @@ impl KeyValueRead for ExportingRead<'_> {
         self.inner.committed_version()
     }
 
+    fn inspect_page(&self, page: Option<u64>) -> SqlResult<Option<eggdb_storage::PageInspection>> {
+        self.inner.inspect_page(page)
+    }
+
     fn snapshot_handle(&self) -> Option<SnapshotHandle> {
         self.inner.snapshot_handle()
     }

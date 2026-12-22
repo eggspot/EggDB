@@ -1043,3 +1043,26 @@ fn changes_to_an_sqlite_file_are_written_back_into_it() {
     assert!(shown.contains("first") && shown.contains("second"), "{shown}");
     assert_eq!(eggdb_sqlite_format::change_counter(file.path()).unwrap(), counter.wrapping_add(1));
 }
+
+#[test]
+fn pageinspect_reads_the_pages_of_a_database_file() {
+    let file = TempPath::new("sql-pageinspect");
+    let run = |statement: &str, args: &[&str]| {
+        let output = eggdb_sql(file.path(), &[args, &["-c", statement]].concat(), b"");
+        assert!(output.status.success(), "{statement}: {}", text(&output.stderr));
+        text(&output.stdout)
+    };
+    run(
+        "CREATE TABLE pages (id integer PRIMARY KEY, name text); INSERT INTO pages VALUES (1, 'one'), (2, 'two')",
+        &["--create"],
+    );
+    assert!(run("SELECT magic FROM bt_metap('pages')", &[]).contains("340322"));
+    let shown = run("SELECT root FROM bt_metap('pages')", &[]);
+    let root: u64 = shown.lines().find_map(|line| line.trim().parse().ok()).unwrap();
+    let stats = run(&format!("SELECT type, live_items > 0 AS filled FROM bt_page_stats('pages', {root})"), &[]);
+    assert!(stats.contains('r') && stats.contains("| t"), "{stats}");
+    let items = run(&format!("SELECT count(*) > 0 AS listed FROM bt_page_items('pages', {root})"), &[]);
+    assert!(items.lines().any(|line| line.trim() == "t"), "{items}");
+    let beyond = eggdb_sql(file.path(), &["-c", "SELECT get_raw_page('pages', 99999999)"], b"");
+    assert!(!beyond.status.success());
+}

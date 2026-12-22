@@ -46,6 +46,8 @@ pub(crate) enum ServerView {
     AssemblyTypes,
     TableTypes,
     TimeZoneInfo,
+    Endpoints,
+    TcpEndpoints,
 }
 
 const CONFIGURATIONS: &[CatalogColumn] = &[
@@ -180,6 +182,35 @@ const TIME_ZONE_INFO: &[CatalogColumn] = &[
     column("is_currently_dst", BIT),
 ];
 
+const ENDPOINTS: &[CatalogColumn] = &[
+    column("name", SYSNAME),
+    column("endpoint_id", INT),
+    column("principal_id", INT),
+    column("protocol", SqlType::SmallInt),
+    column("protocol_desc", SqlType::Varchar(Some(60))),
+    column("type", SqlType::SmallInt),
+    column("type_desc", SqlType::Varchar(Some(60))),
+    column("state", SqlType::SmallInt),
+    column("state_desc", SqlType::Varchar(Some(60))),
+    column("is_admin_endpoint", BIT),
+];
+
+const TCP_ENDPOINTS: &[CatalogColumn] = &[
+    column("name", SYSNAME),
+    column("endpoint_id", INT),
+    column("principal_id", INT),
+    column("protocol", SqlType::SmallInt),
+    column("protocol_desc", SqlType::Varchar(Some(60))),
+    column("type", SqlType::SmallInt),
+    column("type_desc", SqlType::Varchar(Some(60))),
+    column("state", SqlType::SmallInt),
+    column("state_desc", SqlType::Varchar(Some(60))),
+    column("is_admin_endpoint", BIT),
+    column("port", INT),
+    column("is_dynamic_port", BIT),
+    column("ip_address", SqlType::Varchar(Some(45))),
+];
+
 const TYPE_COLUMNS: &[CatalogColumn] = &[
     column("name", SYSNAME),
     column("user_type_id", INT),
@@ -188,7 +219,7 @@ const TYPE_COLUMNS: &[CatalogColumn] = &[
 ];
 
 impl ServerView {
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 24] = [
         Self::Configurations,
         Self::ExecSessions,
         Self::ExecRequests,
@@ -211,6 +242,8 @@ impl ServerView {
         Self::AssemblyTypes,
         Self::TableTypes,
         Self::TimeZoneInfo,
+        Self::Endpoints,
+        Self::TcpEndpoints,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -237,6 +270,8 @@ impl ServerView {
             Self::AssemblyTypes => "assembly_types",
             Self::TableTypes => "table_types",
             Self::TimeZoneInfo => "time_zone_info",
+            Self::Endpoints => "endpoints",
+            Self::TcpEndpoints => "tcp_endpoints",
         }
     }
 
@@ -266,6 +301,8 @@ impl ServerView {
             Self::ChangeTrackingDatabases => CHANGE_TRACKING_DATABASES,
             Self::AssemblyTypes | Self::TableTypes => TYPE_COLUMNS,
             Self::TimeZoneInfo => TIME_ZONE_INFO,
+            Self::Endpoints => ENDPOINTS,
+            Self::TcpEndpoints => TCP_ENDPOINTS,
         }
     }
 }
@@ -343,6 +380,97 @@ fn time_zone_rows(columns: &'static [CatalogColumn]) -> Vec<Vec<Value>> {
                     text(&utc_offset_text(zone.offset_at(now))),
                 )
                 .set("is_currently_dst", bit(zone.is_dst_at(now)))
+                .done()
+        })
+        .collect()
+}
+
+struct EndpointRow<'e> {
+    name: &'e str,
+    id: i64,
+    protocol: &'e str,
+    kind: &'e str,
+    state: &'e str,
+    admin: bool,
+    port: i64,
+    address: Option<&'e str>,
+}
+
+fn built_in_endpoint<'e>(name: &'e str, id: i64, protocol: &'e str) -> EndpointRow<'e> {
+    EndpointRow {
+        name,
+        id,
+        protocol,
+        kind: "TSQL",
+        state: "STARTED",
+        admin: id == 1,
+        port: 0,
+        address: None,
+    }
+}
+
+fn endpoint_rows(
+    columns: &'static [CatalogColumn],
+    snapshot: &CatalogSnapshot,
+    view: ServerView,
+) -> Vec<Vec<Value>> {
+    let tcp_only = view == ServerView::TcpEndpoints;
+    let built_in = [
+        built_in_endpoint("Dedicated Admin Connection", 1, "TCP"),
+        built_in_endpoint("TSQL Local Machine", 2, "SHARED_MEMORY"),
+        built_in_endpoint("TSQL Named Pipes", 3, "NAMED_PIPES"),
+        built_in_endpoint("TSQL Default TCP", 4, "TCP"),
+    ];
+    let created = snapshot.endpoints.iter().map(|endpoint| EndpointRow {
+        name: &endpoint.name,
+        id: endpoint.endpoint_id(),
+        protocol: &endpoint.protocol,
+        kind: &endpoint.payload,
+        state: &endpoint.state,
+        admin: false,
+        port: endpoint.port.map_or(0, i64::from),
+        address: endpoint.address.as_deref(),
+    });
+    built_in
+        .into_iter()
+        .chain(created)
+        .filter(|endpoint| !tcp_only || endpoint.protocol == "TCP")
+        .map(|endpoint| {
+            let protocol = match endpoint.protocol {
+                "HTTP" => 1,
+                "TCP" => 2,
+                "NAMED_PIPES" => 3,
+                "SHARED_MEMORY" => 4,
+                _ => 5,
+            };
+            let kind = match endpoint.kind {
+                "SOAP" => 1,
+                "TSQL" => 2,
+                "SERVICE_BROKER" => 3,
+                _ => 4,
+            };
+            let state = match endpoint.state {
+                "STARTED" => 0,
+                "STOPPED" => 1,
+                _ => 2,
+            };
+            let row = CatalogRow::new(columns)
+                .set("name", text(endpoint.name))
+                .set("endpoint_id", int(endpoint.id))
+                .set("principal_id", int(1))
+                .set("protocol", Value::SmallInt(protocol))
+                .set("protocol_desc", text(endpoint.protocol))
+                .set("type", Value::SmallInt(kind))
+                .set("type_desc", text(endpoint.kind))
+                .set("state", Value::SmallInt(state))
+                .set("state_desc", text(endpoint.state))
+                .set("is_admin_endpoint", bit(endpoint.admin));
+            if !tcp_only {
+                return row.done();
+            }
+            row.set("port", int(endpoint.port))
+                .set("is_dynamic_port", bit(endpoint.id == 1))
+                .set("ip_address", endpoint.address.map_or(Value::Null, text))
                 .done()
         })
         .collect()
@@ -583,5 +711,6 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, view: ServerView) -> Vec<Vec<Valu
         | ServerView::AssemblyTypes
         | ServerView::TableTypes => Vec::new(),
         ServerView::TimeZoneInfo => time_zone_rows(columns),
+        ServerView::Endpoints | ServerView::TcpEndpoints => endpoint_rows(columns, snapshot, view),
     }
 }

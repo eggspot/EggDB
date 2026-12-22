@@ -1090,7 +1090,7 @@ fn builtin_type_rows() -> Vec<Vec<Value>> {
 }
 
 pub(crate) fn user_aggregate_oid(definition: &crate::user_aggregates::AggregateDefinition) -> u32 {
-    hashed_oid(USER_AGGREGATE_OIDS, &format!("{}\0{}", definition.name, definition.argument_types.len()))
+    hashed_oid(USER_AGGREGATE_OIDS, &format!("{}\0{:?}", definition.name, crate::user_aggregates::signature(&definition.argument_types)))
 }
 
 fn user_aggregate_proc_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
@@ -1098,10 +1098,9 @@ fn user_aggregate_proc_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .user_aggregates
         .iter()
         .map(|definition| {
-            let arguments: Vec<Value> = definition
-                .argument_types
-                .iter()
-                .map(|written| oid(crate::pg_objects::type_oid_named(written.rsplit(' ').next().unwrap_or(written))))
+            let arguments: Vec<Value> = crate::user_aggregates::signature(&definition.argument_types)
+                .into_iter()
+                .map(oid)
                 .collect();
             let result = definition
                 .option("stype")
@@ -1925,7 +1924,7 @@ const PG_NAMESPACE_OID: u32 = 2615;
 const PG_AUTHID_OID: u32 = 1260;
 const PG_PROC_OID: u32 = 1255;
 
-fn hashed_oid(base: u32, text: &str) -> u32 {
+pub(crate) fn hashed_oid(base: u32, text: &str) -> u32 {
     let hash = text
         .bytes()
         .fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));

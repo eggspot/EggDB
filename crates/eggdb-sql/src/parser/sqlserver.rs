@@ -2473,6 +2473,24 @@ impl Parser<'_> {
         Ok(Some(state))
     }
 
+    fn endpoint_address(&mut self) -> SqlResult<String> {
+        self.expect(&TokenKind::LeftParen)?;
+        let first = self.at;
+        while !matches!(self.peek_kind(), TokenKind::RightParen | TokenKind::End) {
+            self.at += 1;
+        }
+        let written: String = self
+            .source_text(first)
+            .chars()
+            .filter(|character| !character.is_whitespace() && *character != '\'')
+            .collect();
+        if written.parse::<std::net::IpAddr>().is_err() {
+            return Err(self.unexpected());
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok(written)
+    }
+
     fn endpoint_options(&mut self) -> SqlResult<Vec<(String, String)>> {
         let mut options = Vec::new();
         if !self.take(&TokenKind::LeftParen) {
@@ -2482,11 +2500,20 @@ impl Parser<'_> {
         let mut name = String::new();
         while depth > 0 && !self.at_end() {
             match self.peek_kind().clone() {
+                TokenKind::LeftParen if name == "listener_ip" => {
+                    name.clear();
+                    options.push(("listener_ip".to_owned(), self.endpoint_address()?));
+                    continue;
+                }
                 TokenKind::LeftParen => depth += 1,
                 TokenKind::RightParen => depth -= 1,
                 TokenKind::Word(word) if name.is_empty() => name = word.to_ascii_lowercase(),
-                TokenKind::Integer(digits) if !name.is_empty() => {
+                TokenKind::Integer(digits) if !name.is_empty() && name != "listener_ip" => {
                     options.push((std::mem::take(&mut name), digits.to_string()));
+                }
+                TokenKind::Word(word) if name == "listener_ip" && word.eq_ignore_ascii_case("all") => {
+                    name.clear();
+                    options.push(("listener_ip".to_owned(), String::new()));
                 }
                 TokenKind::Comma => name.clear(),
                 _ => {}
@@ -2507,15 +2534,25 @@ impl Parser<'_> {
         let mut state = self.endpoint_state()?;
         let mut protocol = String::new();
         let mut port = None;
+        let mut address = None;
         let mut payload = String::new();
         while !self.at_statement_end() {
             if self.take_word("as") {
                 protocol = self.label()?.to_ascii_uppercase();
-                port = self
-                    .endpoint_options()?
-                    .into_iter()
-                    .find(|(option, _)| option == "listener_port")
-                    .and_then(|(_, value)| value.parse::<u16>().ok());
+                for (option, value) in self.endpoint_options()? {
+                    match option.as_str() {
+                        "listener_port" => {
+                            port = Some(value.parse::<u16>().map_err(|_| {
+                                SqlError::new(
+                                    crate::error::SqlState::INVALID_PARAMETER_VALUE,
+                                    format!("LISTENER_PORT {value} is not a TCP port from 1 to 65535"),
+                                )
+                            })?);
+                        }
+                        "listener_ip" => address = Some(value),
+                        _ => {}
+                    }
+                }
             } else if self.take_word("for") {
                 payload = self.label()?.to_ascii_uppercase();
                 self.endpoint_options()?;
@@ -2526,7 +2563,12 @@ impl Parser<'_> {
             }
         }
         if verb == "alter" {
-            return Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::AlterEndpoint { name, state }));
+            return Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::AlterEndpoint {
+                name,
+                state,
+                port,
+                address,
+            }));
         }
         if protocol.is_empty() || payload.is_empty() {
             return Err(self.unexpected());
@@ -2538,6 +2580,7 @@ impl Parser<'_> {
             port,
             payload,
             owner,
+            address,
         }))
     }
 }

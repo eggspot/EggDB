@@ -12,7 +12,13 @@ use crate::store::{CacheSummary, KeyValueRead, ScanDirection};
 use crate::types::{SqlType, Value};
 use std::cell::Cell;
 
-pub(crate) const FUNCTIONS: [&str; 4] = ["bt_index_check", "bt_index_parent_check", "pg_prewarm", "pg_buffercache_summary"];
+pub(crate) const FUNCTIONS: [&str; 5] = [
+    "bt_index_check",
+    "bt_index_parent_check",
+    "pg_prewarm",
+    "pg_buffercache_summary",
+    "get_raw_page",
+];
 
 thread_local! {
     static CACHE: Cell<Option<CacheSummary>> = const { Cell::new(None) };
@@ -36,7 +42,7 @@ pub(crate) fn function_named(name: &str) -> Option<&'static str> {
 pub(crate) fn result_type(name: &str) -> Option<SqlType> {
     Some(match function_named(name)? {
         "pg_prewarm" => SqlType::BigInt,
-        "pg_buffercache_summary" => SqlType::Text,
+        "get_raw_page" => SqlType::Bytea,
         _ => SqlType::Text,
     })
 }
@@ -86,6 +92,7 @@ pub(crate) fn call(reader: &dyn KeyValueRead, name: &str, values: &[Value]) -> S
             }
             Ok(Value::BigInt(read))
         }
+        ("get_raw_page", _) => crate::page_inspection::raw_page(reader, values),
         ("pg_buffercache_summary", []) => Ok(Value::Text(match cache() {
             Some(summary) => format!(
                 "({},{},{},0,)",
