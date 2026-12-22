@@ -43,6 +43,7 @@ pub(crate) struct Resolver<'a> {
     levels: usize,
     recorded_at: Option<usize>,
     stack: Vec<String>,
+    invoker_views: Vec<String>,
     base_path: Arc<[String]>,
     view_paths: Vec<Arc<[String]>>,
     resolution: Resolution,
@@ -120,6 +121,7 @@ impl<'a> Resolver<'a> {
             levels: 0,
             recorded_at: None,
             stack: Vec::new(),
+            invoker_views: Vec::new(),
             base_path: path,
             view_paths: Vec::new(),
             resolution: Resolution::default(),
@@ -246,7 +248,7 @@ impl<'a> Resolver<'a> {
         written: &[String],
     ) -> SqlResult<()> {
         match self.settings {
-            Some(settings) if self.stack.is_empty() => crate::roles::check_columns(
+            Some(settings) if self.acts_as_caller() => crate::roles::check_columns(
                 self.reader,
                 settings,
                 table,
@@ -255,6 +257,68 @@ impl<'a> Resolver<'a> {
             ),
             _ => Ok(()),
         }
+    }
+
+    /// Checks the tables under a `security_invoker` view the statement changes, as if it named
+    /// them itself.
+    fn check_invoker_tables(
+        &mut self,
+        target: &TableReference,
+        privilege: crate::roles::Privilege,
+        written: &[String],
+        read: &crate::updatable_views::ColumnsRead,
+    ) -> SqlResult<()> {
+        let Some(settings) = self.settings else {
+            return Ok(());
+        };
+        if self.target_privilege.is_none() {
+            return Ok(());
+        }
+        let (event, command) = match privilege {
+            crate::roles::Privilege::Insert => (
+                crate::triggers::TriggerEvent::Insert,
+                crate::row_security::PolicyCommand::Insert,
+            ),
+            crate::roles::Privilege::Update => (
+                crate::triggers::TriggerEvent::Update,
+                crate::row_security::PolicyCommand::Update,
+            ),
+            _ => (
+                crate::triggers::TriggerEvent::Delete,
+                crate::row_security::PolicyCommand::Delete,
+            ),
+        };
+        let used = crate::updatable_views::tables_used_by_invoker(
+            self.reader,
+            self.tables,
+            target,
+            event,
+            written,
+            read,
+        )?;
+        for used in used {
+            if event == crate::triggers::TriggerEvent::Delete {
+                self.check_privilege(&used.table, privilege)?;
+            } else {
+                self.check_written_columns(&used.table, privilege, &used.written)?;
+            }
+            if !used.read.is_empty() {
+                self.check_written_columns(
+                    &used.table,
+                    crate::roles::Privilege::Select,
+                    &used.read,
+                )?;
+            }
+            let secured =
+                crate::row_security::visible_rows(self.reader, settings, &used.table, command)?;
+            if secured.is_some() {
+                return Err(SqlError::not_supported(
+                    "changing a table with row-level security for this role through a security_invoker view",
+                )
+                .with_hint("Change the table itself."));
+            }
+        }
+        Ok(())
     }
 
     fn open_target_scope(&mut self, reference: &TableReference) -> SqlResult<()> {
@@ -424,7 +488,7 @@ impl<'a> Resolver<'a> {
             _ => return Ok(()),
         };
         match self.settings {
-            Some(settings) if self.stack.is_empty() => {
+            Some(settings) if self.acts_as_caller() => {
                 crate::row_security::check_new_rows(self.reader, settings, table, command)
             }
             _ => Ok(()),
@@ -491,6 +555,8 @@ impl<'a> Resolver<'a> {
             has_column_list: false,
             check_option: None,
             columns_narrowed: false,
+            security_barrier: true,
+            security_invoker: false,
         };
         self.expand(reference, Arc::new(view))?;
         Ok(true)
@@ -498,7 +564,7 @@ impl<'a> Resolver<'a> {
 
     fn check_privilege(&self, table: &str, privilege: crate::roles::Privilege) -> SqlResult<()> {
         match self.settings {
-            Some(settings) if self.stack.is_empty() => {
+            Some(settings) if self.acts_as_caller() => {
                 crate::roles::check_table(self.reader, settings, table, privilege)
             }
             _ => Ok(()),
@@ -854,8 +920,16 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
+    /// Whether what is being read is checked against the caller's privileges: the statement's own
+    /// tables, and those of a `security_invoker` view wherever it is used.
+    fn acts_as_caller(&self) -> bool {
+        self.stack
+            .last()
+            .is_none_or(|innermost| self.invoker_views.contains(innermost))
+    }
+
     fn checks_columns(&self) -> bool {
-        self.stack.is_empty()
+        self.acts_as_caller()
             && self
                 .settings
                 .is_some_and(|settings| settings.checked_role.is_some())
@@ -892,7 +966,7 @@ impl<'a> Resolver<'a> {
                 .collect(),
         };
         let unreadable = match self.settings {
-            Some(settings) if self.stack.is_empty() => {
+            Some(settings) if self.acts_as_caller() => {
                 let reach = crate::roles::column_reach(
                     self.reader,
                     settings,
@@ -1156,6 +1230,7 @@ impl<'a> Resolver<'a> {
             dialect: crate::constraints::current_dialect(),
             lateral: false,
             hierarchy: None,
+            barrier: false,
         }));
         Ok(())
     }
@@ -1379,6 +1454,7 @@ impl<'a> Resolver<'a> {
             dialect,
             lateral: false,
             hierarchy: None,
+            barrier: false,
         }));
         Ok(())
     }
@@ -1472,6 +1548,9 @@ impl<'a> Resolver<'a> {
             }
         }
         self.stack.push(view.name.clone());
+        if view.security_invoker && !self.invoker_views.contains(&view.name) {
+            self.invoker_views.push(view.name.clone());
+        }
         self.view_paths.push(path.into());
         let walk_expressions = std::mem::replace(&mut self.walk_expressions, true);
         let outer_columns = self.columns.suspend();
@@ -1495,7 +1574,7 @@ impl<'a> Resolver<'a> {
             })
             .collect();
         let label = base_name(&view.name).to_owned();
-        let derived = if view.expands_wildcard {
+        let mut derived = if view.expands_wildcard {
             self.wildcard_view(query, &view, column_names, &label, position)?
         } else {
             DerivedTable {
@@ -1504,8 +1583,10 @@ impl<'a> Resolver<'a> {
                 dialect: view.dialect,
                 lateral: false,
                 hierarchy: None,
+                barrier: false,
             }
         };
+        derived.barrier = view.security_barrier;
         if reference.alias.is_none() {
             reference.alias = Some(label);
         }
@@ -1537,6 +1618,7 @@ impl Resolver<'_> {
                 dialect: view.dialect,
                 lateral: false,
                 hierarchy: None,
+                barrier: false,
             }),
             Dialect::Sqlite if view.has_column_list => {
                 let present = self.output_columns(&query)?;
@@ -1557,6 +1639,7 @@ impl Resolver<'_> {
                     dialect: view.dialect,
                     lateral: false,
                     hierarchy: None,
+                    barrier: false,
                 })
             }
             Dialect::Sqlite => Ok(DerivedTable {
@@ -1565,6 +1648,7 @@ impl Resolver<'_> {
                 dialect: view.dialect,
                 lateral: false,
                 hierarchy: None,
+                barrier: false,
             }),
             Dialect::MySql | Dialect::Oracle | Dialect::SqlServer => {
                 let present = self.output_columns(&query)?;
@@ -1579,6 +1663,7 @@ impl Resolver<'_> {
                     dialect: view.dialect,
                     lateral: false,
                     hierarchy: None,
+                    barrier: false,
                 })
             }
         }
@@ -1756,6 +1841,7 @@ fn select_from(
                     dialect,
                     lateral: false,
                     hierarchy: None,
+                    barrier: false,
                 })),
                 generated: None,
                 only: false,
@@ -1915,6 +2001,31 @@ impl Binding<'_> {
         if resolver.target_privilege.is_some() {
             let written = inserted_columns(reader, &table, insert)?;
             resolver.check_written_columns(&table, crate::roles::Privilege::Insert, &written)?;
+            let mut read = crate::updatable_views::ColumnsRead::of(&insert.returning);
+            let mut changed = Vec::new();
+            if let OnDuplicate::Update(assignments, filter) = &insert.on_duplicate {
+                for (name, value) in assignments {
+                    changed.push(name.text.clone());
+                    read.add(value);
+                }
+                if let Some(filter) = filter {
+                    read.add(filter);
+                }
+            }
+            resolver.check_invoker_tables(
+                &insert.table,
+                crate::roles::Privilege::Insert,
+                &written,
+                &read,
+            )?;
+            if !changed.is_empty() {
+                resolver.check_invoker_tables(
+                    &insert.table,
+                    crate::roles::Privilege::Update,
+                    &changed,
+                    &read,
+                )?;
+            }
             resolver.check_conflict_action(&table, &insert.on_duplicate)?;
         }
         if self.walk_expressions {
@@ -1976,6 +2087,21 @@ impl Binding<'_> {
                 .map(|(name, _)| name.text.clone())
                 .collect();
             resolver.check_written_columns(&table, crate::roles::Privilege::Update, &written)?;
+            let mut read = crate::updatable_views::ColumnsRead::of(&update.returning);
+            for (_, value) in &update.assignments {
+                if let InsertValue::Expr(value) = value {
+                    read.add(value);
+                }
+            }
+            if let Some(filter) = &update.filter {
+                read.add(filter);
+            }
+            resolver.check_invoker_tables(
+                &update.table,
+                crate::roles::Privilege::Update,
+                &written,
+                &read,
+            )?;
             if update.conflict_resolution == ConflictResolution::Replace {
                 resolver.check_replacing_deletes(&table, "UPDATE OR REPLACE")?;
             }
@@ -2078,6 +2204,11 @@ impl Binding<'_> {
         resolver.target(&mut delete.table)?;
         crate::system_columns::rewrite_delete(resolver.reader, resolver.tables, delete)?;
         let table = delete.table.name.text.clone();
+        let mut read = crate::updatable_views::ColumnsRead::of(&delete.returning);
+        if let Some(filter) = &delete.filter {
+            read.add(filter);
+        }
+        resolver.check_invoker_tables(&delete.table, crate::roles::Privilege::Delete, &[], &read)?;
         let reads_rows = delete.filter.is_some() || delete.returning.is_some();
         let exprs: Vec<&mut Expr> = delete.filter.iter_mut().collect();
         resolver.walk_in_target_scope(&delete.table, &mut delete.returning, exprs, &[])?;

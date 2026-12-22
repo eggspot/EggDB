@@ -1277,6 +1277,7 @@ fn derived_rows(
             dialect,
             lateral: false,
             hierarchy: None,
+            barrier: false,
         })),
         generated: None,
         only: false,

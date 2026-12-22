@@ -691,6 +691,30 @@ pub(crate) fn move_table(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -
     Ok(())
 }
 
+/// Writes the conditions of `table`'s policies again as `rewritten` gives them; `true` when one
+/// changed.
+pub(crate) fn rewrite_conditions(
+    writer: &mut dyn KeyValueWrite,
+    table: &str,
+    rewritten: &dyn Fn(&str) -> Option<String>,
+) -> SqlResult<bool> {
+    let mut any = false;
+    for mut policy in policies(&*writer, table)? {
+        let mut changed = false;
+        for condition in [&mut policy.using, &mut policy.check].into_iter().flatten() {
+            if let Some(new) = rewritten(condition) {
+                *condition = new;
+                changed = true;
+            }
+        }
+        if changed {
+            writer.put(&policy_key(table, &policy.name), &encode(&policy))?;
+        }
+        any |= changed;
+    }
+    Ok(any)
+}
+
 pub(crate) fn condition_expression(text: &str, settings: &Settings) -> SqlResult<Expr> {
     let tokens =
         crate::lexer::tokenize_in(text, crate::Dialect::PostgreSql).map_err(|_| corrupt())?;

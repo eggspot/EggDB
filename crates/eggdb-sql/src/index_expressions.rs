@@ -152,6 +152,10 @@ impl IndexExpression {
         crate::execute::assignment_rule(self.dialect)(value, &self.column)
     }
 
+    pub(crate) fn with_text(&self, text: String) -> Self {
+        Self::new(self.dialect, text, self.column.name.clone(), self.column.sql_type)
+    }
+
     /// The same expression with the column `from` renamed `to`.
     pub(crate) fn renamed(&self, from: &str, to: &str) -> Self {
         let text = crate::constraints::renamed_in_text(&self.text, self.dialect, from, to);

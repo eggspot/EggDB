@@ -102,8 +102,12 @@ impl<'s> Session<'s> {
                 crate::triggers::settle_deferred(writer, tables, &settings, pending, until)?;
                 Ok(QueryResult::command(COMMAND))
             });
-            let deferred_meanwhile = crate::deferred_checks::leave();
+            let left = crate::deferred_checks::leave();
             settled?;
+            if let Some(modes) = left.modes {
+                self.deferred.modes = modes;
+            }
+            let deferred_meanwhile = left.pending;
             if until == SettleUntil::TheseAreDone {
                 return self.deferred.add(deferred_meanwhile);
             }

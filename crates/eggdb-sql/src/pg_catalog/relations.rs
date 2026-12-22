@@ -608,6 +608,17 @@ fn relation_owner(snapshot: &CatalogSnapshot, internal: &str) -> u32 {
     }
 }
 
+fn view_options(view: &crate::encoding::ViewDefinition) -> Value {
+    let shown = view.written_options();
+    if shown.is_empty() {
+        return Value::Null;
+    }
+    Value::Array(Box::new(ArrayValue::new(
+        ArrayElement::Text,
+        shown.into_iter().map(Value::Text).collect(),
+    )))
+}
+
 fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let referenced = referenced_tables(snapshot);
     let mut rows = Vec::with_capacity(snapshot.relations.len());
@@ -617,6 +628,7 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         let mut has_index = false;
         let mut checks = 0;
         let mut has_triggers = false;
+        let mut options = Value::Null;
         let mut has_rules = false;
         let mut am = 0;
         let mut replident = "n";
@@ -657,6 +669,7 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             }
             RelationSource::View(view) => {
                 natts = view.columns.len();
+                options = view_options(view);
                 has_rules = true;
                 file_node = 0;
             }
@@ -738,6 +751,7 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     "relpartbound",
                     partition_bound.map_or(Value::Null, Value::Text),
                 )
+                .set("reloptions", options)
                 .set("relrewrite", oid(0))
                 .set("relfrozenxid", oid(0))
                 .set("relminmxid", oid(0))

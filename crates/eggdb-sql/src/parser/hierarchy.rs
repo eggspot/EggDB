@@ -591,6 +591,7 @@ pub(super) fn connect_by(mut select: Select, clause: HierarchicalClause) -> SqlR
                 dialect: Dialect::Oracle,
                 lateral: false,
                 hierarchy: Some(Box::new(hierarchy)),
+                barrier: false,
             })),
             generated: None,
             only: false,

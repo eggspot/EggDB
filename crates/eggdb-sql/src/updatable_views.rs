@@ -22,6 +22,103 @@ struct Level {
     columns: Vec<(String, Expr)>,
     condition: Option<Expr>,
     check: Option<CheckOption>,
+    invoker: bool,
+}
+
+/// The columns a statement reads of the view it changes: all of them when it asks for `*`, or
+/// reads through a subquery, which may name any of them.
+#[derive(Debug, Default)]
+pub(crate) struct ColumnsRead {
+    names: Vec<String>,
+    every: bool,
+}
+
+impl ColumnsRead {
+    pub(crate) fn of(returning: &Option<Vec<SelectItem>>) -> Self {
+        let mut read = Self::default();
+        for item in returning.iter().flatten() {
+            match item {
+                SelectItem::Expr { expr, .. } => read.add(expr),
+                SelectItem::Wildcard { .. } => read.every = true,
+            }
+        }
+        read
+    }
+
+    pub(crate) fn add(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Column { name, .. } => self.names.push(name.clone()),
+            ExprKind::Subquery(_) => self.every = true,
+            _ => {}
+        }
+        for child in crate::eval::children(expr) {
+            self.add(child);
+        }
+    }
+
+    fn reads(&self, column: &str) -> bool {
+        self.every || self.names.iter().any(|name| name == column)
+    }
+}
+
+/// A table or view under a `security_invoker` view, with the columns the statement writes and
+/// reads there.
+pub(crate) struct UsedByInvoker {
+    pub(crate) table: String,
+    pub(crate) written: Vec<String>,
+    pub(crate) read: Vec<String>,
+}
+
+/// What a statement that changes `target` uses under each `security_invoker` view it goes
+/// through. Empty when an `INSTEAD OF` trigger does the work: the trigger's own statements are
+/// checked when they run.
+pub(crate) fn tables_used_by_invoker(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    target: &TableReference,
+    event: crate::triggers::TriggerEvent,
+    written: &[String],
+    read: &ColumnsRead,
+) -> SqlResult<Vec<UsedByInvoker>> {
+    if !is_view(reader, tables, target)?
+        || crate::triggers::has_instead_of(reader, &target.name.text, event)?
+    {
+        return Ok(Vec::new());
+    }
+    let Ok(levels) = chain(reader, tables, target, "change") else {
+        return Ok(Vec::new());
+    };
+    let mut written = written.to_vec();
+    let mut read = ColumnsRead {
+        names: read.names.clone(),
+        every: read.every,
+    };
+    let mut used = Vec::new();
+    for level in &levels {
+        let mut below = ColumnsRead::default();
+        for (_, base) in level.columns.iter().filter(|(name, _)| read.reads(name)) {
+            below.add(base);
+        }
+        if event != crate::triggers::TriggerEvent::Insert
+            && let Some(condition) = &level.condition
+        {
+            below.add(condition);
+        }
+        written = written
+            .iter()
+            .filter_map(|name| level.columns.iter().find(|(column, _)| column == name))
+            .filter_map(|(_, base)| updatable_column(base, &level.base_label))
+            .collect();
+        read = below;
+        if level.invoker {
+            used.push(UsedByInvoker {
+                table: level.base.name.text.clone(),
+                written: written.clone(),
+                read: read.names.clone(),
+            });
+        }
+    }
+    Ok(used)
 }
 
 pub(crate) fn is_view(
@@ -207,6 +304,7 @@ fn view_level(
         columns,
         condition: select.filter.clone(),
         check: view.check_option,
+        invoker: view.security_invoker,
     })
 }
 

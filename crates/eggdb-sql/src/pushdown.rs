@@ -1,5 +1,5 @@
 use crate::ast::{
-    DerivedTable, Expr, ExprKind, JoinKind, Name, Query, Select, SelectItem, SetExpr,
+    BinaryOperator, DerivedTable, Expr, ExprKind, JoinKind, Name, Query, Select, SelectItem, SetExpr,
 };
 use crate::eval::{children, children_mut, output_name};
 
@@ -58,6 +58,34 @@ fn depends_only_on_its_columns(expr: &Expr) -> bool {
             | ExprKind::Case { .. }
     );
     kind_allowed && children(expr).into_iter().all(depends_only_on_its_columns)
+}
+
+/// A condition that can neither fail nor call anything: evaluating it on a row the derived table
+/// hides tells nobody about that row.
+fn tells_nothing(expr: &Expr) -> bool {
+    let kind_allowed = match &expr.kind {
+        ExprKind::Literal(_)
+        | ExprKind::Column { .. }
+        | ExprKind::Constant { .. }
+        | ExprKind::And(_)
+        | ExprKind::Or(_)
+        | ExprKind::IsNull { .. }
+        | ExprKind::IsTruth { .. }
+        | ExprKind::IsDistinctFrom { .. }
+        | ExprKind::Between { .. }
+        | ExprKind::InList { .. } => true,
+        ExprKind::Binary(operator, ..) => matches!(
+            operator,
+            BinaryOperator::Equal
+                | BinaryOperator::NotEqual
+                | BinaryOperator::Less
+                | BinaryOperator::LessOrEqual
+                | BinaryOperator::Greater
+                | BinaryOperator::GreaterOrEqual
+        ),
+        _ => false,
+    };
+    kind_allowed && children(expr).into_iter().all(tells_nothing)
 }
 
 struct Outputs {
@@ -205,7 +233,9 @@ fn with_condition(select: &mut Select, condition: Expr) {
 /// condition stays in `select` too. Only conditions built from columns, constants, operators,
 /// casts and `CASE` move, only into a derived table that filters the plain columns of its
 /// tables (no grouping, `DISTINCT`, limits, windows or set-returning functions), and only when
-/// no outer join could turn a row it removes into a row extended with NULLs.
+/// no outer join could turn a row it removes into a row extended with NULLs. Into a
+/// `security_barrier` view, and a table under row security, only comparisons that cannot fail
+/// move: an error would tell about a row the view hides.
 pub(crate) fn push_conditions_into_derived(
     select: &mut Select,
     stored_columns: &mut StoredColumns<'_>,
@@ -236,10 +266,12 @@ pub(crate) fn push_conditions_into_derived(
         let Some(outputs) = outputs_of(derived, stored_columns) else {
             continue;
         };
+        let barrier = derived.barrier;
         let moved: Vec<Expr> = conjuncts(&filter)
             .into_iter()
             .filter(|conjunct| {
                 depends_only_on_its_columns(conjunct)
+                    && (!barrier || tells_nothing(conjunct))
                     && names_only(conjunct, &label, alone, &outputs)
             })
             .map(|conjunct| {

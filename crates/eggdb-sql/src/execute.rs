@@ -1579,7 +1579,14 @@ pub(crate) fn insert_rows(
         identity.is_some() && constraints::identity_insert_is_on(&insert.table.name.text);
     let rule = assignment_rule(dialect);
     let targets = insert_targets(&table, insert, dialect)?;
-    let returning = returning(&insert.returning, scope)?;
+    let returned = crate::system_columns::inserted_returning(&*writer, &table, &insert.returning, false)?;
+    let returned_when_updated =
+        crate::system_columns::inserted_returning(&*writer, &table, &insert.returning, true)?;
+    let updated_returning = match (&insert.on_duplicate, &returned_when_updated) {
+        (OnDuplicate::Update(..), std::borrow::Cow::Owned(items)) => returning(items, scope)?,
+        _ => None,
+    };
+    let returning = returning(&returned, scope)?;
     let empty_row: Vec<Vec<InsertValue>> = vec![Vec::new()];
     let rows = match &insert.source {
         InsertSource::Values(rows) => rows,
@@ -1807,7 +1814,7 @@ pub(crate) fn insert_rows(
                         let Some(updated) = outcome.into_row() else {
                             continue;
                         };
-                        if let Some(projection) = &returning {
+                        if let Some(projection) = updated_returning.as_ref().or(returning.as_ref()) {
                             result_rows.push(projection.project(&updated)?);
                         }
                         continue;
@@ -3893,7 +3900,8 @@ pub(crate) fn returning_columns(
     }
     let definition = tables.require(reader, &table.name)?;
     let scope = scope_of(&definition, table);
-    Ok(returning(items, scope)?.map(|projection| projection.columns))
+    let items = crate::system_columns::inserted_returning(reader, &definition, items, false)?;
+    Ok(returning(&items, scope)?.map(|projection| projection.columns))
 }
 
 pub(crate) fn select(

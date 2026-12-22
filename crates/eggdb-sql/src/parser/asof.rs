@@ -196,6 +196,7 @@ impl Parser<'_> {
                 dialect: Dialect::PostgreSql,
                 lateral: true,
                 hierarchy: None,
+                barrier: false,
             })),
             generated: None,
             only: false,

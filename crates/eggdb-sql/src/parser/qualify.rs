@@ -47,6 +47,7 @@ pub(super) fn wrap(mut inner: Select, condition: Expr, dialect: Dialect) -> Sele
                     dialect,
                     lateral: false,
                     hierarchy: None,
+                    barrier: false,
                 })),
                 generated: None,
                 only: false,

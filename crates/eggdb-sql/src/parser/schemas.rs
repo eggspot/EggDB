@@ -1,7 +1,7 @@
 use super::Parser;
 use crate::ast::{
     AlterView, AlterViewAction, Comment, CommentTarget, CreateView, Name, Query, RelationKind,
-    Statement,
+    Statement, ViewOptions,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
@@ -14,6 +14,40 @@ pub(crate) struct Nesting {
     pub(crate) depth: usize,
     pub(crate) query_depth: usize,
     pub(crate) queries: usize,
+}
+
+fn schema_element_order(element: &Statement) -> u8 {
+    match element {
+        Statement::CreateSequence(_) => 0,
+        Statement::CreateTable(_) => 1,
+        Statement::CreateView(_) => 2,
+        Statement::CreateIndex(_) => 3,
+        Statement::CreateTrigger(_) => 4,
+        _ => 5,
+    }
+}
+
+fn view_option_switch(name: &Name, value: Option<&str>) -> SqlResult<bool> {
+    match value {
+        None | Some("true" | "on" | "yes" | "1") => Ok(true),
+        Some("false" | "off" | "no" | "0") => Ok(false),
+        Some(other) => Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!(
+                "invalid value for boolean option \"{}\": {other}",
+                name.text
+            ),
+        )
+        .at(name.position)),
+    }
+}
+
+fn repeated_view_option(name: &Name) -> SqlError {
+    SqlError::new(
+        SqlState::INVALID_PARAMETER_VALUE,
+        format!("parameter \"{}\" specified more than once", name.text),
+    )
+    .at(name.position)
 }
 
 impl<'t> Parser<'t> {
@@ -124,13 +158,130 @@ impl<'t> Parser<'t> {
             }
             name
         };
-        if !matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::End) {
-            return Err(self.not_supported("CREATE SCHEMA with schema elements"));
+        let mut elements = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::End) {
+            if !self.postgresql() {
+                return Err(self.not_supported("CREATE SCHEMA with schema elements"));
+            }
+            if if_not_exists {
+                return Err(SqlError::not_supported(
+                    "CREATE SCHEMA IF NOT EXISTS cannot include schema elements",
+                )
+                .at(self.position()));
+            }
+            if elements.len() >= MOST_NAMES {
+                return Err(self.not_supported("CREATE SCHEMA with more than 1024 elements"));
+            }
+            elements.push(self.schema_element(&name)?);
         }
+        elements.sort_by_key(schema_element_order);
         Ok(Statement::CreateSchema {
             name,
             if_not_exists,
+            elements,
         })
+    }
+
+    fn schema_element(&mut self, schema: &Name) -> SqlResult<Statement> {
+        let position = self.position();
+        if !self.is_word("create") && !self.is_word("grant") {
+            return Err(self.unexpected());
+        }
+        let element = self.statement_body()?;
+        let named = match &element {
+            Statement::CreateTable(create) => &create.name,
+            Statement::CreateView(create) => &create.name,
+            Statement::CreateSequence(create) => &create.name,
+            Statement::CreateIndex(create) => &create.table,
+            Statement::CreateTrigger(create) => &create.table,
+            Statement::Role(role) if role.tag() == "GRANT" => return Ok(element),
+            _ => {
+                return Err(SqlError::new(
+                    SqlState::SYNTAX_ERROR,
+                    "CREATE SCHEMA can only create tables, views, indexes, sequences and triggers, and grant privileges",
+                )
+                .at(position));
+            }
+        };
+        let written = crate::schemas::schema_of(&named.text);
+        if crate::schemas::is_qualified(&named.text) && written != schema.text {
+            return Err(SqlError::new(
+                SqlState::INVALID_SCHEMA_DEFINITION,
+                format!(
+                    "CREATE specifies a schema ({written}) different from the one being created ({})",
+                    schema.text
+                ),
+            )
+            .at(named.position));
+        }
+        Ok(element)
+    }
+
+    fn view_options(&mut self, resetting: bool) -> SqlResult<ViewOptions> {
+        self.expect(&TokenKind::LeftParen)?;
+        let mut options = ViewOptions::default();
+        loop {
+            let name = self.name()?;
+            let value = if !resetting && self.take_operator("=") {
+                Some(self.view_option_value()?)
+            } else {
+                None
+            };
+            let repeated = match name.text.as_str() {
+                "security_barrier" => options
+                    .security_barrier
+                    .replace(!resetting && view_option_switch(&name, value.as_deref())?)
+                    .is_some(),
+                "security_invoker" => options
+                    .security_invoker
+                    .replace(!resetting && view_option_switch(&name, value.as_deref())?)
+                    .is_some(),
+                "check_option" => {
+                    let chosen = match value.as_deref() {
+                        _ if resetting => None,
+                        Some("local") => Some(crate::encoding::CheckOption::Local),
+                        Some("cascaded") => Some(crate::encoding::CheckOption::Cascaded),
+                        other => {
+                            return Err(SqlError::new(
+                                SqlState::INVALID_PARAMETER_VALUE,
+                                format!(
+                                    "invalid value for enum option \"check_option\": {}",
+                                    other.unwrap_or("true")
+                                ),
+                            )
+                            .with_detail("Valid values are \"local\" and \"cascaded\".")
+                            .at(name.position));
+                        }
+                    };
+                    options.check_option.replace(chosen).is_some()
+                }
+                other => {
+                    return Err(SqlError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("unrecognized parameter \"{other}\""),
+                    )
+                    .at(name.position));
+                }
+            };
+            if repeated {
+                return Err(repeated_view_option(&name));
+            }
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok(options)
+    }
+
+    fn view_option_value(&mut self) -> SqlResult<String> {
+        let value = match self.peek_kind() {
+            TokenKind::String(text) | TokenKind::Word(text) => text.to_ascii_lowercase(),
+            TokenKind::Integer(digits) => (*digits).to_owned(),
+            _ => return Err(self.unexpected()),
+        };
+        self.at += 1;
+        Ok(value)
     }
 
     pub(super) fn drop_schema(&mut self) -> SqlResult<Statement> {
@@ -214,9 +365,11 @@ impl<'t> Parser<'t> {
         } else {
             Vec::new()
         };
-        if self.postgresql() && self.is_word("with") {
-            return Err(self.not_supported("CREATE VIEW ... WITH (options)"));
-        }
+        let options = if self.postgresql() && self.take_word("with") {
+            self.view_options(false)?
+        } else {
+            ViewOptions::default()
+        };
         if self.oracle() {
             self.oracle_view_options()?;
         }
@@ -240,9 +393,16 @@ impl<'t> Parser<'t> {
         } else {
             (query, text)
         };
-        let mut check_option = None;
+        let mut check_option = options.check_option.flatten();
         if self.is_word("with") {
+            let position = self.position();
             self.at += 1;
+            if options.check_option.is_some() {
+                return Err(repeated_view_option(&Name {
+                    text: "check_option".to_owned(),
+                    position,
+                }));
+            }
             if self.oracle() && self.take_word("read") {
                 self.expect_word("only")?;
             } else {
@@ -274,6 +434,7 @@ impl<'t> Parser<'t> {
             query,
             text,
             check_option,
+            options,
             sqlite_text: (self.sqlite() && !temporary).then(|| {
                 format!(
                     "CREATE VIEW {}",
@@ -381,11 +542,24 @@ impl<'t> Parser<'t> {
         let if_exists = self.postgresql() && self.if_exists()?;
         let name = self.table_name()?;
         let action = if self.take_word("rename") {
-            if self.is_word("column") || !self.is_word("to") {
-                return Err(self.not_supported("ALTER VIEW ... RENAME COLUMN"));
+            if self.take_word("to") {
+                AlterViewAction::RenameTo(self.name()?)
+            } else {
+                self.take_word("column");
+                let from = self.name()?;
+                self.expect_word("to")?;
+                AlterViewAction::RenameColumn {
+                    from,
+                    to: self.name()?,
+                }
             }
-            self.expect_word("to")?;
-            AlterViewAction::RenameTo(self.name()?)
+        } else if self.postgresql()
+            && (self.is_word("set") || self.is_word("reset"))
+            && self.peek_kind_at(1) == &TokenKind::LeftParen
+        {
+            let resetting = self.is_word("reset");
+            self.at += 1;
+            AlterViewAction::ChangeOptions(self.view_options(resetting)?)
         } else if self.is_word("set") && self.is_word_at(1, "schema") {
             self.at += 2;
             AlterViewAction::SetSchema(self.schema_name()?)

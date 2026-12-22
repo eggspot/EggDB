@@ -8,6 +8,7 @@ use crate::pg_catalog::CatalogType;
 use crate::set_returning::GeneratedRows;
 use crate::store::{KeyValueRead, ScanDirection};
 use crate::types::{SqlType, Value};
+use std::borrow::Cow;
 
 const OID: SqlType = SqlType::Catalog(CatalogType::Oid);
 const TID: SqlType = SqlType::Catalog(CatalogType::Tid);
@@ -319,6 +320,43 @@ pub(crate) fn described_returning(
     Ok(described)
 }
 
+/// The items an `INSERT` into `table` returns, with system columns replaced by what the new row
+/// has: its own table, and no `xmax`, or the row's version when `ON CONFLICT DO UPDATE` changed a
+/// row that was there, so `xmax = 0` tells an inserted row from an updated one.
+pub(crate) fn inserted_returning<'r>(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    returning: &'r Option<Vec<SelectItem>>,
+    updated: bool,
+) -> SqlResult<Cow<'r, Option<Vec<SelectItem>>>> {
+    if !has_system_columns(table)
+        || !wanted_for(table)
+        || !returned(returning).any(names_a_system_column)
+    {
+        return Ok(Cow::Borrowed(returning));
+    }
+    let replacements = Replacements {
+        replaces_a_row: updated,
+        ..Replacements::of(reader, table, returning, None)?
+    };
+    let mut shown = returning.clone();
+    keep_output_names(&mut shown);
+    for item in shown.iter_mut().flatten() {
+        if let SelectItem::Expr { expr, .. } = item {
+            replacements.apply(expr);
+        }
+    }
+    Ok(Cow::Owned(shown))
+}
+
+fn has_system_columns(table: &TableDefinition) -> bool {
+    match crate::constraints::current_dialect() {
+        crate::Dialect::PostgreSql => true,
+        crate::Dialect::Oracle => !table.primary_key.is_empty(),
+        _ => false,
+    }
+}
+
 fn plain_table(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -373,6 +411,7 @@ struct Replacements {
     table_oid: u32,
     columns: Vec<String>,
     oracle_key: Option<Vec<String>>,
+    replaces_a_row: bool,
 }
 
 impl Replacements {
@@ -404,6 +443,7 @@ impl Replacements {
                     .map(|at| table.columns[*at].name.clone())
                     .collect()
             }),
+            replaces_a_row: false,
         })
     }
 
@@ -447,9 +487,9 @@ impl Replacements {
         }
         Some(match name {
             "tableoid" => constant(OID, self.table_oid),
-            "xmax" => constant(XID, 0),
+            "xmax" if !self.replaces_a_row => constant(XID, 0),
             "cmin" | "cmax" => constant(CID, 0),
-            "xmin" => Expr {
+            "xmin" | "xmax" => Expr {
                 kind: ExprKind::Function {
                     name: ROW_VERSION_FUNCTION.to_owned(),
                     arguments: self

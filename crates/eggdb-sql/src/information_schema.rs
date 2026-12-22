@@ -1084,12 +1084,20 @@ fn views_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 }
                 _ => Value::Null,
             };
+            let check_option = match &entry.source {
+                RelationSource::View(view) => match view.check_option {
+                    Some(crate::encoding::CheckOption::Local) => "LOCAL",
+                    Some(crate::encoding::CheckOption::Cascaded) => "CASCADED",
+                    None => "NONE",
+                },
+                _ => "NONE",
+            };
             let mut row = InformationRow::new(InformationRelation::Views)
                 .set("table_catalog", identifier(&snapshot.database))
                 .set("table_schema", identifier(&entry.schema))
                 .set("table_name", identifier(&entry.name))
                 .set("view_definition", definition)
-                .set("check_option", character_data("NONE"));
+                .set("check_option", character_data(check_option));
             for flag in [
                 "is_updatable",
                 "is_insertable_into",

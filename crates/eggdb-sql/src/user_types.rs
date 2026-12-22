@@ -1878,6 +1878,45 @@ fn change_stored_fields(
     Ok(())
 }
 
+/// Writes the defaults and checks of every domain again as `rewritten` gives them; `true` when
+/// one changed.
+pub(crate) fn rewrite_domain_texts(
+    writer: &mut dyn KeyValueWrite,
+    rewritten: &dyn Fn(&str) -> Option<String>,
+) -> SqlResult<bool> {
+    let registry = Registry::load(&*writer)?;
+    let mut any = false;
+    for user_type in &registry.types {
+        let TypeBody::Domain(domain) = &user_type.body else {
+            continue;
+        };
+        let mut domain = domain.clone();
+        let mut changed = false;
+        let texts = domain
+            .default
+            .iter_mut()
+            .chain(domain.checks.iter_mut().map(|check| &mut check.expression));
+        for text in texts {
+            if let Some(new) = rewritten(text) {
+                *text = new;
+                changed = true;
+            }
+        }
+        if changed {
+            save(
+                writer,
+                &UserType {
+                    oid: user_type.oid,
+                    name: user_type.name.clone(),
+                    body: TypeBody::Domain(domain),
+                },
+            )?;
+        }
+        any |= changed;
+    }
+    Ok(any)
+}
+
 fn moved_name(
     writer: &dyn KeyValueRead,
     registry: &Registry,
@@ -1921,7 +1960,16 @@ fn renamed(
     let moved =
         moved_name(writer, registry, found, internal).map_err(|error| error.at(to.position))?;
     writer.delete(&user_type_key(&found.name))?;
-    save(writer, &moved)
+    save(writer, &moved)?;
+    crate::renamed_objects::rewrite_uses(
+        writer,
+        &crate::renamed_objects::RenamedObject {
+            kind: crate::renamed_objects::RenamedKind::Type,
+            from: &found.name,
+            to: &moved.name,
+        },
+    )?;
+    Ok(())
 }
 
 pub(crate) fn alter_type(

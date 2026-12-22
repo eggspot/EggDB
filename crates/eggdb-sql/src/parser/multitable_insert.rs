@@ -64,6 +64,7 @@ fn source_select(computed: Vec<Expr>, query: Query, position: usize) -> Select {
                     dialect: Dialect::Oracle,
                     lateral: false,
                     hierarchy: None,
+                    barrier: false,
                 })),
                 generated: None,
                 only: false,

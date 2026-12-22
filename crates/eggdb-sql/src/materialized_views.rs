@@ -246,6 +246,8 @@ fn as_view(reader: &dyn KeyValueRead, view: &MaterializedView) -> SqlResult<View
         has_column_list: false,
         check_option: None,
         columns_narrowed: false,
+        security_barrier: false,
+        security_invoker: false,
     })
 }
 
@@ -361,6 +363,38 @@ pub(crate) fn is_incremental(reader: &dyn KeyValueRead, internal: &str) -> SqlRe
 
 /// Keeps what is registered of the materialized view `from` under its new name `to`; does
 /// nothing for any other relation. Runs before the relation itself is renamed.
+/// Writes the stored queries again as `rewritten` gives them, from a query and the `search_path`
+/// it was created under; `true` when one changed.
+pub(crate) fn rewrite_queries(
+    writer: &mut dyn KeyValueWrite,
+    rewritten: &dyn Fn(&str, &[String]) -> Option<String>,
+) -> SqlResult<bool> {
+    let Some(table) = registry_table(&*writer, REGISTRY)? else {
+        return Ok(false);
+    };
+    let mut any = false;
+    for view in every(&*writer)? {
+        let path = match creation_path(&*writer, &view.key)? {
+            Some(path) => crate::schemas::path_entries(&path),
+            None => crate::schemas::relation_path(&*writer)?,
+        };
+        let Some(query) = rewritten(&view.query, &path) else {
+            continue;
+        };
+        let kept_at = row_key(&table, &[Value::Text(view.key.clone())]);
+        let Some(bytes) = writer.get(&kept_at)? else {
+            continue;
+        };
+        let mut row = decode_row(&bytes, &table.columns)?;
+        if let Some(stored) = row.get_mut(1) {
+            *stored = Value::Text(query);
+        }
+        writer.put(&kept_at, &encode_row(&row))?;
+        any = true;
+    }
+    Ok(any)
+}
+
 pub(crate) fn rename(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -> SqlResult<()> {
     let Some(view) = of(&*writer, from)? else {
         return Ok(());

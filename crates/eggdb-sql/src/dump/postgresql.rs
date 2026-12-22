@@ -1134,7 +1134,21 @@ impl Catalog<'_> {
                 .filter(|schema| *schema != crate::temporary::SCHEMA)
                 .collect();
             script.under_path(if path.is_empty() { schemas::CATALOG_SCHEMA.to_owned() } else { idents(path) });
-            script.line(&format!("\nCREATE VIEW {}{} AS\n{query}{check};", sql_name(&view.name), columns(&quote_ident)));
+            let options: Vec<String> = view
+                .written_options()
+                .into_iter()
+                .filter(|option| !option.starts_with("check_option"))
+                .collect();
+            let options = if options.is_empty() {
+                String::new()
+            } else {
+                format!(" WITH ({})", options.join(", "))
+            };
+            script.line(&format!(
+                "\nCREATE VIEW {}{}{options} AS\n{query}{check};",
+                sql_name(&view.name),
+                columns(&quote_ident)
+            ));
         } else {
             let dialect = view.dialect;
             let text = format!(

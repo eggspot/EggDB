@@ -276,6 +276,8 @@ pub(crate) fn create_view(
         has_column_list: !create.columns.is_empty(),
         check_option: create.check_option,
         columns_narrowed: false,
+        security_barrier: create.options.security_barrier.unwrap_or(false),
+        security_invoker: create.options.security_invoker.unwrap_or(false),
     };
     let bytes = view.encode();
     if ViewDefinition::decode(&internal, &bytes).is_err() {
@@ -659,6 +661,7 @@ pub(crate) fn alter_view(
     tables: &mut TableCache,
     alter: &AlterView,
     dialect: Dialect,
+    settings: Option<&Settings>,
 ) -> SqlResult<QueryResult> {
     let result = QueryResult::command("ALTER VIEW");
     let view = match tables.relation(writer, &alter.name.text)? {
@@ -676,6 +679,23 @@ pub(crate) fn alter_view(
     };
     let target = match &alter.action {
         AlterViewAction::Accepted => return Ok(result),
+        AlterViewAction::RenameColumn { from, to } => {
+            return rename_column(writer, tables, &view, from, to, settings).map(|()| result);
+        }
+        AlterViewAction::ChangeOptions(options) => {
+            let mut changed = ViewDefinition::clone(&view);
+            if let Some(barrier) = options.security_barrier {
+                changed.security_barrier = barrier;
+            }
+            if let Some(invoker) = options.security_invoker {
+                changed.security_invoker = invoker;
+            }
+            if let Some(check_option) = options.check_option {
+                changed.check_option = check_option;
+            }
+            writer.put(&table_key(&view.name), &changed.encode())?;
+            return Ok(result);
+        }
         AlterViewAction::RenameTo(to) => {
             crate::constraints::check_identifier(to)?;
             Name {
@@ -706,6 +726,48 @@ pub(crate) fn alter_view(
     }
     move_view(writer, &view.name, &target.text)?;
     Ok(result)
+}
+
+fn rename_column(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    view: &ViewDefinition,
+    from: &Name,
+    to: &Name,
+    settings: Option<&Settings>,
+) -> SqlResult<()> {
+    crate::constraints::check_identifier(to)?;
+    let mut renamed = view.clone();
+    let taken = view.columns.iter().any(|column| column.name == to.text);
+    let Some(column) = renamed
+        .columns
+        .iter_mut()
+        .find(|column| column.name == from.text)
+    else {
+        return Err(SqlError::new(
+            SqlState::UNDEFINED_COLUMN,
+            format!("column \"{}\" does not exist", from.text),
+        )
+        .at(from.position));
+    };
+    if taken {
+        return Err(SqlError::new(
+            SqlState::DUPLICATE_COLUMN,
+            format!(
+                "column \"{}\" of relation \"{}\" already exists",
+                to.text,
+                base_name(&view.name)
+            ),
+        )
+        .at(to.position));
+    }
+    column.name.clone_from(&to.text);
+    renamed.has_column_list = true;
+    let change = format!("rename column {} of view {}", from.text, display(&view.name));
+    let readers = crate::materialized_views::readers_of(&*writer, tables, &view.name)?;
+    writer.put(&table_key(&view.name), &renamed.encode())?;
+    check_dependents(writer, tables, &view.name, &change, settings)?;
+    check_materialized_readers(&*writer, tables, &readers, &change)
 }
 
 pub(crate) fn rename_refused(kind: &str, name: &str, dependent: &Dependent) -> SqlError {

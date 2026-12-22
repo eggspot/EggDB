@@ -853,6 +853,7 @@ impl Parser<'_> {
                 dialect: self.dialect,
                 lateral: false,
                 hierarchy: None,
+                barrier: false,
             })),
             generated: None,
             only: false,

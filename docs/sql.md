@@ -3243,7 +3243,9 @@ CONSTRAINTS {name, ... | ALL} DEFERRED`, is checked at `COMMIT` instead (`23503`
 transaction back), or when `SET CONSTRAINTS ... IMMEDIATE` names it (constraint triggers too, see
 [Triggers](#triggers)); in autocommit it is checked
 when the statement ends. `SET CONSTRAINTS` naming a missing constraint is `42704`, one that is
-not deferrable `42809`, and outside a transaction block it warns and does nothing. A transaction
+not deferrable `42809`, and outside a transaction block it warns and does nothing. In a function,
+procedure or `DO` block it works on the running transaction: `IMMEDIATE` does the work deferred so far
+before the next statement, so an `EXCEPTION` clause can catch what fails. A transaction
 holds at most 4,194,304 deferred checks and triggers (`54000`). `DEFERRABLE` unique keys and primary keys are
 recorded and checked immediately. A child is found
 through an index on its key columns when there is one: create one on large children, as in
@@ -5032,14 +5034,19 @@ languages other than `sql` and `plpgsql`.
 ## Schemas, views and comments
 
 **Schemas** (D116), in the PostgreSQL dialect: `CREATE SCHEMA [IF NOT EXISTS] name
-[AUTHORIZATION role]`, `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]` (`2BP01`
+[AUTHORIZATION role]`, `CREATE SCHEMA name` followed by the `CREATE TABLE`, `VIEW`, `INDEX`, `SEQUENCE`,
+`TRIGGER` and `GRANT` statements that fill it (without semicolons between them, in any order: sequences
+and tables are made before the views, indexes and triggers that use them, and one failure undoes all of
+it; an object of another schema is `42P15`), `DROP SCHEMA [IF EXISTS] name [, ...] [CASCADE | RESTRICT]` (`2BP01`
 while it holds objects unless `CASCADE`, which drops them, the views that use them in other
 schemas and the foreign keys that reference them), `ALTER SCHEMA name RENAME TO new` and `OWNER
 TO` (accepted). Tables, views, sequences and indexes live in a schema; write `schema.name`
 anywhere a table name goes (`app.t`, `public.t`, `REFERENCES app.t (id)`, `nextval('app.s')`,
 `OWNED BY app.t.id`, `DROP INDEX app.i`, `COMMENT ON COLUMN app.t.c`), and move a table with
 `ALTER TABLE t SET SCHEMA s` (`ALTER TABLE v RENAME TO w` renames a view too, as PostgreSQL
-allows and dbt uses). `database.schema.name` works when the database is the one the
+allows and dbt uses). Renaming or moving a sequence, function or type
+renames it in the defaults, checks, generated columns, index expressions, policies, trigger conditions
+and views that use it; bodies of functions keep the text they were written with, as in PostgreSQL. `database.schema.name` works when the database is the one the
 session is connected to (dbt writes names this way), and is `0A000` for another database; a
 column may be written `schema.table.column`. `public` always exists and cannot be dropped or renamed;
 `pg_catalog`, `information_schema` and names starting with `pg_` are reserved (`42939`). Errors:
@@ -5065,7 +5072,11 @@ is the session's temporary schema), Oracle's `USER.t` for the session's user's o
 required, and the view is stored as `WITH RECURSIVE name (columns) AS (query) SELECT columns FROM
 name`, as the manual defines it), `DROP VIEW
 [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`, and in PostgreSQL `ALTER VIEW [IF EXISTS] name
-RENAME TO new | SET SCHEMA s | OWNER TO role`. A view may use joins, groups, subqueries, `WITH`,
+RENAME TO new | RENAME [COLUMN] a TO b | SET (option [= value], ...) | RESET (option, ...) | SET SCHEMA
+s | OWNER TO role`. Its options, also given as `CREATE VIEW name WITH (option [= value], ...) AS query`,
+are `security_barrier` (only comparisons that cannot fail are tested on rows the view hides),
+`security_invoker` (its tables are read and changed with the privileges and row policies of the role
+using the view, not only the view's own) and `check_option` (`local` or `cascaded`). A view may use joins, groups, subqueries, `WITH`,
 set operations and other views. Its query is checked when it is created and expanded where it is
 used, as a derived table.
 
@@ -5080,7 +5091,8 @@ the detail). `CREATE VIEW ... WITH [CASCADED | LOCAL] CHECK OPTION` (and `WITH C
 MySQL, Oracle and Transact-SQL, cascaded) refuses an inserted or updated row the view would not
 show with `44000` ("new row violates check option for view "v""); `CASCADED` also checks the
 views it reads, `LOCAL` only its own condition and the check options below it. The check option
-is kept in the view's definition; a release before this one refuses such a view as damaged.
+is kept in the view's definition, as the two security options are; a release before the one that added
+an option refuses such a view as damaged.
 `TRUNCATE`, `COPY ... FROM` and `MERGE` into a view are `0A000`. `SELECT *` is expanded when the view is created, so columns added to the table
 later do not appear. `OR REPLACE` keeps the existing columns' names and types and may add
 columns at the end (`42P16` otherwise); a view that would refer to itself, directly or through
@@ -5363,7 +5375,10 @@ method, storage, size and descriptions), `\df`, `\dT`, `\dD`, `\dp` (grants as P
 `aclitem` text, the owner's entry first), `\dx`, `\dd`, `\db`, `\dC`, `\dy`, `\dRp` and `\dRs`
 answer psql 16's own queries; the catalog tables answer `tableoid` as a hidden system column.
 
-**Not yet:** system columns (`tableoid`, `ctid`, `xmin` and the rest) on user tables, rows in
+`INSERT ... RETURNING` takes `tableoid` (the partition each row went to), `xmin` and `xmax`; `xmax = 0`
+is true for an inserted row and false for one `ON CONFLICT DO UPDATE` changed.
+
+**Not yet:** rows in
 `pg_cast` (so `\dC` lists nothing), the composite row type of each table, and a view column of a
 catalog type (`CREATE VIEW v AS SELECT relname FROM pg_class` is `0A000`; `relname::text`
 works). A `serial` column made by `CREATE TABLE` in EggDB (not restored from a dump) is an

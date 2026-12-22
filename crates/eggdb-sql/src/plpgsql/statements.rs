@@ -149,6 +149,55 @@ fn run_statement(
             binding.alter_table(&*writer, tables, &mut alter)?;
             crate::alter::alter_table(writer, tables, &alter, dialect)
         }
+        Statement::CreateSchema {
+            name,
+            if_not_exists,
+            elements,
+        } => crate::schemas::create_schema_with(
+            writer,
+            tables,
+            settings,
+            &name,
+            if_not_exists,
+            elements,
+            dialect,
+        ),
+        Statement::CreateView(create) => {
+            let _describing = crate::materialized_views::describing();
+            let context = crate::views::ViewContext {
+                settings: Some(settings),
+                dialect,
+            };
+            crate::sqlite_schema_text::create_view(writer, tables, &create, &context)
+        }
+        Statement::DropView {
+            mut names,
+            if_exists,
+            cascade,
+        } => {
+            binding.names(&*writer, tables, &mut names)?;
+            crate::views::drop_views(writer, tables, &names, if_exists, cascade, dialect)
+        }
+        Statement::AlterView(mut alter) => {
+            binding.names(&*writer, tables, std::slice::from_mut(&mut alter.name))?;
+            crate::views::alter_view(writer, tables, &alter, dialect, Some(settings))
+        }
+        Statement::Role(crate::roles::RoleStatement::SetRole { .. }) => {
+            Err(not_in_routine("SET ROLE"))
+        }
+        Statement::Role(mut role) => {
+            binding.names(&*writer, tables, role.tables_mut())?;
+            crate::roles::run(writer, settings, &role)
+        }
+        Statement::SetConstraints { names, deferred } => {
+            crate::set_constraints::run_in_routine(
+                writer,
+                tables,
+                settings,
+                names.as_deref(),
+                deferred,
+            )
+        }
         Statement::CreateSequence(mut create) => {
             create.name.text = crate::schemas::creation_name(&*writer, &create.name)?;
             crate::sequences::create_sequence(writer, tables, &create, dialect)

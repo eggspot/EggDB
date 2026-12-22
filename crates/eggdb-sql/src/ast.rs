@@ -72,6 +72,7 @@ pub(crate) enum Statement {
     CreateSchema {
         name: Name,
         if_not_exists: bool,
+        elements: Vec<Statement>,
     },
     DropSchema {
         names: Vec<Name>,
@@ -858,6 +859,16 @@ pub(crate) struct CreateView {
     pub(crate) check_option: Option<crate::encoding::CheckOption>,
     pub(crate) temporary: bool,
     pub(crate) sqlite_text: Option<String>,
+    pub(crate) options: ViewOptions,
+}
+
+/// What `WITH (...)` of a view sets, or `ALTER VIEW ... SET` and `RESET` change; `None` leaves
+/// an option as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ViewOptions {
+    pub(crate) security_barrier: Option<bool>,
+    pub(crate) security_invoker: Option<bool>,
+    pub(crate) check_option: Option<Option<crate::encoding::CheckOption>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -870,6 +881,8 @@ pub(crate) struct AlterView {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AlterViewAction {
     RenameTo(Name),
+    RenameColumn { from: Name, to: Name },
+    ChangeOptions(ViewOptions),
     SetSchema(Name),
     Accepted,
 }
@@ -1842,6 +1855,7 @@ pub(crate) struct DerivedTable {
     pub(crate) dialect: Dialect,
     pub(crate) lateral: bool,
     pub(crate) hierarchy: Option<Box<Hierarchy>>,
+    pub(crate) barrier: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

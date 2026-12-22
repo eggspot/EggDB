@@ -254,6 +254,7 @@ impl SqlState {
     /// `42611` invalid_column_definition.
     pub const INVALID_COLUMN_DEFINITION: Self = Self(*b"42611");
     /// `42P16` invalid_table_definition.
+    pub const INVALID_SCHEMA_DEFINITION: Self = Self(*b"42P15");
     pub const INVALID_TABLE_DEFINITION: Self = Self(*b"42P16");
     /// `42P06` duplicate_schema.
     pub const DUPLICATE_SCHEMA: Self = Self(*b"42P06");

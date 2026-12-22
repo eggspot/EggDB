@@ -3,7 +3,7 @@ mod conditions;
 mod frame;
 mod raise;
 mod run;
-mod statements;
+pub(crate) mod statements;
 mod writes;
 
 #[cfg(test)]

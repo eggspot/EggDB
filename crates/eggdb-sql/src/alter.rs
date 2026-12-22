@@ -63,7 +63,7 @@ fn current(
     }
 }
 
-fn save(writer: &mut dyn KeyValueWrite, table: &TableDefinition) -> SqlResult<()> {
+pub(crate) fn save(writer: &mut dyn KeyValueWrite, table: &TableDefinition) -> SqlResult<()> {
     let mut table = table.clone();
     (table.referenced, table.owns_sequence) = constraints::flags_of(writer, &table.name)?;
     let bytes = table.encode();

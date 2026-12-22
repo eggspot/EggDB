@@ -142,13 +142,70 @@ fn too_many() -> SqlError {
     .with_hint("Commit sooner, or run SET CONSTRAINTS ALL IMMEDIATE to check what is pending.")
 }
 
+/// Deferred work, and the places in it of the triggers a routine's `SET CONSTRAINTS ...
+/// IMMEDIATE` already fired. Foreign key checks stay in it: checking them again is harmless.
+#[derive(Debug, Default)]
+pub(crate) struct Waiting {
+    pub(crate) pending: Vec<PendingCheck>,
+    pub(crate) done: Vec<usize>,
+}
+
+impl Waiting {
+    fn take_due(&mut self, names: Option<&[String]>) -> Vec<PendingCheck> {
+        let done: HashSet<usize> = self.done.iter().copied().collect();
+        let mut due = Vec::new();
+        for (at, check) in self.pending.iter().enumerate() {
+            let named =
+                names.is_none_or(|names| names.iter().any(|name| name == check.constraint()));
+            if !named || done.contains(&at) {
+                continue;
+            }
+            if check.is_trigger() {
+                self.done.push(at);
+            }
+            due.push(check.clone());
+        }
+        due
+    }
+
+    pub(crate) fn left_to_do(self) -> Vec<PendingCheck> {
+        if self.done.is_empty() {
+            return self.pending;
+        }
+        let done: HashSet<usize> = self.done.into_iter().collect();
+        self.pending
+            .into_iter()
+            .enumerate()
+            .filter(|(at, _)| !done.contains(at))
+            .map(|(_, check)| check)
+            .collect()
+    }
+}
+
 struct Frame {
     modes: DeferralModes,
-    pending: Vec<PendingCheck>,
+    changed_modes: bool,
+    statement: Waiting,
+    earlier: Waiting,
+}
+
+/// What a statement leaves behind: the work it deferred, and the modes a routine's `SET
+/// CONSTRAINTS` chose, when one ran.
+#[derive(Debug, Default)]
+pub(crate) struct Left {
+    pub(crate) pending: Vec<PendingCheck>,
+    pub(crate) modes: Option<DeferralModes>,
 }
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_frame<T>(act: impl FnOnce(&mut Frame) -> T) -> Option<T> {
+    FRAMES.with(|frames| {
+        let mut frames = frames.try_borrow_mut().ok()?;
+        frames.last_mut().map(act)
+    })
 }
 
 pub(crate) fn enter(modes: &DeferralModes) {
@@ -156,56 +213,97 @@ pub(crate) fn enter(modes: &DeferralModes) {
         if let Ok(mut frames) = frames.try_borrow_mut() {
             frames.push(Frame {
                 modes: modes.clone(),
-                pending: Vec::new(),
+                changed_modes: false,
+                statement: Waiting::default(),
+                earlier: Waiting::default(),
             });
         }
     });
 }
 
-pub(crate) fn leave() -> Vec<PendingCheck> {
+pub(crate) fn leave() -> Left {
     FRAMES.with(|frames| {
         frames
             .try_borrow_mut()
             .ok()
             .and_then(|mut frames| frames.pop())
-            .map(|frame| frame.pending)
-            .unwrap_or_default()
-    })
-}
-
-pub(crate) fn take_statement_pending() -> Vec<PendingCheck> {
-    FRAMES.with(|frames| {
-        frames
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut frames| {
-                frames
-                    .last_mut()
-                    .map(|frame| std::mem::take(&mut frame.pending))
+            .map(|frame| Left {
+                pending: frame.statement.left_to_do(),
+                modes: frame.changed_modes.then_some(frame.modes),
             })
             .unwrap_or_default()
     })
 }
 
+/// Hands the running statement what earlier statements of the transaction deferred, so a routine
+/// it calls can do that work; `false` when there is none, or no statement is running.
+pub(crate) fn lend(pending: &mut Vec<PendingCheck>) -> bool {
+    !pending.is_empty()
+        && with_frame(|frame| {
+            frame.earlier = Waiting {
+                pending: std::mem::take(pending),
+                done: Vec::new(),
+            };
+        })
+        .is_some()
+}
+
+pub(crate) fn take_back() -> Waiting {
+    with_frame(|frame| std::mem::take(&mut frame.earlier)).unwrap_or_default()
+}
+
+pub(crate) fn change_modes(names: Option<&[String]>, deferred: bool) {
+    let _ = with_frame(|frame| {
+        frame.modes.set(names, deferred);
+        frame.changed_modes = true;
+    });
+}
+
+/// The deferred work `SET CONSTRAINTS ... IMMEDIATE` in a routine has to do now, oldest first.
+pub(crate) fn take_due(names: Option<&[String]>) -> Vec<PendingCheck> {
+    with_frame(|frame| {
+        let mut due = frame.earlier.take_due(names);
+        due.extend(frame.statement.take_due(names));
+        due
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn take_statement_pending() -> Vec<PendingCheck> {
+    with_frame(|frame| std::mem::take(&mut frame.statement).left_to_do()).unwrap_or_default()
+}
+
 /// Where the running statement's deferred work stands, for [`rewind_statement`].
-pub(crate) fn statement_mark() -> usize {
-    FRAMES.with(|frames| {
-        frames
-            .try_borrow()
-            .ok()
-            .and_then(|frames| frames.last().map(|frame| frame.pending.len()))
-            .unwrap_or(0)
+pub(crate) struct StatementMark {
+    pending: usize,
+    done: usize,
+    earlier_done: usize,
+    modes: DeferralModes,
+    changed_modes: bool,
+}
+
+pub(crate) fn statement_mark() -> Option<StatementMark> {
+    with_frame(|frame| StatementMark {
+        pending: frame.statement.pending.len(),
+        done: frame.statement.done.len(),
+        earlier_done: frame.earlier.done.len(),
+        modes: frame.modes.clone(),
+        changed_modes: frame.changed_modes,
     })
 }
 
-/// Forgets what was deferred since `mark`: a block whose changes were undone defers nothing.
-pub(crate) fn rewind_statement(mark: usize) {
-    FRAMES.with(|frames| {
-        if let Ok(mut frames) = frames.try_borrow_mut()
-            && let Some(frame) = frames.last_mut()
-        {
-            frame.pending.truncate(mark);
-        }
+/// Puts the deferred work back as it was at `mark`: a block whose changes were undone deferred
+/// nothing, fired nothing and changed no mode.
+pub(crate) fn rewind_statement(mark: Option<StatementMark>) {
+    let Some(mark) = mark else {
+        return;
+    };
+    let _ = with_frame(|frame| {
+        frame.statement.pending.truncate(mark.pending);
+        frame.statement.done.truncate(mark.done);
+        frame.earlier.done.truncate(mark.earlier_done);
+        frame.modes = mark.modes;
+        frame.changed_modes = mark.changed_modes;
     });
 }
 
@@ -233,10 +331,10 @@ pub(crate) fn defer(check: PendingCheck) -> SqlResult<()> {
                 "a deferred foreign key check outside a statement",
             ));
         };
-        if frame.pending.len() >= MAX_PENDING {
+        if frame.statement.pending.len() >= MAX_PENDING {
             return Err(too_many());
         }
-        frame.pending.push(check);
+        frame.statement.pending.push(check);
         Ok(())
     })
 }

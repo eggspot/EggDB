@@ -515,6 +515,40 @@ pub(crate) fn create_schema(
     Ok(QueryResult::command(tag))
 }
 
+/// `CREATE SCHEMA` with the objects it creates and the privileges it grants: names without a
+/// schema in them are the new schema's first, whatever the session's `search_path`.
+pub(crate) fn create_schema_with(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut crate::execute::TableCache,
+    settings: &Settings,
+    name: &Name,
+    if_not_exists: bool,
+    elements: Vec<crate::ast::Statement>,
+    dialect: Dialect,
+) -> SqlResult<QueryResult> {
+    let mut result = create_schema(writer, name, if_not_exists, dialect)?;
+    if elements.is_empty() {
+        return Ok(result);
+    }
+    let mut inside = settings.clone();
+    let path = format!(
+        "\"{}\", {}",
+        name.text.replace('"', "\"\""),
+        inside.get("search_path")?
+    );
+    inside.set("search_path", Some(&path))?;
+    let inside = Arc::new(inside);
+    let _path = enter(&inside, dialect, &PathCache::default());
+    for element in elements {
+        let created =
+            crate::plpgsql::statements::run_sql(writer, tables, &inside, element, dialect)?;
+        for notice in created.notices {
+            result = result.with_notice(notice);
+        }
+    }
+    Ok(result)
+}
+
 fn command_tag(dialect: Dialect, verb: &str) -> String {
     match dialect {
         Dialect::MySql => format!("{verb} DATABASE"),

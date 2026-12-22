@@ -17,8 +17,14 @@ const WILDCARD_FLAG: u8 = 1;
 const COLUMN_LIST_FLAG: u8 = 2;
 const LOCAL_CHECK_FLAG: u8 = 4;
 const CASCADED_CHECK_FLAG: u8 = 8;
-const KNOWN_VIEW_FLAGS: u8 =
-    WILDCARD_FLAG | COLUMN_LIST_FLAG | LOCAL_CHECK_FLAG | CASCADED_CHECK_FLAG;
+const SECURITY_BARRIER_FLAG: u8 = 16;
+const SECURITY_INVOKER_FLAG: u8 = 32;
+const KNOWN_VIEW_FLAGS: u8 = WILDCARD_FLAG
+    | COLUMN_LIST_FLAG
+    | LOCAL_CHECK_FLAG
+    | CASCADED_CHECK_FLAG
+    | SECURITY_BARRIER_FLAG
+    | SECURITY_INVOKER_FLAG;
 const NARROWED_SEAL_LENGTH: usize = 16;
 pub(crate) const MAX_SEARCH_PATH: usize = 64;
 pub(crate) const MAX_VIEW_REFERENCES: usize = 4096;
@@ -186,9 +192,30 @@ pub(crate) struct ViewDefinition {
     pub(crate) has_column_list: bool,
     pub(crate) check_option: Option<CheckOption>,
     pub(crate) columns_narrowed: bool,
+    /// Conditions that could tell a hidden row's values apart are only checked on rows it shows.
+    pub(crate) security_barrier: bool,
+    /// What it reads is checked against the privileges of the role using it, not its owner's.
+    pub(crate) security_invoker: bool,
 }
 
 impl ViewDefinition {
+    /// Its options as PostgreSQL's `pg_class.reloptions` lists them.
+    pub(crate) fn written_options(&self) -> Vec<String> {
+        let mut options = Vec::new();
+        if self.security_barrier {
+            options.push("security_barrier=true".to_owned());
+        }
+        if self.security_invoker {
+            options.push("security_invoker=true".to_owned());
+        }
+        match self.check_option {
+            Some(CheckOption::Local) => options.push("check_option=local".to_owned()),
+            Some(CheckOption::Cascaded) => options.push("check_option=cascaded".to_owned()),
+            None => {}
+        }
+        options
+    }
+
     fn uses_base_types(&self) -> bool {
         self.columns
             .iter()
@@ -208,6 +235,12 @@ impl ViewDefinition {
         }
         if self.has_column_list {
             flags |= COLUMN_LIST_FLAG;
+        }
+        if self.security_barrier {
+            flags |= SECURITY_BARRIER_FLAG;
+        }
+        if self.security_invoker {
+            flags |= SECURITY_INVOKER_FLAG;
         }
         flags |= match self.check_option {
             Some(CheckOption::Local) => LOCAL_CHECK_FLAG,
@@ -335,7 +368,11 @@ impl ViewDefinition {
             references,
             expands_wildcard: flags & WILDCARD_FLAG != 0,
             has_column_list: flags & COLUMN_LIST_FLAG != 0,
+            security_barrier: flags & SECURITY_BARRIER_FLAG != 0,
+            security_invoker: flags & SECURITY_INVOKER_FLAG != 0,
             columns_narrowed: false,
+            security_barrier: false,
+            security_invoker: false,
             check_option: if flags & LOCAL_CHECK_FLAG != 0 {
                 Some(CheckOption::Local)
             } else if flags & CASCADED_CHECK_FLAG != 0 {
@@ -404,6 +441,8 @@ mod tests {
             has_column_list: true,
             check_option: None,
             columns_narrowed: false,
+            security_barrier: false,
+            security_invoker: false,
         }
     }
 
@@ -694,6 +733,8 @@ mod tests {
             has_column_list: false,
             check_option: None,
             columns_narrowed: false,
+            security_barrier: false,
+            security_invoker: false,
         }
     }
 

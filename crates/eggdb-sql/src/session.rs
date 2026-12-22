@@ -2628,10 +2628,13 @@ impl<'s> Session<'s> {
     }
 
     fn keep_deferred(&mut self, result: SqlResult<QueryResult>) -> SqlResult<QueryResult> {
-        let pending = crate::deferred_checks::leave();
+        let left = crate::deferred_checks::leave();
         let result = result?;
         if matches!(self.block, Block::Writing(_)) {
-            self.deferred.add(pending)?;
+            if let Some(modes) = left.modes {
+                self.deferred.modes = modes;
+            }
+            self.deferred.add(left.pending)?;
         }
         Ok(result)
     }
@@ -2641,36 +2644,7 @@ impl<'s> Session<'s> {
         names: Option<&[Name]>,
         deferred: bool,
     ) -> SqlResult<QueryResult> {
-        let shown: Option<Vec<String>> = names.map(|names| {
-            names
-                .iter()
-                .map(|name| crate::schemas::base_name(&name.text).to_owned())
-                .collect()
-        });
-        if let Some(names) = names {
-            for name in names {
-                let base = crate::schemas::base_name(&name.text).to_owned();
-                let found = self
-                    .read(|reader, _| crate::constraints::deferrable_constraint(reader, &base))?;
-                match found {
-                    None => {
-                        return Err(SqlError::new(
-                            SqlState::UNDEFINED_OBJECT,
-                            format!("constraint \"{base}\" does not exist"),
-                        )
-                        .at(name.position));
-                    }
-                    Some(false) => {
-                        return Err(SqlError::new(
-                            SqlState::WRONG_OBJECT_TYPE,
-                            format!("constraint \"{base}\" is not deferrable"),
-                        )
-                        .at(name.position));
-                    }
-                    Some(true) => {}
-                }
-            }
-        }
+        let shown = self.read(|reader, _| crate::set_constraints::named(reader, names))?;
         let result = QueryResult::command("SET CONSTRAINTS");
         if !matches!(self.block, Block::Writing(_) | Block::Reading(_)) {
             return Ok(result.with_notice(
@@ -3793,7 +3767,7 @@ impl<'s> Session<'s> {
                 let altered = self.write("ALTER TABLE", |writer, tables| {
                     if let Some(mut renamed_view) = view_renamed_by(writer, tables, alter, dialect)? {
                         binding.names(writer, tables, std::slice::from_mut(&mut renamed_view.name))?;
-                        return crate::views::alter_view(writer, tables, &renamed_view, dialect)
+                        return crate::views::alter_view(writer, tables, &renamed_view, dialect, Some(&settings))
                             .map(|_| QueryResult::command("ALTER TABLE"));
                     }
                     binding.alter_table(writer, tables, alter)?;
@@ -3848,9 +3822,28 @@ impl<'s> Session<'s> {
             Statement::CreateSchema {
                 name,
                 if_not_exists,
-            } => self.write("CREATE SCHEMA", |writer, _| {
+                elements,
+            } if elements.is_empty() => self.write("CREATE SCHEMA", |writer, _| {
                 crate::schemas::create_schema(writer, name, *if_not_exists, dialect)
             }),
+            Statement::CreateSchema {
+                name,
+                if_not_exists,
+                elements,
+            } => {
+                let elements = elements.clone();
+                self.write_firing_triggers("CREATE SCHEMA", |writer, tables| {
+                    crate::schemas::create_schema_with(
+                        writer,
+                        tables,
+                        &settings,
+                        name,
+                        *if_not_exists,
+                        elements,
+                        dialect,
+                    )
+                })
+            }
             Statement::DropSchema {
                 names,
                 if_exists,
@@ -3879,7 +3872,7 @@ impl<'s> Session<'s> {
             }),
             Statement::AlterView(alter) => self.write("ALTER VIEW", |writer, tables| {
                 binding.names(writer, tables, std::slice::from_mut(&mut alter.name))?;
-                crate::views::alter_view(writer, tables, alter, dialect)
+                crate::views::alter_view(writer, tables, alter, dialect, Some(&settings))
             }),
             Statement::Comment(comment) => self.write("COMMENT", |writer, tables| {
                 binding.comment(writer, tables, comment)?;
@@ -4691,6 +4684,30 @@ impl<'s> Session<'s> {
         command: &str,
         body: impl FnOnce(&mut dyn KeyValueWrite, &mut TableCache) -> SqlResult<QueryResult>,
     ) -> SqlResult<QueryResult> {
+        if !crate::deferred_checks::lend(&mut self.deferred.pending) {
+            return self.write_now(command, body);
+        }
+        let result = self.write_now(command, body);
+        let lent = crate::deferred_checks::take_back();
+        if matches!(self.block, Block::None) || !self.deferred.pending.is_empty() {
+            return result;
+        }
+        if lent.done.is_empty() || result.is_err() {
+            self.deferred.pending = lent.pending;
+            return result;
+        }
+        if self.savepoints.is_active() {
+            self.savepoints.keep_deferred(&lent.pending);
+        }
+        self.deferred.pending = lent.left_to_do();
+        result
+    }
+
+    fn write_now(
+        &mut self,
+        command: &str,
+        body: impl FnOnce(&mut dyn KeyValueWrite, &mut TableCache) -> SqlResult<QueryResult>,
+    ) -> SqlResult<QueryResult> {
         self.refuse_writes_when_uncommittable()?;
         let refuses_writes = self.transaction_is_read_only();
         if matches!(self.block, Block::None) {
@@ -5370,8 +5387,17 @@ fn view_renamed_by(
     alter: &crate::ast::AlterTable,
     dialect: Dialect,
 ) -> SqlResult<Option<crate::ast::AlterView>> {
-    let [crate::ast::AlterAction::RenameTable(new_name)] = alter.actions.as_slice() else {
-        return Ok(None);
+    let action = match alter.actions.as_slice() {
+        [crate::ast::AlterAction::RenameTable(new_name)] => {
+            crate::ast::AlterViewAction::RenameTo(new_name.clone())
+        }
+        [crate::ast::AlterAction::RenameColumn { from, to }] => {
+            crate::ast::AlterViewAction::RenameColumn {
+                from: from.clone(),
+                to: to.clone(),
+            }
+        }
+        _ => return Ok(None),
     };
     if dialect != Dialect::PostgreSql {
         return Ok(None);
@@ -5383,7 +5409,7 @@ fn view_renamed_by(
     Ok(Some(crate::ast::AlterView {
         name: alter.name.clone(),
         if_exists: alter.if_exists,
-        action: crate::ast::AlterViewAction::RenameTo(new_name.clone()),
+        action,
     }))
 }
 

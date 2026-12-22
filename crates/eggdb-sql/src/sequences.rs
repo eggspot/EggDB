@@ -938,15 +938,19 @@ pub(crate) fn alter_sequence(
             )
             .at(to.position));
         }
-        if !every_default_referring(writer, name)?.is_empty() {
-            return Err(
-                SqlError::not_supported("renaming a sequence that a column default uses")
-                    .at(alter.name.position),
-            );
-        }
         writer.delete(&sequence_key(name))?;
         writer.put(&sequence_key(&to.text), &sequence.encode())?;
         crate::comments::move_owner(writer, name, &to.text)?;
+        crate::roles::forget_relation_access(writer, &to.text)?;
+        crate::roles::move_table(writer, name, &to.text)?;
+        crate::renamed_objects::rewrite_uses(
+            writer,
+            &crate::renamed_objects::RenamedObject {
+                kind: crate::renamed_objects::RenamedKind::Sequence,
+                from: name,
+                to: &to.text,
+            },
+        )?;
         forget_loaded();
         return Ok(QueryResult::command("ALTER SEQUENCE"));
     }

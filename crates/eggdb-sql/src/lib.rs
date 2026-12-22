@@ -266,6 +266,8 @@ mod session;
 pub mod session_activity;
 mod set_operations;
 mod set_returning;
+mod renamed_objects;
+mod set_constraints;
 mod settings;
 mod sparkplug;
 mod opcua;
@@ -395,6 +397,8 @@ mod implicit_transaction_tests;
 mod index_tests;
 #[cfg(test)]
 mod index_expression_tests;
+#[cfg(test)]
+mod view_option_tests;
 #[cfg(test)]
 mod insert_select_tests;
 #[cfg(test)]

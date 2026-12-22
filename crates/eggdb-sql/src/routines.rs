@@ -1044,6 +1044,24 @@ pub(crate) fn alter_routine(
     save(writer, &located.name, &from)?;
     save(writer, &new_name, &to)?;
     crate::operator_classes::rename_function(writer, &classes, &located.name, &new_name)?;
+    if located.identity.is_empty() {
+        crate::triggers::rename_function(writer, &located.name, &new_name)?;
+    }
+    let used = crate::renamed_objects::rewrite_uses(
+        writer,
+        &crate::renamed_objects::RenamedObject {
+            kind: crate::renamed_objects::RenamedKind::Routine,
+            from: &located.name,
+            to: &new_name,
+        },
+    )?;
+    if used && !from.is_empty() {
+        return Err(SqlError::not_supported(format!(
+            "renaming one of the functions named \"{}\" while a view, default, check or policy calls one of them",
+            display(&located.name)
+        ))
+        .with_hint("The stored expression does not say which one it calls. Drop it, rename, then create it again."));
+    }
     Ok(result)
 }
 

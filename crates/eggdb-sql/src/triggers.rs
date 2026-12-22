@@ -488,6 +488,67 @@ pub(crate) fn every_trigger(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableTri
     }
 }
 
+/// Writes the `WHEN` conditions of PostgreSQL's triggers again as `rewritten` gives them; `true`
+/// when one changed.
+pub(crate) fn rewrite_conditions(
+    writer: &mut dyn KeyValueWrite,
+    rewritten: &dyn Fn(&str) -> Option<String>,
+) -> SqlResult<bool> {
+    let mut any = false;
+    for mut listed in every_trigger(&*writer)? {
+        let mut changed = false;
+        for trigger in &mut listed.triggers {
+            if trigger.dialect == Dialect::PostgreSql
+                && let Some(new) = trigger.condition.as_deref().and_then(rewritten)
+            {
+                trigger.condition = Some(new);
+                changed = true;
+            }
+        }
+        if changed {
+            save(writer, &listed)?;
+        }
+        any |= changed;
+    }
+    Ok(any)
+}
+
+/// Makes every trigger that runs the function `from` run it under its new name `to`.
+pub(crate) fn rename_function(
+    writer: &mut dyn KeyValueWrite,
+    from: &str,
+    to: &str,
+) -> SqlResult<()> {
+    for mut listed in every_trigger(&*writer)? {
+        let mut changed = false;
+        for trigger in &mut listed.triggers {
+            if let TriggerAction::Function { name, .. } = &mut trigger.action
+                && name == from
+            {
+                to.clone_into(name);
+                changed = true;
+            }
+        }
+        if changed {
+            save(writer, &listed)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether an enabled `INSTEAD OF` trigger of `view` does the work of `event`.
+pub(crate) fn has_instead_of(
+    reader: &dyn KeyValueRead,
+    view: &str,
+    event: TriggerEvent,
+) -> SqlResult<bool> {
+    Ok(stored(reader, view)?.triggers.iter().any(|trigger| {
+        trigger.enabled
+            && trigger.timing == TriggerTiming::InsteadOf
+            && trigger.events.contains(event)
+    }))
+}
+
 fn save(writer: &mut dyn KeyValueWrite, triggers: &TableTriggers) -> SqlResult<()> {
     let key = trigger_key(&triggers.table);
     if triggers.triggers.is_empty() {
