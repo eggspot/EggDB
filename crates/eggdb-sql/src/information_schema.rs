@@ -642,6 +642,11 @@ fn tables_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .iter()
         .filter_map(|entry| {
             let view = is_view(entry)?;
+            let typed_as = snapshot
+                .inheritance
+                .record(&entry.internal)
+                .and_then(|record| record.of_type)
+                .and_then(|oid| snapshot.user_types.of_oid(oid));
             Some(
                 InformationRow::new(InformationRelation::Tables)
                     .set("table_catalog", identifier(&snapshot.database))
@@ -652,7 +657,23 @@ fn tables_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         character_data(if view { "VIEW" } else { "BASE TABLE" }),
                     )
                     .set("is_insertable_into", yes_or_no(!view))
-                    .set("is_typed", yes_or_no(false))
+                    .set(
+                        "user_defined_type_catalog",
+                        typed_as.map_or(Value::Null, |_| identifier(&snapshot.database)),
+                    )
+                    .set(
+                        "user_defined_type_schema",
+                        typed_as.map_or(Value::Null, |found| {
+                            identifier(crate::schemas::schema_of(&found.name))
+                        }),
+                    )
+                    .set(
+                        "user_defined_type_name",
+                        typed_as.map_or(Value::Null, |found| {
+                            identifier(crate::schemas::base_name(&found.name))
+                        }),
+                    )
+                    .set("is_typed", yes_or_no(typed_as.is_some()))
                     .done(),
             )
         })
@@ -1468,7 +1489,14 @@ fn referential_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             .set("constraint_catalog", identifier(&snapshot.database))
             .set("constraint_schema", identifier(&owner.entry.schema))
             .set("constraint_name", identifier(&constraint.name))
-            .set("match_option", character_data("NONE"))
+            .set(
+                "match_option",
+                character_data(if owner.table.is_match_full(&key.name) {
+                    "FULL"
+                } else {
+                    "NONE"
+                }),
+            )
             .set("update_rule", character_data(rule(key.on_update)))
             .set("delete_rule", character_data(rule(key.on_delete)));
         if let (Some(referenced), Some(unique_name)) = (&referenced, unique_name) {

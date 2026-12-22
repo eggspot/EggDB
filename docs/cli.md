@@ -1507,7 +1507,7 @@ eggdb restore app.db app.sql --keep-going --report restore.json
   key (`pg_dump` 17.6 and later); every other meta-command is listed and never run.
 - Every object EggDB can make is made: materialized views, policies, rules, aggregates, operators,
   collations, publications, foreign data and the rest as well as tables. What it cannot make
-  (routines in C, Python or Perl, typed tables, subscriptions, extensions it does not
+  (routines in C, Python or Perl, subscriptions, extensions it does not
   have, an object built on one of those or on a role that is not there) is skipped and listed with
   its line in the dump and why; `SET` parameters EggDB does not have and storage settings such as
   `REPLICA IDENTITY` are ignored. A statement that fails only because it uses a skipped object is a

@@ -187,6 +187,7 @@ struct Catalog<'r> {
     views: BTreeSet<String>,
     partitions: PartitionCatalog,
     inheritance: InheritanceCatalog,
+    unlogged: std::collections::HashSet<String>,
     identity_defaults: BTreeSet<String>,
     roles: Vec<roles::StoredRole>,
     schemas: Vec<String>,
@@ -934,7 +935,16 @@ impl Catalog<'_> {
             let parents: Vec<String> = inherits.iter().map(|parent| sql_name(parent)).collect();
             format!(" INHERITS ({})", parents.join(", "))
         };
-        script.line(&format!("\nCREATE TABLE {} {body}{from}{};", sql_name(&table.name), self.key_clause(&table.name)));
+        let of_type = self
+            .inheritance
+            .record(&table.name)
+            .and_then(|record| record.of_type)
+            .and_then(crate::user_types::formatted_type);
+        if let Some(of_type) = of_type {
+            options.push(format!("ALTER TABLE {} OF {of_type};", sql_name(&table.name)));
+        }
+        let kind = if self.unlogged.contains(&table.name) { "UNLOGGED TABLE" } else { "TABLE" };
+        script.line(&format!("\nCREATE {kind} {} {body}{from}{};", sql_name(&table.name), self.key_clause(&table.name)));
         for option in options {
             script.line(&option);
         }
@@ -1074,6 +1084,9 @@ impl Catalog<'_> {
                     sql_name(&key.parent),
                     idents(key.parent_columns.iter().map(String::as_str))
                 );
+                if table.is_match_full(&key.name) {
+                    text.push_str(" MATCH FULL");
+                }
                 for (event, action) in [("UPDATE", key.on_update), ("DELETE", key.on_delete)] {
                     if let Some(action) = referential_action(action) {
                         text.push_str(&format!(" ON {event} {action}"));
@@ -1526,7 +1539,8 @@ impl Catalog<'_> {
 
     fn write_table_settings(&self, script: &mut Script) -> SqlResult<()> {
         for table in self.dumped_tables() {
-            for (name, value) in crate::table_settings::settings_of(self.reader, &table.name)? {
+            let settings = crate::table_settings::settings_of(self.reader, &table.name)?;
+            for (name, value) in settings.into_iter().filter(|(_, value)| !value.is_empty()) {
                 script.line(&format!("ALTER TABLE {} SET ({name} = {});", sql_name(&table.name), sql_string(&value)));
             }
         }
@@ -1587,6 +1601,7 @@ fn plan(
         views: plain.iter().map(|view| view.name.clone()).collect(),
         partitions: crate::partitions::load(reader)?,
         inheritance: crate::inheritance::load(reader)?,
+        unlogged: crate::table_settings::unlogged_tables(reader)?,
         identity_defaults,
         roles: roles::stored_roles(reader)?,
         schemas,

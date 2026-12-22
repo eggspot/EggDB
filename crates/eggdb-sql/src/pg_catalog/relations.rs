@@ -664,7 +664,14 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("relname", text(&entry.name))
                 .set("relnamespace", oid(entry.namespace))
                 .set("reltype", oid(snapshot.row_types.get(&at).copied().unwrap_or(0)))
-                .set("reloftype", oid(0))
+                .set(
+                    "reloftype",
+                    oid(snapshot
+                        .inheritance
+                        .record(&entry.internal)
+                        .and_then(|record| record.of_type)
+                        .unwrap_or(0)),
+                )
                 .set("relowner", oid(relation_owner(snapshot, &entry.internal)))
                 .set("relam", oid(am))
                 .set("relfilenode", oid(file_node))
@@ -675,7 +682,7 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("reltoastrelid", oid(0))
                 .set("relhasindex", flag(has_index))
                 .set("relisshared", flag(false))
-                .set("relpersistence", text("p"))
+                .set("relpersistence", text(persistence(snapshot, &entry.internal)))
                 .set("relkind", text(kind))
                 .set("relnatts", small(natts as i64))
                 .set("relchecks", small(checks as i64))
@@ -708,6 +715,16 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             .map(|class| composite_class_row(snapshot, class)),
     );
     rows
+}
+
+fn persistence(snapshot: &CatalogSnapshot, relation: &str) -> &'static str {
+    if crate::temporary::is_temporary_name(relation) {
+        "t"
+    } else if snapshot.unlogged.contains(relation) {
+        "u"
+    } else {
+        "p"
+    }
 }
 
 fn composite_attributes<'s>(
@@ -1903,7 +1920,10 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         )
                         .set("confupdtype", text(action_code(key.on_update)))
                         .set("confdeltype", text(action_code(key.on_delete)))
-                        .set("confmatchtype", text("s"))
+                        .set(
+                            "confmatchtype",
+                            text(if table.is_match_full(&key.name) { "f" } else { "s" }),
+                        )
                         .set("conkey", smallints(&key.columns))
                         .set("confkey", smallints(&parent_positions));
                 }

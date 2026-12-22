@@ -1,5 +1,5 @@
 use crate::ast::{
-    ColumnDefinition, CreateTable, Name, NamedPartition,
+    ColumnDefinition, ConstraintKind, CreateTable, Name, NamedPartition,
     NamedPartitionBound, PartitionBoundSpec, PartitionBoundValue, PartitionBy, PartitionKeyPart,
 };
 use crate::dialect::Dialect;
@@ -113,6 +113,9 @@ pub(crate) fn copy_of(parent: &TableDefinition, name: Name) -> SqlResult<CreateT
         .collect();
     Ok(CreateTable {
         system_versioning: None,
+        of_type: None,
+        likes: Vec::new(),
+        unlogged: false,
         rowversion_column: None,
         lsm_storage: false,
         name,
@@ -129,6 +132,28 @@ pub(crate) fn copy_of(parent: &TableDefinition, name: Name) -> SqlResult<CreateT
         partition_of: None,
         sqlite_text: None,
     })
+}
+
+fn refuse_generated_key(
+    table: &TableDefinition,
+    columns: &[usize],
+    position: usize,
+) -> SqlResult<()> {
+    let Some(&generated) = columns
+        .iter()
+        .find(|&&column| table.is_generated_column(column))
+    else {
+        return Ok(());
+    };
+    Err(SqlError::new(
+        SqlState::INVALID_OBJECT_DEFINITION,
+        "cannot use generated column in partition key",
+    )
+    .with_detail(format!(
+        "Column \"{}\" is a generated column.",
+        table.columns[generated].name
+    ))
+    .at(position))
 }
 
 fn validated_key(
@@ -152,6 +177,7 @@ fn validated_key(
                     )
                     .at(column.position));
                 };
+                refuse_generated_key(table, &[index], column.position)?;
                 let named = KeyPart::Column(column.text.clone());
                 if parts.contains(&named) {
                     return Err(SqlError::new(
@@ -180,9 +206,10 @@ fn validated_key(
                     *position,
                     user_function_exists,
                 )?;
+                let mut read = Vec::new();
+                crate::partitions::expression_columns(expr, table, &mut read);
+                refuse_generated_key(table, &read, *position)?;
                 if dialect == Dialect::MySql {
-                    let mut read = Vec::new();
-                    crate::partitions::expression_columns(expr, table, &mut read);
                     for column in read {
                         if !positions.contains(&column) {
                             positions.push(column);
@@ -353,6 +380,113 @@ pub(crate) fn unique_lacks_key(position: usize) -> SqlError {
     .at(position)
 }
 
+/// Gives `child`, a copy of `parent`, the column options and constraints that `create` writes
+/// for the partition itself.
+fn add_own_elements(
+    child: &mut CreateTable,
+    create: &CreateTable,
+    parent: &TableDefinition,
+) -> SqlResult<Vec<String>> {
+    let mut notices = Vec::new();
+    let mut seen: Vec<&str> = Vec::with_capacity(create.columns.len());
+    let mut own_key = create.primary_key.clone();
+    for written in &create.columns {
+        let name = &written.name;
+        let fault = |state: SqlState, message: String| SqlError::new(state, message).at(name.position);
+        if seen.contains(&name.text.as_str()) {
+            return Err(fault(
+                SqlState::DUPLICATE_COLUMN,
+                format!("column \"{}\" specified more than once", name.text),
+            ));
+        }
+        seen.push(&name.text);
+        let Some(column) = child
+            .columns
+            .iter_mut()
+            .find(|column| column.name.text == name.text)
+        else {
+            return Err(fault(
+                SqlState::UNDEFINED_COLUMN,
+                format!("column \"{}\" does not exist", name.text),
+            ));
+        };
+        if written.default.is_some() {
+            if column.generated.is_some() {
+                return Err(fault(
+                    SqlState::INVALID_COLUMN_DEFINITION,
+                    format!(
+                        "column \"{}\" inherits from generated column but specifies default",
+                        name.text
+                    ),
+                ));
+            }
+            column.default = written.default.clone();
+            column.default_dialect = written.default_dialect;
+        }
+        if written.generated.is_some() {
+            if column.generated.is_none() {
+                return Err(fault(
+                    SqlState::INVALID_COLUMN_DEFINITION,
+                    format!(
+                        "child column \"{}\" specifies generation expression",
+                        name.text
+                    ),
+                )
+                .with_hint(
+                    "A child table column cannot be generated unless its parent column is.",
+                ));
+            }
+            column.generated = written.generated.clone();
+        }
+        column.not_null |= written.not_null;
+        column.unique = written.unique.clone();
+        column.unique_nulls_not_distinct = written.unique_nulls_not_distinct;
+        column.constraints = written.constraints.clone();
+        if written.primary_key {
+            if own_key.is_some() {
+                return Err(second_primary_key(&create.name, name.position));
+            }
+            own_key = Some((vec![name.clone()], name.position));
+        }
+    }
+    if let Some((columns, position)) = own_key {
+        if child.primary_key.is_some() {
+            return Err(second_primary_key(&create.name, position));
+        }
+        child.primary_key = Some((columns, position));
+        child.primary_key_name = create.primary_key_name.clone();
+    }
+    child.indexes.extend(create.indexes.iter().cloned());
+    for spec in &create.constraints {
+        let merges = match (&spec.name, &spec.kind) {
+            (Some(name), ConstraintKind::Check { text, .. }) => parent.checks.iter().any(|check| {
+                check.name == name.text && crate::inheritance::same_expression(&check.expression, text)
+            }),
+            _ => false,
+        };
+        if merges {
+            let name = spec.name.as_ref().map_or("", |name| name.text.as_str());
+            notices.push(format!(
+                "NOTICE:  merging constraint \"{name}\" with inherited definition"
+            ));
+        } else {
+            child.constraints.push(spec.clone());
+        }
+    }
+    Ok(notices)
+}
+
+pub(crate) fn second_primary_key(table: &Name, position: usize) -> SqlError {
+    SqlError::new(
+        SqlState::INVALID_TABLE_DEFINITION,
+        format!(
+            "multiple primary keys for table \"{}\" are not allowed",
+            crate::schemas::display(&table.text)
+        ),
+    )
+    .at(position)
+}
+
 pub(crate) fn create_table(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
@@ -362,6 +496,13 @@ pub(crate) fn create_table(
     let position = create.name.position;
     if create.temporary.is_some() {
         return Err(unsupported("partitioned temporary tables", position));
+    }
+    if create.unlogged && create.partition_by.is_some() {
+        return Err(SqlError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "partitioned tables cannot be unlogged",
+        )
+        .at(position));
     }
     let existed = tables.table(writer, &create.name.text)?.is_some();
     if existed && create.if_not_exists {
@@ -385,8 +526,14 @@ pub(crate) fn create_table(
         )?;
         let mut child = copy_of(&parent, create.name.clone())?;
         child.partition_by = create.partition_by.clone();
-        let result = create_table(writer, tables, &child, dialect)?;
+        child.unlogged = create.unlogged;
+        child.lsm_storage = create.lsm_storage;
+        let notices = add_own_elements(&mut child, create, &parent)?;
+        let mut result = create_table(writer, tables, &child, dialect)?;
         attach(writer, tables, &parent, &create.name, &of.bound)?;
+        for notice in notices {
+            result = result.with_notice(notice);
+        }
         return Ok(result);
     }
     let Some(by) = &create.partition_by else {
@@ -676,10 +823,15 @@ fn attach_with(
         position,
     };
     let child = tables.require_target(writer, &child_reference, "attach")?;
-    if !child.generated.is_empty() || !parent.generated.is_empty() {
-        return Err(
-            SqlError::not_supported("generated columns in a partitioned table").at(position),
-        );
+    if crate::inheritance::stored(writer, &child.name)?
+        .of_type
+        .is_some()
+    {
+        return Err(SqlError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            "cannot attach a typed table as partition",
+        )
+        .at(position));
     }
     if child.name == parent.name || catalog.descendants_of(&child.name).contains(&parent.name) {
         return Err(SqlError::new(

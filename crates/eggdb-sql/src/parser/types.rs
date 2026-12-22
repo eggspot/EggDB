@@ -1,9 +1,10 @@
 use super::Parser;
 use crate::ast::{
-    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, CreateType,
+    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, AttributeAction, AttributeChange,
+    CreateDomain, CreateType,
     DomainConstraintSpec, Name, Statement, TypeSpec,
 };
-use crate::error::{SqlError, SqlResult};
+use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
 
 const MAX_LISTED: usize = 100_000;
@@ -279,16 +280,92 @@ impl Parser<'_> {
         Ok(None)
     }
 
+    /// Reads the name of a composite type: its OID and its attributes.
+    pub(super) fn composite_type(
+        &mut self,
+    ) -> SqlResult<(u32, Vec<crate::user_types::Attribute>)> {
+        let position = self.position();
+        let sql_type = self.sql_type()?;
+        sql_type
+            .defined()
+            .filter(|defined| defined.kind == crate::types::DefinedKind::Composite)
+            .and_then(|defined| {
+                let attributes = crate::user_types::composite_attributes(defined.oid)?;
+                Some((defined.oid, attributes))
+            })
+            .ok_or_else(|| {
+                SqlError::new(
+                    SqlState::WRONG_OBJECT_TYPE,
+                    format!("type {} is not a composite type", sql_type.name()),
+                )
+                .at(position)
+            })
+    }
+
+    fn attribute_action(&mut self) -> SqlResult<AttributeAction> {
+        let change = if self.take_word("add") {
+            self.expect_word("attribute")?;
+            AttributeChange::Add {
+                name: self.name()?,
+                sql_type: self.sql_type()?,
+            }
+        } else if self.take_word("drop") {
+            self.expect_word("attribute")?;
+            let if_exists = self.take_word("if");
+            if if_exists {
+                self.expect_word("exists")?;
+            }
+            AttributeChange::Drop {
+                name: self.name()?,
+                if_exists,
+            }
+        } else if self.take_word("alter") {
+            self.expect_word("attribute")?;
+            let name = self.name()?;
+            if self.take_word("set") {
+                self.expect_word("data")?;
+            }
+            self.expect_word("type")?;
+            AttributeChange::SetType {
+                name,
+                sql_type: self.sql_type()?,
+            }
+        } else {
+            self.expect_word("rename")?;
+            self.expect_word("attribute")?;
+            let from = self.name()?;
+            self.expect_word("to")?;
+            AttributeChange::Rename {
+                from,
+                to: self.name()?,
+            }
+        };
+        let cascade = self.take_word("cascade");
+        if !cascade {
+            self.take_word("restrict");
+        }
+        Ok(AttributeAction { change, cascade })
+    }
+
     pub(super) fn alter_type(&mut self) -> SqlResult<Statement> {
         self.expect_word("type")?;
         let name = self.table_name()?;
         if let Some(action) = self.owner_or_schema()? {
             return Ok(Statement::AlterType(Box::new(AlterType { name, action })));
         }
-        let action = if self.take_word("add") {
-            if self.is_word("attribute") {
-                return Err(self.not_supported("ALTER TYPE ... ADD ATTRIBUTE"));
+        if self.is_word_at(1, "attribute")
+            && ["add", "drop", "alter", "rename"]
+                .iter()
+                .any(|word| self.is_word(word))
+        {
+            let mut changes = vec![self.attribute_action()?];
+            while self.take(&TokenKind::Comma) {
+                changes.push(self.attribute_action()?);
             }
+            let action = AlterTypeAction::ChangeAttributes(changes);
+            return Ok(Statement::AlterType(Box::new(AlterType { name, action })));
+        }
+        let action = if self.take_word("add") {
             self.expect_word("value")?;
             let if_not_exists = if self.take_word("if") {
                 self.expect_word("not")?;
@@ -322,7 +399,7 @@ impl Parser<'_> {
             || self.is_word("set")
         {
             return Err(self.not_supported(
-                "ALTER TYPE other than ADD VALUE, RENAME VALUE, RENAME TO, OWNER TO and SET SCHEMA",
+                "ALTER TYPE other than ADD VALUE, RENAME VALUE, attribute changes, RENAME TO, OWNER TO and SET SCHEMA",
             ));
         } else {
             return Err(self.unexpected());

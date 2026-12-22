@@ -1656,7 +1656,7 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
 ## What runs today
 
 **Statements**
-- `CREATE TABLE [IF NOT EXISTS] name (column type [NOT NULL | NULL | PRIMARY KEY | UNIQUE | DEFAULT expr | CHECK (expr) | REFERENCES parent [(columns)] [actions]] ..., [PRIMARY KEY (columns)], [UNIQUE (columns)], [CHECK (expr)], [FOREIGN KEY (columns) REFERENCES parent [(columns)] [actions]] ...)`.
+- `CREATE TABLE [IF NOT EXISTS] name (column type [NOT NULL | NULL | PRIMARY KEY | UNIQUE | DEFAULT expr | CHECK (expr) | REFERENCES parent [(columns)] [actions]] ..., [PRIMARY KEY (columns)], [UNIQUE (columns)], [CHECK (expr)], [FOREIGN KEY (columns) REFERENCES parent [(columns)] [MATCH SIMPLE | FULL] [actions]], [LIKE source [INCLUDING | EXCLUDING what ...]] ...)`.
   A table without a primary key keeps its rows in insertion order under a hidden row number.
   `CONSTRAINT name` names a constraint (otherwise PostgreSQL's names: `table_pkey`,
   `table_column_key`, `table_column_check`, `table_column_fkey`). At most 1,600 columns, as in
@@ -2092,7 +2092,16 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `42601` as in PostgreSQL. `INSERT ... OVERRIDING SYSTEM VALUE` keeps the given values, and
   `OVERRIDING USER VALUE` ignores the values given for identity columns and numbers them (D118,
   D146).
-- `CREATE UNLOGGED TABLE` makes an ordinary, logged table (D118).
+- `CREATE UNLOGGED TABLE` and `ALTER TABLE ... SET {LOGGED | UNLOGGED}`: an unlogged table is
+  `u` in `pg_class.relpersistence` and in dumps, and keeps its rows through a crash as any other
+  table does.
+- `LIKE source` in a column list, at any place among the columns, takes the columns of a table,
+  view or composite type with their types and `NOT NULL`. `INCLUDING` adds the rest: `DEFAULTS`,
+  `GENERATED`, `IDENTITY` (with a sequence of its own that has the same options), `CONSTRAINTS`
+  (checks), `INDEXES` (the primary key, unique constraints and indexes), `COMMENTS`,
+  `STATISTICS`, or `ALL` of them, and `EXCLUDING` takes one back. The new table has no tie to its
+  source. A `serial` column copied with its default gets a numbering of its own, where
+  PostgreSQL shares the source's sequence.
 - **Temporary tables and views** (D151): `CREATE TEMP | TEMPORARY TABLE name (...) [ON COMMIT
   PRESERVE ROWS | DELETE ROWS | DROP]` and `CREATE TEMP VIEW`, in schema `pg_temp`, seen only by
   the session that made them and gone when it closes; an unqualified name finds a temporary
@@ -2900,7 +2909,9 @@ ALTER TABLE measurements DETACH PARTITION old_rows;
   is left, the query reads it directly and uses its indexes.
 - **Constraints and indexes.** A primary key or unique constraint of a partitioned table must
   include every key column, and each partition gets its own. `PARTITION OF` copies the parent's
-  columns, defaults, primary key and checks. `CREATE INDEX` on a partitioned table gives every
+  columns, defaults, generation expressions, primary key and checks, and its own list may add to
+  them: `PARTITION OF t (amount DEFAULT 0 CHECK (amount < 100), PRIMARY KEY (id)) FOR VALUES ...`.
+  A generated column can't be in the partition key (`42P17`). `CREATE INDEX` on a partitioned table gives every
   partition, at every level, a matching index (one it already has with the same definition, or
   a new `<partition>_<columns>_idx`), and so do partitions created or attached later. `CREATE
   INDEX ... ON ONLY t` makes the parent's index alone, which `pg_index.indisvalid` shows as false
@@ -3052,9 +3063,19 @@ In the PostgreSQL dialect (D152), as PostgreSQL's manual describes them:
   `pg_type_is_visible` know them, and `information_schema.columns` names a column's domain
   (`domain_name`) and its type (`udt_name`).
 
+**Typed tables.** `CREATE TABLE people OF person (PRIMARY KEY (name), age WITH OPTIONS DEFAULT 0)`
+takes its columns from the composite type `person`; the list may only add options and
+constraints. The type then rules the columns: `ALTER TABLE people` can't add, drop, rename or
+retype one (`42809`), `ALTER TYPE person {ADD | DROP | ALTER | RENAME} ATTRIBUTE ... CASCADE`
+changes the type and its tables together (`2BP01` without `CASCADE`), and `DROP TYPE person
+CASCADE` drops the tables. `ALTER TABLE t OF person` ties a table whose columns match the
+attributes in order (`42804` otherwise), and `ALTER TABLE t NOT OF` lets it go. `pg_class.reloftype`
+and `information_schema.tables.is_typed` show the tie. Attribute changes also rewrite the values of
+the type that columns hold: an added attribute reads as NULL.
+
 Not yet: arrays of enums, composites and ranges, composite types as attributes of a domain or
 another composite type's array, multiranges, a table's own row type as a value (`SELECT t FROM
-t`), typed tables (`CREATE TABLE ... OF type`), `ALTER TYPE ... ADD/DROP/ALTER ATTRIBUTE`, and
+t`), changing the type of an attribute whose composite type a column stores, and
 keys or indexes on array, composite or range columns (`0A000`; enum columns may be keys and
 indexed, in label order).
 
@@ -3193,7 +3214,9 @@ SIMPLE`); otherwise its key must be in the parent (`23503 insert or update on ta
 foreign key constraint "f"`, `Key (a)=(5) is not present in table "p".`). Deleting or changing
 a parent key runs `ON DELETE` / `ON UPDATE`: `NO ACTION` (the default) and `RESTRICT` refuse
 while children remain, `CASCADE` deletes or updates them, `SET NULL` and `SET DEFAULT` change
-their keys (a default must itself be in the parent). Cascades go any depth, self-references
+their keys (a default must itself be in the parent). A row with a NULL among its referring
+columns refers to nothing; under `MATCH FULL` that needs NULL in every one of them, and a mix is
+`23503` at once, also when the key is deferred. Cascades go any depth, self-references
 included, through a queue charged to the statement's 1 GiB work memory. Foreign keys are
 checked when the statement ends, so a multi-row `INSERT` may insert a child before its parent.
 A foreign key declared `DEFERRABLE INITIALLY DEFERRED`, or `DEFERRABLE` and deferred with `SET
@@ -3241,6 +3264,9 @@ and `CHECK constraint failed: name` (an unnamed check is named by its text); MyS
   `CREATE INDEX` and `DROP INDEX` statements on the table answer `55006`; repeating the same `ALTER
   TABLE` after a crash finishes it. Columns that a foreign key names, identity columns, tables with
   generated columns and partitioned tables still change in one commit.
+- `ADD COLUMN` with `serial`, `GENERATED ... AS IDENTITY` or `PRIMARY KEY`: the rows the table
+  holds are numbered first, in the order they are stored, and the key is then checked over them
+  (`23502` when the new column is NULL in them).
 - `ADD [CONSTRAINT name] PRIMARY KEY (columns) | UNIQUE (columns) | CHECK (expr) | FOREIGN KEY
   ...`: existing rows are checked first (`could not create unique index "t_pkey"`, `check
   constraint "c" of relation "t" is violated by some row`). `DROP CONSTRAINT [IF EXISTS] name
@@ -5549,14 +5575,15 @@ Every other table keeps its version and bytes, and an older release refuses a ve
 name.
 
 Version 10 (D152) is written only for a table with an array, enum, composite or range column, a
-column of a domain, a `NOT VALID` check or foreign key, or an `INITIALLY DEFERRED` foreign key: the
+column of a domain, a `NOT VALID` check or foreign key, or an `INITIALLY DEFERRED` or `MATCH FULL`
+foreign key: the
 version 9 layout, whose column types may now be `21` an array (then its element code) or `23` a
 defined type (then its kind, `1` enum, `2` composite, `3` range, `4` domain, and its 32-bit
 little-endian type OID; a column's own type is never a domain), then the columns of a domain
 (count; each its column number, ascending, and the domain's OID, at least 16384; the column holds
 the domain's base type) and the constraint statuses (count; each a constraint's name, ascending,
 naming a check or foreign key of the table, and a flag byte, never `0`: `1` not validated, `2`
-initially deferred, only for a `DEFERRABLE` foreign key). In rows, an enum value is tag `24` and
+initially deferred, only for a `DEFERRABLE` foreign key, `4` a `MATCH FULL` foreign key). In rows, an enum value is tag `24` and
 its label's sort order as a 64-bit float, a composite value tag `25` (field count, a byte `1` when
 field names follow, the names, then each field as a nested value), a range tag `26` (a flag byte,
 `1` empty, `2`/`4` lower bound present/inclusive, `8`/`16` upper bound present/inclusive, then
@@ -5853,8 +5880,7 @@ The other differences:
 - Constraints are checked when each statement ends, except deferred foreign keys (checked at
   `COMMIT`); `RESTRICT` behaves as `NO ACTION`, so a statement that changes a referenced key and puts it
   back, such as the key swap `UPDATE p SET id = 3 - id` over ids 1 and 2, passes where
-  PostgreSQL's immediate `RESTRICT` refuses it. `ADD COLUMN` of an identity column answers
-  `0A000` (a `serial` one is built, D387).
+  PostgreSQL's immediate `RESTRICT` refuses it.
 - A sequence's `CACHE` is remembered, not used: every value is saved. A value handed out by a
   transaction that rolled back can be handed out once more if another connection's writer starts
   between the rollback and the re-saving of the sequence (D114); a committed value never is.

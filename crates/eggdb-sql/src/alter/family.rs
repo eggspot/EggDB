@@ -380,7 +380,7 @@ impl Reach<'_> {
         if only && !children.is_empty() {
             return Err(invalid("column must be added to child tables too", position));
         }
-        let (plain, specs) = without_constraints(column, true);
+        let (plain, specs) = without_constraints(column, false);
         self.change(
             name,
             &AlterAction::AddColumn {
@@ -1418,6 +1418,7 @@ pub(crate) fn same_foreign_key(
         && left_key.on_delete == right_key.on_delete
         && left_key.on_update == right_key.on_update
         && left_key.deferrable == right_key.deferrable
+        && left.is_match_full(&left_key.name) == right.is_match_full(&right_key.name)
         && names_at(left, &left_key.columns) == names_at(right, &right_key.columns)
 }
 
@@ -1473,6 +1474,9 @@ fn share_foreign_key(
                 ..key.clone()
             });
             table.set_status(&name, validated, owner.is_initially_deferred(&key.name));
+            if owner.is_match_full(&key.name) {
+                table.set_match_full(&name);
+            }
             let position = table.foreign_keys.len() - 1;
             if validated {
                 constraints::validate_existing(writer, tables, &table, None, Some(position))?;
@@ -1562,6 +1566,9 @@ pub(super) fn inherit(
     refuse_fixed_parents(&family, name, position)?;
     inheritance::refuse_as_parent(&*writer, tables, &parent, name, position)?;
     let mut record = inheritance::stored(&*writer, name)?;
+    if record.of_type.is_some() {
+        return Err(wrong_kind("cannot change inheritance of typed table", position));
+    }
     if record.parents.contains(&parent.name) {
         return Err(inheritance::inherited_twice(&parent.name, position));
     }
@@ -1615,6 +1622,85 @@ pub(super) fn inherit(
         }
     }
     record.parents.push(parent.name.clone());
+    inheritance::save(writer, name, &record)
+}
+
+/// Refuses a change of the columns of a table made `OF` a type, which only the type can change.
+pub(super) fn refuse_change_of_typed(
+    writer: &dyn KeyValueRead,
+    name: &str,
+    action: &AlterAction,
+) -> SqlResult<()> {
+    let (what, position) = match action {
+        AlterAction::AddColumn { column, .. } => ("add column to", column.name.position),
+        AlterAction::DropColumn { name, .. } => ("drop column from", name.position),
+        AlterAction::RenameColumn { from, .. } => ("rename column of", from.position),
+        AlterAction::SetType { column, .. } => ("alter column type of", column.position),
+        AlterAction::AddIdentity { column, .. } => ("add identity to a column of", column.position),
+        _ => return Ok(()),
+    };
+    if inheritance::stored(writer, name)?.of_type.is_none() {
+        return Ok(());
+    }
+    Err(wrong_kind(format!("cannot {what} typed table"), position))
+}
+
+/// `ALTER TABLE name OF type`: the table's columns must be the type's attributes, in order.
+pub(super) fn follow_type(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    name: &str,
+    type_oid: u32,
+    position: usize,
+) -> SqlResult<()> {
+    let table = current(writer, tables, name)?;
+    let mut record = inheritance::stored(&*writer, name)?;
+    if !record.parents.is_empty() {
+        return Err(wrong_kind("typed tables cannot inherit", position));
+    }
+    if partitions::catalog(&*writer, tables)?.parent_of(name).is_some() {
+        return Err(wrong_kind("a partition cannot be a typed table", position));
+    }
+    let attributes = crate::user_types::composite_attributes(type_oid)
+        .ok_or_else(|| crate::encoding::corrupt("composite type"))?;
+    let mismatch = |message: String| SqlError::new(SqlState::DATATYPE_MISMATCH, message).at(position);
+    for (at, attribute) in attributes.iter().enumerate() {
+        let Some(column) = table.columns.get(at) else {
+            return Err(mismatch(format!("table is missing column \"{}\"", attribute.name)));
+        };
+        if column.name != attribute.name {
+            return Err(mismatch(format!(
+                "table has column \"{}\" where type requires \"{}\"",
+                column.name, attribute.name
+            )));
+        }
+        if column.sql_type != attribute.sql_type || table.domain_of(at).is_some() {
+            return Err(mismatch(format!(
+                "table \"{}\" has different type for column \"{}\"",
+                shown(name),
+                column.name
+            )));
+        }
+    }
+    if let Some(extra) = table.columns.get(attributes.len()) {
+        return Err(mismatch(format!("table has extra column \"{}\"", extra.name)));
+    }
+    record.of_type = Some(type_oid);
+    inheritance::save(writer, name, &record)
+}
+
+pub(super) fn stop_following_type(
+    writer: &mut dyn KeyValueWrite,
+    name: &str,
+    position: usize,
+) -> SqlResult<()> {
+    let mut record = inheritance::stored(&*writer, name)?;
+    if record.of_type.take().is_none() {
+        return Err(wrong_kind(
+            format!("\"{}\" is not a typed table", shown(name)),
+            position,
+        ));
+    }
     inheritance::save(writer, name, &record)
 }
 

@@ -579,6 +579,9 @@ impl<'s> Session<'s> {
         let mut cache = TableCache::default();
         let create = CreateTable {
             system_versioning: None,
+            of_type: None,
+            likes: Vec::new(),
+            unlogged: false,
             rowversion_column: None,
             lsm_storage: false,
             comment: None,

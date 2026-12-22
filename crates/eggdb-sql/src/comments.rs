@@ -345,6 +345,20 @@ pub(crate) fn move_schema_comment(
     Ok(())
 }
 
+/// Gives the part `to` (a column, an index or a constraint of its table) the comment the part
+/// `from` has, if it has one.
+pub(crate) fn copy_part(
+    writer: &mut dyn KeyValueWrite,
+    kind: CommentKind,
+    from: (&str, &str),
+    to: (&str, &str),
+) -> SqlResult<()> {
+    if let Some(text) = read_comment(writer, &comment_key(from.0, kind, from.1))? {
+        store(writer, &comment_key(to.0, kind, to.1), Some(&text))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn store_created(
     writer: &mut dyn KeyValueWrite,
     table: &str,

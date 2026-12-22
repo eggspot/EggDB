@@ -487,7 +487,7 @@ fn mysql_checks_a_placed_generated_column_at_its_final_position() {
 }
 
 #[test]
-fn generated_columns_stay_out_of_partitioned_tables_through_alter_table() {
+fn a_generated_column_joins_a_partitioned_table_through_alter_table() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);
     last(&mut session, "CREATE TABLE p (a int) PARTITION BY LIST (a)");
@@ -495,21 +495,24 @@ fn generated_columns_stay_out_of_partitioned_tables_through_alter_table() {
         &mut session,
         "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1, 2)",
     );
-    let error = fails(
+    last(&mut session, "INSERT INTO p VALUES (1)");
+    last(
         &mut session,
         "ALTER TABLE p ADD COLUMN g int GENERATED ALWAYS AS (a * 2) STORED",
     );
-    assert_eq!(error.state().code(), "0A000");
     last(
         &mut session,
         "CREATE TABLE q (a int, g int GENERATED ALWAYS AS (a * 2) STORED)",
     );
-    let error = fails(
+    last(
         &mut session,
         "ALTER TABLE p ATTACH PARTITION q FOR VALUES IN (3)",
     );
-    assert_eq!(error.state().code(), "0A000");
-    last(&mut session, "INSERT INTO p VALUES (2)");
+    last(&mut session, "INSERT INTO p (a) VALUES (2), (3)");
+    assert_eq!(
+        last(&mut session, "SELECT a, g FROM p ORDER BY a"),
+        "a|g\n1|2\n2|4\n3|6\nSELECT 3"
+    );
 }
 
 #[test]

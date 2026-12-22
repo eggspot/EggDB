@@ -743,9 +743,12 @@ Stored values are kept exactly as the key space stores them, a time to live incl
   `ASC`, a unique index that is not a constraint or a recorded identity column (D146), a
   Transact-SQL `DEFAULT` kept as written or an `IDENTITY` seed and increment other than (1, 1)
   (D147). Version 10 (D152) is written only for tables with an array, enum, composite or range
-  column, a column of a domain, a `NOT VALID` constraint or an `INITIALLY DEFERRED` foreign key;
+  column, a column of a domain, a `NOT VALID` constraint or an `INITIALLY DEFERRED` or `MATCH FULL` foreign key;
   user-defined types are records of their own (catalog prefix, `0x0A`, the type's name), with
-  record version 1. Both are described in [sql.md](sql.md) "How SQL is stored". Triggers are
+  record version 1. Both are described in [sql.md](sql.md) "How SQL is stored". What `ALTER TABLE ... SET` and
+  `UNLOGGED` say of a table is one record per setting (catalog prefix, `0x25`, the table's internal
+  name, a zero byte, the setting's name), with record version 1 and then the value as text, empty
+  for `eggdb.unlogged`. Triggers are
   one record per table or view (catalog prefix, `0x0B`, the table's internal name) holding all
   its triggers in firing order, with record version 1 (D157); an Oracle trigger's action is
   its PL/SQL block as written plus the names `REFERENCING` gives the new and old rows (action

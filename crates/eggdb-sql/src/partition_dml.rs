@@ -1138,7 +1138,9 @@ fn insert_moved_rows(
         }
         let values = row
             .into_iter()
-            .map(|value| InsertValue::Expr(constant(value)))
+            .enumerate()
+            .filter(|(index, _)| !from.is_generated_column(*index))
+            .map(|(_, value)| InsertValue::Expr(constant(value)))
             .collect();
         match groups
             .iter_mut()
@@ -1152,7 +1154,9 @@ fn insert_moved_rows(
         let columns = from
             .columns
             .iter()
-            .map(|column| Name {
+            .enumerate()
+            .filter(|(index, _)| !from.is_generated_column(*index))
+            .map(|(_, column)| Name {
                 text: column.name.clone(),
                 position: 0,
             })

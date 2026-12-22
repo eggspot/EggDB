@@ -6,10 +6,12 @@
 use crate::encoding::{NAMESPACE, prefix_end};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::store::{ConcurrentIsolation, KeyValueRead, KeyValueWrite, ScanDirection};
+use std::collections::HashSet;
 
 pub(crate) const TABLE_SETTING_SPACE: u8 = 0x25;
 const RECORD_VERSION: u8 = 1;
 const ISOLATION: &str = "eggdb.isolation";
+const UNLOGGED: &str = "eggdb.unlogged";
 
 /// How strong an isolation level is, weakest first: snapshot, serializable beside other writers,
 /// then strict serializable on the one writer.
@@ -109,8 +111,42 @@ pub(crate) fn change(writer: &mut dyn KeyValueWrite, table: &str, changes: &[(St
     Ok(())
 }
 
-/// The settings stored for `table`, in name order, as `reloptions` shows them.
+/// Records whether `table` was declared `UNLOGGED`. EggDB keeps such a table as safely as any
+/// other, so the word only shows in the catalogs and in dumps.
+pub(crate) fn set_unlogged(writer: &mut dyn KeyValueWrite, table: &str, unlogged: bool) -> SqlResult<()> {
+    let key = setting_key(table, UNLOGGED);
+    if unlogged {
+        writer.put(&key, &[RECORD_VERSION])
+    } else {
+        writer.delete(&key).map(|_| ())
+    }
+}
+
+/// The internal names of every table declared `UNLOGGED`.
+pub(crate) fn unlogged_tables(reader: &dyn KeyValueRead) -> SqlResult<HashSet<String>> {
+    let mut prefix = NAMESPACE.to_vec();
+    prefix.push(TABLE_SETTING_SPACE);
+    let mut suffix = vec![0];
+    suffix.extend_from_slice(UNLOGGED.as_bytes());
+    let mut found = HashSet::new();
+    reader.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |key, _| {
+        if let Some(table) = key[prefix.len()..].strip_suffix(suffix.as_slice()) {
+            let table = std::str::from_utf8(table).map_err(|_| crate::encoding::corrupt("table setting"))?;
+            found.insert(table.to_owned());
+        }
+        Ok(true)
+    })?;
+    Ok(found)
+}
+
+/// The settings `ALTER TABLE ... SET` gave `table`, in name order.
 pub(crate) fn settings_of(reader: &dyn KeyValueRead, table: &str) -> SqlResult<Vec<(String, String)>> {
+    let mut settings = every_setting_of(reader, table)?;
+    settings.retain(|(name, _)| name != UNLOGGED);
+    Ok(settings)
+}
+
+fn every_setting_of(reader: &dyn KeyValueRead, table: &str) -> SqlResult<Vec<(String, String)>> {
     let prefix = table_prefix(table);
     let mut found = Vec::new();
     reader.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |key, value| {
@@ -151,7 +187,7 @@ pub(crate) fn check_isolation(reader: &dyn KeyValueRead, table: &str, isolation:
 
 /// Moves `from`'s settings to `to`, when the table is renamed.
 pub(crate) fn rename(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -> SqlResult<()> {
-    for (name, value) in settings_of(writer, from)? {
+    for (name, value) in every_setting_of(writer, from)? {
         writer.delete(&setting_key(from, &name))?;
         let mut record = vec![RECORD_VERSION];
         record.extend_from_slice(value.as_bytes());
@@ -162,7 +198,7 @@ pub(crate) fn rename(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -> Sq
 
 /// Forgets `table`'s settings, when it is dropped.
 pub(crate) fn forget(writer: &mut dyn KeyValueWrite, table: &str) -> SqlResult<()> {
-    for (name, _) in settings_of(writer, table)? {
+    for (name, _) in every_setting_of(writer, table)? {
         writer.delete(&setting_key(table, &name))?;
     }
     Ok(())

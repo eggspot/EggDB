@@ -1,7 +1,7 @@
 use super::{Parameters, Parser};
 use crate::ast::{
-    CreateTable, CreateTableAs, CreateTableAsSpelling, CreateTableLike, ExecutePrepared, Name,
-    OnDuplicate, PrepareStatement, PreparedCommand, Statement,
+    CreateTable, CreateTableAs, CreateTableAsSpelling, CreateTableLike, ExecutePrepared,
+    LikeOptions, Name, OnDuplicate, PrepareStatement, PreparedCommand, Statement, TableLike,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
@@ -131,6 +131,7 @@ impl Parser<'_> {
             with_data,
             on_duplicate,
             on_commit,
+            unlogged: false,
         })))
     }
 
@@ -242,6 +243,60 @@ impl Parser<'_> {
             self.expect(&TokenKind::RightParen)?;
         }
         Ok(ExecutePrepared { name, arguments })
+    }
+
+    pub(super) fn table_like(&mut self, at: usize) -> SqlResult<TableLike> {
+        let source = self.table_name()?;
+        let mut included = LikeOptions::default();
+        loop {
+            let including = if self.take_word("including") {
+                true
+            } else if self.take_word("excluding") {
+                false
+            } else {
+                return Ok(TableLike {
+                    source,
+                    at,
+                    included,
+                });
+            };
+            if self.take_word("all") {
+                included = LikeOptions {
+                    comments: including,
+                    constraints: including,
+                    defaults: including,
+                    generated: including,
+                    identity: including,
+                    indexes: including,
+                    statistics: including,
+                };
+                continue;
+            }
+            let options = [
+                ("comments", Some(&mut included.comments)),
+                ("constraints", Some(&mut included.constraints)),
+                ("defaults", Some(&mut included.defaults)),
+                ("generated", Some(&mut included.generated)),
+                ("identity", Some(&mut included.identity)),
+                ("indexes", Some(&mut included.indexes)),
+                ("statistics", Some(&mut included.statistics)),
+                ("storage", None),
+                ("compression", None),
+            ];
+            let mut known = false;
+            for (word, option) in options {
+                if self.take_word(word) {
+                    if let Some(option) = option {
+                        *option = including;
+                    }
+                    known = true;
+                    break;
+                }
+            }
+            if !known {
+                return Err(self.unexpected());
+            }
+        }
     }
 
     pub(super) fn table_access_method(&mut self) -> SqlResult<()> {

@@ -1,6 +1,6 @@
-use super::Parser;
+use super::{Parser, TypedColumns};
 use crate::ast::{
-    AlterAction, AlterTable, CreateTable, ExprKind, Name, NamedPartition, NamedPartitionBound,
+    AlterAction, AlterTable, ColumnDefinition, ConstraintSpec, CreateTable, ExprKind, IndexSpec, Name, NamedPartition, NamedPartitionBound,
     OnCommit, PartitionBoundSpec, PartitionBoundValue, PartitionBy, PartitionKeyPart, PartitionOf,
     PartitionSelection, PartitionStrategy, SplitPoint, Statement, SubpartitionBy,
 };
@@ -11,43 +11,102 @@ const MAX_PARTITION_KEY_COLUMNS: usize = 32;
 const MAX_NAMED_PARTITIONS: usize = 8192;
 const MAX_BOUND_VALUES: usize = 65_536;
 
+/// What `CREATE TABLE ... PARTITION OF parent (...)` gives the partition of its own.
+#[derive(Default)]
+struct PartitionElements {
+    columns: Vec<ColumnDefinition>,
+    primary_key: Option<(Vec<Name>, usize)>,
+    primary_key_name: Option<Name>,
+    indexes: Vec<IndexSpec>,
+    constraints: Vec<ConstraintSpec>,
+}
+
 impl Parser<'_> {
     pub(super) fn create_partition_of(
         &mut self,
         name: Name,
         temporary: Option<OnCommit>,
         if_not_exists: bool,
+        unlogged: bool,
     ) -> SqlResult<Statement> {
+        let mut temporary = temporary;
         self.expect_word("partition")?;
         self.expect_word("of")?;
         let parent = self.table_name()?;
-        if self.peek_kind() == &TokenKind::LeftParen {
-            return Err(self.not_supported("column constraints in CREATE TABLE ... PARTITION OF"));
-        }
+        let own = self.partition_elements(&name)?;
         let bound = self.partition_bound()?;
         let partition_by = if self.is_word("partition") && self.is_word_at(1, "by") {
             Some(self.partition_by()?)
         } else {
             None
         };
+        self.table_access_method()?;
+        let lsm_storage = self.storage_parameters()?;
+        if let Some(action) = self.on_commit_clause(temporary.is_some())? {
+            temporary = Some(action);
+        }
+        self.table_space()?;
         Ok(Statement::CreateTable(CreateTable {
             system_versioning: None,
+            of_type: None,
+            likes: Vec::new(),
+            unlogged,
             rowversion_column: None,
-            lsm_storage: false,
+            lsm_storage,
             name,
             temporary,
             if_not_exists,
-            columns: Vec::new(),
-            primary_key: None,
-            primary_key_name: None,
-            indexes: Vec::new(),
-            constraints: Vec::new(),
+            columns: own.columns,
+            primary_key: own.primary_key,
+            primary_key_name: own.primary_key_name,
+            indexes: own.indexes,
+            constraints: own.constraints,
             comment: None,
             partition_by,
             inherits: Vec::new(),
             partition_of: Some(PartitionOf { parent, bound }),
             sqlite_text: None,
         }))
+    }
+
+    fn partition_elements(&mut self, table: &Name) -> SqlResult<PartitionElements> {
+        let mut own = PartitionElements::default();
+        if !self.take(&TokenKind::LeftParen) {
+            return Ok(own);
+        }
+        self.typed_columns = Some(TypedColumns::OfParent);
+        loop {
+            let position = self.position();
+            let constraint = if self.take_word("constraint") {
+                Some(self.name()?)
+            } else {
+                None
+            };
+            if self.is_word("unique") {
+                own.indexes.push(self.unique_constraint(constraint, position)?);
+            } else if self.is_word("primary") && self.is_word_at(1, "key") {
+                self.at += 2;
+                let key = self.name_list()?;
+                if own.primary_key.is_some() {
+                    return Err(super::multiple_primary_keys(table, position));
+                }
+                own.primary_key = Some((key, position));
+                own.primary_key_name = constraint;
+            } else if self.at_table_constraint() {
+                own.constraints
+                    .push(self.table_constraint_body(constraint, position)?);
+            } else if constraint.is_some() || self.is_word("exclude") {
+                return Err(self.table_constraint_not_supported());
+            } else {
+                own.columns.push(self.column_definition()?);
+            }
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.typed_columns = None;
+        self.expect(&TokenKind::RightParen)?;
+        Ok(own)
     }
 
     pub(super) fn partition_bound(&mut self) -> SqlResult<PartitionBoundSpec> {

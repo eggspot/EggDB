@@ -687,6 +687,34 @@ fn key_values(row: &[Value], columns: &[usize]) -> Option<Vec<Value>> {
     }
 }
 
+/// The values a row of `child` refers to its parent with, or `None` when it refers to none:
+/// under `MATCH SIMPLE` any NULL does that, under `MATCH FULL` only NULL in every column.
+fn referring_values(
+    child: &TableDefinition,
+    key: &ForeignKey,
+    row: &[Value],
+) -> SqlResult<Option<Vec<Value>>> {
+    let values = key_values(row, &key.columns);
+    let mixes_nulls = values.is_none()
+        && child.is_match_full(&key.name)
+        && key
+            .columns
+            .iter()
+            .any(|&index| row.get(index).is_some_and(|value| !value.is_null()));
+    if mixes_nulls {
+        return Err(SqlError::new(
+            SqlState::FOREIGN_KEY_VIOLATION,
+            format!(
+                "insert or update on table \"{}\" violates foreign key constraint \"{}\"",
+                child.name, key.name
+            ),
+        )
+        .with_detail("MATCH FULL does not allow mixing of null and nonnull key values.")
+        .with_table(&child.name));
+    }
+    Ok(values)
+}
+
 fn parent_has_key(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -794,7 +822,7 @@ fn check_parent(
     row: &[Value],
     deferral: bool,
 ) -> SqlResult<()> {
-    let Some(values) = key_values(row, &key.columns) else {
+    let Some(values) = referring_values(child, key, row)? else {
         return Ok(());
     };
     let parent = if key.parent == child.name {
@@ -875,7 +903,7 @@ pub(crate) fn check_parent_outside_the_session(
     {
         return Ok(());
     }
-    let Some(values) = key_values(row, &key.columns) else {
+    let Some(values) = referring_values(child, key, row)? else {
         return Ok(());
     };
     let parent_columns = if key.parent_columns.is_empty() {
@@ -1670,13 +1698,15 @@ pub(crate) fn define_foreign_key(
         on_update: key.on_update,
         deferrable: key.deferrable,
     });
+    let position = table.foreign_keys.len() - 1;
+    let name = table.foreign_keys[position].name.clone();
     if key.initially_deferred {
-        let name = table.foreign_keys[table.foreign_keys.len() - 1]
-            .name
-            .clone();
         table.set_status(&name, true, true);
     }
-    Ok(table.foreign_keys.len() - 1)
+    if key.match_full {
+        table.set_match_full(&name);
+    }
+    Ok(position)
 }
 
 fn first_row_with(

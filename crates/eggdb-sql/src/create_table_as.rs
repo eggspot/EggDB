@@ -332,6 +332,9 @@ struct TableShape<'a> {
 fn empty_table(create: &CreateTableAs) -> CreateTable {
     CreateTable {
         system_versioning: None,
+        of_type: None,
+        likes: Vec::new(),
+        unlogged: create.unlogged,
         rowversion_column: None,
         lsm_storage: false,
         name: create.name.clone(),

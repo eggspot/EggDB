@@ -291,20 +291,13 @@ pub(crate) fn create_table(
     create: &CreateTable,
     dialect: Dialect,
 ) -> SqlResult<QueryResult> {
+    if !create.likes.is_empty() {
+        return crate::create_table_like::create_with_likes(writer, tables, create, dialect);
+    }
     if crate::inheritance::concerns(create) {
         return crate::inheritance::create_table(writer, tables, create, dialect);
     }
     if crate::partition_ddl::wants(create) {
-        if let Some(spec) = create
-            .columns
-            .iter()
-            .find_map(|column| column.generated.as_ref())
-        {
-            return Err(
-                SqlError::not_supported("generated columns in a partitioned table")
-                    .at(spec.position),
-            );
-        }
         return crate::partition_ddl::create_table(writer, tables, create, dialect);
     }
     if create.columns.len() > MAX_COLUMNS {
@@ -549,6 +542,7 @@ pub(crate) fn create_table(
     if create.lsm_storage {
         writer.store_prefix_in_lsm_tree(&rows_prefix(table.id))?;
     }
+    crate::table_settings::set_unlogged(writer, &table.name, create.unlogged && !temporary)?;
     constraints::register_references(writer, tables, &table)?;
     for (index, options, identity) in owned_sequences {
         crate::alter::attach_owned_sequence(

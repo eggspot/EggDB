@@ -1165,6 +1165,9 @@ impl Parser<'_> {
             partition_of: None,
             sqlite_text: Some(text),
             system_versioning: None,
+            of_type: None,
+            likes: Vec::new(),
+            unlogged: false,
             rowversion_column: None,
             lsm_storage: false,
         }))

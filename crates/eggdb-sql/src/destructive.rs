@@ -1152,6 +1152,9 @@ fn altered(table: &Name, actions: &[AlterAction]) -> Option<DestructiveStatement
             | AlterAction::DropExpression { .. }
             | AlterAction::Inherit(_)
             | AlterAction::NoInherit(_)
+            | AlterAction::OfType { .. }
+            | AlterAction::NotOfType(_)
+            | AlterAction::SetUnlogged(_)
             | AlterAction::AttachPartition { .. }
             | AlterAction::DetachPartition(_)
             | AlterAction::AddPartitions { .. }

@@ -4279,8 +4279,8 @@ impl<'s> Session<'s> {
                     )
                 })
             }
-            Statement::AlterType(alter) => self.write("ALTER TYPE", |writer, _| {
-                crate::user_types::alter_type(writer, alter)
+            Statement::AlterType(alter) => self.write("ALTER TYPE", |writer, tables| {
+                crate::user_types::alter_type(writer, tables, alter)
             }),
             Statement::AlterDomain(alter) => self.write("ALTER DOMAIN", |writer, _| {
                 crate::user_types::alter_domain(writer, alter)

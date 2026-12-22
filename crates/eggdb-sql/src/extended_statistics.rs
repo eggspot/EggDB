@@ -260,6 +260,42 @@ pub(crate) fn run(
     }
 }
 
+/// Gives the table `target` a statistics object like each one `source` has, under a name of its
+/// own.
+pub(crate) fn copy_objects(
+    writer: &mut dyn KeyValueWrite,
+    source: &str,
+    target: &str,
+) -> SqlResult<()> {
+    let Some(objects) = every(writer)?.remove(source) else {
+        return Ok(());
+    };
+    for object in objects {
+        let base = format!(
+            "{}_{}_stat",
+            crate::schemas::base_name(target),
+            object.columns.join("_")
+        );
+        let schema = crate::schemas::schema_of(target);
+        let mut name = crate::schemas::qualified(schema, &base);
+        let mut suffix = 0u32;
+        while writer.get(&key(&name))?.is_some() {
+            suffix += 1;
+            name = crate::schemas::qualified(schema, &format!("{base}{suffix}"));
+        }
+        let copy = ExtendedObject {
+            name: name.clone(),
+            table: target.to_owned(),
+            distinct: None,
+            dependencies: Vec::new(),
+            mcv: Vec::new(),
+            ..object
+        };
+        writer.put(&key(&name), &encode(&copy))?;
+    }
+    Ok(())
+}
+
 fn tuple_key(row: &[Value], positions: &[usize]) -> Vec<u8> {
     let mut key = Vec::new();
     for &at in positions {

@@ -391,7 +391,23 @@ pub(crate) enum AlterTypeAction {
     },
     RenameTo(Name),
     SetSchema(Name),
+    ChangeAttributes(Vec<AttributeAction>),
     Accepted,
+}
+
+/// One attribute change of `ALTER TYPE`, and whether the tables made `OF` the type follow it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AttributeAction {
+    pub(crate) change: AttributeChange,
+    pub(crate) cascade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AttributeChange {
+    Add { name: Name, sql_type: SqlType },
+    Drop { name: Name, if_exists: bool },
+    SetType { name: Name, sql_type: SqlType },
+    Rename { from: Name, to: Name },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -504,6 +520,7 @@ pub(crate) struct CreateTableAs {
     pub(crate) with_data: bool,
     pub(crate) on_duplicate: OnDuplicate,
     pub(crate) on_commit: Option<OnCommit>,
+    pub(crate) unlogged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -552,6 +569,7 @@ impl CreateTableAs {
             with_data: true,
             on_duplicate: OnDuplicate::Fail,
             on_commit: None,
+            unlogged: false,
         }
     }
 
@@ -950,6 +968,7 @@ pub(crate) struct ForeignKeySpec {
     pub(crate) on_update: ReferentialAction,
     pub(crate) deferrable: bool,
     pub(crate) initially_deferred: bool,
+    pub(crate) match_full: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1069,6 +1088,12 @@ pub(crate) enum AlterAction {
     },
     Inherit(Name),
     NoInherit(Name),
+    OfType {
+        type_oid: u32,
+        position: usize,
+    },
+    NotOfType(usize),
+    SetUnlogged(bool),
     AttachPartition {
         partition: Name,
         bound: PartitionBoundSpec,
@@ -1499,10 +1524,34 @@ pub(crate) struct CreateTable {
     pub(crate) partition_by: Option<PartitionBy>,
     pub(crate) partition_of: Option<PartitionOf>,
     pub(crate) inherits: Vec<Name>,
+    pub(crate) of_type: Option<u32>,
+    pub(crate) likes: Vec<TableLike>,
+    pub(crate) unlogged: bool,
     pub(crate) sqlite_text: Option<String>,
     pub(crate) system_versioning: Option<SystemVersioning>,
     pub(crate) rowversion_column: Option<String>,
     pub(crate) lsm_storage: bool,
+}
+
+/// PostgreSQL's `LIKE source [INCLUDING | EXCLUDING ...]` in a table's column list.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TableLike {
+    pub(crate) source: Name,
+    /// How many columns were written before it.
+    pub(crate) at: usize,
+    pub(crate) included: LikeOptions,
+}
+
+/// What a `LIKE` takes from its source besides the columns, their types and `NOT NULL`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct LikeOptions {
+    pub(crate) comments: bool,
+    pub(crate) constraints: bool,
+    pub(crate) defaults: bool,
+    pub(crate) generated: bool,
+    pub(crate) identity: bool,
+    pub(crate) indexes: bool,
+    pub(crate) statistics: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1607,6 +1656,32 @@ pub(crate) struct ColumnDefinition {
     pub(crate) constraints: Vec<ConstraintSpec>,
     pub(crate) comment: Option<String>,
     pub(crate) generated: Option<GenerationSpec>,
+}
+
+impl ColumnDefinition {
+    /// A column with nothing but a name and a type.
+    pub(crate) fn plain(name: Name, sql_type: SqlType) -> Self {
+        Self {
+            name,
+            sql_type,
+            not_null: false,
+            primary_key: false,
+            default: None,
+            default_dialect: Dialect::PostgreSql,
+            auto_increment: false,
+            serial: false,
+            identity_seed: None,
+            generated_always: false,
+            identity_on_null: false,
+            sequence_identity: None,
+            on_update_current_timestamp: false,
+            unique: None,
+            unique_nulls_not_distinct: false,
+            constraints: Vec::new(),
+            comment: None,
+            generated: None,
+        }
+    }
 }
 
 /// What `ALTER TABLE ... ALTER COLUMN ... SET (eggdb.<option> = ...)` gives a column: what other

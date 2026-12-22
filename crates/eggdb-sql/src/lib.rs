@@ -371,6 +371,8 @@ mod correctness;
 #[cfg(test)]
 mod create_table_as_tests;
 #[cfg(test)]
+mod create_table_options_tests;
+#[cfg(test)]
 mod destructive_tests;
 #[cfg(test)]
 mod dialect_plan_tests;

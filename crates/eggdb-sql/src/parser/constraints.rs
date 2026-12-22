@@ -293,13 +293,17 @@ impl Parser<'_> {
             on_update: ReferentialAction::NoAction,
             deferrable: false,
             initially_deferred: false,
+            match_full: false,
         };
         loop {
             if self.take_word("match") {
-                if self.take_word("full") || self.take_word("partial") {
-                    return Err(self.not_supported("MATCH FULL and MATCH PARTIAL"));
+                if self.is_word("partial") || (self.is_word("full") && !self.postgresql()) {
+                    return Err(self.not_supported("this MATCH type"));
                 }
-                self.expect_word("simple")?;
+                spec.match_full = self.take_word("full");
+                if !spec.match_full {
+                    self.expect_word("simple")?;
+                }
             } else if self.is_word("on")
                 && (self.is_word_at(1, "delete") || self.is_word_at(1, "update"))
             {
@@ -895,6 +899,28 @@ impl Parser<'_> {
         if self.postgresql() && self.is_word("no") && self.is_word_at(1, "inherit") {
             self.at += 2;
             actions.push(AlterAction::NoInherit(self.table_name()?));
+            return Ok(());
+        }
+        if self.postgresql() && self.take_word("of") {
+            let (type_oid, _) = self.composite_type()?;
+            actions.push(AlterAction::OfType { type_oid, position });
+            return Ok(());
+        }
+        if self.postgresql() && self.is_word("not") && self.is_word_at(1, "of") {
+            self.at += 2;
+            actions.push(AlterAction::NotOfType(position));
+            return Ok(());
+        }
+        if self.postgresql()
+            && self.is_word("set")
+            && (self.is_word_at(1, "logged") || self.is_word_at(1, "unlogged"))
+        {
+            self.at += 1;
+            let unlogged = self.take_word("unlogged");
+            if !unlogged {
+                self.expect_word("logged")?;
+            }
+            actions.push(AlterAction::SetUnlogged(unlogged));
             return Ok(());
         }
         if self.postgresql() && self.is_word("attach") && self.is_word_at(1, "partition") {

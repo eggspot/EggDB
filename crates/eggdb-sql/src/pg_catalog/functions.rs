@@ -599,6 +599,9 @@ pub(crate) fn constraint_definition(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+            if table.is_match_full(&key.name) {
+                shown.push_str(" MATCH FULL");
+            }
             if let Some(update) = action(key.on_update) {
                 shown.push_str(" ON UPDATE ");
                 shown.push_str(update);

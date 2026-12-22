@@ -71,7 +71,7 @@ pub(crate) fn primary_keys_match(parent: &TableDefinition, partition: &TableDefi
     !parent.primary_key.is_empty() && key_column_names(parent) == key_column_names(partition)
 }
 
-fn spec_for(parent: &TableDefinition, index: &IndexDefinition, dialect: Dialect) -> IndexSpec {
+pub(crate) fn spec_for(parent: &TableDefinition, index: &IndexDefinition, dialect: Dialect) -> IndexSpec {
     IndexSpec {
         name: (dialect == Dialect::MySql).then(|| Name {
             text: index.name.clone(),

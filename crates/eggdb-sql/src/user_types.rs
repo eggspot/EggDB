@@ -1,5 +1,6 @@
 use crate::ast::{
-    AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, CreateDomain, CreateType,
+    AlterAction, AlterDomain, AlterDomainAction, AlterTable, AlterType, AlterTypeAction,
+    AttributeAction, AttributeChange, ColumnDefinition, CreateDomain, CreateType,
     DomainConstraintSpec, Name, TypeSpec,
 };
 use crate::encoding::{
@@ -1456,6 +1457,41 @@ pub(crate) fn drop_types(
             ))
             .with_hint("Drop the dependent type first."));
         }
+        let typed_tables = tables_of_type(writer, found.oid)?;
+        if let Some(first) = typed_tables.first() {
+            if !cascade {
+                return Err(SqlError::new(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    format!(
+                        "cannot drop type {} because other objects depend on it",
+                        registry.shown_name(found)
+                    ),
+                )
+                .with_detail(format!(
+                    "table {} depends on type {}",
+                    crate::schemas::display(&first.text),
+                    registry.shown_name(found)
+                ))
+                .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+            }
+            for table in &typed_tables {
+                result = result.with_notice(format!(
+                    "NOTICE:  drop cascades to table {}",
+                    crate::schemas::display(&table.text)
+                ));
+            }
+            let dropped = crate::execute::drop_tables(
+                writer,
+                tables,
+                &typed_tables,
+                false,
+                true,
+                crate::Dialect::PostgreSql,
+            )?;
+            for notice in dropped.notices {
+                result = result.with_notice(notice);
+            }
+        }
         let uses = columns_using(writer, &registry, found.oid)?;
         if let Some(first) = uses.first() {
             if !cascade {
@@ -1577,6 +1613,271 @@ fn added_sort_order(labels: &[EnumLabel], neighbor: Option<(&str, bool)>) -> Sql
     Ok(order)
 }
 
+/// The tables made `OF` the composite type `oid`.
+fn tables_of_type(reader: &dyn KeyValueRead, oid: u32) -> SqlResult<Vec<Name>> {
+    Ok(crate::inheritance::load(reader)?
+        .tables_of_type(oid)
+        .into_iter()
+        .map(|table| Name {
+            text: table.to_owned(),
+            position: 0,
+        })
+        .collect())
+}
+
+fn missing_attribute(found: &UserType, name: &Name) -> SqlError {
+    SqlError::new(
+        SqlState::UNDEFINED_COLUMN,
+        format!(
+            "column \"{}\" of relation \"{}\" does not exist",
+            name.text,
+            crate::schemas::base_name(&found.name)
+        ),
+    )
+    .at(name.position)
+}
+
+fn check_attribute_name(found: &UserType, name: &Name) -> SqlResult<()> {
+    crate::constraints::check_identifier(name)?;
+    if found
+        .attributes()
+        .iter()
+        .any(|attribute| attribute.name == name.text)
+    {
+        return Err(SqlError::new(
+            SqlState::DUPLICATE_COLUMN,
+            format!(
+                "column \"{}\" of relation \"{}\" already exists",
+                name.text,
+                crate::schemas::base_name(&found.name)
+            ),
+        )
+        .at(name.position));
+    }
+    Ok(())
+}
+
+/// How an attribute change reaches the rows that hold values of the type.
+enum FieldChange {
+    None,
+    Append,
+    Remove(usize),
+    Convert,
+}
+
+/// Applies one attribute change to the composite type `found`, to the values of the type that
+/// tables hold and, with `CASCADE`, to the tables made `OF` it. Returns the changed type.
+fn change_attribute(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    registry: &Registry,
+    found: UserType,
+    action: &AttributeAction,
+    notices: &mut Vec<String>,
+) -> SqlResult<UserType> {
+    let shown = registry.shown_name(&found);
+    let TypeBody::Composite(attributes) = &found.body else {
+        return Err(SqlError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("\"{shown}\" is not a composite type"),
+        ));
+    };
+    let mut attributes = attributes.clone();
+    let place = |name: &Name| {
+        found
+            .attributes()
+            .iter()
+            .position(|attribute| attribute.name == name.text)
+            .ok_or_else(|| missing_attribute(&found, name))
+    };
+    let (fields, table_action) = match &action.change {
+        AttributeChange::Add { name, sql_type } => {
+            check_attribute_name(&found, name)?;
+            check_member_type(*sql_type, name.position, "the type of an attribute")?;
+            refuse_type_in_itself(registry, &found, *sql_type, name.position)?;
+            if attributes.len() >= MAX_ATTRIBUTES {
+                return Err(SqlError::new(
+                    SqlState::TOO_MANY_COLUMNS,
+                    format!("composite types can have at most {MAX_ATTRIBUTES} attributes"),
+                ));
+            }
+            attributes.push(Attribute {
+                name: name.text.clone(),
+                sql_type: *sql_type,
+            });
+            (
+                FieldChange::Append,
+                AlterAction::AddColumn {
+                    column: ColumnDefinition::plain(name.clone(), *sql_type),
+                    if_not_exists: false,
+                    sqlite_text: None,
+                },
+            )
+        }
+        AttributeChange::Drop { name, if_exists } => {
+            let at = match place(name) {
+                Ok(at) => at,
+                Err(_) if *if_exists => {
+                    notices.push(format!(
+                        "NOTICE:  column \"{}\" of relation \"{}\" does not exist, skipping",
+                        name.text,
+                        crate::schemas::base_name(&found.name)
+                    ));
+                    return Ok(found);
+                }
+                Err(error) => return Err(error),
+            };
+            attributes.remove(at);
+            (
+                FieldChange::Remove(at),
+                AlterAction::DropColumn {
+                    name: name.clone(),
+                    if_exists: false,
+                    cascade: action.cascade,
+                },
+            )
+        }
+        AttributeChange::SetType { name, sql_type } => {
+            let at = place(name)?;
+            check_member_type(*sql_type, name.position, "the type of an attribute")?;
+            refuse_type_in_itself(registry, &found, *sql_type, name.position)?;
+            attributes[at].sql_type = *sql_type;
+            (
+                FieldChange::Convert,
+                AlterAction::SetType {
+                    column: name.clone(),
+                    sql_type: *sql_type,
+                    using: None,
+                },
+            )
+        }
+        AttributeChange::Rename { from, to } => {
+            let at = place(from)?;
+            check_attribute_name(&found, to)?;
+            attributes[at].name.clone_from(&to.text);
+            (
+                FieldChange::None,
+                AlterAction::RenameColumn {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            )
+        }
+    };
+    let typed_tables = tables_of_type(writer, found.oid)?;
+    if !action.cascade && !typed_tables.is_empty() {
+        return Err(SqlError::new(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            format!("cannot alter type \"{shown}\" because it is the type of a typed table"),
+        )
+        .with_hint("Use ALTER ... CASCADE to alter the typed tables too."));
+    }
+    change_stored_fields(writer, registry, &found, &fields)?;
+    for table in typed_tables {
+        let alter = AlterTable {
+            name: table,
+            only: false,
+            if_exists: false,
+            actions: vec![table_action.clone()],
+        };
+        let changed = crate::alter::alter_table_with_its_type(
+            writer,
+            tables,
+            &alter,
+            crate::Dialect::PostgreSql,
+        )?;
+        notices.extend(changed.notices);
+    }
+    Ok(UserType {
+        body: TypeBody::Composite(attributes),
+        ..found
+    })
+}
+
+fn refuse_type_in_itself(
+    registry: &Registry,
+    found: &UserType,
+    sql_type: SqlType,
+    position: usize,
+) -> SqlResult<()> {
+    let mut pending: Vec<u32> = sql_type.defined().map(|defined| defined.oid).into_iter().collect();
+    let mut seen = Vec::new();
+    while let Some(oid) = pending.pop() {
+        if oid == found.oid {
+            return Err(SqlError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!(
+                    "composite type {} cannot be made a member of itself",
+                    registry.shown_name(found)
+                ),
+            )
+            .at(position));
+        }
+        if seen.contains(&oid) {
+            continue;
+        }
+        seen.push(oid);
+        pending.extend(
+            registry
+                .types()
+                .iter()
+                .filter(|other| {
+                    registry
+                        .of_oid(oid)
+                        .is_some_and(|holder| holder.mentions(other.oid))
+                })
+                .map(|other| other.oid),
+        );
+    }
+    Ok(())
+}
+
+fn change_stored_fields(
+    writer: &mut dyn KeyValueWrite,
+    registry: &Registry,
+    found: &UserType,
+    change: &FieldChange,
+) -> SqlResult<()> {
+    if matches!(change, FieldChange::None) {
+        return Ok(());
+    }
+    let shown = registry.shown_name(found);
+    if let Some(holder) = registry.types().iter().find(|other| {
+        other.mentions(found.oid) && !matches!(other.body, TypeBody::Domain(_))
+    }) {
+        return Err(SqlError::not_supported(format!(
+            "cannot alter type \"{shown}\" because type \"{}\" uses it",
+            registry.shown_name(holder)
+        )));
+    }
+    for found_use in columns_using(writer, registry, found.oid)? {
+        let table = &found_use.table;
+        if matches!(change, FieldChange::Convert) {
+            return Err(SqlError::not_supported(format!(
+                "cannot alter type \"{shown}\" because column \"{}.{}\" uses it",
+                crate::schemas::base_name(&table.name),
+                table.columns[found_use.column].name
+            )));
+        }
+        crate::alter::rewrite_column_values(writer, table, found_use.column, &mut |value| {
+            let Value::Defined(defined) = value else {
+                return;
+            };
+            let crate::types::DefinedValue::Record(record) = &mut **defined else {
+                return;
+            };
+            match change {
+                FieldChange::Append => record.fields.push(Value::Null),
+                FieldChange::Remove(at) if *at < record.fields.len() => {
+                    record.fields.remove(*at);
+                }
+                _ => {}
+            }
+        })?;
+    }
+    Ok(())
+}
+
 fn moved_name(
     writer: &dyn KeyValueRead,
     registry: &Registry,
@@ -1625,6 +1926,7 @@ fn renamed(
 
 pub(crate) fn alter_type(
     writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
     alter: &AlterType,
 ) -> SqlResult<QueryResult> {
     let registry = Registry::load(writer)?;
@@ -1698,6 +2000,18 @@ pub(crate) fn alter_type(
                     ..found
                 },
             )?;
+        }
+        AlterTypeAction::ChangeAttributes(actions) => {
+            let mut changed = found;
+            let mut notices = Vec::new();
+            for action in actions {
+                changed =
+                    change_attribute(writer, tables, &registry, changed, action, &mut notices)?;
+            }
+            save(writer, &changed)?;
+            for notice in notices {
+                result = result.with_notice(notice);
+            }
         }
         AlterTypeAction::RenameTo(to) => renamed(writer, &registry, &found, to, None)?,
         AlterTypeAction::SetSchema(schema) => {

@@ -74,6 +74,15 @@ impl InheritanceCatalog {
             .collect()
     }
 
+    /// The tables made `OF` the composite type `oid`.
+    pub(crate) fn tables_of_type(&self, oid: u32) -> Vec<&str> {
+        self.records
+            .iter()
+            .filter(|(_, record)| record.of_type == Some(oid))
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
     pub(crate) fn has_children(&self, parent: &str) -> bool {
         self.records
             .values()
@@ -765,6 +774,7 @@ fn merge_declared_column(
 
 pub(crate) fn concerns(create: &CreateTable) -> bool {
     !create.inherits.is_empty()
+        || create.of_type.is_some()
         || create
             .columns
             .iter()
@@ -840,6 +850,7 @@ pub(crate) fn create_table(
 ) -> SqlResult<QueryResult> {
     let mut plain = create.clone();
     plain.inherits = Vec::new();
+    plain.of_type = None;
     let mut written: Vec<ConstraintSpec> = plain
         .columns
         .iter_mut()
@@ -879,6 +890,7 @@ pub(crate) fn create_table(
     let mut parents = read_parents(writer, tables, create, &mut notices)?;
     let mut record = InheritanceRecord {
         parents: parents.names,
+        of_type: create.of_type,
         ..InheritanceRecord::default()
     };
     let columns = std::mem::take(&mut plain.columns);

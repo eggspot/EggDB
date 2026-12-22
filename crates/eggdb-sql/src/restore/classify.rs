@@ -402,17 +402,6 @@ fn skip(kind: &'static str, name: String, reason: &'static str) -> Action {
     })
 }
 
-fn skipped_table(name: String, detail: &'static str, reason: &'static str) -> Action {
-    Action::Skip(Skip {
-        kind: "table",
-        name,
-        reason,
-        detail: Some(detail),
-        is_table: true,
-        names_an_object: true,
-    })
-}
-
 fn create(tokens: &[Token]) -> Action {
     let mut at = 0;
     skip_words(
@@ -589,9 +578,6 @@ fn create_table(tokens: &[Token], mut at: usize) -> Action {
             constraints: 0,
         });
     }
-    if tokens.get(at).is_some_and(|token| token.is_word("of")) {
-        return skipped_table(name, "typed", "typed tables come later");
-    }
     let mut depth = 0u32;
     let mut constraints = 0u64;
     for token in &tokens[at..] {
@@ -668,8 +654,6 @@ fn action_kind(action: &[Token]) -> AlterKind {
         || starts_with_words(action, &["set", "without"])
         || starts_with_words(action, &["set", "tablespace"])
         || starts_with_words(action, &["set", "access", "method"])
-        || starts_with_words(action, &["set", "logged"])
-        || starts_with_words(action, &["set", "unlogged"])
         || set_options(action)
     {
         return AlterKind::Storage;

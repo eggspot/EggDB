@@ -65,6 +65,7 @@ const _: () = assert!(
 );
 const CONSTRAINT_NOT_VALIDATED: u8 = 1;
 const CONSTRAINT_INITIALLY_DEFERRED: u8 = 2;
+const CONSTRAINT_MATCH_FULL: u8 = 4;
 const FIRST_USER_TYPE_OID: u32 = 16_384;
 const MAX_NESTING: usize = 32;
 const UNIQUE_INDEX_WITHOUT_CONSTRAINT: u8 = 1;
@@ -724,6 +725,7 @@ pub(crate) struct ConstraintStatus {
     pub(crate) name: String,
     pub(crate) validated: bool,
     pub(crate) initially_deferred: bool,
+    pub(crate) match_full: bool,
 }
 
 impl ConstraintStatus {
@@ -734,6 +736,9 @@ impl ConstraintStatus {
         }
         if self.initially_deferred {
             flags |= CONSTRAINT_INITIALLY_DEFERRED;
+        }
+        if self.match_full {
+            flags |= CONSTRAINT_MATCH_FULL;
         }
         flags
     }
@@ -926,17 +931,39 @@ impl TableDefinition {
         validated: bool,
         initially_deferred: bool,
     ) {
+        self.replace_status(ConstraintStatus {
+            name: constraint.to_owned(),
+            validated,
+            initially_deferred,
+            match_full: self.is_match_full(constraint),
+        });
+    }
+
+    fn replace_status(&mut self, status: ConstraintStatus) {
         self.constraint_statuses
-            .retain(|status| status.name != constraint);
-        if !validated || initially_deferred {
-            self.constraint_statuses.push(ConstraintStatus {
-                name: constraint.to_owned(),
-                validated,
-                initially_deferred,
-            });
+            .retain(|known| known.name != status.name);
+        if status.flags() != 0 {
+            self.constraint_statuses.push(status);
             self.constraint_statuses
                 .sort_by(|left, right| left.name.cmp(&right.name));
         }
+    }
+
+    /// Whether the foreign key `constraint` is `MATCH FULL`: its columns are all NULL or none is.
+    pub(crate) fn is_match_full(&self, constraint: &str) -> bool {
+        self.constraint_statuses
+            .iter()
+            .find(|status| status.name == constraint)
+            .is_some_and(|status| status.match_full)
+    }
+
+    pub(crate) fn set_match_full(&mut self, constraint: &str) {
+        self.replace_status(ConstraintStatus {
+            name: constraint.to_owned(),
+            validated: self.is_validated(constraint),
+            initially_deferred: self.is_initially_deferred(constraint),
+            match_full: true,
+        });
     }
 
     pub(crate) fn rename_status(&mut self, from: &str, to: &str) {
@@ -1036,6 +1063,7 @@ impl TableDefinition {
                     !status.initially_deferred || key.is_some_and(|key| key.deferrable);
                 names_constraint
                     && deferral_fits
+                    && (!status.match_full || key.is_some())
                     && status.flags() != 0
                     && at
                         .checked_sub(1)
@@ -1644,13 +1672,15 @@ fn decode_defined(reader: &mut Reader<'_>) -> SqlResult<DefinedParts> {
     for _ in 0..count {
         let name = reader.plain_name()?;
         let flags = reader.byte()?;
-        if flags & !(CONSTRAINT_NOT_VALIDATED | CONSTRAINT_INITIALLY_DEFERRED) != 0 {
+        let known = CONSTRAINT_NOT_VALIDATED | CONSTRAINT_INITIALLY_DEFERRED | CONSTRAINT_MATCH_FULL;
+        if flags & !known != 0 {
             return Err(reader.damaged());
         }
         statuses.push(ConstraintStatus {
             name,
             validated: flags & CONSTRAINT_NOT_VALIDATED == 0,
             initially_deferred: flags & CONSTRAINT_INITIALLY_DEFERRED != 0,
+            match_full: flags & CONSTRAINT_MATCH_FULL != 0,
         });
     }
     Ok((domains, statuses))

@@ -2132,6 +2132,9 @@ impl Binding<'_> {
             crate::pg_catalog::refuse_catalog_change(reader, parent)?;
             resolver.name(parent)?;
         }
+        for like in &mut create.likes {
+            resolver.name(&mut like.source)?;
+        }
         Ok(())
     }
 

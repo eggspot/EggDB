@@ -478,7 +478,15 @@ pub(crate) struct Parser<'t> {
     bit_length: Option<u32>,
     geometry_typmod: Option<(String, Option<i64>)>,
     rowversion_column: Option<String>,
+    typed_columns: Option<TypedColumns>,
     stored_conditions: bool,
+}
+
+/// Where the columns of the table being read take their types from when they are written
+/// without one.
+enum TypedColumns {
+    OfType(Vec<crate::user_types::Attribute>),
+    OfParent,
 }
 
 #[derive(Clone, Copy)]
@@ -615,6 +623,7 @@ impl<'t> Parser<'t> {
             bit_length: None,
             geometry_typmod: None,
             rowversion_column: None,
+            typed_columns: None,
             stored_conditions: false,
         }
     }
@@ -2114,7 +2123,9 @@ impl<'t> Parser<'t> {
         if self.postgresql() && self.is_word("domain") {
             return self.create_domain();
         }
-        if self.postgresql() && self.is_word("unlogged") && self.is_word_at(1, "table") {
+        let unlogged =
+            self.postgresql() && self.is_word("unlogged") && self.is_word_at(1, "table");
+        if unlogged {
             self.at += 1;
         }
         if self.postgresql()
@@ -2176,22 +2187,39 @@ impl<'t> Parser<'t> {
         let name = self.table_name()?;
         let name_start = self.previous_start();
         if self.postgresql() && self.is_word("partition") && self.is_word_at(1, "of") {
-            return self.create_partition_of(name, temporary, if_not_exists);
+            return self.create_partition_of(name, temporary, if_not_exists, unlogged);
         }
         if self.at_create_table_like() {
             return self.create_table_like(name, temporary.is_some(), if_not_exists);
         }
         if self.at_create_table_as() {
-            return self.create_table_as(name, temporary.is_some(), if_not_exists, None);
+            let mut statement =
+                self.create_table_as(name, temporary.is_some(), if_not_exists, None)?;
+            if let Statement::CreateTableAs(create) = &mut statement {
+                create.unlogged = unlogged;
+            }
+            return Ok(statement);
         }
-        self.expect(&TokenKind::LeftParen)?;
+        let of_type = if self.postgresql() && self.take_word("of") {
+            let (type_oid, attributes) = self.composite_type()?;
+            self.typed_columns = Some(TypedColumns::OfType(attributes));
+            Some(type_oid)
+        } else {
+            None
+        };
+        let has_list = of_type.is_none() || self.peek_kind() == &TokenKind::LeftParen;
+        if has_list {
+            self.expect(&TokenKind::LeftParen)?;
+        }
+        let mut likes = Vec::new();
         let mut columns = Vec::new();
         let mut primary_key = None;
         let mut primary_key_name = None;
         let mut indexes = Vec::new();
         let mut constraints = Vec::new();
         let mut integer_columns = Vec::new();
-        let no_columns = self.postgresql() && matches!(self.peek_kind(), TokenKind::RightParen);
+        let no_columns = !has_list
+            || (self.postgresql() && matches!(self.peek_kind(), TokenKind::RightParen));
         while !no_columns {
             if self.is_word("primary") || self.is_word("constraint") {
                 let position = self.position();
@@ -2243,6 +2271,8 @@ impl<'t> Parser<'t> {
                 && let Some(index) = self.mysql_index_entry()?
             {
                 indexes.push(index);
+            } else if self.postgresql() && of_type.is_none() && self.take_word("like") {
+                likes.push(self.table_like(columns.len())?);
             } else if self.is_word("exclude") || self.is_word("like") {
                 return Err(self.table_constraint_not_supported());
             } else if (self.sqlserver() || self.mysql()) && self.system_time_period()? {
@@ -2261,7 +2291,12 @@ impl<'t> Parser<'t> {
                 break;
             }
         }
-        self.expect(&TokenKind::RightParen)?;
+        if has_list {
+            self.expect(&TokenKind::RightParen)?;
+        }
+        if let Some(TypedColumns::OfType(attributes)) = self.typed_columns.take() {
+            columns = typed_table_columns(attributes, columns, name.position)?;
+        }
         let comment = if self.mysql() {
             let comment = self.mysql_table_options()?;
             if self.mysql_with_system_versioning() {
@@ -2275,6 +2310,9 @@ impl<'t> Parser<'t> {
         if self.mysql() && self.at_mysql_table_query() {
             let declared = CreateTable {
                 system_versioning: None,
+                of_type: None,
+                likes: Vec::new(),
+                unlogged: false,
                 rowversion_column: None,
                 lsm_storage: false,
                 name: name.clone(),
@@ -2354,6 +2392,9 @@ impl<'t> Parser<'t> {
             comment,
             partition_by,
             inherits,
+            of_type,
+            likes,
+            unlogged,
             partition_of: None,
             sqlite_text: self.sqlite().then(|| {
                 format!(
@@ -2446,7 +2487,15 @@ impl<'t> Parser<'t> {
         let name = self.name()?;
         let untyped =
             (self.sqlserver() && self.is_word("as")) || (self.oracle() && self.starts_generation());
-        let serial = self.serial_type();
+        let given_type = self.given_column_type(&name)?;
+        if given_type.is_some() && self.take_word("with") {
+            self.expect_word("options")?;
+        }
+        let serial = if given_type.is_some() {
+            None
+        } else {
+            self.serial_type()
+        };
         if self.sqlserver()
             && serial.is_none()
             && !untyped
@@ -2457,7 +2506,10 @@ impl<'t> Parser<'t> {
         let sql_type = match serial {
             Some(sql_type) => sql_type,
             None if untyped => SqlType::Text,
-            None => self.sql_type()?,
+            None => match given_type {
+                Some(sql_type) => sql_type,
+                None => self.sql_type()?,
+            },
         };
         let implicit_check = if serial.is_none() && !untyped { self.mysql_column_check.take() } else { None };
         let vector_dimensions = self.vector_dimensions.take();
@@ -2592,6 +2644,24 @@ impl<'t> Parser<'t> {
         }
     }
 
+    fn given_column_type(&self, name: &Name) -> SqlResult<Option<SqlType>> {
+        match &self.typed_columns {
+            None => Ok(None),
+            Some(TypedColumns::OfParent) => Ok(Some(SqlType::Text)),
+            Some(TypedColumns::OfType(attributes)) => attributes
+                .iter()
+                .find(|attribute| attribute.name == name.text)
+                .map(|attribute| Some(attribute.sql_type))
+                .ok_or_else(|| {
+                    SqlError::new(
+                        SqlState::UNDEFINED_COLUMN,
+                        format!("column \"{}\" does not exist", name.text),
+                    )
+                    .at(name.position)
+                }),
+        }
+    }
+
     fn postgresql(&self) -> bool {
         self.dialect == Dialect::PostgreSql
     }
@@ -2632,7 +2702,23 @@ impl<'t> Parser<'t> {
             self.expect_word("default")?;
         }
         self.expect_word("as")?;
-        if self.peek_kind() == &TokenKind::LeftParen {
+        let computed = self.peek_kind() == &TokenKind::LeftParen;
+        let refused = match &self.typed_columns {
+            Some(TypedColumns::OfType(_)) if computed => {
+                Some("generated columns are not supported on typed tables")
+            }
+            Some(TypedColumns::OfType(_)) => {
+                Some("identity columns are not supported on typed tables")
+            }
+            Some(TypedColumns::OfParent) if !computed => {
+                Some("identity columns are not supported on partitions")
+            }
+            _ => None,
+        };
+        if let Some(message) = refused {
+            return Err(SqlError::new(SqlState::FEATURE_NOT_SUPPORTED, message).at(position));
+        }
+        if computed {
             if !always {
                 return Err(SqlError::new(
                     SqlState::SYNTAX_ERROR,
@@ -6862,6 +6948,39 @@ fn too_deep(position: usize) -> SqlError {
     )
     .with_hint("The statement nests expressions, or chains operators, more than 64 levels deep.")
     .at(position)
+}
+
+/// Every column of a table made `OF` a type, in the type's order: as `declared` when the
+/// statement gave it options, and plain otherwise.
+fn typed_table_columns(
+    attributes: Vec<crate::user_types::Attribute>,
+    mut declared: Vec<ColumnDefinition>,
+    position: usize,
+) -> SqlResult<Vec<ColumnDefinition>> {
+    let mut columns = Vec::with_capacity(attributes.len());
+    for attribute in attributes {
+        let written = declared
+            .iter()
+            .position(|column| column.name.text == attribute.name);
+        columns.push(match written {
+            Some(at) => declared.remove(at),
+            None => ColumnDefinition::plain(
+                Name {
+                    text: attribute.name,
+                    position,
+                },
+                attribute.sql_type,
+            ),
+        });
+    }
+    match declared.first() {
+        Some(again) => Err(SqlError::new(
+            SqlState::DUPLICATE_COLUMN,
+            format!("column \"{}\" specified more than once", again.name.text),
+        )
+        .at(again.name.position)),
+        None => Ok(columns),
+    }
 }
 
 fn multiple_primary_keys(table: &Name, position: usize) -> SqlError {

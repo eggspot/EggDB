@@ -68,7 +68,7 @@ psql "host=127.0.0.1 user=eggdb dbname=app" -f app.sql
 
 psql runs the statements one by one and prints an error for each object EggDB cannot create yet,
 then goes on, as it does against PostgreSQL; `eggdb restore` lists the same objects in its report
-instead. When a table cannot be created (a partitioned table, a typed table), psql
+instead. When a table cannot be created (one with a column of a skipped type), psql
 reads its `COPY` data as SQL and may lose the statements after it, as it would against
 PostgreSQL: restore such a dump with `eggdb restore`, which skips that data, or take it with
 `pg_dump --inserts` for `psql -f`.
@@ -117,7 +117,7 @@ ok: every table and row of the dump is in app.db; 2 objects skipped and 1 conseq
 - **Skipped**: what EggDB cannot create yet, each with its line in the dump (`sed -n '23p'
   app.sql` shows it) and the reason: functions and procedures in other languages (C, Python,
   Perl), base and shell types (`CREATE TYPE name` and
-  `CREATE TYPE ... (INPUT = ...)`), typed tables (and their rows),
+  `CREATE TYPE ... (INPUT = ...)`),
   subscriptions, extensions EggDB does not have, and any other object built on something that is
   not there, such as an aggregate over a C function or a policy for a role that was not restored.
 - **Consequences**: statements that failed only because they use a skipped object, such as a view

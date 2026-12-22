@@ -82,6 +82,19 @@ pub(crate) fn alter_table(
     alter: &AlterTable,
     dialect: Dialect,
 ) -> SqlResult<QueryResult> {
+    for action in &alter.actions {
+        family::refuse_change_of_typed(&*writer, &alter.name.text, action)?;
+    }
+    alter_table_with_its_type(writer, tables, alter, dialect)
+}
+
+/// Changes a table as `alter` says, also when it was made `OF` a type that changes with it.
+pub(crate) fn alter_table_with_its_type(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    alter: &AlterTable,
+    dialect: Dialect,
+) -> SqlResult<QueryResult> {
     if let [AlterAction::AttachIndex(partition_index)] = alter.actions.as_slice() {
         return crate::partition_indexes::attach_index(
             writer,
@@ -201,6 +214,25 @@ fn apply(
         }
         AlterAction::NoInherit(parent) => {
             family::stop_inheriting(writer, tables, name, parent)?;
+            Ok(None)
+        }
+        AlterAction::OfType { type_oid, position } => {
+            family::follow_type(writer, tables, name, *type_oid, *position)?;
+            Ok(None)
+        }
+        AlterAction::NotOfType(position) => {
+            family::stop_following_type(writer, name, *position)?;
+            Ok(None)
+        }
+        AlterAction::SetUnlogged(unlogged) => {
+            let table = current(writer, tables, name)?;
+            if *unlogged && crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some() {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "partitioned tables cannot be unlogged",
+                ));
+            }
+            crate::table_settings::set_unlogged(writer, &table.name, *unlogged)?;
             Ok(None)
         }
         AlterAction::AttachPartition { partition, bound } => {
@@ -680,11 +712,37 @@ fn add_column(
     if_not_exists: bool,
     dialect: Dialect,
 ) -> SqlResult<Option<String>> {
-    if definition.serial && !definition.primary_key && dialect == Dialect::PostgreSql {
-        let existing = current(writer, tables, name)?;
-        if existing.column_index(&definition.name.text).is_none() {
-            return add_serial_column(writer, tables, name, definition, dialect);
-        }
+    let is_new = current(writer, tables, name)?
+        .column_index(&definition.name.text)
+        .is_none();
+    if definition.primary_key && dialect != Dialect::Sqlite && is_new {
+        let unkeyed = ColumnDefinition {
+            primary_key: false,
+            not_null: true,
+            ..definition.clone()
+        };
+        let notice = add_column(writer, tables, name, &unkeyed, if_not_exists, dialect)?;
+        add_constraint(
+            writer,
+            tables,
+            name,
+            &ConstraintSpec {
+                name: None,
+                kind: ConstraintKind::PrimaryKey(vec![definition.name.clone()]),
+                position: definition.name.position,
+                column: Some(definition.name.clone()),
+                using_index: None,
+                not_valid: false,
+                no_inherit: false,
+                nulls_not_distinct: false,
+            },
+            dialect,
+        )?;
+        return Ok(notice);
+    }
+    let numbered = definition.auto_increment || definition.sequence_identity.is_some();
+    if numbered && dialect == Dialect::PostgreSql && is_new {
+        return add_numbered_column(writer, tables, name, definition, dialect);
     }
     let mut table = current(writer, tables, name)?;
     constraints::check_identifier(&definition.name)?;
@@ -708,7 +766,7 @@ fn add_column(
     }
     if definition.auto_increment || definition.primary_key {
         return Err(SqlError::not_supported(
-            "adding a serial, identity, AUTO_INCREMENT or PRIMARY KEY column to an existing table",
+            "adding an identity, AUTO_INCREMENT or, in SQLite, PRIMARY KEY column to an existing table",
         )
         .at(definition.name.position));
     }
@@ -735,13 +793,6 @@ fn add_column(
             .at(spec.position));
         }
         Some(spec) => {
-            let catalog = crate::partitions::catalog(writer, tables)?;
-            if catalog.key_of(&table.name).is_some() || catalog.parent_of(&table.name).is_some() {
-                return Err(
-                    SqlError::not_supported("generated columns in a partitioned table")
-                        .at(spec.position),
-                );
-            }
             crate::generated_columns::define(&mut table, &[(added, spec)], dialect)?;
             crate::generated_columns::refuse_routine_calls(
                 &*writer,
@@ -811,7 +862,7 @@ fn add_column(
                 using_index: None,
                 not_valid: false,
                 no_inherit: false,
-                nulls_not_distinct: false,
+                nulls_not_distinct: definition.unique_nulls_not_distinct,
             },
             dialect,
         )?;
@@ -3189,7 +3240,9 @@ pub(crate) fn serial_sequence_name(
     Ok(candidate)
 }
 
-fn add_serial_column(
+/// Adds a `serial` or identity column: its numbers come from a sequence the column owns, which
+/// numbers the rows the table already holds.
+fn add_numbered_column(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     name: &str,
@@ -3211,7 +3264,14 @@ fn add_serial_column(
             or_replace: false,
             options: crate::ast::SequenceOptions {
                 sql_type: Some((definition.sql_type, position)),
-                ..crate::ast::SequenceOptions::default()
+                ..match &definition.sequence_identity {
+                    Some(options) => options.clone(),
+                    None => crate::ast::SequenceOptions {
+                        start: definition.identity_seed.map(|seed| seed.seed),
+                        increment: definition.identity_seed.map(|seed| seed.increment),
+                        ..crate::ast::SequenceOptions::default()
+                    },
+                }
             },
         },
         dialect,
@@ -3231,6 +3291,9 @@ fn add_serial_column(
     let plain = ColumnDefinition {
         auto_increment: false,
         serial: false,
+        identity_seed: None,
+        sequence_identity: None,
+        generated_always: false,
         not_null: true,
         default: Some((call, text)),
         ..definition.clone()
@@ -3256,7 +3319,38 @@ fn add_serial_column(
         },
         dialect,
     )?;
+    if !definition.serial {
+        let mut table = current(writer, tables, name)?;
+        let index = column_index(&table, &definition.name, dialect)?;
+        table.set_identity(
+            index,
+            Some(if definition.generated_always {
+                IdentityGeneration::Always
+            } else {
+                IdentityGeneration::ByDefault
+            }),
+        );
+        save(writer, &table)?;
+    }
     Ok(notice)
+}
+
+/// Replaces every value of `table`'s column at `column` that is not NULL by what `change` makes
+/// of it. The column must not be in a key or an index.
+pub(crate) fn rewrite_column_values(
+    writer: &mut dyn KeyValueWrite,
+    table: &TableDefinition,
+    column: usize,
+    change: &mut dyn FnMut(&mut Value),
+) -> SqlResult<()> {
+    rewrite_in_place(writer, table, &table.columns, &mut |mut row| {
+        if let Some(value) = row.get_mut(column)
+            && !value.is_null()
+        {
+            change(value);
+        }
+        Ok(row)
+    })
 }
 
 fn set_engine_column_option(
