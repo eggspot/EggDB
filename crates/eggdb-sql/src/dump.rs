@@ -412,22 +412,9 @@ pub fn dump_sql(
         write_rows(out, dialect, table, &batch)?;
         report.rows += batch.len() as u64;
         for index in &table.indexes {
-            let columns: Vec<String> = index
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(position, column)| format!("{}{}", name_in(dialect, column), index.column_options(position, dialect)))
-                .collect();
-            writeln!(
-                out,
-                "CREATE {}INDEX {} ON {}{} ({});",
-                if index.unique { "UNIQUE " } else { "" },
-                name_in(dialect, &index.name),
-                table_name_in(dialect, table),
-                index.method_clause(dialect),
-                columns.join(", ")
-            )
-            .map_err(io_error)?;
+            let on = table_name_in(dialect, table);
+            let statement = index.statement(&on, dialect, &|name| name_in(dialect, name), false);
+            writeln!(out, "{statement}").map_err(io_error)?;
             report.indexes += 1;
         }
     }

@@ -604,6 +604,7 @@ pub(crate) fn inherited_check(check: &CheckConstraint, position: usize) -> Const
         not_valid: false,
         no_inherit: false,
         nulls_not_distinct: false,
+        included: Vec::new(),
     }
 }
 

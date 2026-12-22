@@ -1171,7 +1171,7 @@ fn key_constraint_rows(snapshot: &CatalogSnapshot, objects: &SqlServerObjects) -
             };
             let index = match snapshot.constraints.get(at)?.source {
                 ConstraintSource::Primary => 1,
-                ConstraintSource::Unique(position) => {
+                ConstraintSource::Unique(position) | ConstraintSource::Exclusion(position) => {
                     index_id_of(crate::pg_catalog::IndexSource::Secondary(position))
                 }
                 _ => return None,

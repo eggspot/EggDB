@@ -478,7 +478,7 @@ pub(crate) fn order_inner_joins(reader: &dyn KeyValueRead, select: &mut Select) 
                     table
                         .indexes
                         .iter()
-                        .filter(|index| !index.building)
+                        .filter(|index| !index.building && index.is_over_columns())
                         .filter_map(|index| index.columns.first())
                         .filter_map(|&at| table.columns.get(at).map(|column| column.name.clone()))
                         .collect()

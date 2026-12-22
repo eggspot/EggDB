@@ -435,7 +435,7 @@ fn get_ddl(values: &[Value]) -> SqlResult<Value> {
                 crate::pg_catalog::IndexSource::Primary => (true, definition.primary_key.clone()),
                 crate::pg_catalog::IndexSource::Secondary(at) => {
                     let found = definition.indexes.get(*at).ok_or_else(not_found)?;
-                    (found.unique, found.columns.clone())
+                    (found.is_unique_key(), found.columns.clone())
                 }
             };
             let names: Vec<String> = columns

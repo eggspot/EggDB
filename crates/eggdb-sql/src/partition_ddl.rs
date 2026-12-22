@@ -237,7 +237,7 @@ fn validated_key(
         strategy: by.strategy,
         parts,
     };
-    let has_unique_index = table.indexes.iter().any(|index| index.unique);
+    let has_unique_index = table.indexes.iter().any(|index| index.unique || index.is_exclusion());
     if key.has_expressions()
         && dialect != Dialect::MySql
         && (!table.primary_key.is_empty() || has_unique_index)
@@ -262,7 +262,15 @@ fn validated_key(
         || table
             .indexes
             .iter()
-            .any(|index| index.unique && !covers(&index.columns))
+            .filter(|index| index.unique || index.is_exclusion())
+            .any(|index| {
+                let separating: Vec<usize> = index
+                    .plain_columns()
+                    .filter(|(position, _)| index.computed.operators.get(*position).is_none_or(|operator| operator == "="))
+                    .map(|(_, column)| column)
+                    .collect();
+                !covers(&separating)
+            })
     {
         return Err(unique_lacks_key(by.position));
     }

@@ -431,6 +431,8 @@ pub(crate) enum ConstraintSource {
     Unique(usize),
     Check(usize),
     Foreign(usize),
+    /// An `EXCLUDE` constraint, by the place of its index in the table's indexes.
+    Exclusion(usize),
 }
 
 impl ConstraintSource {
@@ -440,6 +442,7 @@ impl ConstraintSource {
             Self::Unique(_) => "u",
             Self::Check(_) => "c",
             Self::Foreign(_) => "f",
+            Self::Exclusion(_) => "x",
         }
     }
 }
@@ -1100,6 +1103,13 @@ impl CatalogSnapshot {
                         index.name.clone(),
                         index_relation(IndexSource::Secondary(position)),
                         ConstraintSource::Unique(position),
+                    );
+                } else if index.is_exclusion() {
+                    add(
+                        b'x',
+                        index.name.clone(),
+                        index_relation(IndexSource::Secondary(position)),
+                        ConstraintSource::Exclusion(position),
                     );
                 }
             }

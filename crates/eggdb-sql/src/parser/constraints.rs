@@ -157,6 +157,7 @@ impl Parser<'_> {
             } else {
                 self.index_column_list(true)?
             };
+            self.refuse_included_primary_key()?;
             ConstraintKind::PrimaryKey(columns)
         } else if self.is_word("unique") {
             let spec = self.unique_constraint(None, position)?;
@@ -174,7 +175,10 @@ impl Parser<'_> {
                 not_valid: tail.not_valid,
                 no_inherit: tail.no_inherit,
                 nulls_not_distinct: spec.nulls_not_distinct,
+                included: spec.computed.included,
             });
+        } else if self.at_exclusion_constraint() {
+            self.exclusion_kind(position)?
         } else {
             return Err(self.unexpected());
         };
@@ -190,6 +194,7 @@ impl Parser<'_> {
             not_valid: tail.not_valid,
             no_inherit: tail.no_inherit,
             nulls_not_distinct: false,
+            included: Vec::new(),
         })
     }
 
@@ -294,6 +299,7 @@ impl Parser<'_> {
             deferrable: false,
             initially_deferred: false,
             match_full: false,
+            delete_columns: Vec::new(),
         };
         loop {
             if self.take_word("match") {
@@ -314,6 +320,12 @@ impl Parser<'_> {
                 }
                 let action = self.referential_action()?;
                 if delete {
+                    if self.postgresql()
+                        && matches!(action, ReferentialAction::SetNull | ReferentialAction::SetDefault)
+                        && self.peek_kind() == &TokenKind::LeftParen
+                    {
+                        spec.delete_columns = self.name_list()?;
+                    }
                     spec.on_delete = action;
                 } else {
                     spec.on_update = action;
@@ -385,6 +397,7 @@ impl Parser<'_> {
             not_valid: tail.not_valid,
             no_inherit: tail.no_inherit,
             nulls_not_distinct: false,
+            included: Vec::new(),
         });
         Ok(true)
     }

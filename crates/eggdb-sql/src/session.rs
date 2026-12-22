@@ -4002,6 +4002,10 @@ impl<'s> Session<'s> {
                 binding.names(writer, tables, std::slice::from_mut(&mut create.table))?;
                 crate::sqlite_schema_text::create_index(writer, tables, create, dialect)
             }),
+            Statement::DropIndex(drop) if drop.concurrently && !matches!(self.block, Block::None) => Err(SqlError::new(
+                SqlState::ACTIVE_SQL_TRANSACTION,
+                "DROP INDEX CONCURRENTLY cannot run inside a transaction block",
+            )),
             Statement::DropIndex(drop) => self.write("DROP INDEX", |writer, tables| {
                 if let Some(table) = &mut drop.table {
                     binding.names(writer, tables, std::slice::from_mut(table))?;

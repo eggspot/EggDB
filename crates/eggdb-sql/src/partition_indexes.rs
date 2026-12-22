@@ -10,11 +10,9 @@ use std::sync::Arc;
 
 const MAX_DEPTH: usize = 32;
 
-fn column_names<'t>(table: &'t TableDefinition, index: &IndexDefinition) -> Vec<&'t str> {
-    index
-        .columns
-        .iter()
-        .filter_map(|&column| table.columns.get(column))
+fn column_names<'t>(table: &'t TableDefinition, index: &'t IndexDefinition) -> Vec<&'t str> {
+    (0..index.columns.len())
+        .filter_map(|position| index.key_column(table, position))
         .map(|column| column.name.as_str())
         .collect()
 }
@@ -31,6 +29,7 @@ fn equivalent(
         && (!parent_index.unique
             || parent_index.backs_unique_constraint == child_index.backs_unique_constraint)
         && column_names(parent, parent_index) == column_names(child, child_index)
+        && crate::index_expressions::same_computed(parent, parent_index, child, child_index)
 }
 
 pub(crate) fn unique_index_links(
@@ -91,7 +90,22 @@ pub(crate) fn spec_for(parent: &TableDefinition, index: &IndexDefinition, dialec
         position: 0,
         method: index.method,
         sort_options: index.sort_options,
+        computed: crate::index_expressions::computed_spec(parent, index),
     }
+}
+
+/// The columns of `spec` that keep rows of different partitions from meeting in it: its plain
+/// ones, compared with `=` when it is an exclusion constraint's.
+fn separating_columns(spec: &IndexSpec) -> Vec<&str> {
+    spec.columns
+        .iter()
+        .enumerate()
+        .filter(|(position, _)| {
+            spec.computed.expression_at(*position).is_none()
+                && spec.computed.operators.get(*position).is_none_or(|operator| operator == "=")
+        })
+        .map(|(_, name)| name.text.as_str())
+        .collect()
 }
 
 pub(crate) fn check_unique_covers_key(
@@ -168,15 +182,10 @@ pub(crate) fn create_on_partitioned(
     constraint: bool,
 ) -> SqlResult<QueryResult> {
     let position = create.index.position;
-    if create.index.unique
+    if (create.index.unique || !create.index.computed.operators.is_empty())
         && let Some(key) = crate::partitions::catalog(writer, tables)?.key_of(&table.name)
     {
-        let columns: Vec<&str> = create
-            .index
-            .columns
-            .iter()
-            .map(|name| name.text.as_str())
-            .collect();
+        let columns = separating_columns(&create.index);
         check_unique_covers_key(table, key, &columns, position)?;
     }
     let (definition, at) =
@@ -275,11 +284,10 @@ fn reach(
         None => {
             let spec = spec_for(parent, parent_index, dialect);
             let child_key = catalog.key_of(child_name).cloned();
-            if parent_index.unique
+            if (parent_index.unique || parent_index.is_exclusion())
                 && let Some(key) = &child_key
             {
-                let columns: Vec<&str> =
-                    spec.columns.iter().map(|name| name.text.as_str()).collect();
+                let columns = separating_columns(&spec);
                 check_unique_covers_key(&child, key, &columns, position)?;
             }
             let (definition, at) = crate::indexes::add_index(

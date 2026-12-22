@@ -159,6 +159,8 @@ impl SqlState {
     pub const NOT_NULL_VIOLATION: Self = Self(*b"23502");
     /// `23505` unique_violation.
     pub const UNIQUE_VIOLATION: Self = Self(*b"23505");
+    /// A row that an `EXCLUDE` constraint keeps from standing beside another.
+    pub const EXCLUSION_VIOLATION: Self = Self(*b"23P01");
     /// `23503` foreign_key_violation.
     pub const FOREIGN_KEY_VIOLATION: Self = Self(*b"23503");
     /// `23514` check_violation.

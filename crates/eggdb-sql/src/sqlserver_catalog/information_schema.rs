@@ -647,7 +647,7 @@ fn constraint_columns(snapshot: &CatalogSnapshot, object: &SqlServerObject) -> V
         ConstraintSource::Primary => {
             crate::pg_catalog::index_columns(table, IndexSource::Primary).to_vec()
         }
-        ConstraintSource::Unique(position) => {
+        ConstraintSource::Unique(position) | ConstraintSource::Exclusion(position) => {
             crate::pg_catalog::index_columns(table, IndexSource::Secondary(position)).to_vec()
         }
         ConstraintSource::Foreign(position) => table

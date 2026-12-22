@@ -578,9 +578,27 @@ pub(crate) fn constraint_definition(
         ConstraintSource::Unique(at) => {
             let index = table.indexes.get(at)?;
             format!(
-                "UNIQUE {}({})",
+                "UNIQUE {}({}){}",
                 if index.nulls_not_distinct { "NULLS NOT DISTINCT " } else { "" },
-                column_list(table, &index.columns)
+                column_list(table, &index.columns),
+                included_text(table, index)
+            )
+        }
+        ConstraintSource::Exclusion(at) => {
+            let index = table.indexes.get(at)?;
+            let parts: Vec<String> = index_part_texts(snapshot, constraint.table, IndexSource::Secondary(at))
+                .into_iter()
+                .zip(&index.computed.operators)
+                .map(|(part, operator)| format!("{part} WITH {operator}"))
+                .collect();
+            let predicate = index.computed.predicate.as_ref().map_or_else(String::new, |part| {
+                format!(" WHERE ({})", deparse::policy_condition_text(snapshot, constraint.table, &part.text))
+            });
+            format!(
+                "EXCLUDE USING {} ({}){}{predicate}",
+                index.method.name(),
+                parts.join(", "),
+                included_text(table, index)
             )
         }
         ConstraintSource::Check(at) => format!(
@@ -609,6 +627,10 @@ pub(crate) fn constraint_definition(
             if let Some(delete) = action(key.on_delete) {
                 shown.push_str(" ON DELETE ");
                 shown.push_str(delete);
+                let set = table.delete_columns(key);
+                if !set.is_empty() {
+                    shown.push_str(&format!(" ({})", column_list(table, &set)));
+                }
             }
             if key.deferrable {
                 shown.push_str(" DEFERRABLE");
@@ -645,56 +667,28 @@ pub(crate) fn index_definition(
         return None;
     };
     let owner = snapshot.relations.get(*table)?.table()?;
-    let columns = index_columns(owner, *index);
     if column > 0 {
         let position = usize::try_from(column - 1).ok()?;
-        let at = columns.get(position)?;
-        return owner.columns.get(*at).map(|found| quote_ident(&found.name));
+        if let IndexSource::Secondary(at) = index
+            && let Some(part) = owner.indexes.get(*at).and_then(|found| found.expression_at(position))
+        {
+            return Some(deparse::index_part_text(snapshot, *table, part));
+        }
+        return super::relations::index_parts(owner, *index)
+            .get(position)
+            .map(|found| quote_ident(&found.name));
     }
     let table_name = if pretty {
         snapshot.display_name(*table)
     } else {
         snapshot.qualified_name(*table)
     };
-    let sort_options = index_sort_options(owner, *index);
-    let keys: Vec<String> = columns
-        .iter()
-        .enumerate()
-        .filter_map(|(position, at)| {
-            let column = owner.columns.get(*at)?;
-            let descending = sort_options.is_descending(position);
-            let nulls_first = sort_options.has_nulls_first(position);
-            let order = match (descending, nulls_first) {
-                (false, false) | (true, true) => "",
-                (false, true) => " NULLS FIRST",
-                (true, false) => " NULLS LAST",
-            };
-            let collation = match index {
-                IndexSource::Secondary(at) => owner
-                    .indexes
-                    .get(*at)
-                    .and_then(|found| found.collations.get(position).cloned().flatten()),
-                IndexSource::Primary => None,
-            };
-            let operator_class = match index {
-                IndexSource::Secondary(at) => owner
-                    .indexes
-                    .get(*at)
-                    .and_then(|found| found.operator_class_at(position))
-                    .filter(|class| !snapshot.is_default_operator_class(class)),
-                IndexSource::Primary => None,
-            };
-            Some(format!(
-                "{}{}{}{}{order}",
-                quote_ident(&column.name),
-                collation.map_or_else(String::new, |name| format!(" COLLATE \"{}\"", name.replace('"', "\"\""))),
-                operator_class.map_or_else(String::new, |name| format!(" {name}")),
-                if descending { " DESC" } else { "" }
-            ))
-        })
-        .collect();
+    let secondary = match index {
+        IndexSource::Primary => None,
+        IndexSource::Secondary(at) => owner.indexes.get(*at),
+    };
     Some(format!(
-        "CREATE {}INDEX {} ON {table_name} USING {} ({}){}",
+        "CREATE {}INDEX {} ON {table_name} USING {} ({}){}{}{}",
         if index_is_unique(owner, *index) {
             "UNIQUE "
         } else {
@@ -702,7 +696,62 @@ pub(crate) fn index_definition(
         },
         quote_ident(&entry.name),
         index_method(owner, *index).name(),
-        keys.join(", "),
-        if super::relations::index_nulls_not_distinct(owner, *index) { " NULLS NOT DISTINCT" } else { "" }
+        index_part_texts(snapshot, *table, *index).join(", "),
+        secondary.map_or_else(String::new, |found| included_text(owner, found)),
+        if super::relations::index_nulls_not_distinct(owner, *index) { " NULLS NOT DISTINCT" } else { "" },
+        secondary
+            .and_then(|found| found.computed.predicate.as_ref())
+            .map_or_else(String::new, |part| format!(
+                " WHERE {}",
+                deparse::policy_condition_text(snapshot, *table, &part.text)
+            ))
     ))
+}
+
+fn included_text(table: &crate::encoding::TableDefinition, index: &crate::encoding::IndexDefinition) -> String {
+    if index.computed.included.is_empty() {
+        String::new()
+    } else {
+        format!(" INCLUDE ({})", column_list(table, &index.computed.included))
+    }
+}
+
+/// Each key part of an index as `CREATE INDEX` lists it, with its collation, operator class and
+/// order.
+fn index_part_texts(snapshot: &CatalogSnapshot, table_at: usize, index: IndexSource) -> Vec<String> {
+    let Some(owner) = snapshot.relations.get(table_at).and_then(|entry| entry.table()) else {
+        return Vec::new();
+    };
+    let sort_options = index_sort_options(owner, index);
+    let secondary = match index {
+        IndexSource::Primary => None,
+        IndexSource::Secondary(at) => owner.indexes.get(at),
+    };
+    index_columns(owner, index)
+        .iter()
+        .enumerate()
+        .filter_map(|(position, at)| {
+            let name = match secondary.and_then(|found| found.expression_at(position)) {
+                Some(part) => deparse::index_part_text(snapshot, table_at, part),
+                None => quote_ident(&owner.columns.get(*at)?.name),
+            };
+            let descending = sort_options.is_descending(position);
+            let nulls_first = sort_options.has_nulls_first(position);
+            let order = match (descending, nulls_first) {
+                (false, false) | (true, true) => "",
+                (false, true) => " NULLS FIRST",
+                (true, false) => " NULLS LAST",
+            };
+            let collation = secondary.and_then(|found| found.collations.get(position).cloned().flatten());
+            let operator_class = secondary
+                .and_then(|found| found.operator_class_at(position))
+                .filter(|class| !snapshot.is_default_operator_class(class));
+            Some(format!(
+                "{name}{}{}{}{order}",
+                collation.map_or_else(String::new, |name| format!(" COLLATE \"{}\"", name.replace('"', "\"\""))),
+                operator_class.map_or_else(String::new, |name| format!(" {name}")),
+                if descending { " DESC" } else { "" }
+            ))
+        })
+        .collect()
 }

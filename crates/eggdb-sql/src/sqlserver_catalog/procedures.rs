@@ -1133,7 +1133,7 @@ fn special_columns(scope: &Scope<'_>, arguments: &Arguments) -> QueryResult {
             table
                 .indexes
                 .iter()
-                .find(|index| index.unique)
+                .find(|index| index.is_unique_key())
                 .map_or(&[][..], |index| index.columns.as_slice())
         } else {
             &table.primary_key
@@ -1612,7 +1612,7 @@ fn constraint_rows(scope: &Scope<'_>, object: &SqlServerObject) -> Vec<Vec<Value
                         &constraint.name,
                         column_names(&table.primary_key),
                     )),
-                    ConstraintSource::Unique(position) => rows.push(not_applicable_row(
+                    ConstraintSource::Unique(position) | ConstraintSource::Exclusion(position) => rows.push(not_applicable_row(
                         "UNIQUE (non-clustered)".to_owned(),
                         &constraint.name,
                         column_names(index_columns(table, IndexSource::Secondary(position))),

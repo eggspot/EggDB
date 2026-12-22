@@ -209,7 +209,7 @@ fn is_discrete(type_oid: u32) -> bool {
     builtin(type_oid).is_some_and(|range| range.discrete)
 }
 
-fn subtype_of(type_oid: u32) -> SqlResult<SqlType> {
+pub(crate) fn subtype_of(type_oid: u32) -> SqlResult<SqlType> {
     crate::user_types::range_subtype(type_oid)
         .ok_or_else(|| crate::encoding::corrupt("range type definition"))
 }
@@ -218,7 +218,7 @@ fn range_value(range: RangeValue) -> Value {
     Value::Defined(Box::new(DefinedValue::Range(range)))
 }
 
-fn range_of(value: &Value) -> Option<&RangeValue> {
+pub(crate) fn range_of(value: &Value) -> Option<&RangeValue> {
     match value {
         Value::Defined(defined) => match defined.as_ref() {
             DefinedValue::Range(range) => Some(range),

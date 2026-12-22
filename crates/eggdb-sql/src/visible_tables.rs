@@ -776,8 +776,8 @@ impl NarrowedWrites {
             .cloned()
             .collect();
         let mut tied = Vec::new();
-        for index in maintained.iter().filter(|index| index.unique) {
-            tied.extend(kept_among(&index.columns));
+        for index in maintained.iter().filter(|index| index.unique || index.is_exclusion()) {
+            tied.extend(kept_among(&index.columns_read(full)));
         }
         for key in &full.foreign_keys {
             if key.columns.iter().any(|at| hidden.contains(at)) {
@@ -1042,7 +1042,14 @@ fn narrowed_insert(
     if writes
         .maintained
         .iter()
-        .any(|index| index.unique && unchecked(&index.columns))
+        .any(|index| {
+            if index.is_unique_key() {
+                unchecked(&index.columns)
+            } else {
+                (index.unique || index.is_exclusion())
+                    && index.columns_read(full).iter().any(|at| writes.hidden.contains(at))
+            }
+        })
     {
         return Ok(Err(Refusal::HiddenInsert {
             table,
@@ -1157,9 +1164,10 @@ fn without_column(table: &TableDefinition, removed: usize) -> TableDefinition {
         .indexes
         .iter()
         .filter_map(|index| {
-            shifted(&index.columns, removed).map(|columns| IndexDefinition {
-                columns,
-                ..index.clone()
+            index.with_columns_moved(table, &|column| match column.cmp(&removed) {
+                std::cmp::Ordering::Less => Some(column),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(column - 1),
             })
         })
         .collect();

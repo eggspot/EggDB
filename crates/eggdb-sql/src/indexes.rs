@@ -7,6 +7,7 @@ use crate::encoding::{
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
+use crate::index_expressions::KeyValues;
 use crate::memory::WorkMemory;
 use crate::operator_classes::{OrderedColumn, OwnOrder, orders_for, push_label};
 use crate::session::QueryResult;
@@ -23,19 +24,29 @@ pub(crate) fn column_types<'a>(
     index: &'a IndexDefinition,
 ) -> impl Iterator<Item = SqlType> + Clone + 'a {
     let inverted = !index.inverted.is_empty();
-    let kept = if inverted { 1 } else { index.columns.len() };
-    index.columns.iter().enumerate().take(kept).map(move |(position, &column)| {
-        let labelled = index.own_orders.get(position).is_some_and(Option::is_some);
-        if inverted || labelled || index.collations.get(position).is_some_and(Option::is_some) {
-            SqlType::Bytea
-        } else {
-            table.columns[column].sql_type
-        }
-    })
+    let exclusion = if index.is_exclusion() { crate::exclusion::kept_types(table, index) } else { Vec::new() };
+    let kept = match () {
+        () if index.is_exclusion() => 0,
+        () if inverted => 1,
+        () => index.columns.len(),
+    };
+    (0..kept)
+        .map(move |position| {
+            let labelled = index.own_orders.get(position).is_some_and(Option::is_some);
+            if inverted || labelled || index.collations.get(position).is_some_and(Option::is_some) {
+                SqlType::Bytea
+            } else {
+                part_type(table, index, position)
+            }
+        })
+        .chain(exclusion)
+}
+
+fn part_type(table: &TableDefinition, index: &IndexDefinition, position: usize) -> SqlType {
+    index.key_column(table, position).map_or(SqlType::Bytea, |column| column.sql_type)
 }
 
 fn push_column_key(key: &mut Vec<u8>, table: &TableDefinition, index: &IndexDefinition, position: usize, value: &Value) {
-    let column = index.columns[position];
     match (index.collation_at(position), value) {
         (Some(_), Value::Null) => encode_column_key(key, value, SqlType::Bytea),
         (Some(collation), value) => {
@@ -45,21 +56,21 @@ fn push_column_key(key: &mut Vec<u8>, table: &TableDefinition, index: &IndexDefi
                 .unwrap_or_default();
             encode_column_key(key, &Value::Bytea(crate::collations::index_key(&text, collation)), SqlType::Bytea);
         }
-        (None, value) => encode_column_key(key, value, table.columns[column].sql_type),
+        (None, value) => encode_column_key(key, value, part_type(table, index, position)),
     }
 }
 
-/// The key every entry of `row` in `index` starts with, given the label of each value in a user's
+/// The key every entry with `values` in `index` starts with, given the label of each value in a user's
 /// order; `None` when `label` finds none for one of them.
 fn labelled_prefix(
     table: &TableDefinition,
     index: &IndexDefinition,
-    row: &[Value],
+    values: &KeyValues<'_>,
     label: &mut dyn FnMut(&OrderedColumn<'_>, &Value) -> SqlResult<Option<Vec<u8>>>,
 ) -> SqlResult<Option<Vec<u8>>> {
     let mut key = index_prefix(table.id, index.id);
-    for (position, &column) in index.columns.iter().enumerate() {
-        let value = &row[column];
+    for position in 0..index.columns.len() {
+        let value = values.at(position);
         let Some(ordered) = OrderedColumn::of(table, index, position) else {
             push_column_key(&mut key, table, index, position, value);
             continue;
@@ -80,10 +91,10 @@ fn labelled_entry(
     reader: &dyn KeyValueRead,
     table: &TableDefinition,
     index: &IndexDefinition,
-    row: &[Value],
+    values: &KeyValues<'_>,
     row_key: &[u8],
 ) -> SqlResult<Option<Vec<u8>>> {
-    let prefix = labelled_prefix(table, index, row, &mut |ordered, value| ordered.known(reader, value))?;
+    let prefix = labelled_prefix(table, index, values, &mut |ordered, value| ordered.known(reader, value))?;
     Ok(prefix.map(|mut key| {
         key.extend_from_slice(row_key.get(ROW_KEY_PREFIX_LENGTH..).unwrap_or(&[]));
         key
@@ -99,25 +110,29 @@ pub(crate) fn is_entry_of(
     row_key: &[u8],
     entry: &[u8],
 ) -> SqlResult<bool> {
+    let Some(values) = index.key_values(table, row)? else {
+        return Ok(false);
+    };
     if index.has_own_order() {
-        return Ok(labelled_entry(reader, table, index, row, row_key)?.as_deref() == Some(entry));
+        return Ok(labelled_entry(reader, table, index, &values, row_key)?.as_deref() == Some(entry));
     }
-    Ok(entry_key(table, index, row, row_key) == entry)
+    Ok(entry_key(table, index, &values, row_key) == entry)
 }
 
 fn entry_key(
     table: &TableDefinition,
     index: &IndexDefinition,
-    row: &[Value],
+    values: &KeyValues<'_>,
     row_key: &[u8],
 ) -> Vec<u8> {
     let mut key = Vec::with_capacity(ENTRY_KEY_PREFIX_LENGTH + row_key.len() + 16);
-    write_entry_key(&mut key, table, index, row, row_key);
+    write_entry_key(&mut key, table, index, values, row_key);
     key
 }
 
 /// Every entry `index` keeps for `row`: one, or one for each part of its values when the index
-/// is an inverted one. A row that an index in a user's order has not taken in yet has none.
+/// is an inverted one. A row that a partial index leaves out, or that an index in a user's order
+/// has not taken in yet, has none.
 pub(crate) fn entry_keys(
     reader: &dyn KeyValueRead,
     table: &TableDefinition,
@@ -125,12 +140,15 @@ pub(crate) fn entry_keys(
     row: &[Value],
     row_key: &[u8],
 ) -> SqlResult<Vec<Vec<u8>>> {
+    let Some(values) = index.key_values(table, row)? else {
+        return Ok(Vec::new());
+    };
     if index.has_own_order() {
-        Ok(labelled_entry(reader, table, index, row, row_key)?.into_iter().collect())
+        Ok(labelled_entry(reader, table, index, &values, row_key)?.into_iter().collect())
     } else if index.inverted.is_empty() {
-        Ok(vec![entry_key(table, index, row, row_key)])
+        Ok(vec![entry_key(table, index, &values, row_key)])
     } else {
-        crate::inverted_index::entry_keys(table, index, row, row_key)
+        crate::inverted_index::entry_keys(table, index, &values, row_key)
     }
 }
 
@@ -141,11 +159,14 @@ fn put_index_entries(
     row: &[Value],
     row_key: &[u8],
 ) -> SqlResult<()> {
+    let Some(values) = index.key_values(table, row)? else {
+        return Ok(());
+    };
     if index.inverted.is_empty() && !index.has_own_order() {
-        writer.put(&entry_key(table, index, row, row_key), &[])?;
+        writer.put(&entry_key(table, index, &values, row_key), &[])?;
         return Ok(());
     }
-    crate::operator_classes::record_labels(writer, table, index, row)?;
+    crate::operator_classes::record_labels(writer, table, index, &values)?;
     for entry in entry_keys(&*writer, table, index, row, row_key)? {
         writer.put(&entry, &[])?;
     }
@@ -156,13 +177,17 @@ pub(crate) fn write_entry_key(
     key: &mut Vec<u8>,
     table: &TableDefinition,
     index: &IndexDefinition,
-    row: &[Value],
+    values: &KeyValues<'_>,
     row_key: &[u8],
 ) {
     key.clear();
     push_index_prefix(key, table.id, index.id);
-    for (position, &column) in index.columns.iter().enumerate() {
-        push_column_key(key, table, index, position, &row[column]);
+    if index.is_exclusion() {
+        crate::exclusion::push_values(key, table, index, values);
+    } else {
+        for position in 0..index.columns.len() {
+            push_column_key(key, table, index, position, values.at(position));
+        }
     }
     key.extend_from_slice(row_key.get(ROW_KEY_PREFIX_LENGTH..).unwrap_or(&[]));
 }
@@ -197,6 +222,8 @@ pub(crate) fn write_row_key_of_entry(
     Ok(())
 }
 
+/// The key of a stored row that `index`, unique or an exclusion constraint's, keeps from standing
+/// beside `row`.
 pub(crate) fn unique_conflict(
     reader: &dyn KeyValueRead,
     table: &TableDefinition,
@@ -204,10 +231,19 @@ pub(crate) fn unique_conflict(
     row: &[Value],
     own_row_key: &[u8],
 ) -> SqlResult<Option<Vec<u8>>> {
-    if !index.unique || (!index.nulls_not_distinct && index.columns.iter().any(|&column| row[column].is_null())) {
+    if index.is_exclusion() {
+        return crate::exclusion::conflict(reader, table, index, row, own_row_key);
+    }
+    if !index.unique {
         return Ok(None);
     }
-    let Some(start) = labelled_prefix(table, index, row, &mut |ordered, value| ordered.equal(reader, value))? else {
+    let Some(values) = index.key_values(table, row)? else {
+        return Ok(None);
+    };
+    if !index.nulls_not_distinct && values.has_null() {
+        return Ok(None);
+    }
+    let Some(start) = labelled_prefix(table, index, &values, &mut |ordered, value| ordered.equal(reader, value))? else {
         return Ok(None);
     };
     let end = prefix_end(&start);
@@ -284,24 +320,68 @@ pub(crate) fn delete_entries(
 }
 
 fn key_text(table: &TableDefinition, index: &IndexDefinition, row: &[Value]) -> (String, String) {
-    let names: Vec<&str> = index
-        .columns
-        .iter()
-        .map(|&column| table.columns[column].name.as_str())
+    let names: Vec<&str> = (0..index.columns.len())
+        .filter_map(|position| match index.expression_at(position) {
+            Some(expression) => Some(expression.text.as_str()),
+            None => index.key_column(table, position).map(|column| column.name.as_str()),
+        })
         .collect();
-    let values: Vec<String> = index
-        .columns
-        .iter()
-        .map(|&column| row[column].to_text().unwrap_or_else(|| "null".into()))
+    let values = match index.key_values(table, row) {
+        Ok(Some(values)) => values,
+        _ => KeyValues::of_columns(index, row),
+    };
+    let values: Vec<String> = (0..values.len())
+        .map(|position| values.at(position).to_text().unwrap_or_else(|| "null".into()))
         .collect();
     (names.join(", "), values.join(", "))
 }
 
-pub(crate) fn unique_violation(
+/// The error of writing `row` beside the stored row under `other_key`, which `index` keeps apart.
+pub(crate) fn conflict_error(
+    reader: &dyn KeyValueRead,
     table: &TableDefinition,
     index: &IndexDefinition,
     row: &[Value],
+    other_key: &[u8],
 ) -> SqlError {
+    if index.is_exclusion() {
+        return exclusion_error(
+            reader,
+            table,
+            index,
+            (row, other_key),
+            format!("conflicting key value violates exclusion constraint \"{}\"", index.name),
+            "conflicts with existing key",
+        );
+    }
+    unique_violation(table, index, row)
+}
+
+fn exclusion_error(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    (row, other_key): (&[Value], &[u8]),
+    message: String,
+    relation: &str,
+) -> SqlError {
+    let (names, values) = key_text(table, index, row);
+    let error = SqlError::new(SqlState::EXCLUSION_VIOLATION, message).with_table(&table.name);
+    let other = reader
+        .get(other_key)
+        .ok()
+        .flatten()
+        .and_then(|bytes| decode_row(&bytes, &table.columns).ok());
+    match other {
+        Some(other) => {
+            let (_, existing) = key_text(table, index, &other);
+            error.with_detail(format!("Key ({names})=({values}) {relation} ({names})=({existing})."))
+        }
+        None => error,
+    }
+}
+
+fn unique_violation(table: &TableDefinition, index: &IndexDefinition, row: &[Value]) -> SqlError {
     let (names, values) = key_text(table, index, row);
     SqlError::new(
         SqlState::UNIQUE_VIOLATION,
@@ -315,10 +395,22 @@ pub(crate) fn unique_violation(
 }
 
 fn duplicate_in_backfill(
+    reader: &dyn KeyValueRead,
     table: &TableDefinition,
     index: &IndexDefinition,
     row: &[Value],
+    other_key: &[u8],
 ) -> SqlError {
+    if index.is_exclusion() {
+        return exclusion_error(
+            reader,
+            table,
+            index,
+            (row, other_key),
+            format!("could not create exclusion constraint \"{}\"", index.name),
+            "conflicts with key",
+        );
+    }
     let (names, values) = key_text(table, index, row);
     SqlError::new(
         SqlState::UNIQUE_VIOLATION,
@@ -394,7 +486,12 @@ fn generated_name(
     dialect: Dialect,
     constraint: bool,
 ) -> String {
-    let columns: Vec<&str> = spec.columns.iter().map(|name| name.text.as_str()).collect();
+    let columns: Vec<&str> = spec
+        .columns
+        .iter()
+        .chain(&spec.computed.included)
+        .map(|name| name.text.as_str())
+        .collect();
     let stem = match dialect {
         Dialect::MySql => columns.first().copied().unwrap_or("key").to_owned(),
         Dialect::Sqlite => format!(
@@ -406,7 +503,11 @@ fn generated_name(
             "{}_{}_{}",
             crate::schemas::base_name(&table.name),
             columns.join("_"),
-            if constraint { "key" } else { "idx" }
+            match () {
+                () if !spec.computed.operators.is_empty() => "excl",
+                () if constraint => "key",
+                () => "idx",
+            }
         ),
     };
     let candidate = |number: usize| match dialect {
@@ -543,33 +644,56 @@ pub(crate) fn define_index(
     if table.indexes.len() >= MAX_INDEXES {
         return Err(too_many_indexes(table));
     }
-    let mut columns = Vec::with_capacity(spec.columns.len());
-    for name in &spec.columns {
-        let column = table
-            .column_index(&name.text)
-            .ok_or_else(|| missing_column(name, dialect))?;
-        if columns.contains(&column) {
+    let computed = crate::index_expressions::computed_of(table, spec, dialect).map_err(|error| error.at_if_unplaced(spec.position))?;
+    let exclusion = !spec.computed.operators.is_empty();
+    let mut columns: Vec<usize> = Vec::with_capacity(spec.columns.len());
+    let mut types = Vec::with_capacity(spec.columns.len());
+    for (position, name) in spec.columns.iter().enumerate() {
+        let written = spec.computed.expression_at(position);
+        let column = match written {
+            Some(expression) => crate::index_expressions::placeholder_column(table, expression),
+            None => table
+                .column_index(&name.text)
+                .ok_or_else(|| missing_column(name, dialect))?,
+        };
+        let repeated = written.is_none()
+            && !exclusion
+            && columns
+                .iter()
+                .enumerate()
+                .any(|(earlier, &known)| known == column && spec.computed.expression_at(earlier).is_none());
+        if repeated {
             return Err(SqlError::new(
                 SqlState::DUPLICATE_COLUMN,
                 format!("column \"{}\" appears twice in index definition", name.text),
             )
             .at(name.position));
         }
-        if spec.method.is_searched() && own_orders.get(columns.len()).is_none_or(Option::is_none) {
-            check_orderable(table.columns[column].sql_type, name.position)?;
+        let expression = computed.expressions.get(position).and_then(Option::as_ref);
+        let sql_type = expression.map_or(table.columns[column].sql_type, |expression| expression.column.sql_type);
+        if spec.method.is_searched() && own_orders.get(position).is_none_or(Option::is_none) {
+            check_orderable(sql_type, name.position)?;
         }
-        check_trigram_class(spec, columns.len(), table.columns[column].sql_type, name.position)?;
+        check_trigram_class(spec, position, sql_type, name.position)?;
+        if let Some(operator) = spec.computed.operators.get(position) {
+            crate::exclusion::check_part(operator, spec.method, sql_type, name.position)?;
+        }
         columns.push(column);
+        types.push(sql_type);
     }
-    let inverted = columns
-        .iter()
-        .enumerate()
-        .map(|(position, &column)| {
-            let class = spec.operator_classes.get(position).and_then(Option::as_deref);
-            crate::inverted_index::InvertedKind::of(spec.method, class, table.columns[column].sql_type)
-        })
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default();
+    let inverted = if exclusion {
+        Vec::new()
+    } else {
+        types
+            .iter()
+            .enumerate()
+            .map(|(position, &sql_type)| {
+                let class = spec.operator_classes.get(position).and_then(Option::as_deref);
+                crate::inverted_index::InvertedKind::of(spec.method, class, sql_type)
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    };
     crate::generated_columns::virtual_index_refused(table, &columns)
         .map_err(|error| error.at(spec.position))?;
     let given = match (&spec.name, dialect) {
@@ -600,13 +724,14 @@ pub(crate) fn define_index(
         backs_unique_constraint: spec.unique && (constraint || dialect == Dialect::MySql),
         building: false,
         nulls_not_distinct: spec.unique && spec.nulls_not_distinct,
-        collations: if spec.method == IndexMethod::BTree && spec.collations.iter().any(Option::is_some) {
+        collations: if !exclusion && spec.method == IndexMethod::BTree && spec.collations.iter().any(Option::is_some) {
             spec.collations.iter().cloned().chain(std::iter::repeat(None)).take(spec.columns.len()).collect()
         } else {
             Vec::new()
         },
         inverted,
-        own_orders,
+        own_orders: if exclusion { Vec::new() } else { own_orders },
+        computed,
     });
     Ok(table.indexes.len() - 1)
 }
@@ -638,8 +763,8 @@ fn backfill(
         start.push(0);
         let full = batch.len() == BACKFILL_BATCH;
         for (key, row) in &batch {
-            if unique_conflict(writer, table, index, row, key)?.is_some() {
-                return Err(duplicate_in_backfill(table, index, row));
+            if let Some(other) = unique_conflict(writer, table, index, row, key)? {
+                return Err(duplicate_in_backfill(&*writer, table, index, row, &other));
             }
             put_index_entries(writer, table, index, row, key)?;
         }
@@ -737,8 +862,8 @@ pub(crate) fn backfill_online_step(
     })?;
     let done = batch.len() < ONLINE_BACKFILL_ROWS;
     for (key, row) in &batch {
-        if unique_conflict(writer, &table, &index, row, key)?.is_some() {
-            return Err(duplicate_in_backfill(&table, &index, row));
+        if let Some(other) = unique_conflict(writer, &table, &index, row, key)? {
+            return Err(duplicate_in_backfill(&*writer, &table, &index, row, &other));
         }
         put_index_entries(writer, &table, &index, row, key)?;
     }
@@ -1171,6 +1296,15 @@ pub(crate) fn delete_every_index_entry(
     delete_index_entries(writer, &prefix, &prefix_end(&prefix))
 }
 
+fn needed_by_constraint(table: &TableDefinition, index: &str) -> SqlError {
+    let shown = crate::schemas::base_name(&table.name);
+    SqlError::new(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        format!("cannot drop index {index} because constraint {index} on table {shown} requires it"),
+    )
+    .with_hint(format!("You can drop constraint {index} on table {shown} instead."))
+}
+
 pub(crate) fn drop_index(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
@@ -1238,6 +1372,18 @@ pub(crate) fn drop_index(
             return Err(index_missing(name, dialect));
         };
         let index_id = definition.indexes[position].id;
+        if dialect == Dialect::PostgreSql && !drop.with_constraint {
+            if definition.indexes[position].is_constraint() {
+                return Err(needed_by_constraint(&definition, &definition.indexes[position].name).at(name.position));
+            }
+            let (notices, current) =
+                crate::alter::release_index_dependents(writer, tables, &definition, position, drop.cascade)?;
+            result.notices.extend(notices);
+            definition = current;
+        }
+        let Some(position) = definition.indexes.iter().position(|index| index.id == index_id) else {
+            return Err(index_missing(name, dialect));
+        };
         crate::partition_indexes::before_drop(
             writer,
             tables,
@@ -1292,7 +1438,7 @@ pub(crate) fn check_indexes(reader: &dyn KeyValueRead) -> SqlResult<IndexCheck> 
                 let row = decode_row(bytes, &table.columns)?;
                 for (index, expected) in table.indexes.iter().zip(&mut expected) {
                     let entries = entry_keys(reader, &table, index, &row, key)?;
-                    if entries.is_empty() && index.has_own_order() {
+                    if entries.is_empty() && index.has_own_order() && index.takes(&table, &row)? {
                         failure = Some(index_damaged(&table, index, "has no place for a value of a row"));
                         return Ok(false);
                     }

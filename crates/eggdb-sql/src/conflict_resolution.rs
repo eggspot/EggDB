@@ -69,9 +69,9 @@ struct ConflictingRow {
 }
 
 impl ConflictingRow {
-    fn error(&self, table: &TableDefinition, row: &[Value]) -> SqlError {
+    fn error(&self, reader: &dyn KeyValueRead, table: &TableDefinition, row: &[Value]) -> SqlError {
         match self.index.and_then(|position| table.indexes.get(position)) {
-            Some(index) => indexes::unique_violation(table, index, row),
+            Some(index) => indexes::conflict_error(reader, table, index, row, &self.row_key),
             None => execute::duplicate_key(table, row),
         }
     }
@@ -154,7 +154,7 @@ pub(crate) fn write_updated_rows_resolving_conflicts(
                 | ConflictResolution::Rollback => {
                     stopped = conflicts
                         .first()
-                        .map(|conflict| conflict.error(table, new_row));
+                        .map(|conflict| conflict.error(&*writer, table, new_row));
                     break;
                 }
             }

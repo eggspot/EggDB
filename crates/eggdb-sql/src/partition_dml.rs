@@ -434,7 +434,9 @@ pub(crate) fn furthest_in_table(
         return Ok(None);
     };
     if let Some(index) = table.indexes.iter().find(|index| {
-        index.columns.first() == Some(&column)
+        index.is_over_columns()
+            && !index.building
+            && index.columns.first() == Some(&column)
             && index.method == IndexMethod::BTree
             && index.sort_options.is_default()
             && !index.has_collations()

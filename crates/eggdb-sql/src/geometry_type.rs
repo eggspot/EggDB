@@ -148,6 +148,7 @@ pub(crate) fn typmod_check(
         not_valid: false,
         no_inherit: false,
         nulls_not_distinct: false,
+        included: Vec::new(),
     }))
 }
 

@@ -557,8 +557,8 @@ fn create_and_drop_table_follow_postgresql() {
         "22023"
     );
     assert_eq!(
-        state(&mut session, "CREATE TABLE u (a int, EXCLUDE (a WITH =))"),
-        "0A000"
+        state(&mut session, "CREATE TABLE u (a int, EXCLUDE (a WITH <))"),
+        "42809"
     );
     assert_eq!(state(&mut session, "CREATE INDEX i ON t (nosuch)"), "42703");
     assert_eq!(

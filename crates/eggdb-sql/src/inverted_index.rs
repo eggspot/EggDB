@@ -12,6 +12,7 @@ use crate::eval::{Evaluator, Scope, check_columns};
 use crate::indexes::{ROW_KEY_PREFIX_LENGTH, row_key_of_entry};
 use crate::json::{Json, Node};
 use crate::numeric::Numeric;
+use crate::index_expressions::KeyValues;
 use crate::plan::{KeyedRowVisitor, column_of};
 use crate::regex::{CaseSensitivity, Outline};
 use crate::store::{KeyValueRead, ScanDirection};
@@ -247,13 +248,16 @@ fn push_part(key: &mut Vec<u8>, part: &[u8]) {
     encode_column_key(key, &Value::Bytea(part.to_vec()), SqlType::Bytea);
 }
 
-/// The entries of the inverted `index` for `row`: one for each distinct part of its values.
-pub(crate) fn entry_keys(table: &TableDefinition, index: &IndexDefinition, row: &[Value], row_key: &[u8]) -> SqlResult<Vec<Vec<u8>>> {
+/// The entries of the inverted `index` for a row with `values`: one for each distinct part of them.
+pub(crate) fn entry_keys(
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    values: &KeyValues<'_>,
+    row_key: &[u8],
+) -> SqlResult<Vec<Vec<u8>>> {
     let mut parts = BTreeSet::new();
-    for (position, (&column, &kind)) in index.columns.iter().zip(&index.inverted).enumerate() {
-        if let Some(value) = row.get(column) {
-            value_keys(kind, position, value, &mut parts)?;
-        }
+    for (position, &kind) in index.inverted.iter().enumerate() {
+        value_keys(kind, position, values.at(position), &mut parts)?;
     }
     let suffix = row_key.get(ROW_KEY_PREFIX_LENGTH..).unwrap_or(&[]);
     Ok(parts

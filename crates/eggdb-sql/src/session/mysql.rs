@@ -149,14 +149,17 @@ fn create_statement(table: &TableSchema, constraints: &[String]) -> String {
                     .is_some_and(|order| order.descending);
                 format!(
                     "{}{}",
-                    backticked(name),
+                    match index.expressions.get(position) {
+                        Some(Some(expression)) => format!("({expression})"),
+                        _ => backticked(name),
+                    },
                     if descending { " DESC" } else { "" }
                 )
             })
             .collect();
         lines.push(format!(
             "  {}KEY {} ({})",
-            if index.unique { "UNIQUE " } else { "" },
+            if index.unique && index.predicate.is_none() { "UNIQUE " } else { "" },
             backticked(&index.name),
             columns.join(",")
         ));
@@ -813,7 +816,7 @@ fn column_key(table: &TableSchema, column: &str) -> &'static str {
     let leading = |unique: bool| {
         table.indexes.iter().any(|index| {
             index.columns.first().is_some_and(|first| first == column)
-                && (!unique || index.unique && index.columns.len() == 1)
+                && (!unique || index.unique && index.predicate.is_none() && index.columns.len() == 1)
         })
     };
     if leading(true) {
@@ -856,23 +859,27 @@ fn index_columns() -> Vec<OutputColumn> {
 
 fn index_rows(table: &TableSchema) -> Vec<Vec<Value>> {
     let primary_orders: &[crate::schema::IndexColumnOrder] = &[];
+    let no_expressions: &[Option<String>] = &[];
     let primary = (!table.primary_key.is_empty()).then_some((
         "PRIMARY",
         true,
         &table.primary_key,
         primary_orders,
+        no_expressions,
     ));
     let keys = primary.into_iter().chain(table.indexes.iter().map(|index| {
         (
             index.name.as_str(),
-            index.unique,
+            index.unique && index.predicate.is_none(),
             &index.columns,
             index.orders.as_slice(),
+            index.expressions.as_slice(),
         )
     }));
     let mut rows = Vec::new();
-    for (name, unique, columns, orders) in keys {
+    for (name, unique, columns, orders, expressions) in keys {
         for (position, column) in columns.iter().enumerate() {
+            let expression = expressions.get(position).and_then(Option::as_ref);
             let descending = orders.get(position).is_some_and(|order| order.descending);
             let nullable = table
                 .columns
@@ -885,7 +892,7 @@ fn index_rows(table: &TableSchema) -> Vec<Vec<Value>> {
                 Value::BigInt(i64::from(!unique)),
                 text(name),
                 Value::BigInt(position as i64 + 1),
-                text(column),
+                if expression.is_some() { Value::Null } else { text(column) },
                 text(if descending { "D" } else { "A" }),
                 Value::Null,
                 Value::Null,
@@ -895,7 +902,7 @@ fn index_rows(table: &TableSchema) -> Vec<Vec<Value>> {
                 text(""),
                 text(""),
                 text("YES"),
-                Value::Null,
+                expression.map_or(Value::Null, |expression| text(expression)),
             ]);
         }
     }

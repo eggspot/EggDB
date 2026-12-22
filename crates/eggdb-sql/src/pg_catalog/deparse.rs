@@ -111,6 +111,63 @@ pub(crate) fn policy_condition_text(
         .map_or_else(|| condition.to_owned(), |node| enclosed(&node))
 }
 
+/// An expression of an index as `pg_get_indexdef` shows it: a function call as it is, anything
+/// else within parentheses.
+pub(crate) fn index_part_text(
+    snapshot: &CatalogSnapshot,
+    table_at: usize,
+    part: &crate::index_expressions::IndexExpression,
+) -> String {
+    let shown = index_expression_text(snapshot, table_at, part);
+    if matches!(part.parsed().map(|expr| &expr.kind), Ok(ExprKind::Function { .. })) && is_one_call(&shown) {
+        shown
+    } else {
+        format!("({shown})")
+    }
+}
+
+/// An expression of an index as `pg_get_expr` shows it.
+pub(crate) fn index_expression_text(
+    snapshot: &CatalogSnapshot,
+    table_at: usize,
+    part: &crate::index_expressions::IndexExpression,
+) -> String {
+    let table = snapshot
+        .relations
+        .get(table_at)
+        .and_then(|entry| entry.table())
+        .filter(|_| part.dialect == Dialect::PostgreSql);
+    let node = table.and_then(|table| Deparser { table, snapshot }.check_node(&part.text));
+    match node {
+        Some(node @ (Node::Atom(_) | Node::Enclosed(_) | Node::Cast { .. } | Node::Array { .. })) => node.print(),
+        Some(node) => enclosed(&node),
+        None => part.text.clone(),
+    }
+}
+
+fn is_one_call(text: &str) -> bool {
+    let Some(open) = text.find('(') else {
+        return false;
+    };
+    let named = text[..open].chars().all(|letter| letter.is_alphanumeric() || matches!(letter, '_' | '.' | '"'));
+    let mut depth = 0_i32;
+    let mut quoted = false;
+    for (at, letter) in text.char_indices().skip_while(|(at, _)| *at < open) {
+        match letter {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    return named && at + 1 == text.len();
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn enclosed(node: &Node) -> String {
     match node {
         Node::Enclosed(text) => text.clone(),

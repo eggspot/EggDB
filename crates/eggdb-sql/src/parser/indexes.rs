@@ -1,10 +1,11 @@
 use super::Parser;
 use crate::ast::{
-    Reindex, ReindexTarget,
-    CreateIndex, DropIndex, Explain, ExplainStyle, IndexSpec, Name, PlanTableTarget, Statement,
+    ConstraintKind, CreateIndex, DropIndex, Explain, ExplainStyle, ExprKind, IndexSpec, Literal, Name,
+    PlanTableTarget, Reindex, ReindexTarget, Statement,
 };
 use crate::encoding::{IndexMethod, SortOptions};
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::{ComputedSpec, ExpressionSpec};
 use crate::lexer::TokenKind;
 
 pub(super) struct IndexColumns {
@@ -12,11 +13,32 @@ pub(super) struct IndexColumns {
     pub(super) sort_options: SortOptions,
     pub(super) collations: Vec<Option<String>>,
     pub(super) operator_classes: Vec<Option<String>>,
+    expressions: Vec<Option<ExpressionSpec>>,
+    operators: Vec<String>,
     order_written: bool,
     nulls_order_written: bool,
 }
 
+/// One element of an index's list of columns, before its collation and order.
+struct IndexElement {
+    name: Name,
+    expression: Option<ExpressionSpec>,
+    collation: Option<String>,
+}
+
 impl IndexColumns {
+    /// Refuses expressions, which the key of a constraint cannot have.
+    fn check_plain(&self) -> SqlResult<()> {
+        match self.expressions.iter().flatten().next() {
+            Some(expression) => Err(SqlError::syntax(
+                "a PRIMARY KEY or UNIQUE constraint can only name columns",
+                expression.position,
+            )
+            .with_hint("Use CREATE UNIQUE INDEX for an expression.")),
+            None => Ok(()),
+        }
+    }
+
     fn refusal_for(&self, method: IndexMethod, unique: bool) -> Option<&'static str> {
         if unique {
             Some("unique indexes")
@@ -109,7 +131,8 @@ impl Parser<'_> {
         } else {
             IndexMethod::BTree
         };
-        let columns = self.ordered_index_column_list(unique)?;
+        let columns = self.index_elements(unique, false)?;
+        let included = self.included_columns(method)?;
         if method == IndexMethod::Hash
             && let Some(refused) = columns.hash_refusal(unique)
         {
@@ -128,6 +151,7 @@ impl Parser<'_> {
         }
         let nulls_not_distinct = self.nulls_distinctness()?;
         let tail_start = self.at;
+        let mut predicate = None;
         if self.sqlserver() {
             self.sqlserver_index_tail(unique, &columns.names)?;
             online |= self.words_since(tail_start).windows(2).any(|pair| pair[0] == "online" && pair[1] == "on");
@@ -135,7 +159,9 @@ impl Parser<'_> {
             self.skip_physical_properties()?;
             online |= self.words_since(tail_start).iter().any(|word| word == "online");
         } else {
-            online |= self.index_tail()?;
+            let (online_build, condition) = self.index_tail()?;
+            online |= online_build;
+            predicate = condition;
         }
         let name = match name {
             Some(name) if self.oracle() => Some(self.oracle_index_name(name, &table)?),
@@ -152,6 +178,12 @@ impl Parser<'_> {
                 position,
                 method,
                 sort_options: columns.sort_options,
+                computed: ComputedSpec {
+                    expressions: columns.expressions,
+                    predicate,
+                    included,
+                    operators: Vec::new(),
+                },
             },
             table,
             only,
@@ -165,6 +197,111 @@ impl Parser<'_> {
                 )
             }),
         }))
+    }
+
+    /// `INCLUDE (column, ...)` after the columns of an index or a unique constraint.
+    pub(super) fn included_columns(&mut self, method: IndexMethod) -> SqlResult<Vec<Name>> {
+        if !self.postgresql() || !self.is_word("include") {
+            return Ok(Vec::new());
+        }
+        self.at += 1;
+        if matches!(method, IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Brin) {
+            return Err(SqlError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("access method \"{}\" does not support included columns", method.name()),
+            ));
+        }
+        self.expect(&TokenKind::LeftParen)?;
+        let mut names = Vec::new();
+        loop {
+            if self.peek_kind() == &TokenKind::LeftParen || self.peek_kind_at(1) == &TokenKind::LeftParen {
+                return Err(self.not_supported("expressions are not supported in included columns, which"));
+            }
+            names.push(self.name()?);
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok(names)
+    }
+
+    fn index_predicate(&mut self) -> SqlResult<ExpressionSpec> {
+        let position = self.position();
+        let expr = self.expression()?;
+        Ok(ExpressionSpec {
+            text: self.slice(position, self.previous_end()),
+            expr,
+            position,
+        })
+    }
+
+    /// The body of an `EXCLUDE` constraint, from `EXCLUDE` to its `WHERE`.
+    pub(super) fn exclusion_constraint(&mut self, name: Option<Name>, position: usize) -> SqlResult<IndexSpec> {
+        self.expect_word("exclude")?;
+        let method = if self.is_word("using") { self.index_method()? } else { IndexMethod::Gist };
+        let columns = self.index_elements(false, true)?;
+        let included = self.included_columns(method)?;
+        if method == IndexMethod::Hash
+            && let Some(refused) = columns.hash_refusal(false)
+        {
+            return Err(SqlError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("access method \"hash\" does not support {refused}"),
+            ));
+        }
+        if self.is_word("with") {
+            self.storage_parameters()?;
+        }
+        if self.is_word("using") && self.is_word_at(1, "index") && self.is_word_at(2, "tablespace") {
+            self.at += 3;
+            let space = self.name()?;
+            self.check_tablespace(&space)?;
+        }
+        let predicate = if self.take_word("where") {
+            self.expect(&TokenKind::LeftParen)?;
+            let predicate = self.index_predicate()?;
+            self.expect(&TokenKind::RightParen)?;
+            Some(predicate)
+        } else {
+            None
+        };
+        let tail = self.constraint_tail()?;
+        if tail.deferrable == Some(true) || tail.initially_deferred {
+            return Err(self.not_supported("a deferrable exclusion constraint").at(position));
+        }
+        if tail.not_valid {
+            return Err(SqlError::syntax("EXCLUDE constraints cannot be marked NOT VALID", position));
+        }
+        Ok(IndexSpec {
+            name,
+            unique: false,
+            nulls_not_distinct: false,
+            collations: columns.collations,
+            operator_classes: columns.operator_classes,
+            columns: columns.names,
+            position,
+            method,
+            sort_options: SortOptions::default(),
+            computed: ComputedSpec {
+                expressions: columns.expressions,
+                predicate,
+                included,
+                operators: columns.operators,
+            },
+        })
+    }
+
+    pub(super) fn exclusion_kind(&mut self, position: usize) -> SqlResult<ConstraintKind> {
+        Ok(ConstraintKind::Exclude(Box::new(self.exclusion_constraint(None, position)?)))
+    }
+
+    fn exclusion_operator(&mut self) -> SqlResult<String> {
+        self.expect_word("with")?;
+        let position = self.position();
+        let symbol = self.operator_symbol()?;
+        crate::exclusion::check_operator(&symbol, position)?;
+        Ok(symbol)
     }
 
     pub(super) fn reindex(&mut self) -> SqlResult<Statement> {
@@ -281,7 +418,26 @@ impl Parser<'_> {
         Ok(true)
     }
 
-    fn index_tail(&mut self) -> SqlResult<bool> {
+    fn storage_parameters(&mut self) -> SqlResult<()> {
+        self.expect_word("with")?;
+        self.expect(&TokenKind::LeftParen)?;
+        loop {
+            let parameter = self.label()?.to_ascii_lowercase();
+            if !BTREE_STORAGE_PARAMETERS.contains(&parameter.as_str()) {
+                return Err(self.not_supported(&format!("the index storage parameter {parameter}")));
+            }
+            if self.take_operator("=") {
+                self.expression()?;
+            }
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen)
+    }
+
+    /// What follows an index's columns: whether to build it online, and a partial index's predicate.
+    fn index_tail(&mut self) -> SqlResult<(bool, Option<ExpressionSpec>)> {
         let mut algorithm = None;
         let mut lock = None;
         loop {
@@ -289,23 +445,13 @@ impl Parser<'_> {
                 self.index_options_mysql()?;
             } else if self.mysql_online_option(&mut algorithm, &mut lock)? {
                 continue;
+            } else if self.postgresql() && self.take_word("where") {
+                let predicate = self.index_predicate()?;
+                return Ok((false, Some(predicate)));
             } else if self.is_word("where") && !self.mysql() && !self.oracle() {
                 return Err(self.not_supported("partial indexes (CREATE INDEX ... WHERE)"));
             } else if self.postgresql() && self.is_word("with") && self.peek_kind_at(1) == &TokenKind::LeftParen {
-                self.at += 2;
-                loop {
-                    let parameter = self.label()?.to_ascii_lowercase();
-                    if !BTREE_STORAGE_PARAMETERS.contains(&parameter.as_str()) {
-                        return Err(self.not_supported(&format!("the index storage parameter {parameter}")));
-                    }
-                    if self.take_operator("=") {
-                        self.expression()?;
-                    }
-                    if !self.take(&TokenKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect(&TokenKind::RightParen)?;
+                self.storage_parameters()?;
             } else if self.postgresql() && self.is_word("tablespace") {
                 self.at += 1;
                 let space = self.name()?;
@@ -317,7 +463,7 @@ impl Parser<'_> {
             {
                 return Err(self.not_supported("index options"));
             } else {
-                return Ok(mysql_online(algorithm.as_deref(), lock.as_deref()));
+                return Ok((mysql_online(algorithm.as_deref(), lock.as_deref()), None));
             }
         }
     }
@@ -341,7 +487,83 @@ impl Parser<'_> {
         Ok(self.ordered_index_column_list(unique)?.names)
     }
 
+    /// The columns of a key or a constraint, which can't be expressions.
     pub(super) fn ordered_index_column_list(&mut self, unique: bool) -> SqlResult<IndexColumns> {
+        let columns = self.index_elements(unique, false)?;
+        columns.check_plain()?;
+        Ok(columns)
+    }
+
+    fn is_index_function(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Word(_) | TokenKind::QuotedIdentifier(_))
+            && matches!(self.peek_kind_at(1), TokenKind::LeftParen | TokenKind::Dot)
+    }
+
+    /// An element of a PostgreSQL index: a column, a function call, or any expression in
+    /// parentheses.
+    fn postgresql_index_element(&mut self) -> SqlResult<IndexElement> {
+        let position = self.position();
+        let parenthesized = self.peek_kind() == &TokenKind::LeftParen;
+        if !parenthesized && !self.is_index_function() {
+            return Ok(IndexElement {
+                name: self.name()?,
+                expression: None,
+                collation: None,
+            });
+        }
+        let expr = self.primary()?;
+        let end = self.previous_end();
+        let (start, end) = if parenthesized {
+            (position + 1, end.saturating_sub(1))
+        } else {
+            (position, end)
+        };
+        if let ExprKind::Column { qualifier: None, name } = &expr.kind {
+            return Ok(IndexElement {
+                name: Name {
+                    text: name.clone(),
+                    position,
+                },
+                expression: None,
+                collation: None,
+            });
+        }
+        if let ExprKind::Function { name, arguments } = &expr.kind
+            && name == "collate"
+            && let [collated, named] = arguments.as_slice()
+        {
+            return match (&collated.kind, &named.kind) {
+                (ExprKind::Column { qualifier: None, name }, ExprKind::Literal(Literal::String(collation))) => {
+                    Ok(IndexElement {
+                        name: Name {
+                            text: name.clone(),
+                            position,
+                        },
+                        expression: None,
+                        collation: Some(collation.clone()),
+                    })
+                }
+                _ => Err(self
+                    .not_supported("COLLATE inside an index expression")
+                    .with_hint("Write COLLATE after the expression's closing parenthesis.")
+                    .at(position)),
+            };
+        }
+        Ok(IndexElement {
+            name: Name {
+                text: crate::index_expressions::part_name(&expr),
+                position,
+            },
+            expression: Some(ExpressionSpec {
+                text: self.slice(start, end).trim().to_owned(),
+                expr,
+                position,
+            }),
+            collation: None,
+        })
+    }
+
+    fn index_elements(&mut self, unique: bool, exclusion: bool) -> SqlResult<IndexColumns> {
         self.expect(&TokenKind::LeftParen)?;
         let mut columns = Vec::new();
         let mut collations: Vec<Option<String>> = Vec::new();
@@ -349,11 +571,33 @@ impl Parser<'_> {
         let mut sort_options = SortOptions::default();
         let mut order_written = false;
         let mut nulls_order_written = false;
+        let mut expressions: Vec<Option<ExpressionSpec>> = Vec::new();
+        let mut operators = Vec::new();
         loop {
-            if self.peek_kind() == &TokenKind::LeftParen {
+            if !self.postgresql() && self.peek_kind() == &TokenKind::LeftParen {
                 return Err(self.not_supported("indexes on expressions"));
             }
-            let column = self.name()?;
+            let IndexElement {
+                name: mut column,
+                expression,
+                collation: written_collation,
+            } = if self.postgresql() {
+                self.postgresql_index_element()?
+            } else {
+                IndexElement {
+                    name: self.name()?,
+                    expression: None,
+                    collation: None,
+                }
+            };
+            if expression.is_some() {
+                let stem = column.text.clone();
+                let mut suffix = 0;
+                while columns.iter().any(|known: &Name| known.text == column.text) {
+                    suffix += 1;
+                    column.text = format!("{stem}{suffix}");
+                }
+            }
             if self.mysql() && self.peek_kind() == &TokenKind::LeftParen {
                 if unique {
                     return Err(self.not_supported("UNIQUE indexes on a column prefix"));
@@ -369,7 +613,7 @@ impl Parser<'_> {
                 return Err(self.not_supported("indexes on expressions"));
             }
             let postgresql = !self.mysql() && !self.sqlite() && !self.oracle();
-            let mut collation_of_column = None;
+            let mut collation_of_column = written_collation;
             if (postgresql || self.sqlite()) && self.take_word("collate") {
                 let collation = self.label()?;
                 if self.sqlite() {
@@ -424,7 +668,14 @@ impl Parser<'_> {
                 }
             }
             sort_options = sort_options.with_column(columns.len(), descending, nulls_first);
-            if columns.iter().any(|known: &Name| known.text == column.text) {
+            if exclusion {
+                operators.push(self.exclusion_operator()?);
+            }
+            let repeated = columns
+                .iter()
+                .zip(&expressions)
+                .any(|(known, computed)| computed.is_none() && known.text == column.text);
+            if repeated && expression.is_none() && !exclusion {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_COLUMN,
                     format!(
@@ -435,6 +686,7 @@ impl Parser<'_> {
                 .at(column.position));
             }
             columns.push(column);
+            expressions.push(expression);
             if columns.len() > crate::encoding::MAX_INDEX_COLUMNS {
                 return Err(SqlError::new(
                     SqlState::TOO_MANY_COLUMNS,
@@ -449,8 +701,13 @@ impl Parser<'_> {
             }
         }
         self.expect(&TokenKind::RightParen)?;
+        if expressions.iter().all(Option::is_none) {
+            expressions.clear();
+        }
         Ok(IndexColumns {
             names: columns,
+            expressions,
+            operators,
             sort_options,
             collations,
             operator_classes,
@@ -464,11 +721,13 @@ impl Parser<'_> {
         if self.sqlserver() {
             return self.sqlserver_drop_index();
         }
+        let mut concurrently = false;
         if self.is_word("concurrently") {
             if !self.postgresql() {
                 return Err(self.not_supported("DROP INDEX CONCURRENTLY"));
             }
             self.at += 1;
+            concurrently = true;
         }
         let if_exists = if self.is_word("if") && self.is_word_at(1, "exists") {
             self.at += 2;
@@ -495,16 +754,30 @@ impl Parser<'_> {
         if self.oracle() {
             let _ = self.take_word("online") || self.take_word("force");
         }
+        let mut cascade = false;
         if !self.mysql() && !self.sqlite() && !self.oracle() {
-            if self.is_word("cascade") {
-                return Err(self.not_supported("DROP INDEX ... CASCADE"));
+            cascade = self.take_word("cascade");
+            if !cascade {
+                self.take_word("restrict");
             }
-            self.take_word("restrict");
+        }
+        if concurrently && (cascade || names.len() > 1) {
+            return Err(SqlError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                if cascade {
+                    "DROP INDEX CONCURRENTLY does not support CASCADE"
+                } else {
+                    "DROP INDEX CONCURRENTLY does not support dropping multiple objects"
+                },
+            ));
         }
         Ok(Statement::DropIndex(DropIndex {
             names,
             table,
             if_exists,
+            cascade,
+            concurrently,
+            with_constraint: false,
         }))
     }
 
@@ -526,6 +799,9 @@ impl Parser<'_> {
             names: vec![index],
             table,
             if_exists,
+            cascade: false,
+            concurrently: false,
+            with_constraint: false,
         }))
     }
 

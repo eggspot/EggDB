@@ -1587,9 +1587,9 @@ fn sqlite_conditions(
         .iter()
         .map(|&(column, operator)| {
             let name = if rowid {
-                "rowid"
+                "rowid".to_owned()
             } else {
-                table.columns[column].name.as_str()
+                crate::index_projection::condition_name(table, column)
             };
             let operator = match operator {
                 ">=" => ">",
@@ -1629,7 +1629,8 @@ fn sqlite_detail(source: &ExplainedSource) -> String {
                 let index = &table.indexes[position];
                 format!(
                     "SEARCH {label} USING INDEX {} ({}=?)",
-                    index.name, table.columns[index.columns[0]].name
+                    index.name,
+                    index.key_column(table, 0).map_or("<expr>", |column| column.name.as_str())
                 )
             }
             JoinMethod::Hash | JoinMethod::Loop => format!("SCAN {label}"),

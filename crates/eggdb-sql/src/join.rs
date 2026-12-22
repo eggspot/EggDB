@@ -11,6 +11,7 @@ use crate::eval::{
     Evaluator, Scope, Source, Sources, check_columns, children, compare_truth, reject_aggregates,
 };
 use crate::hash_index::HashIndex;
+use crate::index_expressions::KeyValues;
 use crate::indexes::{write_entry_key, write_row_key_of_entry};
 use crate::memory::WorkMemory;
 use crate::store::{KeyValueRead, ScanDirection};
@@ -650,7 +651,7 @@ fn index_lefts(
 ) -> Option<(usize, Vec<usize>)> {
     let mut best: Option<(usize, Vec<usize>)> = None;
     for (position, index) in table.indexes.iter().enumerate() {
-        if index.building || !index.method.is_searched() || index.has_collations() || index.has_own_order() {
+        if index.building || !index.method.is_searched() || index.has_collations() || index.has_own_order() || !index.is_over_columns() {
             continue;
         }
         let lefts: Vec<usize> = index
@@ -1767,7 +1768,7 @@ impl<'a> JoinedRows<'a> {
                 })?;
                 let matches = found
                     && row.get(base..).is_some_and(|inner| {
-                        write_entry_key(expected_entry, table, index, inner, row_key);
+                        write_entry_key(expected_entry, table, index, &KeyValues::of_columns(index, inner), row_key);
                         expected_entry.as_slice() == entry
                     });
                 if !matches {

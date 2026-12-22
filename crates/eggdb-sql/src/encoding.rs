@@ -66,6 +66,7 @@ const _: () = assert!(
 const CONSTRAINT_NOT_VALIDATED: u8 = 1;
 const CONSTRAINT_INITIALLY_DEFERRED: u8 = 2;
 const CONSTRAINT_MATCH_FULL: u8 = 4;
+const CONSTRAINT_DELETE_COLUMNS: u8 = 8;
 const FIRST_USER_TYPE_OID: u32 = 16_384;
 const MAX_NESTING: usize = 32;
 const UNIQUE_INDEX_WITHOUT_CONSTRAINT: u8 = 1;
@@ -74,6 +75,11 @@ const INDEX_NULLS_NOT_DISTINCT: u8 = 4;
 const INDEX_COLLATED: u8 = 8;
 const INDEX_INVERTED: u8 = 16;
 const INDEX_IN_OWN_ORDER: u8 = 32;
+const INDEX_COMPUTED: u8 = 64;
+const COMPUTED_EXPRESSIONS: u8 = 1;
+const COMPUTED_PREDICATE: u8 = 2;
+const COMPUTED_INCLUDED: u8 = 4;
+const COMPUTED_OPERATORS: u8 = 8;
 const SEQUENCE_SPACE: u8 = 0x05;
 const REFERENCE_SPACE: u8 = 0x06;
 const NO_PRECISION: u8 = 0xFF;
@@ -452,6 +458,8 @@ pub(crate) struct IndexDefinition {
     pub(crate) inverted: Vec<crate::inverted_index::InvertedKind>,
     /// The user's order each column is kept in; empty when every column keeps its type's own.
     pub(crate) own_orders: Vec<Option<crate::operator_classes::OwnOrder>>,
+    /// Its expressions, predicate, included columns and exclusion operators.
+    pub(crate) computed: crate::index_expressions::Computed,
 }
 
 impl IndexDefinition {
@@ -502,6 +510,11 @@ impl IndexDefinition {
             || self.nulls_not_distinct
             || self.has_collations()
             || self.has_own_order()
+            || self.has_computed()
+    }
+
+    fn has_computed(&self) -> bool {
+        self.computed != crate::index_expressions::Computed::default()
     }
 }
 
@@ -726,6 +739,9 @@ pub(crate) struct ConstraintStatus {
     pub(crate) validated: bool,
     pub(crate) initially_deferred: bool,
     pub(crate) match_full: bool,
+    /// The places in a foreign key's columns that `ON DELETE SET NULL` or `SET DEFAULT` changes;
+    /// every one when empty.
+    pub(crate) delete_places: Vec<usize>,
 }
 
 impl ConstraintStatus {
@@ -739,6 +755,9 @@ impl ConstraintStatus {
         }
         if self.match_full {
             flags |= CONSTRAINT_MATCH_FULL;
+        }
+        if !self.delete_places.is_empty() {
+            flags |= CONSTRAINT_DELETE_COLUMNS;
         }
         flags
     }
@@ -932,11 +951,21 @@ impl TableDefinition {
         initially_deferred: bool,
     ) {
         self.replace_status(ConstraintStatus {
-            name: constraint.to_owned(),
             validated,
             initially_deferred,
-            match_full: self.is_match_full(constraint),
+            ..self.status_of(constraint)
         });
+    }
+
+    fn status_of(&self, constraint: &str) -> ConstraintStatus {
+        let known = self.constraint_statuses.iter().find(|status| status.name == constraint);
+        known.cloned().unwrap_or_else(|| ConstraintStatus {
+            name: constraint.to_owned(),
+            validated: true,
+            initially_deferred: false,
+            match_full: false,
+            delete_places: Vec::new(),
+        })
     }
 
     fn replace_status(&mut self, status: ConstraintStatus) {
@@ -959,11 +988,33 @@ impl TableDefinition {
 
     pub(crate) fn set_match_full(&mut self, constraint: &str) {
         self.replace_status(ConstraintStatus {
-            name: constraint.to_owned(),
-            validated: self.is_validated(constraint),
-            initially_deferred: self.is_initially_deferred(constraint),
             match_full: true,
+            ..self.status_of(constraint)
         });
+    }
+
+    /// The places in the columns of the foreign key `constraint` that deleting the referenced row
+    /// sets, as `ON DELETE SET NULL (columns)` names them; empty when it sets every one.
+    pub(crate) fn delete_places(&self, constraint: &str) -> &[usize] {
+        self.constraint_statuses
+            .iter()
+            .find(|status| status.name == constraint)
+            .map_or(&[], |status| status.delete_places.as_slice())
+    }
+
+    pub(crate) fn set_delete_places(&mut self, constraint: &str, places: Vec<usize>) {
+        self.replace_status(ConstraintStatus {
+            delete_places: places,
+            ..self.status_of(constraint)
+        });
+    }
+
+    /// The columns [`delete_places`](Self::delete_places) stand for.
+    pub(crate) fn delete_columns(&self, key: &ForeignKey) -> Vec<usize> {
+        self.delete_places(&key.name)
+            .iter()
+            .filter_map(|&place| key.columns.get(place).copied())
+            .collect()
     }
 
     pub(crate) fn rename_status(&mut self, from: &str, to: &str) {
@@ -1064,6 +1115,10 @@ impl TableDefinition {
                 names_constraint
                     && deferral_fits
                     && (!status.match_full || key.is_some())
+                    && status
+                        .delete_places
+                        .iter()
+                        .all(|&place| key.is_some_and(|key| place < key.columns.len()))
                     && status.flags() != 0
                     && at
                         .checked_sub(1)
@@ -1203,6 +1258,9 @@ impl TableDefinition {
             if index.has_own_order() {
                 flags |= INDEX_IN_OWN_ORDER;
             }
+            if index.has_computed() {
+                flags |= INDEX_COMPUTED;
+            }
             out.push(flags);
             out.extend_from_slice(&index.sort_options.descending.to_le_bytes());
             out.extend_from_slice(&index.sort_options.nulls_first.to_le_bytes());
@@ -1229,6 +1287,9 @@ impl TableDefinition {
                         None => out.push(0),
                     }
                 }
+            }
+            if index.has_computed() {
+                encode_computed(out, &index.computed);
             }
         }
     }
@@ -1497,7 +1558,7 @@ impl TableDefinition {
             primary_key.push(index);
         }
         let mut indexes = match version {
-            INDEXES_FORMAT_VERSION => decode_indexes(&mut reader, columns.len(), false)?,
+            INDEXES_FORMAT_VERSION => decode_indexes(&mut reader, columns.len(), false, false)?,
             TYPES_FORMAT_VERSION
             | MORE_TYPES_FORMAT_VERSION
             | CONSTRAINTS_FORMAT_VERSION
@@ -1508,7 +1569,9 @@ impl TableDefinition {
             | AFFINITY_FORMAT_VERSION
             | GENERATED_COLUMNS_FORMAT_VERSION
             | IDENTITY_ANYWHERE_FORMAT_VERSION
-            | ON_UPDATE_FORMAT_VERSION => decode_indexes(&mut reader, columns.len(), true)?,
+            | ON_UPDATE_FORMAT_VERSION => {
+                decode_indexes(&mut reader, columns.len(), true, version >= IDENTITY_AND_INDEX_OPTIONS_FORMAT_VERSION)?
+            },
             _ => Vec::new(),
         };
         let constraints = if version >= CONSTRAINTS_FORMAT_VERSION {
@@ -1672,15 +1735,29 @@ fn decode_defined(reader: &mut Reader<'_>) -> SqlResult<DefinedParts> {
     for _ in 0..count {
         let name = reader.plain_name()?;
         let flags = reader.byte()?;
-        let known = CONSTRAINT_NOT_VALIDATED | CONSTRAINT_INITIALLY_DEFERRED | CONSTRAINT_MATCH_FULL;
+        let known = CONSTRAINT_NOT_VALIDATED
+            | CONSTRAINT_INITIALLY_DEFERRED
+            | CONSTRAINT_MATCH_FULL
+            | CONSTRAINT_DELETE_COLUMNS;
         if flags & !known != 0 {
             return Err(reader.damaged());
+        }
+        let mut delete_places = Vec::new();
+        if flags & CONSTRAINT_DELETE_COLUMNS != 0 {
+            let count = reader.count()?;
+            if count == 0 {
+                return Err(reader.damaged());
+            }
+            for _ in 0..count {
+                delete_places.push(usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?);
+            }
         }
         statuses.push(ConstraintStatus {
             name,
             validated: flags & CONSTRAINT_NOT_VALIDATED == 0,
             initially_deferred: flags & CONSTRAINT_INITIALLY_DEFERRED != 0,
             match_full: flags & CONSTRAINT_MATCH_FULL != 0,
+            delete_places,
         });
     }
     Ok((domains, statuses))
@@ -1717,7 +1794,8 @@ fn decode_options(
             | INDEX_NULLS_NOT_DISTINCT
             | INDEX_COLLATED
             | INDEX_INVERTED
-            | INDEX_IN_OWN_ORDER;
+            | INDEX_IN_OWN_ORDER
+            | INDEX_COMPUTED;
         if flags & !known_flags != 0 {
             return Err(reader.damaged());
         }
@@ -1776,6 +1854,17 @@ fn decode_options(
             }
             index.own_orders = orders;
         }
+        if flags & INDEX_COMPUTED != 0 {
+            index.computed = decode_computed(reader, index.columns.len(), column_count)?;
+            if index.unique && index.is_exclusion() {
+                return Err(reader.damaged());
+            }
+        }
+        let mut plain: Vec<usize> = index.plain_columns().map(|(_, column)| column).collect();
+        plain.sort_unstable();
+        if plain.windows(2).any(|pair| pair[0] == pair[1]) && !index.is_exclusion() {
+            return Err(reader.damaged());
+        }
         let hash_misused = (method == IndexMethod::Hash
             && (index.unique || index.columns.len() != 1 || !sort_options.is_default()))
             || (!method.is_searched() && (index.unique || !sort_options.is_default()));
@@ -1790,6 +1879,101 @@ fn decode_options(
         index.backs_unique_constraint = index.unique && !without_constraint;
     }
     Ok(identities)
+}
+
+fn put_expression(out: &mut Vec<u8>, expression: &crate::index_expressions::IndexExpression) {
+    out.push(dialect_code(expression.dialect));
+    put_bytes(out, expression.text.as_bytes());
+    put_bytes(out, expression.column.name.as_bytes());
+    put_type(out, expression.column.sql_type);
+}
+
+fn read_expression(reader: &mut Reader<'_>) -> SqlResult<crate::index_expressions::IndexExpression> {
+    let dialect = dialect_of(reader.byte()?).ok_or_else(|| reader.damaged())?;
+    let text = reader.text()?;
+    let name = reader.name()?;
+    let sql_type = reader.sql_type(true, true, true, true, true)?;
+    if text.trim().is_empty() {
+        return Err(reader.damaged());
+    }
+    Ok(crate::index_expressions::IndexExpression::new(dialect, text, name, sql_type))
+}
+
+fn encode_computed(out: &mut Vec<u8>, computed: &crate::index_expressions::Computed) {
+    let part = |present: bool, flag: u8| if present { flag } else { 0 };
+    out.push(
+        part(!computed.expressions.is_empty(), COMPUTED_EXPRESSIONS)
+            | part(computed.predicate.is_some(), COMPUTED_PREDICATE)
+            | part(!computed.included.is_empty(), COMPUTED_INCLUDED)
+            | part(!computed.operators.is_empty(), COMPUTED_OPERATORS),
+    );
+    for expression in &computed.expressions {
+        match expression {
+            Some(expression) => {
+                out.push(1);
+                put_expression(out, expression);
+            }
+            None => out.push(0),
+        }
+    }
+    if let Some(predicate) = &computed.predicate {
+        put_expression(out, predicate);
+    }
+    if !computed.included.is_empty() {
+        put_varint(out, computed.included.len() as u64);
+        for &column in &computed.included {
+            put_varint(out, column as u64);
+        }
+    }
+    for operator in &computed.operators {
+        put_bytes(out, operator.as_bytes());
+    }
+}
+
+fn decode_computed(
+    reader: &mut Reader<'_>,
+    width: usize,
+    column_count: usize,
+) -> SqlResult<crate::index_expressions::Computed> {
+    let mut computed = crate::index_expressions::Computed::default();
+    let parts = reader.byte()?;
+    if parts == 0 || parts & !(COMPUTED_EXPRESSIONS | COMPUTED_PREDICATE | COMPUTED_INCLUDED | COMPUTED_OPERATORS) != 0 {
+        return Err(reader.damaged());
+    }
+    if parts & COMPUTED_EXPRESSIONS != 0 {
+        for _ in 0..width {
+            computed.expressions.push(match reader.byte()? {
+                0 => None,
+                1 => Some(read_expression(reader)?),
+                _ => return Err(reader.damaged()),
+            });
+        }
+        if computed.expressions.iter().all(Option::is_none) {
+            return Err(reader.damaged());
+        }
+    }
+    if parts & COMPUTED_PREDICATE != 0 {
+        computed.predicate = Some(read_expression(reader)?);
+    }
+    if parts & COMPUTED_INCLUDED != 0 {
+        let count = reader.count()?;
+        if count == 0 {
+            return Err(reader.damaged());
+        }
+        for _ in 0..count {
+            let column = usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?;
+            if column >= column_count {
+                return Err(reader.damaged());
+            }
+            computed.included.push(column);
+        }
+    }
+    if parts & COMPUTED_OPERATORS != 0 {
+        for _ in 0..width {
+            computed.operators.push(reader.name()?);
+        }
+    }
+    Ok(computed)
 }
 
 #[derive(Default)]
@@ -2018,6 +2202,7 @@ fn decode_indexes(
     reader: &mut Reader<'_>,
     column_count: usize,
     none_allowed: bool,
+    repeats_allowed: bool,
 ) -> SqlResult<Vec<IndexDefinition>> {
     let count = reader.count()?;
     if (count == 0 && !none_allowed) || count > MAX_INDEXES {
@@ -2042,7 +2227,7 @@ fn decode_indexes(
         let mut columns = Vec::with_capacity(width);
         for _ in 0..width {
             let column = usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?;
-            if column >= column_count || columns.contains(&column) {
+            if column >= column_count || (columns.contains(&column) && !repeats_allowed) {
                 return Err(reader.damaged());
             }
             columns.push(column);

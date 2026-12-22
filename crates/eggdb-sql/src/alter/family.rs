@@ -198,6 +198,7 @@ fn without_constraints(
             not_valid: false,
             no_inherit: false,
             nulls_not_distinct,
+            included: Vec::new(),
         });
     };
     if let Some(name) = plain.unique.take() {
@@ -837,6 +838,10 @@ impl Reach<'_> {
                         position: spec.position,
                         method: IndexMethod::BTree,
                         sort_options: SortOptions::default(),
+                        computed: crate::index_expressions::ComputedSpec {
+                            included: spec.included.clone(),
+                            ..Default::default()
+                        },
                     },
                     table: Name {
                         text: name.to_owned(),
@@ -855,6 +860,26 @@ impl Reach<'_> {
                     true,
                 )
                 .map(|_| ())
+            }
+            ConstraintKind::Exclude(index) => {
+                if !only || !self.family.is_partitioned(name) {
+                    return self.change(name, &action);
+                }
+                let create = CreateIndex {
+                    index: IndexSpec {
+                        name: spec.name.clone(),
+                        ..(**index).clone()
+                    },
+                    table: Name {
+                        text: name.to_owned(),
+                        position: spec.position,
+                    },
+                    only: true,
+                    if_not_exists: false,
+                    online: false,
+                    sqlite_text: None,
+                };
+                crate::indexes::create_index_as(self.writer, self.tables, &create, self.dialect, true).map(|_| ())
             }
             ConstraintKind::PrimaryKey(columns) => {
                 self.add_primary_key(name, spec, columns, &action, only)
@@ -1189,7 +1214,7 @@ impl Reach<'_> {
         if let Some(index) = table.indexes.iter().find(|index| {
             crate::indexes::same_index_name(&index.name, &constraint.text, self.dialect)
         }) {
-            if index.backs_unique_constraint
+            if index.is_constraint()
                 && self
                     .family
                     .partitions
@@ -1202,7 +1227,7 @@ impl Reach<'_> {
                     constraint.position,
                 ));
             }
-            if only && index.backs_unique_constraint && !partitions.is_empty() {
+            if only && index.is_constraint() && !partitions.is_empty() {
                 return Err(constraint_of_partitions(constraint.position));
             }
         }
@@ -1419,6 +1444,7 @@ pub(crate) fn same_foreign_key(
         && left_key.on_update == right_key.on_update
         && left_key.deferrable == right_key.deferrable
         && left.is_match_full(&left_key.name) == right.is_match_full(&right_key.name)
+        && left.delete_places(&left_key.name) == right.delete_places(&right_key.name)
         && names_at(left, &left_key.columns) == names_at(right, &right_key.columns)
 }
 
@@ -1476,6 +1502,10 @@ fn share_foreign_key(
             table.set_status(&name, validated, owner.is_initially_deferred(&key.name));
             if owner.is_match_full(&key.name) {
                 table.set_match_full(&name);
+            }
+            let places = owner.delete_places(&key.name);
+            if !places.is_empty() {
+                table.set_delete_places(&name, places.to_vec());
             }
             let position = table.foreign_keys.len() - 1;
             if validated {
@@ -1549,6 +1579,7 @@ pub(crate) fn share_primary_key(
         not_valid: false,
         no_inherit: false,
         nulls_not_distinct: false,
+        included: Vec::new(),
     });
     apply(writer, tables, &mut partition.to_owned(), &add, false, dialect).map(|_| ())
 }

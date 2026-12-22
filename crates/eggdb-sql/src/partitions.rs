@@ -808,7 +808,7 @@ pub(crate) fn changes_between_calls(expr: &Expr) -> bool {
     }
 }
 
-fn not_known_immutable_in_postgresql(expr: &Expr, table: &TableDefinition) -> bool {
+pub(crate) fn not_known_immutable_in_postgresql(expr: &Expr, table: &TableDefinition) -> bool {
     let type_of = |part: &Expr| crate::typing::static_type(part, table_scope(table));
     let reads_row =
         |part: &Expr| !matches!(part.kind, ExprKind::Literal(_) | ExprKind::Constant { .. });

@@ -443,7 +443,7 @@ impl<'s> Session<'s> {
                                 }
                                 .to_owned(),
                             ),
-                            Value::BigInt(0),
+                            Value::BigInt(i64::from(index.predicate.is_some())),
                         ]
                     })
                     .collect();
@@ -460,10 +460,11 @@ impl<'s> Session<'s> {
                                 .iter()
                                 .position(|known| &known.name == column)
                                 .map_or(-1, |position| position as i64);
+                            let is_expression = matches!(index.expressions.get(seqno), Some(Some(_)));
                             rows.push(vec![
                                 Value::BigInt(seqno as i64),
-                                Value::BigInt(cid),
-                                Value::Text(column.clone()),
+                                Value::BigInt(if is_expression { -2 } else { cid }),
+                                if is_expression { Value::Null } else { Value::Text(column.clone()) },
                             ]);
                         }
                     }

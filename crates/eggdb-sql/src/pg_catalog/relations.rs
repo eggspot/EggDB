@@ -6,7 +6,9 @@ use super::snapshot::{
 use super::{CatalogRelation, deparse, routines};
 use crate::arrays::{ArrayElement, ArrayValue};
 use crate::ast::ReferentialAction;
-use crate::encoding::{CommentKind, IdentityGeneration, IndexMethod, SortOptions, TableDefinition};
+use crate::encoding::{
+    Column, CommentKind, IdentityGeneration, IndexDefinition, IndexMethod, SortOptions, TableDefinition,
+};
 use crate::error::SqlResult;
 use crate::memory::WorkMemory;
 use crate::session::OutputColumn;
@@ -254,6 +256,38 @@ pub(crate) fn index_columns(table: &TableDefinition, index: IndexSource) -> &[us
     }
 }
 
+/// The index's own columns, in order: its keys, expressions included, then the columns `INCLUDE`
+/// names.
+pub(crate) fn index_parts(table: &TableDefinition, index: IndexSource) -> Vec<&Column> {
+    let found = match index {
+        IndexSource::Primary => None,
+        IndexSource::Secondary(at) => table.indexes.get(at),
+    };
+    match found {
+        Some(found) => (0..found.columns.len())
+            .filter_map(|position| found.key_column(table, position))
+            .chain(found.computed.included.iter().filter_map(|&column| table.columns.get(column)))
+            .collect(),
+        None => index_columns(table, index)
+            .iter()
+            .filter_map(|&column| table.columns.get(column))
+            .collect(),
+    }
+}
+
+/// The columns an index is on, as the catalogs number them: from one, and zero for an
+/// expression.
+fn key_numbers(index: &IndexDefinition) -> Vec<Value> {
+    index
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(position, &column)| {
+            small(if index.expression_at(position).is_some() { 0 } else { column as i64 + 1 })
+        })
+        .collect()
+}
+
 pub(crate) fn index_nulls_not_distinct(table: &TableDefinition, index: IndexSource) -> bool {
     match index {
         IndexSource::Primary => false,
@@ -467,8 +501,11 @@ fn index_source(table: &TableDefinition, id: u32) -> Option<ConstraintSource> {
     table
         .indexes
         .iter()
-        .position(|index| index.id == id)
-        .map(ConstraintSource::Unique)
+        .enumerate()
+        .find(|(_, index)| index.id == id)
+        .map(|(at, index)| {
+            if index.is_exclusion() { ConstraintSource::Exclusion(at) } else { ConstraintSource::Unique(at) }
+        })
 }
 
 /// The constraint of the partitioned table that `source` of its partition `table` came from.
@@ -489,9 +526,9 @@ fn parent_constraint(
                 crate::alter::family::same_foreign_key(definition, known, table, key)
             })?)
         }
-        ConstraintSource::Primary | ConstraintSource::Unique(_) => {
+        ConstraintSource::Primary | ConstraintSource::Unique(_) | ConstraintSource::Exclusion(_) => {
             let id = match source {
-                ConstraintSource::Unique(position) => table.indexes.get(position)?.id,
+                ConstraintSource::Unique(position) | ConstraintSource::Exclusion(position) => table.indexes.get(position)?.id,
                 _ => crate::partitions::PRIMARY_KEY_LINK,
             };
             let (_, parent_index) = snapshot.partitions.parent_index_of(&table.name, id)?;
@@ -640,7 +677,7 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 index_is_partition = owner.is_some_and(|owner| {
                     index_attached_to_parent(snapshot, owner, *index)
                 });
-                natts = owner.map_or(0, |owner| index_columns(owner, *index).len());
+                natts = owner.map_or(0, |owner| index_parts(owner, *index).len());
                 am = access_method_oid(
                     owner.map_or(IndexMethod::BTree, |owner| index_method(owner, *index)),
                 );
@@ -933,10 +970,7 @@ fn attribute_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     continue;
                 };
                 let hashed = index_method(owner, *index) == IndexMethod::Hash;
-                for (at, column_at) in index_columns(owner, *index).iter().enumerate() {
-                    let Some(column) = owner.columns.get(*column_at) else {
-                        continue;
-                    };
+                for (at, column) in index_parts(owner, *index).into_iter().enumerate() {
                     rows.push(attribute_row(AttributeRow {
                         relation,
                         name: &column.name,
@@ -1483,13 +1517,6 @@ fn namespace_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .collect()
 }
 
-fn collation_of(table: &TableDefinition, column: usize) -> Value {
-    oid(table
-        .columns
-        .get(column)
-        .map_or(0, |column| facts(column.sql_type).collation))
-}
-
 fn trigger_function_oid(snapshot: &CatalogSnapshot, definition: &TriggerDefinition) -> u32 {
     match &definition.action {
         TriggerAction::Function { name, .. } => snapshot.trigger_function_oid(name),
@@ -1705,16 +1732,34 @@ fn index_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         let columns = index_columns(owner, *index);
         let count = columns.len() as i64;
         let sort_options = index_sort_options(owner, *index);
+        let secondary = match index {
+            IndexSource::Primary => None,
+            IndexSource::Secondary(at) => owner.indexes.get(*at),
+        };
+        let included = secondary.map_or(&[][..], |found| found.computed.included.as_slice());
+        let mut numbers = secondary.map_or_else(
+            || columns.iter().map(|at| small(*at as i64 + 1)).collect(),
+            key_numbers,
+        );
+        numbers.extend(included.iter().map(|at| small(*at as i64 + 1)));
+        let expressions: Vec<String> = secondary
+            .into_iter()
+            .flat_map(|found| found.computed.expressions.iter().flatten())
+            .map(|part| deparse::index_expression_text(snapshot, *table, part))
+            .collect();
+        let predicate = secondary
+            .and_then(|found| found.computed.predicate.as_ref())
+            .map(|part| deparse::policy_condition_text(snapshot, *table, &part.text));
         rows.push(
             Row::new(CatalogRelation::Index)
                 .set("indexrelid", oid(entry.oid))
                 .set("indrelid", oid(owner_entry.oid))
-                .set("indnatts", small(count))
+                .set("indnatts", small(count + included.len() as i64))
                 .set("indnkeyatts", small(count))
                 .set("indisunique", flag(index_is_unique(owner, *index)))
                 .set("indnullsnotdistinct", flag(index_nulls_not_distinct(owner, *index)))
                 .set("indisprimary", flag(*index == IndexSource::Primary))
-                .set("indisexclusion", flag(false))
+                .set("indisexclusion", flag(secondary.is_some_and(IndexDefinition::is_exclusion)))
                 .set("indimmediate", flag(true))
                 .set("indisclustered", flag(false))
                 .set("indisvalid", flag(index_is_valid(snapshot, owner, *index)))
@@ -1724,16 +1769,22 @@ fn index_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("indisreplident", flag(false))
                 .set(
                     "indkey",
-                    vector(
-                        ArrayElement::Int2Vector,
-                        columns.iter().map(|at| small(*at as i64 + 1)).collect(),
-                    ),
+                    vector(ArrayElement::Int2Vector, numbers),
                 )
+                .set(
+                    "indexprs",
+                    if expressions.is_empty() { Value::Null } else { Value::Text(expressions.join(", ")) },
+                )
+                .set("indpred", predicate.map_or(Value::Null, Value::Text))
                 .set(
                     "indcollation",
                     vector(
                         ArrayElement::OidVector,
-                        columns.iter().map(|at| collation_of(owner, *at)).collect(),
+                        index_parts(owner, *index)
+                            .into_iter()
+                            .take(columns.len())
+                            .map(|part| oid(facts(part.sql_type).collation))
+                            .collect(),
                     ),
                 )
                 .set(
@@ -1868,6 +1919,12 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     row = row.set("conkey", smallints(&index.columns));
                 }
             }
+            ConstraintSource::Exclusion(at) => {
+                if let Some(index) = table.indexes.get(at) {
+                    let numbers = ArrayValue::new(ArrayElement::SmallInt, key_numbers(index));
+                    row = row.set("conkey", Value::Array(Box::new(numbers)));
+                }
+            }
             ConstraintSource::Check(at) => {
                 let ancestry = table
                     .checks
@@ -1923,6 +1980,13 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         .set(
                             "confmatchtype",
                             text(if table.is_match_full(&key.name) { "f" } else { "s" }),
+                        )
+                        .set(
+                            "confdelsetcols",
+                            match table.delete_columns(key) {
+                                columns if columns.is_empty() => Value::Null,
+                                columns => smallints(&columns),
+                            },
                         )
                         .set("conkey", smallints(&key.columns))
                         .set("confkey", smallints(&parent_positions));

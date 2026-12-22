@@ -914,6 +914,7 @@ impl<'t> Parser<'t> {
             position,
             method: crate::encoding::IndexMethod::BTree,
             sort_options: columns.sort_options,
+            computed: crate::index_expressions::ComputedSpec::default(),
         }))
     }
 
@@ -1531,6 +1532,7 @@ impl MysqlColumnCheck {
             not_valid: false,
             no_inherit: false,
             nulls_not_distinct: false,
+            included: Vec::new(),
         }
     }
 }

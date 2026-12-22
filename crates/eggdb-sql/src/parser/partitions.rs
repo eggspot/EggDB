@@ -87,6 +87,7 @@ impl Parser<'_> {
             } else if self.is_word("primary") && self.is_word_at(1, "key") {
                 self.at += 2;
                 let key = self.name_list()?;
+                self.refuse_included_primary_key()?;
                 if own.primary_key.is_some() {
                     return Err(super::multiple_primary_keys(table, position));
                 }
@@ -95,6 +96,8 @@ impl Parser<'_> {
             } else if self.at_table_constraint() {
                 own.constraints
                     .push(self.table_constraint_body(constraint, position)?);
+            } else if self.at_exclusion_constraint() {
+                own.indexes.push(self.exclusion_constraint(constraint, position)?);
             } else if constraint.is_some() || self.is_word("exclude") {
                 return Err(self.table_constraint_not_supported());
             } else {

@@ -1330,7 +1330,7 @@ pub(crate) fn table_keys(
         table
             .indexes
             .iter()
-            .filter(|index| index.unique && !index.columns.is_empty())
+            .filter(|index| index.is_unique_key() && !index.columns.is_empty())
             .map(|index| index.columns.clone()),
     );
     let mut found = TableKeys {

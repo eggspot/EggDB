@@ -735,6 +735,7 @@ fn add_column(
                 not_valid: false,
                 no_inherit: false,
                 nulls_not_distinct: false,
+                included: Vec::new(),
             },
             dialect,
         )?;
@@ -863,6 +864,7 @@ fn add_column(
                 not_valid: false,
                 no_inherit: false,
                 nulls_not_distinct: definition.unique_nulls_not_distinct,
+                included: Vec::new(),
             },
             dialect,
         )?;
@@ -902,6 +904,8 @@ enum Dropping<'d> {
     Column(&'d str),
     Index(&'d str),
     PrimaryKey(&'d str),
+    /// An index no constraint of its table owns.
+    LooseIndex(&'d str),
 }
 
 #[cold]
@@ -931,7 +935,7 @@ fn depends_error(
             ),
         )
         .with_vendor_code(1846),
-        (Dialect::MySql, Dropping::Index(index)) => SqlError::new(
+        (Dialect::MySql, Dropping::Index(index) | Dropping::LooseIndex(index)) => SqlError::new(
             SqlState::MYSQL_GENERAL,
             format!("Cannot drop index '{index}': needed in a foreign key constraint"),
         )
@@ -944,6 +948,7 @@ fn depends_error(
         _ => {
             let what = match dropping {
                 Dropping::Column(column) => format!("column {column} of table {table}"),
+                Dropping::LooseIndex(name) => format!("index {name}"),
                 Dropping::Index(name) | Dropping::PrimaryKey(name) => {
                     format!("constraint {name} on table {table}")
                 }
@@ -1000,13 +1005,13 @@ fn release_dependents(
         Dropping::PrimaryKey(_) => table
             .indexes
             .iter()
-            .filter(|index| index.unique)
+            .filter(|index| index.is_unique_key())
             .map(|index| names_of(&index.columns))
             .collect(),
-        Dropping::Index(name) => table
+        Dropping::Index(name) | Dropping::LooseIndex(name) => table
             .indexes
             .iter()
-            .filter(|index| index.unique && index.name != *name)
+            .filter(|index| index.is_unique_key() && index.name != *name)
             .map(|index| names_of(&index.columns))
             .chain((!table.primary_key.is_empty()).then(|| names_of(&table.primary_key)))
             .collect(),
@@ -1043,6 +1048,36 @@ fn release_dependents(
         ));
     }
     Ok(notices)
+}
+
+/// Lets go of what depends on the index of `table` at `position` before it is dropped: the foreign
+/// keys that need it to be unique, dropped with `cascade` and an error without. Gives the notices
+/// and the table as it stands after.
+pub(crate) fn release_index_dependents(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    table: &TableDefinition,
+    position: usize,
+    cascade: bool,
+) -> SqlResult<(Vec<String>, TableDefinition)> {
+    let Some(index) = table.indexes.get(position).filter(|index| index.is_unique_key()) else {
+        return Ok((Vec::new(), table.clone()));
+    };
+    let columns: Vec<String> = index
+        .columns
+        .iter()
+        .filter_map(|&column| table.columns.get(column).map(|column| column.name.clone()))
+        .collect();
+    let notices = release_dependents(
+        writer,
+        tables,
+        table,
+        &columns,
+        &Dropping::LooseIndex(&index.name),
+        cascade,
+        Dialect::PostgreSql,
+    )?;
+    Ok((notices, current(writer, tables, &table.name)?))
 }
 
 fn mentions_column(check: &crate::encoding::CheckConstraint, column: &str) -> bool {
@@ -1147,7 +1182,7 @@ fn drop_column(
     };
     let in_key = table.primary_key.contains(&index)
         || table.indexes.iter().any(|index_definition| {
-            index_definition.unique && index_definition.columns.contains(&index)
+            index_definition.is_unique_key() && index_definition.columns.contains(&index)
         });
     let notices = if in_key {
         release_dependents(
@@ -1187,9 +1222,10 @@ fn drop_column(
         .indexes
         .iter()
         .filter_map(|definition| {
-            remap(&definition.columns, index).map(|columns| crate::encoding::IndexDefinition {
-                columns,
-                ..definition.clone()
+            definition.with_columns_moved(&table, &|column| match column.cmp(&index) {
+                std::cmp::Ordering::Less => Some(column),
+                std::cmp::Ordering::Equal => None,
+                std::cmp::Ordering::Greater => Some(column - 1),
             })
         })
         .collect();
@@ -1284,7 +1320,9 @@ fn move_column(
         .collect();
     new.primary_key = table.primary_key.iter().map(|&old| at(old)).collect();
     for index in &mut new.indexes {
-        index.columns = index.columns.iter().map(|&old| at(old)).collect();
+        for column in index.columns.iter_mut().chain(&mut index.computed.included) {
+            *column = at(*column);
+        }
     }
     for key in &mut new.foreign_keys {
         key.columns = key.columns.iter().map(|&old| at(old)).collect();
@@ -1390,6 +1428,9 @@ fn rename_column(
     }
     crate::masking::rename_column(writer, &table.name, &table.columns[index].name, &to.text)?;
     table.columns[index].name = to.text.clone();
+    for definition in &mut table.indexes {
+        definition.rename_column(&from.text, &to.text);
+    }
     for check in &mut table.checks {
         let renamed =
             constraints::renamed_in_text(&check.expression, check.dialect, &from.text, &to.text);
@@ -1944,7 +1985,7 @@ fn set_type(
     if table
         .indexes
         .iter()
-        .any(|definition| definition.columns.contains(&index))
+        .any(|definition| definition.plain_columns().any(|(_, plain)| plain == index))
         || table.primary_key.contains(&index)
     {
         crate::operator_classes::refuse_type_change(&table, index, sql_type, column.position)?;
@@ -1953,6 +1994,7 @@ fn set_type(
     let mut new = table.clone();
     new.columns[index].sql_type = sql_type;
     new.set_domain(index, domain);
+    crate::index_expressions::retype_expressions(&mut new)?;
     let target = new.columns[index].clone();
     let mut map = |mut row: Vec<Value>| -> SqlResult<Vec<Value>> {
         let transformed = match using {
@@ -2063,12 +2105,13 @@ pub(crate) fn stepwise_change(
     if referenced {
         return Ok(StepwiseChange::AtOnce);
     }
-    if table.primary_key.contains(&index) || table.indexes.iter().any(|definition| definition.columns.contains(&index)) {
+    if table.primary_key.contains(&index) || table.indexes.iter().any(|definition| definition.plain_columns().any(|(_, plain)| plain == index)) {
         crate::operator_classes::refuse_type_change(&table, index, sql_type, column.position)?;
         indexes::check_orderable(sql_type, column.position)?;
     }
     let mut new = table.clone();
     new.columns[index].sql_type = sql_type;
+    crate::index_expressions::retype_expressions(&mut new)?;
     new.rebuild = None;
     Ok(StepwiseChange::Start(table, new))
 }
@@ -2095,7 +2138,7 @@ fn widens_in_place(
         || column.auto_increment
         || !crate::encoding::reads_in_place(column.sql_type, sql_type)
         || table.primary_key.contains(&index)
-        || table.indexes.iter().any(|definition| definition.columns.contains(&index))
+        || table.indexes.iter().any(|definition| definition.reads(table, index))
         || table.foreign_keys.iter().any(|key| key.columns.contains(&index))
         || table.identities.iter().any(|identity| identity.column == index)
         || !table.generated.is_empty()
@@ -2343,6 +2386,7 @@ fn redefine(
                 not_valid: false,
                 no_inherit: false,
                 nulls_not_distinct: column.unique_nulls_not_distinct,
+                included: Vec::new(),
             },
             dialect,
         )?;
@@ -2361,6 +2405,7 @@ fn redefine(
                 not_valid: false,
                 no_inherit: false,
                 nulls_not_distinct: false,
+                included: Vec::new(),
             },
             dialect,
         )?;
@@ -2462,6 +2507,27 @@ fn add_constraint(
                     position: spec.position,
                     method: IndexMethod::BTree,
                     sort_options: SortOptions::default(),
+                    computed: crate::index_expressions::ComputedSpec {
+                        included: spec.included.clone(),
+                        ..Default::default()
+                    },
+                },
+                table: Name {
+                    text: table.name.clone(),
+                    position: spec.position,
+                },
+                only: false,
+                if_not_exists: false,
+                online: false,
+                sqlite_text: None,
+            };
+            indexes::create_index_as(writer, tables, &create, dialect, true).map(|_| ())
+        }
+        ConstraintKind::Exclude(index) => {
+            let create = CreateIndex {
+                index: IndexSpec {
+                    name: spec.name.clone(),
+                    ..(**index).clone()
                 },
                 table: Name {
                     text: table.name.clone(),
@@ -2549,7 +2615,7 @@ fn take_over_index(
     for column in columns {
         wanted.push(column_index(&table, column, dialect)?);
     }
-    let same_columns = index.columns == wanted;
+    let same_columns = index.is_over_columns() && index.columns == wanted;
     match &spec.kind {
         ConstraintKind::Unique(_) if !index.unique => Err(SqlError::new(
             SqlState::DUPLICATE_TABLE,
@@ -2578,6 +2644,9 @@ fn take_over_index(
                     position: given.position,
                 }),
                 if_exists: false,
+                cascade: false,
+                concurrently: false,
+                with_constraint: true,
             };
             indexes::drop_index(writer, tables, &drop, dialect)?;
             Ok(false)
@@ -2629,7 +2698,7 @@ fn drop_index_taken_over(
         .with_oracle_code(14196)
         .at(using.position));
     }
-    if index.columns.len() != wanted.len() || index.backs_unique_constraint {
+    if index.columns.len() != wanted.len() || index.is_constraint() {
         return Ok(false);
     }
     let drop = crate::ast::DropIndex {
@@ -2642,6 +2711,9 @@ fn drop_index_taken_over(
             position: using.position,
         }),
         if_exists: false,
+        cascade: false,
+        concurrently: false,
+        with_constraint: true,
     };
     indexes::drop_index(writer, tables, &drop, dialect)?;
     Ok(true)
@@ -2726,7 +2798,7 @@ fn drop_constraint(
         .iter()
         .find(|index| {
             indexes::same_index_name(&index.name, &constraint.text, dialect)
-                && (dialect != Dialect::PostgreSql || index.backs_unique_constraint)
+                && (dialect != Dialect::PostgreSql || index.is_constraint())
         })
         .cloned()
     {
@@ -2753,6 +2825,9 @@ fn drop_constraint(
                 position: constraint.position,
             }),
             if_exists: false,
+            cascade: false,
+            concurrently: false,
+            with_constraint: true,
         };
         indexes::drop_index(writer, tables, &drop, dialect)?;
         return Ok(None);
@@ -3146,7 +3221,7 @@ fn set_expression(
         || table
             .indexes
             .iter()
-            .any(|found| found.unique && found.columns.contains(&index));
+            .any(|found| (found.unique || !found.is_over_columns()) && found.reads(&table, index));
     if keyed {
         return Err(SqlError::not_supported(
             "SET EXPRESSION on a generated column in a primary key or unique index",

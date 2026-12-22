@@ -111,6 +111,9 @@ mod sqlite_fts;
 mod hstore_functions;
 mod hyperloglog;
 mod hypothetical_set;
+mod exclusion;
+mod index_expressions;
+mod index_projection;
 mod indexes;
 mod inverted_index;
 mod online_rebuild;
@@ -390,6 +393,8 @@ mod hierarchy_tests;
 mod implicit_transaction_tests;
 #[cfg(test)]
 mod index_tests;
+#[cfg(test)]
+mod index_expression_tests;
 #[cfg(test)]
 mod insert_select_tests;
 #[cfg(test)]

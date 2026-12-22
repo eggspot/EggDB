@@ -2246,6 +2246,7 @@ impl<'t> Parser<'t> {
                     } else {
                         self.name_list()?
                     };
+                    self.refuse_included_primary_key()?;
                     if primary_key.is_some() {
                         return Err(multiple_primary_keys(&name, position));
                     }
@@ -2257,6 +2258,8 @@ impl<'t> Parser<'t> {
                     self.oracle_enabled_constraint()?;
                 } else if self.at_table_constraint() {
                     constraints.push(self.table_constraint_body(constraint, position)?);
+                } else if self.postgresql() && self.is_word("exclude") {
+                    indexes.push(self.exclusion_constraint(constraint, position)?);
                 } else {
                     return Err(self.table_constraint_not_supported());
                 }
@@ -2273,6 +2276,9 @@ impl<'t> Parser<'t> {
                 indexes.push(index);
             } else if self.postgresql() && of_type.is_none() && self.take_word("like") {
                 likes.push(self.table_like(columns.len())?);
+            } else if self.at_exclusion_constraint() {
+                let position = self.position();
+                indexes.push(self.exclusion_constraint(None, position)?);
             } else if self.is_word("exclude") || self.is_word("like") {
                 return Err(self.table_constraint_not_supported());
             } else if (self.sqlserver() || self.mysql()) && self.system_time_period()? {
@@ -2412,6 +2418,21 @@ impl<'t> Parser<'t> {
         Ok(())
     }
 
+    fn at_exclusion_constraint(&self) -> bool {
+        self.postgresql()
+            && self.is_word("exclude")
+            && (self.is_word_at(1, "using") || self.peek_kind_at(1) == &TokenKind::LeftParen)
+    }
+
+    fn refuse_included_primary_key(&self) -> SqlResult<()> {
+        if self.postgresql() && self.is_word("include") {
+            return Err(self
+                .not_supported("INCLUDE on a primary key")
+                .with_hint("Leave INCLUDE out: EggDB keeps every column of a row beside its primary key."));
+        }
+        Ok(())
+    }
+
     fn table_constraint_not_supported(&self) -> SqlError {
         self.not_supported(
             "a table constraint other than PRIMARY KEY, UNIQUE, CHECK and FOREIGN KEY",
@@ -2460,6 +2481,7 @@ impl<'t> Parser<'t> {
         if self.sqlite() {
             self.sqlite_conflict_clause()?;
         }
+        let included = self.included_columns(IndexMethod::BTree)?;
         Ok(IndexSpec {
             name,
             unique: true,
@@ -2470,6 +2492,10 @@ impl<'t> Parser<'t> {
             position,
             method: IndexMethod::BTree,
             sort_options,
+            computed: crate::index_expressions::ComputedSpec {
+                included,
+                ..Default::default()
+            },
         })
     }
 

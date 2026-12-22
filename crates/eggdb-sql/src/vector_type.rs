@@ -157,6 +157,7 @@ pub(crate) fn dimensions_check(column: &crate::ast::Name, dimensions: u32) -> cr
         not_valid: false,
         no_inherit: false,
         nulls_not_distinct: false,
+        included: Vec::new(),
     }
 }
 

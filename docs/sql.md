@@ -1665,10 +1665,10 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
 - `ALTER TABLE [IF EXISTS] [ONLY] name action [, ...]`, `CREATE SEQUENCE`, `ALTER SEQUENCE`
   and `DROP SEQUENCE [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`: described under
   [Sequences, constraints and ALTER TABLE](#sequences-constraints-and-alter-table).
-- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING btree | hash] (column [ASC | DESC] [NULLS FIRST | LAST], ...)`
+- `CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING btree | hash] ({column | (expression)} [COLLATE name] [ASC | DESC] [NULLS FIRST | LAST], ...) [INCLUDE (column, ...)] [NULLS [NOT] DISTINCT] [WHERE predicate]`
   (the method and each column's order are kept and shown; a `hash` index is one column, not
   unique and without `ASC`, `DESC` or `NULLS`, as in PostgreSQL, `0A000` otherwise)
-  and `DROP INDEX [IF EXISTS] name [, ...] [RESTRICT]`: secondary indexes, described under
+  and `DROP INDEX [CONCURRENTLY] [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`: secondary indexes, described under
   [Indexes](#indexes). An unnamed index is `table_columns_idx`.
 - `EXPLAIN statement` for `SELECT`, `UPDATE` and `DELETE`: the plan as PostgreSQL prints it
   without costs (`Seq Scan on t`, `Index Scan using t_b on t`, `Index Scan Backward ...`,
@@ -1707,12 +1707,11 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `21000`. `ON CONSTRAINT name` names the primary key or a unique constraint as the arbiter, on a
   partitioned table too: a name that is no constraint of the table, or a unique index created
   without a constraint, is `42704` (`constraint "x" for table "t" does not exist`), and a
-  `CHECK` or foreign key is `42809`. The `WHERE` after the columns is the index predicate
-  PostgreSQL uses to infer a partial unique index; EggDB has no partial indexes yet, so, as
-  PostgreSQL does when a full unique index matches, the predicate's columns are checked (`42703`)
-  and the full unique index on the columns is the arbiter. An expression in the columns
-  (`ON CONFLICT (lower(email))`) is `42P10`, as no index is on an expression yet, and `ASC`,
-  `DESC` and `NULLS` are `42601` (D324). `WHERE` on `DO UPDATE` skips the rows it rejects. Not
+  `CHECK` or foreign key is `42809`. The `WHERE` after the columns is
+  the index predicate: a partial unique index is the arbiter when this condition implies its own,
+  and a full unique index on the same columns goes first. An expression in the columns
+  (`ON CONFLICT (lower(email))`) finds the unique index on that expression, and is `42P10` without
+  one. `ASC`, `DESC` and `NULLS` are `42601` (D324). `WHERE` on `DO UPDATE` skips the rows it rejects. Not
   yet: `COLLATE` or an operator class on a target column.
 - `VALUES (expr, ...), (expr, ...) [ORDER BY ...] [LIMIT ...] [OFFSET ...]` as a statement, an
   operand of `UNION`, `INTERSECT` and `EXCEPT`, a subquery (`x IN (VALUES (1), (2))`), a `WITH`
@@ -3090,6 +3089,25 @@ as their rows by every `INSERT` (with `IGNORE`, `REPLACE` and upserts), `UPDATE`
 at a time within the statement's 1 GiB work memory; `DROP INDEX` and `DROP TABLE` remove the
 entries.
 
+**Expressions, conditions and included columns.** In the PostgreSQL dialect an index can keep the
+value of an expression (`CREATE INDEX ON people (lower(email))`, `((a + b) DESC)`) and only the rows
+that meet a condition (`CREATE UNIQUE INDEX ON jobs (queue) WHERE state = 'running'`). A query uses
+an expression's index when it compares or sorts by the same expression, and a partial index when its
+`WHERE` holds the index's condition or a narrower comparison with a constant. A unique one checks
+only the rows it keeps. Expressions and conditions take built-in functions whose answer never
+changes, as in PostgreSQL (`42P17` otherwise); a function you wrote yourself is refused.
+`INCLUDE (columns)` is kept and shown, on an index and on a `UNIQUE` constraint; EggDB reads the
+other columns from the row. `DROP COLUMN` drops every index that reads the column, and a renamed
+column is renamed in them.
+
+**Exclusion constraints.** `EXCLUDE [USING method] (element WITH operator, ...) [WHERE (condition)]`
+in `CREATE TABLE` or `ALTER TABLE ... ADD` refuses a row (`23P01`) when a stored one answers true to
+every operator, so `EXCLUDE USING gist (room WITH =, during WITH &&)` keeps two stays from
+overlapping in one room. `=` works on every type without the `btree_gist` extension; the first range
+column compared with `&&` is searched by its bounds. A row with a NULL in the constraint, or outside
+its condition, is never refused. `ON CONFLICT DO NOTHING` skips such a row. The constraint is checked
+row by row and can't be `DEFERRABLE`.
+
 **GIN and trigram indexes.** An index `USING gin` on an array, a `tsvector` or a `jsonb` column, or
 with `gin_trgm_ops` on a text column, keeps one entry for each distinct element, lexeme, key and
 scalar, or trigram of the value; so do `USING gist` on a `tsvector` and with `gist_trgm_ops`.
@@ -3214,7 +3232,8 @@ SIMPLE`); otherwise its key must be in the parent (`23503 insert or update on ta
 foreign key constraint "f"`, `Key (a)=(5) is not present in table "p".`). Deleting or changing
 a parent key runs `ON DELETE` / `ON UPDATE`: `NO ACTION` (the default) and `RESTRICT` refuse
 while children remain, `CASCADE` deletes or updates them, `SET NULL` and `SET DEFAULT` change
-their keys (a default must itself be in the parent). A row with a NULL among its referring
+their keys (a default must itself be in the parent), or with `ON DELETE SET NULL (columns)` and
+`SET DEFAULT (columns)` only the columns listed. A row with a NULL among its referring
 columns refers to nothing; under `MATCH FULL` that needs NULL in every one of them, and a mix is
 `23503` at once, also when the key is deferred. Cascades go any depth, self-references
 included, through a queue charged to the statement's 1 GiB work memory. Foreign keys are
@@ -5563,7 +5582,10 @@ constraint's, is written in version 9 (D146), in or outside `public`: the versio
 its identity columns (count; each its column number and `1` for `ALWAYS` or `2` for `BY
 DEFAULT`, in column order) and, for each index in order, its method (`0` `btree`, `1` `hash`), a
 byte `1` when it is a unique index without a constraint (`0` otherwise), and two 32-bit
-little-endian masks of its columns by key position, `DESC` and `NULLS FIRST`. An auto-increment
+little-endian masks of its columns by key position, `DESC` and `NULLS FIRST`. That byte also has `64` when the index
+keeps expressions, a condition, included columns or exclusion operators, which follow it: a byte
+saying which of the four are there (`1`, `2`, `4`, `8`), each expression as its dialect code, text,
+name and type, and the columns and operators in order. An auto-increment
 column `BY DEFAULT` needs no entry. A table with a Transact-SQL `DEFAULT` kept as written or an
 `IDENTITY(seed, increment)` other than (1, 1) is written in version 9 too (D147), with two more
 tags in its columns' default byte, which older versions do not allow: `3`, a default written in
@@ -5583,7 +5605,8 @@ little-endian type OID; a column's own type is never a domain), then the columns
 (count; each its column number, ascending, and the domain's OID, at least 16384; the column holds
 the domain's base type) and the constraint statuses (count; each a constraint's name, ascending,
 naming a check or foreign key of the table, and a flag byte, never `0`: `1` not validated, `2`
-initially deferred, only for a `DEFERRABLE` foreign key, `4` a `MATCH FULL` foreign key). In rows, an enum value is tag `24` and
+initially deferred, only for a `DEFERRABLE` foreign key, `4` a `MATCH FULL` foreign key, `8` an `ON
+DELETE SET` that lists columns: a count and each one's place in the key follow as varints). In rows, an enum value is tag `24` and
 its label's sort order as a 64-bit float, a composite value tag `25` (field count, a byte `1` when
 field names follow, the names, then each field as a nested value), a range tag `26` (a flag byte,
 `1` empty, `2`/`4` lower bound present/inclusive, `8`/`16` upper bound present/inclusive, then

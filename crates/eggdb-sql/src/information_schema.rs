@@ -1268,12 +1268,16 @@ fn constraint_type(source: ConstraintSource) -> &'static str {
         ConstraintSource::Unique(_) => "UNIQUE",
         ConstraintSource::Check(_) => "CHECK",
         ConstraintSource::Foreign(_) => "FOREIGN KEY",
+        ConstraintSource::Exclusion(_) => "EXCLUDE",
     }
 }
 
 fn table_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     for constraint in &snapshot.constraints {
+        if matches!(constraint.source, ConstraintSource::Exclusion(_)) {
+            continue;
+        }
         let Some(owner) = constraint_table(snapshot, constraint.table) else {
             continue;
         };
@@ -1382,7 +1386,7 @@ fn unique_key<'a>(
                 .indexes
                 .iter()
                 .enumerate()
-                .filter(|(_, index)| index.unique)
+                .filter(|(_, index)| index.is_unique_key())
                 .map(|(at, index)| (UniqueKey::Index(at), index.columns.as_slice())),
         )
     };
@@ -1424,7 +1428,7 @@ fn key_column_usage_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 Some(index) => (index.columns.as_slice(), None),
                 None => continue,
             },
-            ConstraintSource::Check(_) => continue,
+            ConstraintSource::Check(_) | ConstraintSource::Exclusion(_) => continue,
             ConstraintSource::Foreign(at) => match table.foreign_keys.get(at) {
                 Some(key) => (
                     key.columns.as_slice(),
@@ -1558,6 +1562,7 @@ fn constraint_column_usage_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     None => continue,
                 },
                 ConstraintSource::Check(at) => (owner.entry, table, check_columns(table, at)),
+                ConstraintSource::Exclusion(_) => continue,
                 ConstraintSource::Foreign(at) => {
                     let Some(referenced) = table
                         .foreign_keys

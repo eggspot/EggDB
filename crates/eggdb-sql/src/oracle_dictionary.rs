@@ -1083,7 +1083,7 @@ fn column_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
 fn constraint_code(source: ConstraintSource) -> &'static str {
     match source {
         ConstraintSource::Primary => "P",
-        ConstraintSource::Unique(_) => "U",
+        ConstraintSource::Unique(_) | ConstraintSource::Exclusion(_) => "U",
         ConstraintSource::Check(_) => "C",
         ConstraintSource::Foreign(_) => "R",
     }
@@ -1250,7 +1250,7 @@ fn constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                         .set("r_constraint_name", shown(&referenced.name));
                 }
             }
-            ConstraintSource::Unique(at) => {
+            ConstraintSource::Unique(at) | ConstraintSource::Exclusion(at) => {
                 if let Some(index) = table.indexes.get(at) {
                     row = row
                         .set("index_owner", dictionary.owner(&entry.schema))
@@ -1285,7 +1285,7 @@ fn constraint_column_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
         }
         let (columns, positioned): (Vec<usize>, bool) = match constraint.source {
             ConstraintSource::Primary => (table.primary_key.clone(), true),
-            ConstraintSource::Unique(at) => (
+            ConstraintSource::Unique(at) | ConstraintSource::Exclusion(at) => (
                 table
                     .indexes
                     .get(at)

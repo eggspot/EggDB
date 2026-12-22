@@ -963,10 +963,15 @@ impl Catalog<'_> {
             if index.building {
                 continue;
             }
-            let nulls = if index.nulls_not_distinct { " NULLS NOT DISTINCT" } else { "" };
             if index.backs_unique_constraint {
+                let nulls = if index.nulls_not_distinct { " NULLS NOT DISTINCT" } else { "" };
+                let included = if index.computed.included.is_empty() {
+                    String::new()
+                } else {
+                    format!(" INCLUDE ({})", self.column_list(table, &index.computed.included))
+                };
                 script.line(&format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE{nulls} ({});",
+                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE{nulls} ({}){included};",
                     sql_name(&table.name),
                     quote_ident(&index.name),
                     self.column_list(table, &index.columns)
@@ -974,22 +979,12 @@ impl Catalog<'_> {
                 script.report.constraints += 1;
                 continue;
             }
-            let columns: Vec<String> = shown
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(position, column)| format!("{}{}", quote_ident(column), shown.column_options(position, Dialect::PostgreSql)))
-                .collect();
-            script.line(&format!(
-                "CREATE {}INDEX {}{} ON {}{} ({}){nulls};",
-                if index.unique { "UNIQUE " } else { "" },
-                if known { "IF NOT EXISTS " } else { "" },
-                quote_ident(&index.name),
-                sql_name(&table.name),
-                shown.method_clause(Dialect::PostgreSql),
-                columns.join(", ")
-            ));
-            script.report.indexes += 1;
+            script.line(&shown.statement(&sql_name(&table.name), Dialect::PostgreSql, &|name| quote_ident(name), known));
+            if index.is_exclusion() {
+                script.report.constraints += 1;
+            } else {
+                script.report.indexes += 1;
+            }
         }
     }
 
@@ -1090,6 +1085,10 @@ impl Catalog<'_> {
                 for (event, action) in [("UPDATE", key.on_update), ("DELETE", key.on_delete)] {
                     if let Some(action) = referential_action(action) {
                         text.push_str(&format!(" ON {event} {action}"));
+                        let set = table.delete_columns(key);
+                        if event == "DELETE" && !set.is_empty() {
+                            text.push_str(&format!(" ({})", self.column_list(table, &set)));
+                        }
                     }
                 }
                 if key.deferrable {

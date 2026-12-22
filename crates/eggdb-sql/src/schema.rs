@@ -38,6 +38,17 @@ pub struct IndexSchema {
     /// The operator class each of its columns must name, in key order: `None` for the
     /// default one.
     pub operator_classes: Vec<Option<String>>,
+    /// The expression each of its parts is, in key order, `None` for a plain column; empty when
+    /// all of them are columns. `columns` then holds the name PostgreSQL gives the expression.
+    pub expressions: Vec<Option<String>>,
+    /// The condition a row must meet to be in it, for a partial index.
+    pub predicate: Option<String>,
+    /// The names of the columns `INCLUDE` adds.
+    pub included: Vec<String>,
+    /// The operator of each of its parts when it backs an `EXCLUDE` constraint; empty otherwise.
+    pub exclusion_operators: Vec<String>,
+    /// Whether two NULLs count as the same value (`NULLS NOT DISTINCT`).
+    pub nulls_not_distinct: bool,
 }
 
 /// How one column of an [`IndexSchema`] sorts.
@@ -89,23 +100,67 @@ impl IndexSchema {
             crate::Dialect::Oracle => crate::lexer::swap_uniform_case(text),
             _ => quoted(text),
         };
-        let columns: Vec<String> = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(position, column)| format!("{}{}", name(column), self.column_options(position, dialect)))
-            .collect();
         let on = match dialect {
             crate::Dialect::Oracle => crate::lexer::swap_uniform_case(table),
             crate::Dialect::MySql => name(table),
             _ => quoted(table),
         };
-        let method = self.method_clause(dialect);
+        self.statement(&on, dialect, &name, false)
+    }
+
+    /// The statement that makes this index on the table written as `on`, or the `ALTER TABLE` that
+    /// adds the `EXCLUDE` constraint it backs. A dialect without partial indexes gets an index of
+    /// every row, which can't be unique.
+    pub(crate) fn statement(
+        &self,
+        on: &str,
+        dialect: crate::Dialect,
+        name: &dyn Fn(&str) -> String,
+        if_not_exists: bool,
+    ) -> String {
+        let postgresql = dialect == crate::Dialect::PostgreSql;
+        let part = |(position, column): (usize, &String)| {
+            let shown = match self.expressions.get(position) {
+                Some(Some(expression)) => format!("({expression})"),
+                _ => name(column),
+            };
+            format!("{shown}{}", self.column_options(position, dialect))
+        };
+        let parts: Vec<String> = self.columns.iter().enumerate().map(part).collect();
+        let included = if self.included.is_empty() || !(postgresql || dialect == crate::Dialect::SqlServer) {
+            String::new()
+        } else {
+            let names: Vec<String> = self.included.iter().map(|column| name(column)).collect();
+            format!(" INCLUDE ({})", names.join(", "))
+        };
+        if postgresql && !self.exclusion_operators.is_empty() {
+            let parts: Vec<String> = parts
+                .iter()
+                .zip(&self.exclusion_operators)
+                .map(|(part, operator)| format!("{part} WITH {operator}"))
+                .collect();
+            let condition = self.predicate.as_ref().map_or_else(String::new, |text| format!(" WHERE ({text})"));
+            return format!(
+                "ALTER TABLE {on} ADD CONSTRAINT {} EXCLUDE USING {} ({}){included}{condition};",
+                name(&self.name),
+                self.method,
+                parts.join(", ")
+            );
+        }
+        let keeps_condition = matches!(
+            dialect,
+            crate::Dialect::PostgreSql | crate::Dialect::Sqlite | crate::Dialect::SqlServer
+        );
+        let condition = self.predicate.as_ref().filter(|_| keeps_condition);
         format!(
-            "CREATE {}INDEX {} ON {on}{method} ({});",
-            if self.unique { "UNIQUE " } else { "" },
+            "CREATE {}INDEX {}{} ON {on}{} ({}){included}{}{};",
+            if self.unique && (keeps_condition || self.predicate.is_none()) { "UNIQUE " } else { "" },
+            if if_not_exists { "IF NOT EXISTS " } else { "" },
             name(&self.name),
-            columns.join(", ")
+            self.method_clause(dialect),
+            parts.join(", "),
+            if postgresql && self.nulls_not_distinct { " NULLS NOT DISTINCT" } else { "" },
+            condition.map_or_else(String::new, |text| format!(" WHERE {text}"))
         )
     }
 }
@@ -438,6 +493,22 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
                     .collect(),
                 collations: index.collations.clone(),
                 operator_classes: index.operator_classes(),
+                expressions: index
+                    .computed
+                    .expressions
+                    .iter()
+                    .map(|part| part.as_ref().map(|part| part.text.clone()))
+                    .collect(),
+                predicate: index.computed.predicate.as_ref().map(|part| part.text.clone()),
+                included: index
+                    .computed
+                    .included
+                    .iter()
+                    .filter_map(|&column| definition.columns.get(column))
+                    .map(|column| column.name.clone())
+                    .collect(),
+                exclusion_operators: index.computed.operators.clone(),
+                nulls_not_distinct: index.nulls_not_distinct,
             })
             .collect(),
     }

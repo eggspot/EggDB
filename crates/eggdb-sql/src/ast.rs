@@ -969,6 +969,8 @@ pub(crate) struct ForeignKeySpec {
     pub(crate) deferrable: bool,
     pub(crate) initially_deferred: bool,
     pub(crate) match_full: bool,
+    /// The columns `ON DELETE SET NULL` or `SET DEFAULT` changes; all of them when empty.
+    pub(crate) delete_columns: Vec<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -977,6 +979,7 @@ pub(crate) enum ConstraintKind {
     Unique(Vec<Name>),
     Check { expr: Expr, text: String },
     ForeignKey(ForeignKeySpec),
+    Exclude(Box<IndexSpec>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -989,6 +992,8 @@ pub(crate) struct ConstraintSpec {
     pub(crate) not_valid: bool,
     pub(crate) no_inherit: bool,
     pub(crate) nulls_not_distinct: bool,
+    /// The columns a unique constraint's index includes.
+    pub(crate) included: Vec<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1187,6 +1192,8 @@ pub(crate) struct IndexSpec {
     pub(crate) position: usize,
     pub(crate) method: crate::encoding::IndexMethod,
     pub(crate) sort_options: crate::encoding::SortOptions,
+    /// Its expressions, predicate, included columns and exclusion operators.
+    pub(crate) computed: crate::index_expressions::ComputedSpec,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1227,6 +1234,10 @@ pub(crate) struct DropIndex {
     pub(crate) names: Vec<Name>,
     pub(crate) table: Option<Name>,
     pub(crate) if_exists: bool,
+    pub(crate) cascade: bool,
+    pub(crate) concurrently: bool,
+    /// Whether `ALTER TABLE` drops the constraint the index belongs to.
+    pub(crate) with_constraint: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -93,8 +93,8 @@ pub(crate) fn mirror_write(
     let row = converted(shadow, row)?;
     let target = shadow_key(table, shadow, &row, key);
     remove_shadow_row(writer, shadow, &target)?;
-    if let Some((position, _)) = indexes::first_unique_conflict(writer, shadow, &row, &target)? {
-        return Err(indexes::unique_violation(shadow, &shadow.indexes[position], &row));
+    if let Some((position, other)) = indexes::first_unique_conflict(writer, shadow, &row, &target)? {
+        return Err(indexes::conflict_error(&*writer, shadow, &shadow.indexes[position], &row, &other));
     }
     writer.put(&target, &encode_row(&row))?;
     indexes::put_entries(writer, shadow, &row, &target)

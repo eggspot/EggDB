@@ -255,7 +255,7 @@ impl ObjectKind {
     pub(crate) fn of_constraint(source: ConstraintSource) -> Self {
         match source {
             ConstraintSource::Primary => Self::PrimaryKey,
-            ConstraintSource::Unique(_) => Self::Unique,
+            ConstraintSource::Unique(_) | ConstraintSource::Exclusion(_) => Self::Unique,
             ConstraintSource::Check(_) => Self::Check,
             ConstraintSource::Foreign(_) => Self::ForeignKey,
         }
@@ -839,7 +839,7 @@ pub(crate) fn foreign_key_facts<'a>(
         parent
             .indexes
             .iter()
-            .position(|index| index.unique && same(&index.columns))
+            .position(|index| index.is_unique_key() && same(&index.columns))
             .map(IndexSource::Secondary)
     });
     Some(ForeignKeyFacts {

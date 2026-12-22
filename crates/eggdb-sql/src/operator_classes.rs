@@ -139,7 +139,7 @@ impl<'t> OrderedColumn<'t> {
     /// The column of `index` at `position`, when a user's function orders it.
     pub(crate) fn of(table: &'t TableDefinition, index: &'t IndexDefinition, position: usize) -> Option<Self> {
         let order = index.own_orders.get(position)?.as_ref()?;
-        let column = table.columns.get(*index.columns.get(position)?)?;
+        let column = index.key_column(table, position)?;
         let mut prefix = index_prefix(table.id, labels_id(index.id));
         prefix.push(u8::try_from(position).ok()?);
         Some(Self {
@@ -211,22 +211,23 @@ impl<'t> OrderedColumn<'t> {
     }
 }
 
-/// Gives every value of `row` that is new to `index` its label.
+/// Gives each of a row's `values` that is new to `index` its label.
 pub(crate) fn record_labels(
     writer: &mut dyn KeyValueWrite,
     table: &TableDefinition,
     index: &IndexDefinition,
-    row: &[Value],
+    values: &KeyValues<'_>,
 ) -> SqlResult<()> {
     if !index.has_own_order() {
         return Ok(());
     }
     let mut tables = TableCache::default();
-    for (position, &column) in index.columns.iter().enumerate() {
+    for position in 0..index.columns.len() {
+        let value = values.at(position);
         if let Some(ordered) = OrderedColumn::of(table, index, position)
-            && !row[column].is_null()
+            && !value.is_null()
         {
-            ordered.record(writer, &mut tables, &row[column])?;
+            ordered.record(writer, &mut tables, value)?;
         }
     }
     Ok(())
@@ -248,7 +249,8 @@ pub(crate) fn orders_for(
     spec: &IndexSpec,
     dialect: Dialect,
 ) -> SqlResult<Vec<Option<OwnOrder>>> {
-    if dialect != Dialect::PostgreSql || spec.method != IndexMethod::BTree {
+    crate::index_expressions::refuse_user_functions(reader, spec)?;
+    if dialect != Dialect::PostgreSql || spec.method != IndexMethod::BTree || !spec.computed.operators.is_empty() {
         return Ok(Vec::new());
     }
     let classes: Vec<StoredOperatorClass> = every_operator_class(reader)?
@@ -257,11 +259,14 @@ pub(crate) fn orders_for(
         .collect();
     let mut orders = Vec::with_capacity(spec.columns.len());
     for (position, name) in spec.columns.iter().enumerate() {
-        let Some(column) = table.column_index(&name.text) else {
-            orders.push(None);
-            continue;
+        let sql_type = match (spec.computed.expression_at(position), table.column_index(&name.text)) {
+            (Some(expression), _) => crate::index_expressions::expression_type(table, expression)?,
+            (None, Some(column)) => table.columns[column].sql_type,
+            (None, None) => {
+                orders.push(None);
+                continue;
+            }
         };
-        let sql_type = table.columns[column].sql_type;
         let accepts = |class: &StoredOperatorClass| type_named(&class.type_name).is_some_and(|known| same_type(known, sql_type));
         let class = match spec.operator_classes.get(position).and_then(Option::as_deref) {
             Some(wanted) => match classes.iter().find(|class| base_name(&class.name) == wanted) {
@@ -306,7 +311,7 @@ pub(crate) fn refuse_type_change(
     position: usize,
 ) -> SqlResult<()> {
     let ordered = table.indexes.iter().find_map(|index| {
-        let at = index.columns.iter().position(|&indexed| indexed == column)?;
+        let (at, _) = index.plain_columns().find(|&(_, indexed)| indexed == column)?;
         let order = index.own_orders.get(at)?.as_ref()?;
         Some((index, order))
     });
@@ -724,7 +729,23 @@ pub(crate) fn refined(
     filter: Option<&Expr>,
     access: Access,
 ) -> SqlResult<Access> {
-    let Some(filter) = filter.filter(|_| access.path == Path::Scan) else {
+    if access.path != Path::Scan || !table.indexes.iter().any(IndexDefinition::has_own_order) {
+        return Ok(access);
+    }
+    if let Some(projection) = crate::index_projection::Projection::of(table, scope, filter) {
+        return refined_over(reader, &projection.table, projection.scope(), projection.filter(), access);
+    }
+    refined_over(reader, table, scope, filter, access)
+}
+
+fn refined_over(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    scope: Scope<'_>,
+    filter: Option<&Expr>,
+    access: Access,
+) -> SqlResult<Access> {
+    let Some(filter) = filter else {
         return Ok(access);
     };
     let mut conditions = Vec::new();

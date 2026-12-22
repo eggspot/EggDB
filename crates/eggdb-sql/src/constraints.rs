@@ -1082,11 +1082,19 @@ fn apply_action(
     } else {
         CHILD_BATCH
     };
+    let set_places = if change.new.is_none() { child.delete_places(&key.name) } else { &[] };
+    let set_columns: Vec<usize> = key
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(place, _)| set_places.is_empty() || set_places.contains(place))
+        .map(|(_, &column)| column)
+        .collect();
     let changed_columns: &[usize] = if change.new.is_none() && action == ReferentialAction::Cascade
     {
         &[]
     } else {
-        &key.columns
+        &set_columns
     };
     loop {
         let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
@@ -1191,6 +1199,9 @@ fn apply_action(
                     };
                     let mut updated = row.clone();
                     for (position, &column) in key.columns.iter().enumerate() {
+                        if !set_columns.contains(&column) {
+                            continue;
+                        }
                         updated[column] = match (action, &new_key) {
                             (ReferentialAction::Cascade, Some(values)) => execute::assign_to(
                                 values[position].clone(),
@@ -1634,7 +1645,7 @@ pub(crate) fn define_foreign_key(
         || parent
             .indexes
             .iter()
-            .any(|index| index.unique && matches_key(&index.columns));
+            .any(|index| index.is_unique_key() && !index.building && matches_key(&index.columns));
     if !unique {
         return Err(invalid_key(format!(
             "there is no unique constraint matching given keys for referenced table \"{}\"",
@@ -1686,6 +1697,27 @@ pub(crate) fn define_foreign_key(
             .with_vendor_code(1830));
         }
     }
+    let mut delete_places = Vec::with_capacity(key.delete_columns.len());
+    for named in &key.delete_columns {
+        let column = table.column_index(&named.text).ok_or_else(|| {
+            SqlError::new(
+                SqlState::UNDEFINED_COLUMN,
+                format!("column \"{}\" referenced in foreign key constraint does not exist", named.text),
+            )
+            .at(named.position)
+        })?;
+        let place = columns.iter().position(|&known| known == column).ok_or_else(|| {
+            SqlError::new(
+                SqlState::INVALID_COLUMN_REFERENCE,
+                format!(
+                    "column \"{}\" referenced in ON DELETE SET action must be part of foreign key",
+                    named.text
+                ),
+            )
+            .at(named.position)
+        })?;
+        delete_places.push(place);
+    }
     table.foreign_keys.push(ForeignKey {
         name,
         columns,
@@ -1705,6 +1737,9 @@ pub(crate) fn define_foreign_key(
     }
     if key.match_full {
         table.set_match_full(&name);
+    }
+    if !delete_places.is_empty() {
+        table.set_delete_places(&name, delete_places);
     }
     Ok(position)
 }
@@ -2053,7 +2088,7 @@ pub(crate) fn constraint_clause(table: &TableDefinition, name: &str) -> Option<C
     let unique = table
         .indexes
         .iter()
-        .any(|index| index.unique && index.name == name);
+        .any(|index| (index.unique || index.is_exclusion()) && index.name == name);
     (primary || unique).then_some(ConstraintClause {
         kind: ConstraintClauseKind::Key,
         table: shown_table,
