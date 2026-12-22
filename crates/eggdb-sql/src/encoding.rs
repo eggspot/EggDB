@@ -68,6 +68,7 @@ const INDEX_BUILDING: u8 = 2;
 const INDEX_NULLS_NOT_DISTINCT: u8 = 4;
 const INDEX_COLLATED: u8 = 8;
 const INDEX_INVERTED: u8 = 16;
+const INDEX_IN_OWN_ORDER: u8 = 32;
 const SEQUENCE_SPACE: u8 = 0x05;
 const REFERENCE_SPACE: u8 = 0x06;
 const NO_PRECISION: u8 = 0xFF;
@@ -441,6 +442,8 @@ pub(crate) struct IndexDefinition {
     /// What each column's entries are when the index is an inverted one; empty when it keeps
     /// one entry per row.
     pub(crate) inverted: Vec<crate::inverted_index::InvertedKind>,
+    /// The user's order each column is kept in; empty when every column keeps its type's own.
+    pub(crate) own_orders: Vec<Option<crate::operator_classes::OwnOrder>>,
 }
 
 impl IndexDefinition {
@@ -457,6 +460,29 @@ impl IndexDefinition {
     pub(crate) fn has_collations(&self) -> bool {
         self.collations.iter().any(Option::is_some)
     }
+
+    /// Whether some column of the index is kept in the order of a user's comparison function.
+    pub(crate) fn has_own_order(&self) -> bool {
+        self.own_orders.iter().any(Option::is_some)
+    }
+
+    /// The operator class `CREATE INDEX` must name for the column at `position`, if any.
+    pub(crate) fn operator_class_at(&self, position: usize) -> Option<&str> {
+        match self.own_orders.get(position).and_then(Option::as_ref) {
+            Some(order) => Some(&order.class),
+            None => self.inverted.get(position)?.operator_class(self.method),
+        }
+    }
+
+    /// The operator class of each column, empty when no column needs one named.
+    pub(crate) fn operator_classes(&self) -> Vec<Option<String>> {
+        if self.inverted.is_empty() && !self.has_own_order() {
+            return Vec::new();
+        }
+        (0..self.columns.len())
+            .map(|position| self.operator_class_at(position).map(str::to_owned))
+            .collect()
+    }
 }
 
 impl IndexDefinition {
@@ -467,6 +493,7 @@ impl IndexDefinition {
             || self.building
             || self.nulls_not_distinct
             || self.has_collations()
+            || self.has_own_order()
     }
 }
 
@@ -1131,6 +1158,9 @@ impl TableDefinition {
             if !index.inverted.is_empty() {
                 flags |= INDEX_INVERTED;
             }
+            if index.has_own_order() {
+                flags |= INDEX_IN_OWN_ORDER;
+            }
             out.push(flags);
             out.extend_from_slice(&index.sort_options.descending.to_le_bytes());
             out.extend_from_slice(&index.sort_options.nulls_first.to_le_bytes());
@@ -1146,6 +1176,18 @@ impl TableDefinition {
                 }
             }
             out.extend(index.inverted.iter().map(|kind| kind.code()));
+            if index.has_own_order() {
+                for position in 0..index.columns.len() {
+                    match index.own_orders.get(position).and_then(Option::as_ref) {
+                        Some(order) => {
+                            out.push(1);
+                            put_bytes(out, order.class.as_bytes());
+                            put_bytes(out, order.function.as_bytes());
+                        }
+                        None => out.push(0),
+                    }
+                }
+            }
         }
     }
 
@@ -1626,7 +1668,12 @@ fn decode_options(
     for index in indexes.iter_mut() {
         let method = IndexMethod::of_code(reader.byte()?).ok_or_else(|| reader.damaged())?;
         let flags = reader.byte()?;
-        let known_flags = UNIQUE_INDEX_WITHOUT_CONSTRAINT | INDEX_BUILDING | INDEX_NULLS_NOT_DISTINCT | INDEX_COLLATED | INDEX_INVERTED;
+        let known_flags = UNIQUE_INDEX_WITHOUT_CONSTRAINT
+            | INDEX_BUILDING
+            | INDEX_NULLS_NOT_DISTINCT
+            | INDEX_COLLATED
+            | INDEX_INVERTED
+            | INDEX_IN_OWN_ORDER;
         if flags & !known_flags != 0 {
             return Err(reader.damaged());
         }
@@ -1667,6 +1714,23 @@ fn decode_options(
                 inverted.push(kind);
             }
             index.inverted = inverted;
+        }
+        if flags & INDEX_IN_OWN_ORDER != 0 {
+            let mut orders = Vec::with_capacity(index.columns.len());
+            for _ in 0..index.columns.len() {
+                orders.push(match reader.byte()? {
+                    0 => None,
+                    1 => Some(crate::operator_classes::OwnOrder {
+                        class: reader.text()?,
+                        function: reader.text()?,
+                    }),
+                    _ => return Err(reader.damaged()),
+                });
+            }
+            if method != IndexMethod::BTree || orders.iter().all(Option::is_none) {
+                return Err(reader.damaged());
+            }
+            index.own_orders = orders;
         }
         let hash_misused = (method == IndexMethod::Hash
             && (index.unique || index.columns.len() != 1 || !sort_options.is_default()))

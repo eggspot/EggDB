@@ -3547,8 +3547,25 @@ types)` removes one.
   meaning. The prefix operators `@` (absolute value), `|/` (square root) and
   `||/` (cube root) are built in.
 - `CREATE OPERATOR CLASS ... FOR TYPE ... USING method AS ...`, `CREATE OPERATOR FAMILY`, `ALTER
-  OPERATOR FAMILY` and their `DROP`s are kept and `pg_opclass` lists the classes; an index
-  column may name any operator class, and indexes keep using the type's own ordering.
+  OPERATOR FAMILY` and their `DROP`s are kept and `pg_opclass` lists the classes. A B-tree class
+  whose `FUNCTION 1` is a function of yours, `cmp(type, type) RETURNS integer`, orders values with
+  it:
+  - `CREATE INDEX ... ON t (column class)` keeps the index in that order, and a class made
+    `DEFAULT FOR TYPE` is used without being named, so a type with no order of its own (a composite
+    type, for example) can be indexed and `UNIQUE`. A class whose `FUNCTION 1` is a built-in one
+    such as `btint4cmp` keeps the type's own order.
+  - `UNIQUE` compares with the function: two values it answers `0` for are duplicates.
+  - A condition `column op constant` with an operator of the class (`OPERATOR 1` to `5`: less,
+    less or equal, equal, greater or equal, greater) reads only the part of the index it needs.
+  - `ORDER BY x USING op` sorts by the class whose `OPERATOR 1` (ascending) or `OPERATOR 5`
+    (descending) `op` is, in queries, aggregates and windows. `USING <` and `USING >` are `ASC` and
+    `DESC`, and `~<~` and `~>~` sort text by its bytes.
+  - The function runs when a value the index has not met is written, about as often as a binary
+    search compares, and must always answer the same for the same values. Changing what it answers
+    needs a `REINDEX`. Two transactions that add different new values at the same place of the order
+    at once may get `40001`; run the later one again.
+  - A class, an operator or a function in use can be dropped only after what uses it (`2BP01`);
+    `DROP FUNCTION ... CASCADE` and `DROP OPERATOR CLASS ... CASCADE` drop the indexes too.
 - `CREATE CAST (source AS target) WITH FUNCTION f | WITHOUT FUNCTION | WITH INOUT [AS
   ASSIGNMENT | AS IMPLICIT]` makes `value::target` and `CAST(value AS target)` call the
   function when the value is of the source type; other types keep the built-in conversion.

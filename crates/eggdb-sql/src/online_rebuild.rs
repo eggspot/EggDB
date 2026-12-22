@@ -240,11 +240,13 @@ pub(crate) fn abandon(
 }
 
 /// One commit of erasing leftover data: up to [`REBUILD_STEP_ROWS`] keys of its index entries,
-/// index by index, then of its rows. Says whether everything is erased.
+/// index by index with the labels of each, then of its rows. Says whether everything is erased.
 pub(crate) fn erase_step(writer: &mut dyn KeyValueWrite, leftover: &mut LeftoverData) -> SqlResult<bool> {
     let definition = &leftover.definition;
-    let prefix = match definition.indexes.get(leftover.next_index) {
-        Some(index) => index_prefix(definition.id, index.id),
+    let last = definition.indexes.len() * 2;
+    let prefix = match definition.indexes.get(leftover.next_index / 2) {
+        Some(index) if leftover.next_index.is_multiple_of(2) => index_prefix(definition.id, index.id),
+        Some(index) => index_prefix(definition.id, crate::operator_classes::labels_id(index.id)),
         None => rows_prefix(definition.id),
     };
     let mut keys: Vec<Vec<u8>> = Vec::new();
@@ -256,7 +258,7 @@ pub(crate) fn erase_step(writer: &mut dyn KeyValueWrite, leftover: &mut Leftover
         writer.delete(key)?;
     }
     if keys.len() < REBUILD_STEP_ROWS {
-        if leftover.next_index >= definition.indexes.len() {
+        if leftover.next_index >= last {
             return Ok(true);
         }
         leftover.next_index += 1;

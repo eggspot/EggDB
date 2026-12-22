@@ -469,12 +469,14 @@ pub(crate) fn create_table(
         if others.is_none() {
             others = Some(indexes::every_table(writer)?);
         }
+        let orders = crate::operator_classes::orders_for(&*writer, &table, &spec, dialect)?;
         indexes::define_index(
             others.as_deref().unwrap_or(&[]),
             &mut table,
             &spec,
             dialect,
             spec.unique,
+            orders,
         )?;
     }
     if let Some(name) = &create.primary_key_name
@@ -3231,7 +3233,7 @@ pub(crate) fn for_each_row_with(
         label: &table.name,
         offset: 0,
     });
-    let access = planned_access(table, scope, Some(&filter), None);
+    let access = planned_access(reader, table, scope, Some(&filter), None)?;
     for_each_matching_row(reader, table, scope, Some(&filter), &access, visit)
 }
 
@@ -3362,18 +3364,30 @@ fn for_each_matching_row(
 }
 
 fn planned_access(
+    reader: &dyn KeyValueRead,
     table: &TableDefinition,
     scope: Scope<'_>,
     filter: Option<&Expr>,
     order: Option<&OrderRequest>,
-) -> Access {
+) -> SqlResult<Access> {
     if let Some(key) = filter.and_then(|filter| point_key(table, scope, filter)) {
-        return Access::point(key);
+        return Ok(Access::point(key));
     }
     match (filter, order) {
-        (None, None) => Access::scan(),
-        _ => plan::plan(table, scope, filter, order),
+        (None, None) => Ok(Access::scan()),
+        _ => searched_access(reader, table, scope, filter, order),
     }
+}
+
+fn searched_access(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    scope: Scope<'_>,
+    filter: Option<&Expr>,
+    order: Option<&OrderRequest>,
+) -> SqlResult<Access> {
+    let access = plan::plan(table, scope, filter, order);
+    crate::operator_classes::refined(reader, table, scope, filter, access)
 }
 
 fn matching_rows(
@@ -3382,7 +3396,7 @@ fn matching_rows(
     scope: Scope<'_>,
     filter: Option<&Expr>,
 ) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
-    let access = planned_access(table, scope, filter, None);
+    let access = planned_access(reader, table, scope, filter, None)?;
     let mut memory = WorkMemory::new();
     let mut rows = Vec::new();
     for_each_matching_row(reader, table, scope, filter, &access, &mut |key, row| {
@@ -4052,7 +4066,7 @@ pub(crate) fn explain(
         reject_aggregates(filter, "WHERE")?;
         check_columns(filter, scope)?;
     }
-    let access = plan::plan(&table, scope, filter, None);
+    let access = searched_access(reader, &table, scope, filter, None)?;
     out.filtered = filter.is_some();
     out.filter = filter.cloned();
     out.sources.push(ExplainedSource {
@@ -4211,7 +4225,7 @@ fn select_or_explain(
             } else {
                 None
             };
-            let access = plan::plan(table, scope, select.filter.as_ref(), order.as_ref());
+            let access = searched_access(reader, table, scope, select.filter.as_ref(), order.as_ref())?;
             out.sorted &= !(access.ordered && order.is_some());
             out.sources.push(ExplainedSource {
                 table: Arc::clone(table),
@@ -4263,7 +4277,7 @@ fn select_or_explain(
             } else {
                 None
             };
-            let access = planned_access(table, scope, select.filter.as_ref(), order.as_ref());
+            let access = planned_access(reader, table, scope, select.filter.as_ref(), order.as_ref())?;
             ordered = access.ordered && order.is_some();
             if !ordered && access.ordered_prefix > 0 {
                 ordered_prefix = order

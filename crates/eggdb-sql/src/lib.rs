@@ -113,6 +113,8 @@ mod hypothetical_set;
 mod indexes;
 mod inverted_index;
 mod online_rebuild;
+mod operator_classes;
+mod ordered_labels;
 mod table_settings;
 #[cfg(test)]
 mod index_methods_tests;

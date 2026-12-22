@@ -431,11 +431,7 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
                     })
                     .collect(),
                 collations: index.collations.clone(),
-                operator_classes: index
-                    .inverted
-                    .iter()
-                    .map(|kind| kind.operator_class(index.method).map(str::to_owned))
-                    .collect(),
+                operator_classes: index.operator_classes(),
             })
             .collect(),
     }

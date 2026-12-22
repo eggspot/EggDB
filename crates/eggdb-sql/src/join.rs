@@ -650,7 +650,7 @@ fn index_lefts(
 ) -> Option<(usize, Vec<usize>)> {
     let mut best: Option<(usize, Vec<usize>)> = None;
     for (position, index) in table.indexes.iter().enumerate() {
-        if index.building || !index.method.is_searched() || index.has_collations() {
+        if index.building || !index.method.is_searched() || index.has_collations() || index.has_own_order() {
             continue;
         }
         let lefts: Vec<usize> = index

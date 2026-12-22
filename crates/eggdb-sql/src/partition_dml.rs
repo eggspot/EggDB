@@ -251,6 +251,8 @@ pub(crate) fn furthest_in_table(
         index.columns.first() == Some(&column)
             && index.method == IndexMethod::BTree
             && index.sort_options.is_default()
+            && !index.has_collations()
+            && !index.has_own_order()
     }) {
         let entries = index_prefix(table.id, index.id);
         let mut decoded = Vec::with_capacity(1);

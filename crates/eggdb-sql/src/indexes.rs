@@ -8,6 +8,7 @@ use crate::encoding::{
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
 use crate::memory::WorkMemory;
+use crate::operator_classes::{OrderedColumn, OwnOrder, orders_for, push_label};
 use crate::session::QueryResult;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::types::{SqlType, Value};
@@ -24,7 +25,8 @@ pub(crate) fn column_types<'a>(
     let inverted = !index.inverted.is_empty();
     let kept = if inverted { 1 } else { index.columns.len() };
     index.columns.iter().enumerate().take(kept).map(move |(position, &column)| {
-        if inverted || index.collations.get(position).is_some_and(Option::is_some) {
+        let labelled = index.own_orders.get(position).is_some_and(Option::is_some);
+        if inverted || labelled || index.collations.get(position).is_some_and(Option::is_some) {
             SqlType::Bytea
         } else {
             table.columns[column].sql_type
@@ -47,7 +49,63 @@ fn push_column_key(key: &mut Vec<u8>, table: &TableDefinition, index: &IndexDefi
     }
 }
 
-pub(crate) fn entry_key(
+/// The key every entry of `row` in `index` starts with, given the label of each value in a user's
+/// order; `None` when `label` finds none for one of them.
+fn labelled_prefix(
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row: &[Value],
+    label: &mut dyn FnMut(&OrderedColumn<'_>, &Value) -> SqlResult<Option<Vec<u8>>>,
+) -> SqlResult<Option<Vec<u8>>> {
+    let mut key = index_prefix(table.id, index.id);
+    for (position, &column) in index.columns.iter().enumerate() {
+        let value = &row[column];
+        let Some(ordered) = OrderedColumn::of(table, index, position) else {
+            push_column_key(&mut key, table, index, position, value);
+            continue;
+        };
+        if value.is_null() {
+            encode_column_key(&mut key, value, SqlType::Bytea);
+            continue;
+        }
+        let Some(found) = label(&ordered, value)? else {
+            return Ok(None);
+        };
+        push_label(&mut key, found);
+    }
+    Ok(Some(key))
+}
+
+fn labelled_entry(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row: &[Value],
+    row_key: &[u8],
+) -> SqlResult<Option<Vec<u8>>> {
+    let prefix = labelled_prefix(table, index, row, &mut |ordered, value| ordered.known(reader, value))?;
+    Ok(prefix.map(|mut key| {
+        key.extend_from_slice(row_key.get(ROW_KEY_PREFIX_LENGTH..).unwrap_or(&[]));
+        key
+    }))
+}
+
+/// Whether `entry` is the one `index`, which keeps one entry per row, has for `row`.
+pub(crate) fn is_entry_of(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row: &[Value],
+    row_key: &[u8],
+    entry: &[u8],
+) -> SqlResult<bool> {
+    if index.has_own_order() {
+        return Ok(labelled_entry(reader, table, index, row, row_key)?.as_deref() == Some(entry));
+    }
+    Ok(entry_key(table, index, row, row_key) == entry)
+}
+
+fn entry_key(
     table: &TableDefinition,
     index: &IndexDefinition,
     row: &[Value],
@@ -59,14 +117,17 @@ pub(crate) fn entry_key(
 }
 
 /// Every entry `index` keeps for `row`: one, or one for each part of its values when the index
-/// is an inverted one.
+/// is an inverted one. A row that an index in a user's order has not taken in yet has none.
 pub(crate) fn entry_keys(
+    reader: &dyn KeyValueRead,
     table: &TableDefinition,
     index: &IndexDefinition,
     row: &[Value],
     row_key: &[u8],
 ) -> SqlResult<Vec<Vec<u8>>> {
-    if index.inverted.is_empty() {
+    if index.has_own_order() {
+        Ok(labelled_entry(reader, table, index, row, row_key)?.into_iter().collect())
+    } else if index.inverted.is_empty() {
         Ok(vec![entry_key(table, index, row, row_key)])
     } else {
         crate::inverted_index::entry_keys(table, index, row, row_key)
@@ -80,11 +141,12 @@ fn put_index_entries(
     row: &[Value],
     row_key: &[u8],
 ) -> SqlResult<()> {
-    if index.inverted.is_empty() {
+    if index.inverted.is_empty() && !index.has_own_order() {
         writer.put(&entry_key(table, index, row, row_key), &[])?;
         return Ok(());
     }
-    for entry in crate::inverted_index::entry_keys(table, index, row, row_key)? {
+    crate::operator_classes::record_labels(writer, table, index, row)?;
+    for entry in entry_keys(&*writer, table, index, row, row_key)? {
         writer.put(&entry, &[])?;
     }
     Ok(())
@@ -145,10 +207,9 @@ pub(crate) fn unique_conflict(
     if !index.unique || (!index.nulls_not_distinct && index.columns.iter().any(|&column| row[column].is_null())) {
         return Ok(None);
     }
-    let mut start = index_prefix(table.id, index.id);
-    for (position, &column) in index.columns.iter().enumerate() {
-        push_column_key(&mut start, table, index, position, &row[column]);
-    }
+    let Some(start) = labelled_prefix(table, index, row, &mut |ordered, value| ordered.equal(reader, value))? else {
+        return Ok(None);
+    };
     let end = prefix_end(&start);
     let mut found = None;
     let mut failure = None;
@@ -176,7 +237,7 @@ pub(crate) fn unique_conflict(
     };
     let bytes = reader.get(&key)?.ok_or_else(|| corrupt("index entry"))?;
     let other = decode_row(&bytes, &table.columns)?;
-    if entry_key(table, index, &other, &key) != entry {
+    if !is_entry_of(reader, table, index, &other, &key, &entry)? {
         return Err(corrupt("index entry"));
     }
     Ok(Some(key))
@@ -215,7 +276,7 @@ pub(crate) fn delete_entries(
     row_key: &[u8],
 ) -> SqlResult<()> {
     for index in &table.indexes {
-        for entry in entry_keys(table, index, row, row_key)? {
+        for entry in entry_keys(&*writer, table, index, row, row_key)? {
             writer.delete(&entry)?;
         }
     }
@@ -428,6 +489,7 @@ fn next_index_id(table: &TableDefinition) -> SqlResult<u32> {
         .max()
         .unwrap_or(0)
         .checked_add(1)
+        .filter(|&id| crate::operator_classes::is_index_id(id))
         .ok_or_else(|| too_many_indexes(table))
 }
 
@@ -476,6 +538,7 @@ pub(crate) fn define_index(
     spec: &IndexSpec,
     dialect: Dialect,
     constraint: bool,
+    own_orders: Vec<Option<OwnOrder>>,
 ) -> SqlResult<usize> {
     if table.indexes.len() >= MAX_INDEXES {
         return Err(too_many_indexes(table));
@@ -492,7 +555,7 @@ pub(crate) fn define_index(
             )
             .at(name.position));
         }
-        if spec.method.is_searched() {
+        if spec.method.is_searched() && own_orders.get(columns.len()).is_none_or(Option::is_none) {
             check_orderable(table.columns[column].sql_type, name.position)?;
         }
         check_trigram_class(spec, columns.len(), table.columns[column].sql_type, name.position)?;
@@ -543,6 +606,7 @@ pub(crate) fn define_index(
             Vec::new()
         },
         inverted,
+        own_orders,
     });
     Ok(table.indexes.len() - 1)
 }
@@ -630,10 +694,10 @@ pub(crate) fn begin_online_index(
     }
     let mut definition = (*table).clone();
     let others = other_tables(writer, &table)?;
-    let position = define_index(&others, &mut definition, &create.index, dialect, false)?;
+    let orders = orders_for(&*writer, &definition, &create.index, dialect)?;
+    let position = define_index(&others, &mut definition, &create.index, dialect, false, orders)?;
     past_linked_ids(&*writer, &mut definition, position)?;
-    let leftover = index_prefix(definition.id, definition.indexes[position].id);
-    delete_index_entries(writer, &leftover, &prefix_end(&leftover))?;
+    erase_index(writer, definition.id, definition.indexes[position].id)?;
     definition.indexes[position].building = true;
     writer.put(&table_key(&definition.name), &definition.encode())?;
     let build = OnlineBuild {
@@ -816,8 +880,7 @@ pub(crate) fn rebuild_index_now(
     let Some(index) = table.indexes.iter().find(|index| index.name == target.index).cloned() else {
         return Ok(());
     };
-    let prefix = index_prefix(table.id, index.id);
-    delete_index_entries(writer, &prefix, &prefix_end(&prefix))?;
+    erase_index(writer, table.id, index.id)?;
     let mut memory = WorkMemory::new();
     backfill(writer, &table, &index, &mut memory)
 }
@@ -873,8 +936,7 @@ pub(crate) fn begin_index_rebuild(
     definition.indexes.push(copy);
     let position = definition.indexes.len() - 1;
     past_linked_ids(&*writer, &mut definition, position)?;
-    let leftover = index_prefix(definition.id, definition.indexes[position].id);
-    delete_index_entries(writer, &leftover, &prefix_end(&leftover))?;
+    erase_index(writer, definition.id, definition.indexes[position].id)?;
     writer.put(&table_key(&definition.name), &definition.encode())?;
     Ok(Some(OnlineRebuild {
         build: OnlineBuild {
@@ -908,8 +970,7 @@ pub(crate) fn swap_rebuilt_index(
     definition.indexes[old] = definition.indexes[copy].clone();
     definition.indexes.remove(copy);
     crate::partitions::forget_index_links(writer, &definition.name, &[replaced.id])?;
-    let prefix = index_prefix(definition.id, replaced.id);
-    delete_index_entries(writer, &prefix, &prefix_end(&prefix))?;
+    erase_index(writer, definition.id, replaced.id)?;
     writer.put(&table_key(&definition.name), &definition.encode())
 }
 
@@ -988,10 +1049,10 @@ pub(crate) fn add_index(
 ) -> SqlResult<(TableDefinition, usize)> {
     let mut definition = table.clone();
     let others = other_tables(writer, table)?;
-    let position = define_index(&others, &mut definition, spec, dialect, constraint)?;
+    let orders = orders_for(&*writer, &definition, spec, dialect)?;
+    let position = define_index(&others, &mut definition, spec, dialect, constraint, orders)?;
     past_linked_ids(&*writer, &mut definition, position)?;
-    let leftover = index_prefix(definition.id, definition.indexes[position].id);
-    delete_index_entries(writer, &leftover, &prefix_end(&leftover))?;
+    erase_index(writer, definition.id, definition.indexes[position].id)?;
     let mut memory = WorkMemory::new();
     backfill(
         writer,
@@ -1020,8 +1081,7 @@ pub(crate) fn remove_index(
         crate::encoding::CommentKind::Index,
         &index.name,
     )?;
-    let prefix = index_prefix(definition.id, index.id);
-    delete_index_entries(writer, &prefix, &prefix_end(&prefix))?;
+    erase_index(writer, definition.id, index.id)?;
     writer.put(&table_key(&definition.name), &definition.encode())
 }
 
@@ -1069,6 +1129,15 @@ fn index_missing(name: &Name, dialect: Dialect) -> SqlError {
         ),
     }
     .at(name.position)
+}
+
+/// Deletes every entry of an index, with the labels of the columns it keeps in a user's order.
+fn erase_index(writer: &mut dyn KeyValueWrite, table_id: u32, index_id: u32) -> SqlResult<()> {
+    for id in [index_id, crate::operator_classes::labels_id(index_id)] {
+        let prefix = index_prefix(table_id, id);
+        delete_index_entries(writer, &prefix, &prefix_end(&prefix))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn delete_index_entries(
@@ -1222,7 +1291,12 @@ pub(crate) fn check_indexes(reader: &dyn KeyValueRead) -> SqlResult<IndexCheck> 
             &mut |key, bytes| {
                 let row = decode_row(bytes, &table.columns)?;
                 for (index, expected) in table.indexes.iter().zip(&mut expected) {
-                    for entry in entry_keys(&table, index, &row, key)? {
+                    let entries = entry_keys(reader, &table, index, &row, key)?;
+                    if entries.is_empty() && index.has_own_order() {
+                        failure = Some(index_damaged(&table, index, "has no place for a value of a row"));
+                        return Ok(false);
+                    }
+                    for entry in entries {
                         *expected += 1;
                         if reader.get(&entry)?.is_none() {
                             failure = Some(index_damaged(

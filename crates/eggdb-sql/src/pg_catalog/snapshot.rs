@@ -393,6 +393,13 @@ pub(crate) struct RelationEntry {
 }
 
 impl CatalogSnapshot {
+    /// Whether an index column of its type gets the class `name` without naming it.
+    pub(crate) fn is_default_operator_class(&self, name: &str) -> bool {
+        self.operator_classes
+            .iter()
+            .any(|class| class.default && class.name.rsplit('.').next() == Some(name))
+    }
+
     /// The query of the materialized view `entry` is, if it is one.
     pub(crate) fn materialized_query(&self, entry: &RelationEntry) -> Option<&str> {
         entry.table()?;

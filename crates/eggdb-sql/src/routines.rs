@@ -864,6 +864,48 @@ pub(crate) fn drop_routines(
             .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
             .at(target.name.position));
         }
+        let overloads = stored(&*writer, &located.name)?.len();
+        let classes = crate::operator_classes::classes_ordered_by(&*writer, &located.name, &located.identity, overloads)?;
+        if let Some(class) = classes.first()
+            && !drop.cascade
+        {
+            return Err(SqlError::new(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                format!(
+                    "cannot drop {} {} because other objects depend on it",
+                    located.kind.noun(),
+                    signature_of(&located.name, &located.identity)
+                ),
+            )
+            .with_detail(format!(
+                "operator class {} for access method {} depends on {} {}",
+                class.name,
+                class.method,
+                located.kind.noun(),
+                signature_of(&located.name, &located.identity)
+            ))
+            .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
+            .at(target.name.position));
+        }
+        for class in classes {
+            let drop_class = crate::pg_objects::ObjectCommand::DropOperatorClass {
+                name: Name {
+                    text: class.name.clone(),
+                    position: target.name.position,
+                },
+                method: class.method.clone(),
+                family: false,
+                if_exists: true,
+                cascade: true,
+            };
+            for notice in crate::pg_objects::run(writer, &drop_class)?.notices {
+                result = result.with_notice(notice);
+            }
+            result = result.with_notice(format!(
+                "drop cascades to operator class {} for access method {}",
+                class.name, class.method
+            ));
+        }
         for (table, trigger) in dependents {
             let drop_trigger = DropTrigger {
                 names: vec![TriggerName {
@@ -997,9 +1039,11 @@ pub(crate) fn alter_routine(
             ),
         ));
     }
+    let classes = crate::operator_classes::classes_ordered_by(&*writer, &located.name, &located.identity, from.len())?;
     to.push(from.remove(at));
     save(writer, &located.name, &from)?;
     save(writer, &new_name, &to)?;
+    crate::operator_classes::rename_function(writer, &classes, &located.name, &new_name)?;
     Ok(result)
 }
 

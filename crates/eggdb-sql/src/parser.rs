@@ -389,11 +389,13 @@ fn time_ordered_pick(name: Name, arguments: Vec<Expr>) -> Expr {
     }
 }
 
-const INTERNAL_FUNCTIONS: [&str; 37] = [
+const INTERNAL_FUNCTIONS: [&str; 39] = [
     crate::row_values::ROW_ORDERING,
     crate::row_values::ROW_MEMBERSHIP,
     crate::triggers::RAISE_FUNCTION,
     crate::routines::ROUTINE_CALL,
+    crate::operator_classes::ORDER_BY_OPERATOR,
+    crate::operator_classes::ORDER_LABEL,
     "regclass_cast",
     "oracle_nextval",
     "oracle_currval",

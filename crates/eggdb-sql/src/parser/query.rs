@@ -596,15 +596,14 @@ impl Parser<'_> {
     pub(super) fn order_items(&mut self) -> SqlResult<Vec<OrderItem>> {
         let mut order_by = Vec::new();
         loop {
-            let expr = self.expression()?;
-            let descending = if self.take_word("desc") {
-                true
-            } else {
-                self.take_word("asc");
-                false
-            };
-            if self.is_word("using") {
-                return Err(self.not_supported("ORDER BY ... USING"));
+            let mut expr = self.expression()?;
+            let mut descending = self.take_word("desc");
+            let mut own_operator = None;
+            if !descending && !self.take_word("asc") && self.is_word("using") {
+                if !self.postgresql() {
+                    return Err(self.not_supported("ORDER BY ... USING"));
+                }
+                (expr, descending, own_operator) = self.order_using(expr)?;
             }
             let nulls_first = if self.take_word("nulls") {
                 if self.take_word("first") {
@@ -618,16 +617,53 @@ impl Parser<'_> {
             } else {
                 None
             };
-            order_by.push(OrderItem {
-                expr,
-                descending,
-                nulls_first,
+            order_by.push(match own_operator {
+                Some(symbol) => {
+                    let nulls = nulls_first.map_or("", |first| if first { "first" } else { "last" });
+                    OrderItem {
+                        expr: crate::operator_classes::order_by_operator(expr, symbol, nulls),
+                        descending: false,
+                        nulls_first: None,
+                    }
+                }
+                None => OrderItem {
+                    expr,
+                    descending,
+                    nulls_first,
+                },
             });
             if !self.take(&TokenKind::Comma) {
                 break;
             }
         }
         Ok(order_by)
+    }
+
+    fn order_using(&mut self, expr: Expr) -> SqlResult<(Expr, bool, Option<String>)> {
+        self.expect_word("using")?;
+        let position = self.position();
+        let symbol = self.operator_symbol()?;
+        match symbol.as_str() {
+            "<" | ">" => Ok((expr, symbol == ">", None)),
+            "~<~" | "~>~" => {
+                let position = expr.position;
+                let by_bytes = Expr {
+                    kind: ExprKind::Function {
+                        name: "collate".to_owned(),
+                        arguments: vec![expr],
+                    },
+                    position,
+                };
+                Ok((by_bytes, symbol == "~>~", None))
+            }
+            "<=" | "=" | ">=" | "<>" | "!=" | "~<=~" | "~>=~" => Err(SqlError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("operator {symbol} is not a valid ordering operator"),
+            )
+            .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families.")
+            .at(position)),
+            _ => Ok((expr, false, Some(symbol))),
+        }
     }
 
     pub(super) fn query_tail(&mut self) -> SqlResult<QueryTail> {

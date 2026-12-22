@@ -5,6 +5,8 @@ use crate::lexer::TokenKind;
 use crate::pg_objects::{AccessMethodKind, CastContext, CastMethod, ObjectCommand, RuleEvent};
 use crate::user_aggregates::AggregateDefinition;
 
+type OperatorClassItems = (Vec<(u16, String)>, Vec<(u16, String)>);
+
 const AGGREGATE_OPTIONS: [&str; 22] = [
     "sfunc",
     "stype",
@@ -61,6 +63,18 @@ impl Parser<'_> {
             name.text = format!("{}.{}", name.text, part.text);
         }
         Ok(name)
+    }
+
+    fn function_name(&mut self) -> SqlResult<String> {
+        let mut schema: Option<String> = None;
+        let mut name = self.name()?.text;
+        while self.take(&TokenKind::Dot) {
+            schema = Some(std::mem::replace(&mut name, self.name()?.text));
+        }
+        Ok(match schema.filter(|schema| schema != "pg_catalog") {
+            Some(schema) => crate::schemas::written_qualified(&schema, &name),
+            None => name,
+        })
     }
 
     fn quoted_text(&mut self) -> SqlResult<String> {
@@ -462,7 +476,7 @@ impl Parser<'_> {
         }))
     }
 
-    fn operator_symbol(&mut self) -> SqlResult<String> {
+    pub(super) fn operator_symbol(&mut self) -> SqlResult<String> {
         if self.take_word("operator") {
             self.expect(&TokenKind::LeftParen)?;
             let start = self.peek().start;
@@ -493,6 +507,52 @@ impl Parser<'_> {
         Ok(Some(self.sql_type()?.name()))
     }
 
+    fn support_number(&mut self) -> SqlResult<u16> {
+        let TokenKind::Integer(text) = self.peek_kind() else {
+            return Err(self.unexpected());
+        };
+        let number = text.parse().map_err(|_| self.unexpected())?;
+        self.at += 1;
+        Ok(number)
+    }
+
+    fn operator_class_items(&mut self) -> SqlResult<OperatorClassItems> {
+        let mut operators = Vec::new();
+        let mut functions = Vec::new();
+        loop {
+            if self.take_word("operator") {
+                let number = self.support_number()?;
+                operators.push((number, self.operator_symbol()?));
+                if self.peek_kind() == &TokenKind::LeftParen {
+                    self.skip_parenthesized()?;
+                }
+                if self.take_word("for") {
+                    if self.take_word("order") {
+                        self.expect_word("by")?;
+                        self.object_name()?;
+                    } else {
+                        self.expect_word("search")?;
+                    }
+                }
+            } else if self.take_word("function") {
+                let number = self.support_number()?;
+                if self.peek_kind() == &TokenKind::LeftParen {
+                    self.skip_parenthesized()?;
+                }
+                functions.push((number, self.function_name()?));
+                if self.peek_kind() == &TokenKind::LeftParen {
+                    self.skip_parenthesized()?;
+                }
+            } else {
+                self.expect_word("storage")?;
+                self.sql_type()?;
+            }
+            if !self.take(&TokenKind::Comma) {
+                return Ok((operators, functions));
+            }
+        }
+    }
+
     fn create_operator(&mut self) -> SqlResult<Statement> {
         if self.take_word("class") {
             let name = self.object_name()?;
@@ -505,9 +565,7 @@ impl Parser<'_> {
             let family = if self.take_word("family") { Some(self.object_name()?.text) } else { None };
             self.expect_word("as")?;
             let start = self.peek().start;
-            while !self.at_end() && !matches!(self.peek_kind(), TokenKind::Semicolon) {
-                self.at += 1;
-            }
+            let (operators, functions) = self.operator_class_items()?;
             let items = self.slice(start, self.previous_end()).trim().to_owned();
             return Ok(Statement::PgObject(ObjectCommand::CreateOperatorClass {
                 name,
@@ -516,6 +574,8 @@ impl Parser<'_> {
                 default,
                 family,
                 items,
+                operators,
+                functions,
             }));
         }
         if self.take_word("family") {
@@ -535,7 +595,7 @@ impl Parser<'_> {
             let option = self.label()?.to_lowercase();
             let has_value = self.take_operator("=");
             match option.as_str() {
-                "function" | "procedure" if has_value => function = Some(self.object_name()?.text),
+                "function" | "procedure" if has_value => function = Some(self.function_name()?),
                 "leftarg" if has_value => left = Some(self.sql_type()?.name()),
                 "rightarg" if has_value => right = Some(self.sql_type()?.name()),
                 "commutator" if has_value => commutator = Some(self.operator_symbol()?),
@@ -577,12 +637,16 @@ impl Parser<'_> {
             let name = self.object_name()?;
             self.expect_word("using")?;
             let method = self.label()?.to_lowercase();
-            let _ = self.take_word("cascade") || self.take_word("restrict");
+            let cascade = self.take_word("cascade");
+            if !cascade {
+                self.take_word("restrict");
+            }
             return Ok(Statement::PgObject(ObjectCommand::DropOperatorClass {
                 name,
                 method,
                 family,
                 if_exists,
+                cascade,
             }));
         }
         let if_exists = self.if_exists()?;
@@ -634,7 +698,7 @@ impl Parser<'_> {
                 (None, CastMethod::InOut)
             } else {
                 self.expect_word("function")?;
-                let function = self.object_name()?.text;
+                let function = self.function_name()?;
                 if self.peek_kind() == &TokenKind::LeftParen {
                     self.skip_parenthesized()?;
                 }

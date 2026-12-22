@@ -954,6 +954,7 @@ pub(crate) struct Correlation<'a> {
     names: &'a TempTableNames,
     tables: RefCell<TableCache>,
     memo: RefCell<Memo>,
+    sort_labels: RefCell<crate::operator_classes::SortLabels>,
     enclosing: Vec<Vec<Value>>,
 }
 
@@ -971,6 +972,7 @@ impl<'a> Correlation<'a> {
             names: env.names,
             tables: RefCell::new(TableCache::default()),
             memo: RefCell::new(Memo::default()),
+            sort_labels: RefCell::default(),
             enclosing: Vec::new(),
         }
     }
@@ -991,6 +993,14 @@ impl<'a> Correlation<'a> {
             .try_borrow_mut()
             .map_err(|_| internal("a routine call found the statement's tables in use"))?;
         crate::routines::call_in_row(self.reader, &mut tables, name, names, values, untyped)
+    }
+
+    /// The place of `value` among the values this query sorts by the comparison `function`.
+    pub(crate) fn order_label(&self, function: &str, value: Value) -> SqlResult<Vec<u8>> {
+        let in_use = |_| internal("a sort by a user's operator found the statement's tables in use");
+        let mut tables = self.tables.try_borrow_mut().map_err(in_use)?;
+        let mut labels = self.sort_labels.try_borrow_mut().map_err(in_use)?;
+        labels.label(self.reader, &mut tables, function, value)
     }
 
     fn value_at(&self, row: &[Value], depth: usize, index: usize) -> Value {

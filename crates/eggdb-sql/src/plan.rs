@@ -6,7 +6,7 @@ use crate::encoding::{
 };
 use crate::error::SqlResult;
 use crate::eval::{Evaluator, Scope, check_columns};
-use crate::indexes::{entry_key, row_key_of_entry};
+use crate::indexes::{is_entry_of, row_key_of_entry};
 use crate::inverted_index::InvertedQuery;
 use crate::store::{KeyValueRead, ScanDirection};
 use crate::types::{Conversion, SqlType, Value, compare_values, convert};
@@ -760,10 +760,10 @@ fn nulls_first_ranges(ranges: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)
     split
 }
 
-const ORDERED_BY_COLLATION: usize = usize::MAX;
+const IN_ANOTHER_ORDER: usize = usize::MAX;
 
-/// The columns a key's entries are in order of. A column kept by its collation's sort key is
-/// in no order a query's plain column asks for, so it stands as one no query names.
+/// The columns a key's entries are in order of. A column kept by its collation's sort key or in
+/// a user's order is in no order a query's plain column asks for, so it stands as one no query names.
 fn key_columns(table: &TableDefinition, key: KeyChoice) -> Vec<usize> {
     match key {
         KeyChoice::Primary => table.primary_key.clone(),
@@ -773,7 +773,10 @@ fn key_columns(table: &TableDefinition, key: KeyChoice) -> Vec<usize> {
                 .columns
                 .iter()
                 .enumerate()
-                .map(|(at, &column)| if index.collation_at(at).is_some() { ORDERED_BY_COLLATION } else { column })
+                .map(|(at, &column)| {
+                    let labelled = index.own_orders.get(at).is_some_and(Option::is_some);
+                    if labelled || index.collation_at(at).is_some() { IN_ANOTHER_ORDER } else { column }
+                })
                 .collect();
             columns.extend(table.primary_key.iter().copied());
             columns
@@ -835,13 +838,16 @@ pub(crate) fn plan(
         if index.building || !index.method.is_searched() {
             continue;
         }
-        let columns = index
+        let columns: Vec<KeyColumn> = index
             .columns
             .iter()
             .enumerate()
+            .take_while(|&(at, _)| index.own_orders.get(at).is_none_or(Option::is_none))
             .map(|(at, &column)| (column, index.collation_at(at)))
             .collect();
-        keys.push((KeyChoice::Index(position), columns, index.unique));
+        if !columns.is_empty() {
+            keys.push((KeyChoice::Index(position), columns, index.unique && !index.has_own_order()));
+        }
     }
     let bounds = bounds_by_column(found, table);
     let best = keys
@@ -954,7 +960,7 @@ pub(crate) fn read_ranges(
                     let found = reader.get_with(&row_key, &mut |bytes| {
                         decode_row_into(bytes, &table.columns, None, &mut row)
                     })?;
-                    if !found || entry_key(table, index, &row, &row_key) != entry {
+                    if !found || !is_entry_of(reader, table, index, &row, &row_key, entry)? {
                         return Err(crate::encoding::corrupt("index entry"));
                     }
                     going = visit(&row_key, row)?;

@@ -1968,6 +1968,7 @@ fn set_type(
         .any(|definition| definition.columns.contains(&index))
         || table.primary_key.contains(&index)
     {
+        crate::operator_classes::refuse_type_change(&table, index, sql_type, column.position)?;
         indexes::check_orderable(sql_type, column.position)?;
     }
     let mut new = table.clone();
@@ -2082,6 +2083,7 @@ pub(crate) fn stepwise_change(
         return Ok(StepwiseChange::AtOnce);
     }
     if table.primary_key.contains(&index) || table.indexes.iter().any(|definition| definition.columns.contains(&index)) {
+        crate::operator_classes::refuse_type_change(&table, index, sql_type, column.position)?;
         indexes::check_orderable(sql_type, column.position)?;
     }
     let mut new = table.clone();

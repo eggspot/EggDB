@@ -148,6 +148,8 @@ pub(crate) enum ObjectCommand {
         default: bool,
         family: Option<String>,
         items: String,
+        operators: Vec<(u16, String)>,
+        functions: Vec<(u16, String)>,
     },
     CreateOperatorFamily {
         name: Name,
@@ -162,6 +164,7 @@ pub(crate) enum ObjectCommand {
         method: String,
         family: bool,
         if_exists: bool,
+        cascade: bool,
     },
     CreateCast {
         source: String,
@@ -473,7 +476,7 @@ fn language_exists(name: &str) -> bool {
 }
 
 pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> SqlResult<crate::session::QueryResult> {
-    let done = crate::session::QueryResult::command(command.tag());
+    let mut done = crate::session::QueryResult::command(command.tag());
     match command {
         ObjectCommand::CreateAggregate { definition, or_replace } => {
             crate::user_aggregates::create(writer, definition, *or_replace)?;
@@ -668,6 +671,18 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
         }
         ObjectCommand::DropOperator { operators, if_exists } => {
             for (symbol, left, right) in operators {
+                let user = crate::operator_classes::class_with_operator(&*writer, symbol, left.as_deref(), right.as_deref())?;
+                if let Some(class) = user {
+                    return Err(SqlError::new(
+                        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                        format!("cannot drop operator {symbol} because other objects depend on it"),
+                    )
+                    .with_detail(format!(
+                        "operator class {} for access method {} depends on operator {symbol}",
+                        class.name, class.method
+                    ))
+                    .with_hint("Drop the operator class first."));
+                }
                 if !writer.delete(&key(OPERATOR, &operator_key(symbol, left.as_deref(), right.as_deref())))? && !*if_exists {
                     return Err(SqlError::new(
                         SqlState::UNDEFINED_FUNCTION,
@@ -687,6 +702,8 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             default,
             family,
             items,
+            operators,
+            functions,
         } => {
             let stored_key = key(OPERATOR_CLASS, &format!("{method}\0{}", name.text));
             if writer.get(&stored_key)?.is_some() {
@@ -695,9 +712,27 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                     format!("operator class \"{}\" for access method \"{method}\" already exists", name.text),
                 ));
             }
+            let class = crate::operator_classes::NewClass {
+                name: &name.text,
+                method,
+                type_name,
+                default: *default,
+                operators,
+                functions,
+            };
+            let comparison = crate::operator_classes::comparison_of(&*writer, &class)?;
             writer.put(
                 &stored_key,
-                &joined(&[type_name, if *default { "t" } else { "f" }, family.as_deref().unwrap_or(&name.text), items]),
+                &joined_class(&StoredOperatorClass {
+                    name: name.text.clone(),
+                    method: method.clone(),
+                    type_name: type_name.clone(),
+                    default: *default,
+                    family: family.clone().unwrap_or_else(|| name.text.clone()),
+                    items: items.clone(),
+                    comparison,
+                    operators: operators.clone(),
+                }),
             )?;
         }
         ObjectCommand::CreateOperatorFamily { name, method } => {
@@ -723,7 +758,13 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             method,
             family,
             if_exists,
+            cascade,
         } => {
+            if !*family && method == crate::operator_classes::BTREE {
+                for notice in crate::operator_classes::release_class(writer, &name.text, *cascade)? {
+                    done = done.with_notice(notice);
+                }
+            }
             let kind = if *family { OPERATOR_FAMILY } else { OPERATOR_CLASS };
             if !writer.delete(&key(kind, &format!("{method}\0{}", name.text)))? && !*if_exists {
                 return Err(SqlError::new(
@@ -964,6 +1005,43 @@ pub(crate) struct StoredOperatorClass {
     pub(crate) type_name: String,
     pub(crate) default: bool,
     pub(crate) family: String,
+    pub(crate) items: String,
+    /// The user's function its B-tree indexes are ordered by.
+    pub(crate) comparison: Option<String>,
+    /// Its operators, each with its strategy number.
+    pub(crate) operators: Vec<(u16, String)>,
+}
+
+fn joined_class(class: &StoredOperatorClass) -> Vec<u8> {
+    let operators: Vec<String> = class
+        .operators
+        .iter()
+        .map(|(strategy, symbol)| format!("{strategy} {symbol}"))
+        .collect();
+    joined(&[
+        &class.type_name,
+        if class.default { "t" } else { "f" },
+        &class.family,
+        &class.items,
+        class.comparison.as_deref().unwrap_or_default(),
+        &operators.join(","),
+    ])
+}
+
+/// Makes `function` the comparison function of a stored class.
+pub(crate) fn set_class_comparison(
+    writer: &mut dyn KeyValueWrite,
+    class: &StoredOperatorClass,
+    function: &str,
+) -> SqlResult<()> {
+    let changed = StoredOperatorClass {
+        comparison: Some(function.to_owned()),
+        ..class.clone()
+    };
+    writer.put(
+        &key(OPERATOR_CLASS, &format!("{}\0{}", class.method, class.name)),
+        &joined_class(&changed),
+    )
 }
 
 pub(crate) fn every_operator_class(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredOperatorClass>> {
@@ -977,6 +1055,17 @@ pub(crate) fn every_operator_class(reader: &dyn KeyValueRead) -> SqlResult<Vec<S
                 type_name: parts.first().cloned().unwrap_or_default(),
                 default: parts.get(1).map(String::as_str) == Some("t"),
                 family: parts.get(2).cloned().unwrap_or_default(),
+                items: parts.get(3).cloned().unwrap_or_default(),
+                comparison: parts.get(4).filter(|function| !function.is_empty()).cloned(),
+                operators: parts
+                    .get(5)
+                    .into_iter()
+                    .flat_map(|operators| operators.split(','))
+                    .filter_map(|operator| {
+                        let (strategy, symbol) = operator.split_once(' ')?;
+                        Some((strategy.parse().ok()?, symbol.to_owned()))
+                    })
+                    .collect(),
             })
         })
         .collect())
@@ -1222,11 +1311,13 @@ pub(crate) fn packed_casts(casts: &[(StoredCast, bool)]) -> String {
 
 /// The type OID of the type named `name` as a catalog writes it; 0 when it names none.
 pub(crate) fn type_oid_named(name: &str) -> u32 {
-    let Ok(tokens) = crate::lexer::tokenize_in(name, crate::Dialect::PostgreSql) else {
-        return 0;
-    };
-    let mut parser = crate::parser::Parser::new(name, &tokens);
-    parser.sql_type().map_or(0, crate::pg_catalog::type_oid)
+    type_named(name).map_or(0, crate::pg_catalog::type_oid)
+}
+
+/// The type `name` stands for in PostgreSQL's dialect, if there is one.
+pub(crate) fn type_named(name: &str) -> Option<crate::types::SqlType> {
+    let tokens = crate::lexer::tokenize_in(name, crate::Dialect::PostgreSql).ok()?;
+    crate::parser::Parser::new(name, &tokens).sql_type().ok()
 }
 
 /// A SQL Server endpoint, as `sys.endpoints` lists it.

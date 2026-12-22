@@ -666,7 +666,8 @@ pub(crate) fn index_definition(
                 IndexSource::Secondary(at) => owner
                     .indexes
                     .get(*at)
-                    .and_then(|found| found.inverted.get(position)?.operator_class(found.method)),
+                    .and_then(|found| found.operator_class_at(position))
+                    .filter(|class| !snapshot.is_default_operator_class(class)),
                 IndexSource::Primary => None,
             };
             Some(format!(

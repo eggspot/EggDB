@@ -364,7 +364,9 @@ fn name_and_whether_it_names_a_value(expr: &Expr) -> (String, bool) {
                 .find(|argument| !matches!(argument.kind, ExprKind::Literal(_)))
                 .map_or_else(|| ("?column?".into(), false), name_and_whether_it_names_a_value)
         }
-        ExprKind::Function { name, .. } if name == crate::user_expressions::OPERATOR_CHOICE => {
+        ExprKind::Function { name, .. }
+            if name == crate::user_expressions::OPERATOR_CHOICE || name == crate::operator_classes::ORDER_LABEL =>
+        {
             ("?column?".into(), false)
         }
         ExprKind::Function { name, arguments }
@@ -1589,6 +1591,12 @@ impl Evaluator<'_> {
             crate::pg_objects::USER_CAST => return crate::pg_objects::user_cast(self, arguments),
             crate::user_expressions::OPERATOR_CHOICE => {
                 return crate::user_expressions::chosen_operator(self, arguments);
+            }
+            crate::operator_classes::ORDER_LABEL => {
+                return crate::operator_classes::order_label(self, arguments);
+            }
+            crate::operator_classes::ORDER_BY_OPERATOR => {
+                return Err(crate::operator_classes::unresolved_order());
             }
             crate::user_expressions::BUILT_IN_CHOICE => {
                 return crate::user_expressions::built_in_or_user(self, arguments);

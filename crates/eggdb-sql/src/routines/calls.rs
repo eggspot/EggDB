@@ -165,6 +165,7 @@ pub(crate) fn is_routine_call(name: &str) -> bool {
         || name == crate::pg_objects::USER_CAST
         || name == crate::user_expressions::OPERATOR_CHOICE
         || name == crate::user_expressions::BUILT_IN_CHOICE
+        || name == crate::operator_classes::ORDER_LABEL
 }
 
 pub(crate) fn mentions_routine_call(expr: &Expr) -> bool {
@@ -496,6 +497,7 @@ pub(crate) fn prepare_select(
     select: &mut Select,
     prefetch: Prefetch,
 ) -> SqlResult<()> {
+    crate::operator_classes::resolve_order_targets(select)?;
     let from_less = select.from.is_none();
     let in_from = select
         .from
@@ -755,6 +757,12 @@ impl Preparing<'_> {
         }
         for child in children_mut(expr) {
             self.expr(child)?;
+        }
+        if let ExprKind::Function { name, arguments } = &expr.kind
+            && name == crate::operator_classes::ORDER_BY_OPERATOR
+        {
+            *expr = crate::operator_classes::sort_call(&*self.writer, arguments)?;
+            return Ok(());
         }
         self.user_operator_call(expr)?;
         self.user_cast_call(expr)?;
@@ -2121,7 +2129,8 @@ fn calls_any_function(expr: &Expr) -> bool {
         if name == ROUTINE_CALL
             || could_be_routine(name)
             || name == crate::pg_objects::USER_OPERATOR
-            || name == crate::pg_objects::USER_PREFIX_OPERATOR)
+            || name == crate::pg_objects::USER_PREFIX_OPERATOR
+            || name == crate::operator_classes::ORDER_BY_OPERATOR)
         || matches!(expr.kind, ExprKind::Cast { .. })
         || children(expr).into_iter().any(calls_any_function)
 }
