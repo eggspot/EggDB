@@ -25,7 +25,10 @@ pub(crate) struct RoleSettingStatement {
     pub(crate) database: Option<String>,
     pub(crate) change: SettingChange,
     pub(crate) written_as_alter_database: bool,
+    pub(crate) for_the_server: bool,
 }
+
+const SERVER: &str = "\u{1}";
 
 fn pair_prefix(role: Option<&str>, database: Option<&str>) -> Vec<u8> {
     let mut key = NAMESPACE.to_vec();
@@ -83,6 +86,9 @@ pub(crate) fn every_setting(reader: &dyn KeyValueRead) -> SqlResult<Vec<(String,
             return Err(crate::encoding::corrupt("role setting"));
         };
         let (role, database, name, stored) = (text(role)?, text(database)?, text(name)?, text(stored)?);
+        if database == SERVER {
+            return Ok(true);
+        }
         match rows.last_mut() {
             Some((last_role, last_database, settings)) if *last_role == role && *last_database == database => {
                 settings.push((name, stored));
@@ -94,6 +100,38 @@ pub(crate) fn every_setting(reader: &dyn KeyValueRead) -> SqlResult<Vec<(String,
     Ok(rows)
 }
 
+/// The settings `ALTER SYSTEM SET` stored, in name order.
+pub(crate) fn server_settings(reader: &dyn KeyValueRead) -> SqlResult<Vec<(String, String)>> {
+    settings_of(reader, None, Some(SERVER))
+}
+
+/// Whether the role `role` may make `statement`'s change without being a superuser: its own
+/// defaults, or a server setting it was granted `ALTER SYSTEM` on.
+pub(crate) fn may_change(reader: &dyn KeyValueRead, statement: &RoleSettingStatement, role: &str) -> SqlResult<bool> {
+    let name = match &statement.change {
+        SettingChange::Set { name, .. } | SettingChange::Reset { name } => Some(name.to_ascii_lowercase()),
+        SettingChange::ResetAll => None,
+    };
+    if !statement.for_the_server {
+        let needs_superuser = name
+            .as_deref()
+            .and_then(crate::postgresql_settings::named)
+            .is_some_and(|parameter| parameter.context != crate::postgresql_settings::Context::User);
+        return Ok(statement.role.as_deref() == Some(role) && !needs_superuser);
+    }
+    match name {
+        Some(name) => super::holds_object_grant(
+            reader,
+            role,
+            super::ObjectKind::Parameter,
+            &name,
+            super::ObjectPrivilege::AlterSystem,
+            false,
+        ),
+        None => Ok(false),
+    }
+}
+
 /// Stores `statement`'s change.
 pub(crate) fn change(writer: &mut dyn KeyValueWrite, statement: &RoleSettingStatement) -> SqlResult<()> {
     let role = statement.role.as_deref();
@@ -102,7 +140,20 @@ pub(crate) fn change(writer: &mut dyn KeyValueWrite, statement: &RoleSettingStat
     {
         return Err(missing_role(name));
     }
-    let database = statement.database.as_deref();
+    let database = if statement.for_the_server {
+        Some(SERVER)
+    } else {
+        statement.database.as_deref()
+    };
+    match &statement.change {
+        SettingChange::Set { name, value } => {
+            crate::postgresql_settings::check_stored(name, Some(value), statement.for_the_server)?;
+        }
+        SettingChange::Reset { name } => {
+            crate::postgresql_settings::check_stored(name, None, statement.for_the_server)?;
+        }
+        SettingChange::ResetAll => {}
+    }
     match &statement.change {
         SettingChange::Set { name, value } => {
             if name.contains('\0') || value.contains('\0') {
@@ -126,20 +177,20 @@ pub(crate) fn change(writer: &mut dyn KeyValueWrite, statement: &RoleSettingStat
 }
 
 /// The settings a session of `role` on `database` starts with, in the order PostgreSQL applies
-/// them so the most specific wins: every role everywhere, every role on the database
+/// them so the most specific wins: the server's, every role everywhere, every role on the database
 /// (`ALTER DATABASE ... SET`), then the role everywhere, then the role on the database.
 pub(crate) fn login_settings(reader: &dyn KeyValueRead, role: &str, database: &str) -> SqlResult<Vec<(String, String)>> {
-    let mut applied = settings_of(reader, None, None)?;
-    applied.extend(settings_of(reader, None, Some(database))?);
+    let mut applied = database_settings(reader, database)?;
     applied.extend(settings_of(reader, Some(role), None)?);
     applied.extend(settings_of(reader, Some(role), Some(database))?);
     Ok(applied)
 }
 
-/// The settings every session on `database` starts with before its role's own: every role
+/// The settings every session on `database` starts with before its role's own: the server's, every role
 /// everywhere, then every role on the database (`ALTER DATABASE ... SET`).
 pub(crate) fn database_settings(reader: &dyn KeyValueRead, database: &str) -> SqlResult<Vec<(String, String)>> {
-    let mut applied = settings_of(reader, None, None)?;
+    let mut applied = server_settings(reader)?;
+    applied.extend(settings_of(reader, None, None)?);
     applied.extend(settings_of(reader, None, Some(database))?);
     Ok(applied)
 }

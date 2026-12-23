@@ -503,6 +503,15 @@ fn applicable(
     if owner.is_some_and(|owner| held.contains(&owner)) && !switch_state(reader, table)?.forced {
         return Ok(None);
     }
+    if settings.get("row_security").is_ok_and(|value| value == "off") {
+        return Err(SqlError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!(
+                "query would be affected by row-level security policy for table \"{}\"",
+                crate::schemas::display(table)
+            ),
+        ));
+    }
     let applying: Vec<Policy> = policies(reader, table)?
         .into_iter()
         .filter(|policy| policy.command.covers(command))

@@ -978,6 +978,9 @@ fn plan_over(
     filter: Option<&Expr>,
     order: Option<&OrderRequest>,
 ) -> Access {
+    if crate::postgresql_settings::index_reads_are_off() {
+        return Access::scan();
+    }
     let mut found = Vec::new();
     if let Some(filter) = filter {
         let mut parts = Vec::new();
@@ -1060,7 +1063,10 @@ fn plan_over(
         let Some((backward, apart, delivered)) = delivered_order(table, &columns, 0, true, false, order) else {
             continue;
         };
-        if *key != KeyChoice::Primary && !order.limited {
+        if *key != KeyChoice::Primary
+            && !order.limited
+            && !crate::postgresql_settings::avoids_sorting()
+        {
             continue;
         }
         let prefix = key_prefix(table, *key);

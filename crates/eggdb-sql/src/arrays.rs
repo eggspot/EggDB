@@ -616,7 +616,10 @@ impl ArrayText<'_> {
                 }
                 Some(_) => {
                     let (item, quoted) = self.plain_item()?;
-                    let value = if !quoted && item.eq_ignore_ascii_case("null") {
+                    let value = if !quoted
+                        && item.eq_ignore_ascii_case("null")
+                        && crate::postgresql_settings::arrays_have_nulls()
+                    {
                         Value::Null
                     } else {
                         element_from_text(&item, self.element)?

@@ -121,6 +121,11 @@ fn reach_referencing_tables(
 }
 
 fn refuse_referenced(reader: &dyn KeyValueRead, emptied: &Emptied) -> SqlResult<()> {
+    if !crate::constraints::foreign_keys_enforced()
+        && crate::constraints::current_dialect() == crate::dialect::Dialect::MySql
+    {
+        return Ok(());
+    }
     for table in &emptied.tables {
         if let Some((child, referenced)) =
             referencing_outside(reader, emptied, &table.name)?.first()

@@ -136,7 +136,7 @@ impl<'s> Session<'s> {
         }
         let settings = Arc::clone(&self.settings);
         let _cancel = crate::cancel::enter(&self.cancel);
-        let _deadline = crate::cancel::enter_deadline(self.statement_timeout(), self.deadline);
+        let _deadline = crate::cancel::enter_deadline(self.statement_timeout(), self.statement_deadline());
         let _advisory = crate::advisory_locks::enter(&self.advisory_locks, true);
         let _clock = crate::datetime::enter_statement(settings.time_zone);
         let _regex = crate::regex::enter_statement();

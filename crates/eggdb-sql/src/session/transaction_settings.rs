@@ -1,6 +1,6 @@
 use super::{Block, Session, is_dialect_setting};
 use crate::dialect::Dialect;
-use crate::error::SqlResult;
+use crate::error::{SqlError, SqlResult, SqlState};
 use crate::session::QueryResult;
 use crate::settings::{SettingChange, SettingScope};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ impl Session<'_> {
         value: Option<&str>,
         scope: SettingScope,
     ) -> SqlResult<bool> {
+        self.may_change_setting(name)?;
         let follows = self.settings_follow_transaction();
         if scope == SettingScope::Transaction && !follows {
             return Ok(false);
@@ -36,6 +37,38 @@ impl Session<'_> {
         }
         Arc::make_mut(&mut self.settings).set(name, value)?;
         Ok(true)
+    }
+
+    fn may_change_setting(&mut self, name: &str) -> SqlResult<()> {
+        let Some(role) = self.settings.checked_role.clone() else {
+            return Ok(());
+        };
+        if self.dialect != Dialect::PostgreSql || self.settings.is_superuser() {
+            return Ok(());
+        }
+        let Some(parameter) = crate::postgresql_settings::named(name)
+            .filter(|parameter| parameter.context == crate::postgresql_settings::Context::Superuser)
+        else {
+            return Ok(());
+        };
+        let granted = self.read(|reader, _| {
+            crate::roles::holds_object_grant(
+                reader,
+                &role,
+                crate::roles::ObjectKind::Parameter,
+                &parameter.name.to_ascii_lowercase(),
+                crate::roles::ObjectPrivilege::Set,
+                false,
+            )
+        })?;
+        if granted {
+            Ok(())
+        } else {
+            Err(SqlError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied to set parameter \"{}\"", parameter.name),
+            ))
+        }
     }
 
     pub(super) fn set_statement(

@@ -38,6 +38,11 @@ impl SqlState {
     pub const ADMIN_SHUTDOWN: Self = Self(*b"57P01");
     /// `57P05` idle_session_timeout: a connection waited longer than the server's idle timeout.
     pub const IDLE_SESSION_TIMEOUT: Self = Self(*b"57P05");
+    /// `25P03` idle_in_transaction_session_timeout: a transaction waited longer than its
+    /// `idle_in_transaction_session_timeout` for its next statement.
+    pub const IDLE_IN_TRANSACTION_SESSION_TIMEOUT: Self = Self(*b"25P03");
+    /// `25P04` transaction_timeout: a transaction was open longer than its `transaction_timeout`.
+    pub const TRANSACTION_TIMEOUT: Self = Self(*b"25P04");
     /// `0A000` feature_not_supported: valid SQL that this release does not run yet.
     pub const FEATURE_NOT_SUPPORTED: Self = Self(*b"0A000");
     /// `58P01`, `undefined_file`.

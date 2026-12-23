@@ -169,6 +169,7 @@ impl RoleStatement {
     pub(crate) fn tag(&self) -> &'static str {
         match self {
             Self::Create { .. } => "CREATE ROLE",
+            Self::Settings(statement) if statement.for_the_server => "ALTER SYSTEM",
             Self::Settings(statement) if statement.written_as_alter_database => "ALTER DATABASE",
             Self::Alter { .. } | Self::Settings(_) => "ALTER ROLE",
             Self::Drop { .. } => "DROP ROLE",
@@ -695,6 +696,9 @@ pub(crate) fn run(
             Some(role),
         ) if columns.is_empty() && !privileges.is_empty() => {
             may_grant_on(writer, role, privileges, tables, *granting)?
+        }
+        (RoleStatement::Settings(statement), Some(role)) => {
+            role_settings::may_change(writer, statement, role)?
         }
         _ => false,
     };
@@ -1530,7 +1534,7 @@ mod role_settings;
 pub(crate) use access_records::AccessRecords;
 pub(crate) use role_settings::{
     ROLE_SETTING_SPACE, RoleSettingStatement, SettingChange, database_settings,
-    every_setting as every_role_setting, login_settings,
+    every_setting as every_role_setting, login_settings, server_settings,
 };
 pub(crate) use object_grants::{
     OBJECT_GRANT_SPACE, ObjectChange, ObjectKind, ObjectPrivilege, forget as forget_object_grants,

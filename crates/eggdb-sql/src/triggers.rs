@@ -305,6 +305,7 @@ impl TriggerDefinition {
     fn fires_on(&self, event: TriggerEvent, updated: &[&str]) -> bool {
         self.enabled
             && self.events.contains(event)
+            && !crate::postgresql_settings::applies_replicated_changes()
             && (event != TriggerEvent::Update
                 || self.columns.is_empty()
                 || self
@@ -351,7 +352,8 @@ fn any_enabled(
     chosen: impl Fn(&TriggerDefinition) -> bool,
 ) -> SqlResult<bool> {
     Ok(reaching_table(reader, tables, table)?.is_some_and(|table| {
-        table
+        !crate::postgresql_settings::applies_replicated_changes()
+            && table
             .triggers
             .iter()
             .any(|trigger| trigger.enabled && trigger.events.contains(event) && chosen(trigger))

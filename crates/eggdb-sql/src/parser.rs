@@ -1132,6 +1132,7 @@ impl<'t> Parser<'t> {
             "drop" if self.at_pg_object() => self.drop_pg_object(),
             "security" if self.postgresql() && self.is_word_at(1, "label") => self.security_label(),
             "alter" if self.postgresql() && self.is_word_at(1, "tablespace") => self.alter_tablespace(),
+            "alter" if self.postgresql() && self.is_word_at(1, "system") => self.alter_system(),
             "alter" if self.postgresql() && self.is_word_at(1, "operator") && self.is_word_at(2, "family") => {
                 self.alter_operator_family()
             }
@@ -1929,7 +1930,7 @@ impl<'t> Parser<'t> {
         })
     }
 
-    fn setting_value_now(&self, setting: &str, missing_ok: bool) -> SqlResult<Option<String>> {
+    pub(super) fn setting_value_now(&self, setting: &str, missing_ok: bool) -> SqlResult<Option<String>> {
         let wanted = Settings::name_of(setting);
         if let Some(change) = self
             .setting_changes
@@ -4908,6 +4909,12 @@ impl<'t> Parser<'t> {
                 if self.infix_level() == Some(Level::Comparison) {
                     return Err(self.unexpected());
                 }
+                if operator == BinaryOperator::Equal
+                    && self.postgresql()
+                    && let Some(tested) = self.compared_with_null(&left, &right)
+                {
+                    return Ok(tested);
+                }
                 self.row_comparison(left, operator, right)
             }
             Level::Pattern => self.pattern(left),
@@ -5164,6 +5171,24 @@ impl<'t> Parser<'t> {
             "<#>" if self.postgresql() => BinaryOperator::VectorNegativeInnerProduct,
             "<+>" if self.postgresql() => BinaryOperator::VectorL1Distance,
             _ => return None,
+        })
+    }
+
+    fn compared_with_null(&self, left: &Expr, right: &Expr) -> Option<Expr> {
+        let settings = self.settings?;
+        settings.replaced_value("transform_null_equals").filter(|value| *value == "on")?;
+        let is_null = |side: &Expr| matches!(side.kind, ExprKind::Literal(Literal::Null));
+        let tested = match (is_null(left), is_null(right)) {
+            (_, true) => left,
+            (true, false) => right,
+            (false, false) => return None,
+        };
+        Some(Expr {
+            kind: ExprKind::IsNull {
+                expr: Box::new(tested.clone()),
+                negated: false,
+            },
+            position: left.position,
         })
     }
 

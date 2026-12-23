@@ -5856,8 +5856,23 @@ messages name objects outside `public` as `schema.name`. There are no roles, so 
 `character varying(3)` for `yes_or_no`, `timestamptz(2)` for `time_stamp`), so a client that
 asks for a column's type name sees the base type; `routines` and `parameters` are empty; a check
 constraint's columns in `constraint_column_usage` are the column names its text uses (PostgreSQL
-records them as dependencies); `pg_settings` shows `vartype` `string` and no `category`, unit or
-bounds.
+records them as dependencies).
+
+Settings: every parameter PostgreSQL 18 has is known to `SET`, `SHOW`, `RESET`, `pg_settings` and
+`ALTER ROLE`, `ALTER DATABASE` and `ALTER SYSTEM ... SET`, with its type, unit, range, choices and
+who may change it (a value out of range is `22023`, one only the server's start may set `55P02`, one
+only a superuser or a role granted it may set `42501`). `ALTER SYSTEM` settings are kept in the
+database and every session starts with them. These act on EggDB: `enable_seqscan`,
+`enable_indexscan`, `enable_bitmapscan`, `enable_nestloop`, `enable_hashjoin` and `enable_sort`
+steer the planner, `statement_timeout`, `transaction_timeout`,
+`idle_in_transaction_session_timeout` and `idle_session_timeout` end what they name,
+`log_statement`, `log_duration`, `log_min_duration_statement`, `log_min_error_statement`,
+`log_connections` and `log_disconnections` write the server's log,
+`session_replication_role = replica` skips triggers and foreign keys, and `row_security`,
+`transform_null_equals`, `array_nulls`, `default_transaction_deferrable`, `xmlbinary`,
+`bytea_output` and `quote_all_identifiers` do what they do in PostgreSQL. Every other one is
+remembered and shown, and `pg_settings.short_desc` says so: `work_mem` and `temp_file_limit` too,
+since a statement works in memory, up to 1 GiB, and writes no temporary files.
 
 `COPY` (D117, D154): `ENCODING 'MULE_INTERNAL'` is `0A000`; `UTF16` is EggDB's own (PostgreSQL has no
 such encoding); a script's inline data ignores `ENCODING`; `ON_ERROR ignore` skips rows with

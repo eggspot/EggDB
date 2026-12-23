@@ -1,4 +1,5 @@
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::postgresql_settings::{Kind, named};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
@@ -144,7 +145,7 @@ const KNOWN: &[Known] = &[
         default: fixed_text!("0"),
         change: Change::Free,
         reported: false,
-        description: "Remembered, not applied yet.",
+        description: "Ends a connection that has been idle this long inside a transaction.",
     },
     Known {
         name: "in_hot_standby",
@@ -221,7 +222,7 @@ const KNOWN: &[Known] = &[
         default: fixed_text!("on"),
         change: Change::Free,
         reported: false,
-        description: "Remembered; row security policies are not supported yet.",
+        description: "Applies row security policies; off refuses a query a policy would filter.",
     },
     Known {
         name: "search_path",
@@ -291,7 +292,7 @@ const KNOWN: &[Known] = &[
         default: fixed_text!("0"),
         change: Change::Free,
         reported: false,
-        description: "Remembered, not applied yet.",
+        description: "Stops a transaction block that has been open this long and ends its connection.",
     },
     Known {
         name: "transaction_isolation",
@@ -312,7 +313,7 @@ const KNOWN: &[Known] = &[
         default: fixed_text!("content"),
         change: Change::Free,
         reported: false,
-        description: "Remembered; EggDB has no xml type yet.",
+        description: "Whether text read as xml is a document or content.",
     },
 ];
 
@@ -344,7 +345,7 @@ fn unrecognized(name: &str) -> SqlError {
 }
 
 pub(crate) fn check_parameter_name(name: &str) -> SqlResult<()> {
-    if known(name).is_some() || is_custom(name) {
+    if known(name).is_some() || is_custom(name) || named(name).is_some() {
         Ok(())
     } else {
         Err(unrecognized(name))
@@ -401,6 +402,7 @@ pub(crate) struct SettingChange {
 #[derive(Debug, Clone)]
 pub(crate) struct ParameterValues {
     values: BTreeMap<&'static str, String>,
+    replaced: BTreeMap<&'static str, String>,
     custom: BTreeMap<String, String>,
     time_zone: crate::time_zones::TimeZone,
 }
@@ -477,6 +479,7 @@ impl TransactionSettings {
 #[derive(Debug, Clone)]
 pub(crate) struct Settings {
     values: BTreeMap<&'static str, String>,
+    replaced: BTreeMap<&'static str, String>,
     custom: BTreeMap<String, String>,
     pub(crate) database: String,
     pub(crate) time_zone: crate::time_zones::TimeZone,
@@ -541,6 +544,7 @@ impl Default for Settings {
                 .iter()
                 .map(|known| (known.name, (known.default)()))
                 .collect(),
+            replaced: BTreeMap::new(),
             custom: BTreeMap::new(),
             database: "eggdb".to_owned(),
             time_zone: crate::time_zones::TimeZone::UTC,
@@ -567,6 +571,13 @@ impl Settings {
         if let Some(known) = known(name) {
             return Ok(self.values.get(known.name).cloned().unwrap_or_default());
         }
+        if let Some(parameter) = named(name) {
+            return Ok(self
+                .replaced
+                .get(parameter.name)
+                .cloned()
+                .unwrap_or_else(|| parameter.default_value()));
+        }
         let lowered = name.to_ascii_lowercase();
         self.custom
             .get(&lowered)
@@ -576,6 +587,12 @@ impl Settings {
 
     pub(crate) fn set(&mut self, name: &str, value: Option<&str>) -> SqlResult<()> {
         let Some(known) = known(name) else {
+            if let Some(parameter) = named(name) {
+                if let Some(refusal) = parameter.refusal() {
+                    return Err(refusal);
+                }
+                return self.replace(parameter, value);
+            }
             if !is_custom(name) {
                 return Err(unrecognized(name));
             }
@@ -600,7 +617,15 @@ impl Settings {
             None if known.change == Change::Fixed => return Ok(()),
             None => (known.default)(),
             Some(value) => match known.change {
-                Change::Free => value.to_owned(),
+                Change::Free => match named(known.name) {
+                    Some(parameter)
+                        if parameter.kind != Kind::Text
+                            && !known.name.ends_with("transaction_isolation") =>
+                    {
+                        parameter.checked(value)?
+                    }
+                    _ => value.to_owned(),
+                },
                 Change::Boolean => match boolean_setting(value) {
                     Some(true) => "on".to_owned(),
                     Some(false) => "off".to_owned(),
@@ -689,6 +714,45 @@ impl Settings {
         Ok(())
     }
 
+    fn replace(
+        &mut self,
+        parameter: &'static crate::postgresql_settings::Parameter,
+        value: Option<&str>,
+    ) -> SqlResult<()> {
+        let checked = match value {
+            Some(value) => Some(parameter.checked(value)?),
+            None => None,
+        };
+        match checked.filter(|value| *value != parameter.default_value()) {
+            Some(value) => self.replaced.insert(parameter.name, value),
+            None => self.replaced.remove(parameter.name),
+        };
+        Ok(())
+    }
+
+    /// Sets a parameter a session starts with: what `ALTER SYSTEM`, `ALTER DATABASE` and
+    /// `ALTER ROLE ... SET` stored, those only the server itself may set included.
+    pub(crate) fn start_with(&mut self, name: &str, value: &str) -> SqlResult<()> {
+        match named(name) {
+            Some(parameter) if known(name).is_none() => self.replace(parameter, Some(value)),
+            _ => self.set(name, Some(value)),
+        }
+    }
+
+    /// The value of the parameter `name` when somebody changed it from its default, for the
+    /// parameters PostgreSQL has and EggDB does not follow in `KNOWN`.
+    pub(crate) fn replaced_value(&self, name: &str) -> Option<&str> {
+        if self.replaced.is_empty() {
+            return None;
+        }
+        self.replaced.get(name).map(String::as_str)
+    }
+
+    /// Whether the Boolean parameter `name`, on by default, was turned off.
+    pub(crate) fn is_switched_off(&self, name: &str) -> bool {
+        self.replaced_value(name) == Some("off")
+    }
+
     /// Shows `level` as the running transaction's `transaction_isolation`.
     pub(crate) fn remember_requested_isolation(&mut self, level: String) {
         self.values.insert("transaction_isolation", level);
@@ -697,6 +761,7 @@ impl Settings {
     pub(crate) fn parameter_values(&self) -> ParameterValues {
         ParameterValues {
             values: self.values.clone(),
+            replaced: self.replaced.clone(),
             custom: self.custom.clone(),
             time_zone: self.time_zone,
         }
@@ -706,6 +771,7 @@ impl Settings {
         let dialect = self.custom.get(DIALECT_SETTING).cloned();
         let user = self.values.get("session_authorization").cloned();
         self.values = saved.values;
+        self.replaced = saved.replaced;
         self.custom = saved.custom;
         self.time_zone = saved.time_zone;
         match dialect {
@@ -790,6 +856,8 @@ impl Settings {
                 self.values.insert(known.name, (known.default)());
             }
         }
+        self.replaced
+            .retain(|name, _| named(name).is_some_and(|parameter| !parameter.is_reset_by_reset_all()));
         self.custom.clear();
         self.time_zone = crate::time_zones::TimeZone::UTC;
         self.set_session_user(&user);
@@ -806,6 +874,7 @@ impl Settings {
             })
             .map(|known| known.name.to_owned())
             .collect();
+        names.extend(self.replaced.keys().map(|name| (*name).to_owned()));
         names.extend(
             self.custom
                 .keys()
@@ -815,12 +884,26 @@ impl Settings {
         names
     }
 
+    /// The default of a parameter EggDB itself follows.
+    pub(crate) fn default_of(&self, name: &str) -> Option<String> {
+        known(name).map(|known| match known.change {
+            Change::Fixed => self.values.get(known.name).cloned().unwrap_or_default(),
+            _ => (known.default)(),
+        })
+    }
+
     pub(crate) fn changeable(name: &str) -> bool {
-        known(name).is_none_or(|known| !matches!(known.change, Change::Fixed))
+        match known(name) {
+            Some(known) => !matches!(known.change, Change::Fixed),
+            None => named(name).is_none_or(|parameter| parameter.refusal().is_none()),
+        }
     }
 
     pub(crate) fn name_of(name: &str) -> String {
-        known(name).map_or_else(|| name.to_ascii_lowercase(), |known| known.name.to_owned())
+        known(name)
+            .map(|known| known.name)
+            .or_else(|| named(name).map(|parameter| parameter.name))
+            .map_or_else(|| name.to_ascii_lowercase(), str::to_owned)
     }
 
     pub(crate) fn reported(&self) -> Vec<(&'static str, String)> {
@@ -847,6 +930,21 @@ impl Settings {
                 )
             })
             .collect();
+        rows.extend(
+            crate::postgresql_settings::all()
+                .iter()
+                .filter(|parameter| parameter.is_shown_by_show_all() && known(parameter.name).is_none())
+                .map(|parameter| {
+                    (
+                        parameter.name.to_owned(),
+                        self.replaced
+                            .get(parameter.name)
+                            .cloned()
+                            .unwrap_or_else(|| parameter.default_value()),
+                        parameter.description().to_owned(),
+                    )
+                }),
+        );
         rows.extend(
             self.custom
                 .iter()

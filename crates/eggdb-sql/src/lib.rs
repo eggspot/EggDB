@@ -336,6 +336,7 @@ mod geometric_types;
 mod money;
 mod network_types;
 mod text_types;
+mod postgresql_settings;
 mod publications;
 mod text_search_catalog;
 mod time_zones;
@@ -407,6 +408,8 @@ mod index_tests;
 mod index_expression_tests;
 #[cfg(test)]
 mod deferrable_key_tests;
+#[cfg(test)]
+mod postgresql_settings_tests;
 #[cfg(test)]
 mod stored_expression_tests;
 #[cfg(test)]
@@ -576,6 +579,7 @@ pub use served_databases::{
 };
 pub use session::database_switch::DatabaseSwitch;
 pub use session::{
+    IdleLimit,
     BatchStep, InfoMessage, NamedParameter, OneStatementError, OneStatementRefusal, OutputColumn,
     Parameter, ParameterDeclaration, PlsqlParameter, PlsqlProcedure, PreparedStatement,
     QueryResult, Session, StatementDescription, StoredProcedure, TransactionStatus,

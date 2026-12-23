@@ -706,7 +706,9 @@ fn primary_key_lefts(
     offset: usize,
     pairs: &[(usize, usize)],
 ) -> Option<Vec<usize>> {
-    if table.primary_key.is_empty() || !key_lookups_fit(table, &table.primary_key) {
+    if table.primary_key.is_empty()
+        || !crate::postgresql_settings::key_lookups_are_on()
+        || !key_lookups_fit(table, &table.primary_key) {
         return None;
     }
     table
@@ -736,6 +738,9 @@ fn index_lefts(
     pairs: &[(usize, usize)],
 ) -> Option<(usize, Vec<usize>)> {
     let mut best: Option<(usize, Vec<usize>)> = None;
+    if !crate::postgresql_settings::key_lookups_are_on() {
+        return best;
+    }
     for (position, index) in table.indexes.iter().enumerate() {
         if index.building || !index.method.is_searched() || index.has_collations() || index.has_own_order() || !index.is_over_columns() {
             continue;
@@ -1458,7 +1463,7 @@ impl<'a> JoinedRows<'a> {
                     .zip(&table.primary_key)
                     .map(|(&outer, &index)| (outer, offset + index))
                     .collect();
-                let bounded = if outer_is_scanned {
+                let bounded = if outer_is_scanned && crate::postgresql_settings::hash_joins_are_on() {
                     build_hash(
                         reader,
                         shape,
@@ -1487,7 +1492,7 @@ impl<'a> JoinedRows<'a> {
                     None => Access::Lookup(lefts),
                 }
             } else if let Some((position, lefts)) = index_lookup {
-                let bounded = if outer_is_scanned {
+                let bounded = if outer_is_scanned && crate::postgresql_settings::hash_joins_are_on() {
                     build_hash(
                         reader,
                         shape,

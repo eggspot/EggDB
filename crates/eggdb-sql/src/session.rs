@@ -537,6 +537,28 @@ enum Block<'s> {
 /// unless [`Session::with_dialect`] chose MySQL's) one after another, each in its own
 /// transaction unless a `BEGIN` opened a block.
 ///
+/// How long a server may wait for a session's next message, and what ends the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleLimit {
+    /// The longest wait.
+    pub after: std::time::Duration,
+    /// The SQLSTATE of the error the client gets when it is over.
+    pub state: SqlState,
+    /// The message of that error.
+    pub message: &'static str,
+}
+
+impl IdleLimit {
+    /// The limit on a session that is in no transaction.
+    pub fn session(after: std::time::Duration) -> Self {
+        Self {
+            after,
+            state: SqlState::IDLE_SESSION_TIMEOUT,
+            message: "terminating connection due to idle-session timeout",
+        }
+    }
+}
+
 /// A block holds the store's one write transaction from `BEGIN` to `COMMIT` or `ROLLBACK`.
 /// In PostgreSQL's dialect a failed statement inside a block rolls the block back at once and
 /// leaves the session in the aborted state: every statement fails with SQLSTATE `25P02` until
@@ -1068,7 +1090,7 @@ impl<'s> Session<'s> {
         settings.database = database.to_owned();
         for (name, value) in database_settings {
             if !is_dialect_setting(&name) {
-                let _ = settings.set(&name, Some(&value));
+                let _ = settings.start_with(&name, &value);
             }
         }
         if self.dialect == Dialect::Oracle {
@@ -1220,7 +1242,7 @@ impl<'s> Session<'s> {
             if is_dialect_setting(&name) {
                 continue;
             }
-            let _ = settings.set(&name, Some(&value));
+            let _ = settings.start_with(&name, &value);
         }
         Ok(())
     }
@@ -2334,7 +2356,7 @@ impl<'s> Session<'s> {
             let settings = Arc::clone(&self.settings);
             let context = Arc::clone(&self.batch_context);
             let _cancel = crate::cancel::enter(&self.cancel);
-            let _deadline = crate::cancel::enter_deadline(self.statement_timeout(), self.deadline);
+            let _deadline = crate::cancel::enter_deadline(self.statement_timeout(), self.statement_deadline());
             let _advisory = crate::advisory_locks::enter(
                 &self.advisory_locks,
                 !matches!(self.block, Block::None) || self.implicit_transaction,
@@ -2686,7 +2708,19 @@ impl<'s> Session<'s> {
     fn enter_constraints(&self) -> crate::constraints::ContextGuard {
         crate::constraints::enter(
             self.dialect,
-            !self.sqlite() || self.settings.sqlite.foreign_keys,
+            match self.dialect {
+                Dialect::Sqlite => self.settings.sqlite.foreign_keys,
+                Dialect::PostgreSql => {
+                    self.settings.replaced_value("session_replication_role") != Some("replica")
+                }
+                Dialect::MySql => self
+                    .settings
+                    .mysql
+                    .system("foreign_key_checks")
+                    .and_then(|value| value.as_integer())
+                    .is_none_or(|checks| checks != 0),
+                Dialect::Oracle | Dialect::SqlServer => true,
+            },
             if self.mysql() {
                 self.settings.database.clone()
             } else {
@@ -3306,6 +3340,90 @@ impl<'s> Session<'s> {
         Some(std::time::Duration::from_millis(
             u64::try_from(millis).ok()?,
         ))
+    }
+
+    fn transaction_deadline(&self) -> Option<eggdb_platform_core::time::Instant> {
+        if !self.in_block() {
+            return None;
+        }
+        let millis = milliseconds_setting(self.settings.known_value("transaction_timeout")?)?;
+        self.transaction_mode
+            .started_at
+            .filter(|_| millis > 0)?
+            .checked_add(std::time::Duration::from_millis(millis.unsigned_abs()))
+    }
+
+    fn statement_deadline(&self) -> Option<eggdb_platform_core::time::Instant> {
+        match (self.deadline, self.transaction_deadline()) {
+            (Some(session), Some(transaction)) => Some(session.min(transaction)),
+            (session, transaction) => session.or(transaction),
+        }
+    }
+
+    /// How long the server may wait for this session's next message, and what it tells the
+    /// client when that time is over: `idle_session_timeout` outside a transaction,
+    /// `idle_in_transaction_session_timeout` and what is left of `transaction_timeout` in one.
+    pub fn idle_limit(&self) -> Option<IdleLimit> {
+        let after = |millis: Option<i64>| {
+            millis
+                .filter(|millis| *millis > 0)
+                .map(|millis| std::time::Duration::from_millis(millis.unsigned_abs()))
+        };
+        if !self.in_block() {
+            return after(self.settings.replaced_value("idle_session_timeout").and_then(milliseconds_setting))
+                .map(IdleLimit::session);
+        }
+        let idle = after(
+            self.settings
+                .known_value("idle_in_transaction_session_timeout")
+                .and_then(milliseconds_setting),
+        )
+        .map(|after| IdleLimit {
+            after,
+            state: SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+            message: "terminating connection due to idle-in-transaction timeout",
+        });
+        let whole = self.transaction_deadline().map(|deadline| IdleLimit {
+            after: deadline.saturating_duration_since(eggdb_platform_core::time::Instant::now()),
+            state: SqlState::TRANSACTION_TIMEOUT,
+            message: "terminating connection due to transaction timeout",
+        });
+        idle.into_iter().chain(whole).min_by_key(|limit| limit.after)
+    }
+
+    /// Whether `log_statement` asks for a line about `text` in the server's log.
+    pub fn logs_statement(&self, text: &str) -> bool {
+        let Some(level) = self.settings.replaced_value("log_statement") else {
+            return false;
+        };
+        level == "all"
+            || text.split(';').any(|statement| {
+                let word = statement
+                    .trim_start()
+                    .split(|character: char| !character.is_ascii_alphabetic())
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let defines = matches!(
+                    word.as_str(),
+                    "create" | "alter" | "drop" | "grant" | "revoke" | "comment" | "reindex" | "refresh"
+                );
+                defines
+                    || (level == "mod"
+                        && matches!(word.as_str(), "insert" | "update" | "delete" | "merge" | "truncate" | "copy"))
+            })
+    }
+
+    /// Whether the statements that fail belong in the server's log (`log_min_error_statement`).
+    pub fn logs_failed_statements(&self) -> bool {
+        self.settings
+            .replaced_value("log_min_error_statement")
+            .is_some_and(|level| !matches!(level, "log" | "fatal" | "panic"))
+    }
+
+    /// Whether the Boolean run-time parameter `name` was turned on.
+    pub fn is_turned_on(&self, name: &str) -> bool {
+        self.settings.replaced_value(name) == Some("on")
     }
 
     fn statement_timeout(&self) -> Option<std::time::Duration> {
@@ -5456,7 +5574,7 @@ pub(crate) fn milliseconds_setting(value: &str) -> Option<i64> {
             (&value[..split], value[split..].trim())
         });
     let number: i64 = number.parse().ok()?;
-    if number < 0 {
+    if number < 0 || value.starts_with('-') {
         return None;
     }
     match unit {
@@ -5464,6 +5582,7 @@ pub(crate) fn milliseconds_setting(value: &str) -> Option<i64> {
         "s" => number.checked_mul(1000),
         "min" => number.checked_mul(60_000),
         "h" => number.checked_mul(3_600_000),
+        "d" => number.checked_mul(86_400_000),
         _ => None,
     }
 }

@@ -41,6 +41,7 @@ pub(super) struct TransactionMode {
     pub(super) has_read: bool,
     pub(super) isolation: Option<String>,
     pub(super) next_read_only: Option<bool>,
+    pub(super) started_at: Option<eggdb_platform_core::time::Instant>,
 }
 
 impl TransactionMode {
@@ -48,11 +49,13 @@ impl TransactionMode {
         self.writing_block_read_only = false;
         self.has_read = false;
         self.isolation = None;
+        self.started_at = None;
     }
 
     pub(super) fn started(&mut self) {
         self.forget_transaction();
         self.next_read_only = None;
+        self.started_at = Some(eggdb_platform_core::time::Instant::now());
     }
 }
 

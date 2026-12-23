@@ -57,6 +57,19 @@ impl Parser<'_> {
             database: Some(database),
             change,
             written_as_alter_database: true,
+            for_the_server: false,
+        })))
+    }
+
+    pub(super) fn alter_system(&mut self) -> SqlResult<Statement> {
+        self.at += 2;
+        let change = self.setting_change()?;
+        Ok(Statement::Role(RoleStatement::Settings(crate::roles::RoleSettingStatement {
+            role: None,
+            database: None,
+            change,
+            written_as_alter_database: false,
+            for_the_server: true,
         })))
     }
 
@@ -73,6 +86,7 @@ impl Parser<'_> {
             database,
             change,
             written_as_alter_database: false,
+            for_the_server: false,
         })))
     }
 
@@ -87,7 +101,9 @@ impl Parser<'_> {
             self.expect_word("set")?;
             let name = self.parameter_name()?;
             if self.take_word("from") {
-                return Err(self.not_supported("ALTER ROLE ... SET ... FROM CURRENT"));
+                self.expect_word("current")?;
+                let value = self.setting_value_now(&name, false)?.unwrap_or_default();
+                return Ok(crate::roles::SettingChange::Set { name, value });
             }
             if !self.take_word("to") && !self.take_operator("=") {
                 return Err(self.unexpected());

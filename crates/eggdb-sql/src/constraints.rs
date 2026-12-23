@@ -135,7 +135,7 @@ pub(crate) fn keeps_identity_values() -> bool {
     })
 }
 
-fn foreign_keys_enforced() -> bool {
+pub(crate) fn foreign_keys_enforced() -> bool {
     context().foreign_keys
 }
 

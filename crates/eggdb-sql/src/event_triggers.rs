@@ -259,7 +259,11 @@ pub(crate) struct EventTrigger {
 impl EventTrigger {
     pub(crate) fn fires_on(&self, event: &str, tag: &str) -> bool {
         self.event == event
-            && matches!(self.enabled, 'O' | 'A')
+            && matches!(
+                (self.enabled, crate::postgresql_settings::applies_replicated_changes()),
+                ('A', _) | ('O', false) | ('R', true)
+            )
+            && !crate::pg_catalog::statement_settings().is_switched_off("event_triggers")
             && (self.tags.is_empty() || self.tags.iter().any(|wanted| wanted == tag))
     }
 }

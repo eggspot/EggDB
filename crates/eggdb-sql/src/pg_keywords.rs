@@ -496,7 +496,7 @@ pub(crate) fn quote_ident(name: &str) -> String {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
         && category(name).is_none_or(|found| found == KeywordCategory::Unreserved);
-    if plain {
+    if plain && !crate::postgresql_settings::quotes_every_identifier() {
         return name.to_owned();
     }
     let mut quoted = String::with_capacity(name.len() + 2);

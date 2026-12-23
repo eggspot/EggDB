@@ -342,6 +342,7 @@ fn cancel_running_statement(
     }
 }
 
+const LOGGED_STATEMENT_CHARS: usize = 1024;
 const TLS_RECORD_HANDSHAKE: u8 = 0x16;
 const POSTGRESQL_APPLICATION_PROTOCOL: &[u8] = b"postgresql";
 
@@ -1043,6 +1044,7 @@ pub(crate) struct Connection<'a, 's> {
     lost: Option<Lost>,
     cancel: CancelSignal,
     idle: bool,
+    idle_limit: Option<eggdb_sql::IdleLimit>,
     process_id: i32,
     listening: bool,
     activity: eggdb_sql::session_activity::ActivityHandle,
@@ -1243,12 +1245,30 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
         idle: true,
         process_id,
         listening: false,
+        idle_limit: None,
         replication,
         exported_snapshot: false,
     };
+    if connection.session.is_turned_on("log_connections") {
+        (shared.log)(&format!(
+            "{peer}  connection authorized: user={} database={}",
+            printable(&startup.user),
+            printable(&startup.database)
+        ));
+    }
+    let logs_end = connection.session.is_turned_on("log_disconnections");
+    let connected = Instant::now();
     connection.ready_for_query();
     if connection.wire.flush().is_ok() {
         connection.run();
+    }
+    if logs_end {
+        (shared.log)(&format!(
+            "{peer}  disconnection: session time {:.3} s  user={} database={}",
+            connected.elapsed().as_secs_f64(),
+            printable(&startup.user),
+            printable(&startup.database)
+        ));
     }
     shared.notifications.remove(process_id);
     let _ = connection.session.close();
@@ -1299,26 +1319,27 @@ impl<'a, 's> Connection<'a, 's> {
     }
 
     fn end_idle_session(&mut self) {
-        (self.shared.log)(&format!(
-            "{}  terminating connection due to idle-session timeout",
-            self.wire.peer()
-        ));
-        fatal(
-            &mut self.wire,
-            SqlState::IDLE_SESSION_TIMEOUT,
-            "terminating connection due to idle-session timeout",
-        );
+        let limit = self
+            .idle_limit
+            .unwrap_or_else(|| eggdb_sql::IdleLimit::session(std::time::Duration::ZERO));
+        (self.shared.log)(&format!("{}  {}", self.wire.peer(), limit.message));
+        fatal(&mut self.wire, limit.state, limit.message);
     }
 
     fn run(&mut self) {
         loop {
             self.wire.release_message_reservation();
             if self.wire.deadline.is_none() {
-                self.wire.deadline = self
+                let own = self.idle.then(|| self.session.idle_limit()).flatten();
+                let server = self
                     .shared
                     .config
                     .idle_timeout
-                    .and_then(|timeout| Instant::now().checked_add(timeout));
+                    .map(eggdb_sql::IdleLimit::session);
+                self.idle_limit = own.into_iter().chain(server).min_by_key(|limit| limit.after);
+                self.wire.deadline = self
+                    .idle_limit
+                    .and_then(|limit| Instant::now().checked_add(limit.after));
             }
             if self.idle && self.listening && matches!(self.wire.wait_for_message(), Ok(false)) {
                 self.deliver_while_idle();
@@ -1407,10 +1428,20 @@ impl<'a, 's> Connection<'a, 's> {
                     self.extended(|connection| connection.describe(target, &name))
                 }
                 FrontendMessage::Execute { portal, max_rows } => {
-                    if let Some(found) = self.portals.get(&portal) {
+                    let logged = self.portals.get(&portal).and_then(|found| {
                         self.activity.started(&found.text);
+                        self.logs_statements().then(|| found.text.clone())
+                    });
+                    if let Some(text) = &logged {
+                        self.log_statement(text);
                     }
-                    self.extended(|connection| connection.execute(&portal, max_rows))
+                    let started = Instant::now();
+                    let keeps_going =
+                        self.extended(|connection| connection.execute(&portal, max_rows));
+                    if let Some(text) = &logged {
+                        self.log_if_slow(started, text);
+                    }
+                    keeps_going
                 }
                 FrontendMessage::Close(target, name) => {
                     match target {
@@ -1601,6 +1632,7 @@ impl<'a, 's> Connection<'a, 's> {
     ) -> bool {
         self.session.start_implicit_transaction();
         if let Err((error, text)) = step(self) {
+            self.log_failure(&error, text.as_deref());
             if self.lost.is_none() {
                 report_error(&mut self.wire, Severity::Error, &error, text.as_deref());
             }
@@ -1624,15 +1656,50 @@ impl<'a, 's> Connection<'a, 's> {
         self.reported = now;
     }
 
+    fn logs_statements(&self) -> bool {
+        self.session.slow_statement_threshold().is_some()
+            || self.session.is_turned_on("log_duration")
+            || self.session.logs_statement("")
+            || self.session.logs_statement("create")
+    }
+
+    fn log_statement(&self, text: &str) {
+        if self.session.logs_statement(text) {
+            let shown: String = text.chars().take(LOGGED_STATEMENT_CHARS).collect();
+            (self.shared.log)(&format!("{}  statement: {}", self.wire.peer(), printable(&shown)));
+        }
+    }
+
+    fn log_failure(&self, error: &SqlError, text: Option<&str>) {
+        if !self.session.logs_failed_statements() {
+            return;
+        }
+        let shown: String = text.unwrap_or_default().chars().take(LOGGED_STATEMENT_CHARS).collect();
+        (self.shared.log)(&format!(
+            "{}  error {}: {}  statement: {}",
+            self.wire.peer(),
+            error.state().code(),
+            printable(error.message()),
+            printable(&shown)
+        ));
+    }
+
     fn log_if_slow(&self, started: Instant, text: &str) {
+        let took = started.elapsed();
         let Some(threshold) = self.session.slow_statement_threshold() else {
+            if self.session.is_turned_on("log_duration") {
+                (self.shared.log)(&format!(
+                    "{}  duration: {:.3} ms",
+                    self.wire.peer(),
+                    took.as_secs_f64() * 1000.0
+                ));
+            }
             return;
         };
-        let took = started.elapsed();
         if took < threshold {
             return;
         }
-        let shown: String = text.chars().take(1024).collect();
+        let shown: String = text.chars().take(LOGGED_STATEMENT_CHARS).collect();
         (self.shared.log)(&format!(
             "{}  duration: {:.3} ms  statement: {}",
             self.wire.peer(),
@@ -1742,6 +1809,7 @@ impl<'a, 's> Connection<'a, 's> {
         }
         let started = Instant::now();
         self.activity.started(text);
+        self.log_statement(text);
         let keep_going = self.simple_query_timed(text);
         self.report_idle();
         self.log_if_slow(started, text);
@@ -1823,6 +1891,7 @@ impl<'a, 's> Connection<'a, 's> {
                 for notice in eggdb_sql::take_notices_before_error() {
                     send_notice(&mut self.wire, &notice);
                 }
+                self.log_failure(&error, Some(text));
                 report_error(&mut self.wire, Severity::Error, &error, Some(text))
             }
         }

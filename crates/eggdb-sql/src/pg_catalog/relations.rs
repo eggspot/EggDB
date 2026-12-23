@@ -2861,21 +2861,65 @@ fn setting_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .all()
         .into_iter()
         .map(|(name, setting, description)| {
+            let row = Row::new(CatalogRelation::Settings)
+                .set("name", text(&name))
+                .set("short_desc", text(&description))
+                .set("pending_restart", flag(false));
+            let Some(parameter) = crate::postgresql_settings::named(&name) else {
+                let context = if crate::settings::Settings::changeable(&name) {
+                    "user"
+                } else {
+                    "internal"
+                };
+                return row
+                    .set("setting", text(&setting))
+                    .set("category", text("Customized Options"))
+                    .set("context", text(context))
+                    .set("vartype", text("string"))
+                    .set("source", text("session"))
+                    .set("reset_val", text(&setting))
+                    .done();
+            };
+            let optional = |value: &str| {
+                if value.is_empty() {
+                    Value::Null
+                } else {
+                    text(value)
+                }
+            };
+            let setting = parameter.in_base_unit(&setting);
+            let default = snapshot.settings.default_of(&name).map_or_else(
+                || parameter.default_in_base_unit().to_owned(),
+                |default| parameter.in_base_unit(&default),
+            );
+            let choices = parameter.choices();
+            let source = if setting == default { "default" } else { "session" };
             let context = if crate::settings::Settings::changeable(&name) {
-                "user"
+                parameter.context.name()
             } else {
                 "internal"
             };
-            Row::new(CatalogRelation::Settings)
-                .set("name", text(&name))
-                .set("setting", text(&setting))
-                .set("short_desc", text(&description))
+            row.set("setting", text(&setting))
+                .set("unit", optional(parameter.unit))
+                .set("category", text(parameter.category))
                 .set("context", text(context))
-                .set("vartype", text("string"))
-                .set("source", text("default"))
-                .set("boot_val", text(&setting))
-                .set("reset_val", text(&setting))
-                .set("pending_restart", flag(false))
+                .set("vartype", text(parameter.type_name()))
+                .set("source", text(source))
+                .set("min_val", optional(parameter.least))
+                .set("max_val", optional(parameter.most))
+                .set(
+                    "enumvals",
+                    if choices.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Array(Box::new(ArrayValue::new(
+                            ArrayElement::Text,
+                            choices.into_iter().map(text).collect(),
+                        )))
+                    },
+                )
+                .set("boot_val", text(&default))
+                .set("reset_val", text(&default))
                 .done()
         })
         .collect()
