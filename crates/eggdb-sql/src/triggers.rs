@@ -31,7 +31,9 @@ pub(crate) use body::{
 };
 pub(crate) use timing::{SettleUntil, run_queued_functions, settle_deferred};
 pub(crate) use transition::replace_transition_tables;
-pub(crate) use views::{delete_instead_of_view, insert_instead_of_view, update_instead_of_view};
+pub(crate) use views::{
+    delete_instead_of_view, insert_instead_of_view, returned_columns_of_view, update_instead_of_view, view_table,
+};
 
 #[cfg(test)]
 mod cascade_tests;
@@ -1882,15 +1884,15 @@ impl Firing {
         Ok(RowOutcome::Write)
     }
 
+    /// Runs the `INSTEAD OF` row triggers, which may change `new`; `Skip` when one gave up the row.
     pub(crate) fn instead_row(
         &mut self,
         writer: &mut dyn KeyValueWrite,
         tables: &mut TableCache,
         old: Option<&[Value]>,
-        new: Option<&[Value]>,
-    ) -> SqlResult<()> {
-        self.record(TriggerTiming::InsteadOf, old, new);
-        let mut scratch = new.map(<[Value]>::to_vec);
+        mut new: Option<&mut Vec<Value>>,
+    ) -> SqlResult<RowOutcome> {
+        self.record(TriggerTiming::InsteadOf, old, new.as_deref().map(Vec::as_slice));
         for trigger in &self.instead {
             let end = body::run_row_trigger(
                 writer,
@@ -1898,13 +1900,13 @@ impl Firing {
                 &self.fired_table(),
                 trigger,
                 old,
-                scratch.as_mut(),
+                new.as_deref_mut(),
             )?;
             if end == body::BodyEnd::Ignored {
-                break;
+                return Ok(RowOutcome::Skip);
             }
         }
-        Ok(())
+        Ok(RowOutcome::Write)
     }
 
     pub(crate) fn after_row(

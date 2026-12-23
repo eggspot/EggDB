@@ -1,6 +1,6 @@
 use crate::ast::{
-    ConflictTarget, Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, Name, OnDuplicate,
-    SelectItem, SetExpr, TableReference, Update,
+    ConflictTarget, Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, MergeInsertAction, MergeStatement,
+    Name, OnDuplicate, SelectItem, SetExpr, TableReference, Update,
 };
 use crate::encoding::{CheckOption, ViewDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -485,11 +485,12 @@ fn mapped(mut expr: Expr, level: &Level) -> Expr {
 fn mapped_assignments(
     assignments: Vec<(Name, InsertValue)>,
     level: &Level,
+    verb: &str,
 ) -> SqlResult<Vec<(Name, InsertValue)>> {
     assignments
         .into_iter()
         .map(|(name, value)| {
-            let base = base_column(&name, level, "update")?;
+            let base = base_column(&name, level, verb)?;
             let value = match value {
                 InsertValue::Expr(expr) => InsertValue::Expr(mapped(expr, level)),
                 InsertValue::Default => InsertValue::Default,
@@ -641,6 +642,13 @@ fn with_check(returning: &mut Option<Vec<SelectItem>>, check: Option<&Expr>) {
     }
 }
 
+pub(crate) fn check_option_violation(view: &str) -> SqlError {
+    SqlError::new(
+        SqlState::WITH_CHECK_OPTION_VIOLATION,
+        format!("new row violates check option for view \"{}\"", display(view)),
+    )
+}
+
 fn checked(
     mut result: QueryResult,
     check: bool,
@@ -652,13 +660,7 @@ fn checked(
     }
     for row in &mut result.rows {
         if row.pop() != Some(Value::Boolean(true)) {
-            return Err(SqlError::new(
-                SqlState::WITH_CHECK_OPTION_VIOLATION,
-                format!(
-                    "new row violates check option for view \"{}\"",
-                    display(view)
-                ),
-            ));
+            return Err(check_option_violation(view));
         }
     }
     if let Some(columns) = &mut result.columns {
@@ -677,14 +679,17 @@ fn first_view(levels: &[Level]) -> String {
         .map_or_else(String::new, |level| level.view.clone())
 }
 
-/// Tells assignments to a part of a column the types of `table`'s columns.
+fn assigned_parts(assignments: &mut [(Name, InsertValue)]) -> Vec<(&str, &mut Expr)> {
+    crate::assigned_parts::parts_among(assignments.iter_mut().map(|(name, value)| (&*name, value)))
+}
+
+/// Tells `parts`, assignments to a part of a column, the types of `table`'s columns.
 fn type_parts(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     table: &TableReference,
-    assignments: &mut [(Name, InsertValue)],
+    parts: Vec<(&str, &mut Expr)>,
 ) -> SqlResult<()> {
-    let parts = crate::assigned_parts::parts_among(assignments.iter_mut().map(|(name, value)| (&*name, value)));
     if parts.is_empty() {
         return Ok(());
     }
@@ -708,14 +713,14 @@ pub(crate) fn update(
     let user_returning = statement.returning.is_some();
     let mut checks = Checks::new();
     for level in &levels {
-        statement.assignments = mapped_assignments(std::mem::take(&mut statement.assignments), level)?;
+        statement.assignments = mapped_assignments(std::mem::take(&mut statement.assignments), level, "update")?;
         let filter = statement.filter.take().map(|filter| mapped(filter, level));
         statement.filter = conjoined(filter, level.condition.clone());
         statement.returning = mapped_returning(statement.returning.take(), level);
         checks.descend(level);
         statement.table = level.base.clone();
     }
-    type_parts(&*writer, tables, &statement.table, &mut statement.assignments)?;
+    type_parts(&*writer, tables, &statement.table, assigned_parts(&mut statement.assignments))?;
     let check = checks.condition();
     with_check(&mut statement.returning, check.as_ref());
     let result = execute::update_reading(writer, tables, &statement, rows_read)?;
@@ -767,7 +772,7 @@ pub(crate) fn insert(
             statement.columns = Some(base_columns.collect::<SqlResult<_>>()?);
         }
         if let OnDuplicate::Update(assignments, filter) = &mut statement.on_duplicate {
-            *assignments = mapped_assignments(std::mem::take(assignments), level)?;
+            *assignments = mapped_assignments(std::mem::take(assignments), level, "update")?;
             if let Some(filter) = filter {
                 map(filter, level);
             }
@@ -782,7 +787,7 @@ pub(crate) fn insert(
         statement.table = level.base.clone();
     }
     if let OnDuplicate::Update(assignments, _) = &mut statement.on_duplicate {
-        type_parts(&*writer, tables, &statement.table, assignments)?;
+        type_parts(&*writer, tables, &statement.table, assigned_parts(assignments))?;
     }
     let check = checks.condition();
     with_check(&mut statement.returning, check.as_ref());
@@ -812,12 +817,227 @@ pub(crate) fn delete(
     execute::delete_reading(writer, tables, &statement, rows_read)
 }
 
+/// Which rows a clause of a `MERGE` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidesRead {
+    Both,
+    Source,
+    Target,
+}
+
+/// Names the columns a `MERGE` into a view reads by the side they come from, so that no name is
+/// taken for another column of the table under the view.
+struct MergeNames<'n> {
+    view: &'n Level,
+    source: &'n [OutputColumn],
+    source_label: &'n str,
+}
+
+impl MergeNames<'_> {
+    fn qualify(&self, expr: &mut Expr, sides: SidesRead) -> SqlResult<()> {
+        let position = expr.position;
+        if let ExprKind::Column { qualifier, name } = &mut expr.kind {
+            let in_view = sides != SidesRead::Source && self.view.columns.iter().any(|(column, _)| column == name);
+            let in_source = sides != SidesRead::Target && self.source.iter().any(|column| column.name == *name);
+            let label = match qualifier.as_deref() {
+                Some(label) if label == self.view.label && sides != SidesRead::Source && !in_view => {
+                    return Err(missing_column(name, &self.view.view, position));
+                }
+                Some(_) => return Ok(()),
+                None => match (in_view, in_source) {
+                    (true, false) => self.view.label.as_str(),
+                    (false, true) => self.source_label,
+                    (true, true) => {
+                        return Err(SqlError::new(
+                            SqlState::AMBIGUOUS_COLUMN,
+                            format!("column reference \"{name}\" is ambiguous"),
+                        )
+                        .at(position));
+                    }
+                    (false, false) => {
+                        return Err(SqlError::new(
+                            SqlState::UNDEFINED_COLUMN,
+                            format!("column \"{name}\" does not exist"),
+                        )
+                        .at(position));
+                    }
+                },
+            };
+            *qualifier = Some(label.to_owned());
+            return Ok(());
+        }
+        for child in children_mut(expr) {
+            self.qualify(child, sides)?;
+        }
+        Ok(())
+    }
+
+    fn qualify_value(&self, value: &mut InsertValue, sides: SidesRead) -> SqlResult<()> {
+        match value {
+            InsertValue::Expr(expr) => self.qualify(expr, sides),
+            InsertValue::Default => Ok(()),
+        }
+    }
+
+    fn qualify_statement(&self, merge: &mut MergeStatement) -> SqlResult<()> {
+        self.qualify(&mut merge.on, SidesRead::Both)?;
+        let matched = merge.matched.iter_mut().map(|clause| (clause, SidesRead::Both));
+        let by_source = merge.by_source.iter_mut().map(|clause| (clause, SidesRead::Target));
+        for (clause, sides) in matched.chain(by_source) {
+            for (_, value) in &mut clause.assignments {
+                self.qualify_value(value, sides)?;
+            }
+            for condition in clause.condition.iter_mut().chain(&mut clause.delete_condition) {
+                self.qualify(condition, sides)?;
+            }
+        }
+        for insert in &mut merge.inserts {
+            if let MergeInsertAction::Values { values, .. } = &mut insert.action {
+                for value in values {
+                    self.qualify_value(value, SidesRead::Source)?;
+                }
+            }
+            if let Some(condition) = &mut insert.condition {
+                self.qualify(condition, SidesRead::Source)?;
+            }
+        }
+        let Some(items) = merge.output.take() else {
+            return Ok(());
+        };
+        let mut named = Vec::with_capacity(items.len() + 1);
+        for item in items {
+            match item {
+                SelectItem::Wildcard {
+                    qualifier: None,
+                    position,
+                } => named.extend([self.source_label, self.view.label.as_str()].map(|label| SelectItem::Wildcard {
+                    qualifier: Some(label.to_owned()),
+                    position,
+                })),
+                SelectItem::Expr { mut expr, alias } => {
+                    let alias = alias.or_else(|| Some(crate::eval::output_name(&expr)));
+                    self.qualify(&mut expr, SidesRead::Both)?;
+                    named.push(SelectItem::Expr { expr, alias });
+                }
+                other => named.push(other),
+            }
+        }
+        merge.output = Some(named);
+        Ok(())
+    }
+}
+
+impl Level {
+    /// Calls the relation the view selects from `label`.
+    fn rename_base(&mut self, label: String) {
+        let from = std::mem::replace(&mut self.base_label, label.clone());
+        let exprs = self.columns.iter_mut().map(|(_, base)| base).chain(&mut self.condition);
+        for expr in exprs {
+            crate::expression_walk::replace(expr, &mut |part| relabelled(part, &from, &label));
+        }
+        self.base.alias = Some(label);
+    }
+}
+
+fn map_merge(merge: &mut MergeStatement, level: &Level) -> SqlResult<()> {
+    map(&mut merge.on, level);
+    for clause in merge.matched.iter_mut().chain(&mut merge.by_source) {
+        clause.assignments = mapped_assignments(std::mem::take(&mut clause.assignments), level, "merge into")?;
+        for condition in clause.condition.iter_mut().chain(&mut clause.delete_condition) {
+            map(condition, level);
+        }
+    }
+    let position = merge.target.name.position;
+    for insert in &mut merge.inserts {
+        if let MergeInsertAction::Values { columns, values, .. } = &mut insert.action {
+            let listed = columns.take().unwrap_or_else(|| {
+                let first = level.columns.iter().take(values.len());
+                first
+                    .map(|(name, _)| Name {
+                        text: name.clone(),
+                        position,
+                    })
+                    .collect()
+            });
+            let base = listed.iter().map(|name| base_column(name, level, "merge into"));
+            *columns = Some(base.collect::<SqlResult<_>>()?);
+        }
+    }
+    merge.output = mapped_returning(merge.output.take(), level);
+    Ok(())
+}
+
+/// `merge`, whose target is a view, as the statement that changes the table under it: it sees
+/// the rows the view shows, and the view's check options test the rows it writes.
+pub(crate) fn merge_on_table(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    merge: &MergeStatement,
+    source_columns: &[OutputColumn],
+) -> SqlResult<MergeStatement> {
+    let mut levels = chain(reader, tables, &merge.target, "merge into")?;
+    let source_label = merge.source_label.clone().unwrap_or_default();
+    let mut renamed: Option<String> = None;
+    for (depth, level) in levels.iter_mut().enumerate() {
+        if let Some(label) = renamed.take() {
+            level.label = label;
+        }
+        if level.base_label == source_label {
+            let label = format!("\u{2}target {depth}");
+            level.rename_base(label.clone());
+            renamed = Some(label);
+        }
+    }
+    let mut statement = merge.clone();
+    if let Some(view) = levels.first() {
+        let names = MergeNames {
+            view,
+            source: source_columns,
+            source_label: &source_label,
+        };
+        names.qualify_statement(&mut statement)?;
+    }
+    let mut security = statement.row_security.take().map(|found| *found).unwrap_or_default();
+    let mut checks = Checks::new();
+    for level in &levels {
+        map_merge(&mut statement, level)?;
+        let visible = security.visible.take().map(|condition| mapped(condition, level));
+        security.visible = conjoined(visible, level.condition.clone());
+        checks.descend(level);
+        statement.target = level.base.clone();
+    }
+    security.checked_by_view = checks.condition().map(|condition| (first_view(&levels), condition));
+    statement.row_security = Some(Box::new(security));
+    let table = statement.target.clone();
+    for clause in statement.matched.iter_mut().chain(&mut statement.by_source) {
+        type_parts(reader, tables, &table, assigned_parts(&mut clause.assignments))?;
+    }
+    for insert in &mut statement.inserts {
+        if let MergeInsertAction::Values {
+            columns: Some(columns),
+            values,
+            ..
+        } = &mut insert.action
+        {
+            let parts = crate::assigned_parts::parts_among(columns.iter().zip(values));
+            type_parts(reader, tables, &table, parts)?;
+        }
+    }
+    Ok(statement)
+}
+
 pub(crate) fn returning_columns(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     target: &TableReference,
     items: &Option<Vec<SelectItem>>,
 ) -> SqlResult<Option<Vec<OutputColumn>>> {
+    if items.is_none() {
+        return Ok(None);
+    }
+    if let Some(columns) = crate::triggers::returned_columns_of_view(reader, tables, target, items)? {
+        return Ok(Some(columns));
+    }
     let levels = chain(reader, tables, target, "change")?;
     let mut returning = items.clone();
     let mut table = target.clone();

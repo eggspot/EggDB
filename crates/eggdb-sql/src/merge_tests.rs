@@ -234,3 +234,150 @@ fn a_merge_follows_row_security() {
     answer(&mut session, "RESET ROLE");
     holds(&mut session, "(SELECT string_agg(body, ',' ORDER BY id) FROM notes) = 'new,b,locked,four'");
 }
+
+#[test]
+fn returning_names_the_old_and_the_new_row_and_runs_subqueries_on_the_rows_from_before() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    with_stock(&mut session);
+    assert_eq!(
+        answer(
+            &mut session,
+            "MERGE INTO stock s USING delivery d ON s.id = d.id \
+             WHEN MATCHED AND d.amount = 0 THEN DELETE \
+             WHEN MATCHED AND d.id = 1 THEN UPDATE SET held = s.held + d.amount \
+             WHEN NOT MATCHED AND d.id = 7 THEN INSERT (id, held) VALUES (id, amount) \
+             RETURNING d.id, old.held AS was, new.held AS now, (SELECT sum(held) FROM stock) AS before, \
+               (SELECT count(*) FROM delivery x WHERE x.id <= d.id) AS earlier"
+        ),
+        "id|was|now|before|earlier\n3|30|NULL|100|3\n1|10|15|100|1\n7|NULL|70|100|4\nMERGE 3"
+    );
+    assert_eq!(
+        answer(
+            &mut session,
+            "MERGE INTO stock s USING delivery d ON s.id = d.id AND d.id = 1 WHEN MATCHED THEN UPDATE SET note = 'z' \
+             RETURNING old.*, new.note AS renamed"
+        ),
+        "id|held|note|renamed\n1|15|a|z\nMERGE 1"
+    );
+}
+
+#[test]
+fn a_clause_reads_only_the_side_that_has_a_row() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    with_stock(&mut session);
+    answer(
+        &mut session,
+        "MERGE INTO stock USING delivery ON stock.id = delivery.id \
+         WHEN NOT MATCHED AND id = 9 THEN INSERT VALUES (id, amount, 'new') \
+         WHEN NOT MATCHED BY SOURCE AND id = 4 THEN UPDATE SET held = id",
+    );
+    stock_is(&mut session, "1:10 2:20 3:30 4:4 9:90");
+    for (statement, state) in [
+        ("MERGE INTO stock s USING delivery d ON s.id = d.id WHEN NOT MATCHED THEN INSERT (id) VALUES (s.id)", "42P01"),
+        ("MERGE INTO stock s USING delivery d ON s.id = d.id WHEN NOT MATCHED THEN INSERT (id) VALUES (held)", "42703"),
+        ("MERGE INTO stock s USING delivery d ON s.id = d.id WHEN NOT MATCHED BY SOURCE THEN UPDATE SET held = d.amount", "42P01"),
+    ] {
+        assert_eq!(refused(&mut session, statement), state, "{statement}");
+    }
+}
+
+#[test]
+fn a_merge_into_a_view_changes_the_table_under_it() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    with_stock(&mut session);
+    answer(&mut session, "CREATE VIEW low (code, amount_held, twice) AS SELECT id, held, held * 2 FROM stock WHERE held <= 30");
+    answer(&mut session, "CREATE VIEW lower AS SELECT code, amount_held FROM low WHERE code < 100 WITH CHECK OPTION");
+    assert_eq!(
+        answer(
+            &mut session,
+            "MERGE INTO low USING delivery d ON code = d.id \
+             WHEN MATCHED AND amount > 0 THEN UPDATE SET amount_held = amount_held + amount \
+             WHEN MATCHED AND amount = 0 THEN DELETE \
+             WHEN NOT MATCHED AND amount > 80 THEN INSERT VALUES (id, amount) \
+             RETURNING merge_action() AS act, code, old.twice AS was, twice"
+        ),
+        "act|code|was|twice\nUPDATE|1|20|30\nDELETE|3|60|60\nINSERT|9|NULL|180\nMERGE 3"
+    );
+    stock_is(&mut session, "1:15 2:20 4:40 9:90");
+    answer(
+        &mut session,
+        "MERGE INTO lower USING stock ON code = stock.id AND code = 2 \
+         WHEN MATCHED THEN UPDATE SET amount_held = stock.held - 1",
+    );
+    stock_is(&mut session, "1:15 2:19 4:40 9:90");
+    for (statement, state) in [
+        ("MERGE INTO lower v USING delivery d ON v.code = d.id WHEN MATCHED AND d.id = 1 THEN UPDATE SET amount_held = 31", "44000"),
+        ("MERGE INTO lower v USING delivery d ON v.code = d.id WHEN NOT MATCHED AND d.id = 7 THEN INSERT VALUES (7, 31)", "44000"),
+        ("MERGE INTO low v USING delivery d ON v.code = d.id WHEN MATCHED THEN UPDATE SET twice = 1", "0A000"),
+        ("MERGE INTO low v USING delivery d ON v.held = d.id WHEN MATCHED THEN DELETE", "42703"),
+        ("MERGE INTO low v USING delivery d ON held = d.id WHEN MATCHED THEN DELETE", "42703"),
+    ] {
+        assert_eq!(refused(&mut session, statement), state, "{statement}");
+    }
+    stock_is(&mut session, "1:15 2:19 4:40 9:90");
+    answer(&mut session, "CREATE VIEW totals AS SELECT id, sum(held) AS held FROM stock GROUP BY id");
+    assert_eq!(
+        refused(&mut session, "MERGE INTO totals t USING delivery d ON t.id = d.id WHEN MATCHED THEN DELETE"),
+        "55000"
+    );
+}
+
+#[test]
+fn instead_of_triggers_carry_out_a_merge_into_their_view() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    with_stock(&mut session);
+    answer(&mut session, "CREATE VIEW totals AS SELECT id, sum(held) AS held FROM stock GROUP BY id");
+    answer(
+        &mut session,
+        "CREATE FUNCTION change_totals() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF TG_OP = 'DELETE' THEN
+             DELETE FROM stock WHERE id = OLD.id;
+             RETURN OLD;
+           ELSIF NEW.held < 0 THEN
+             RETURN NULL;
+           ELSIF TG_OP = 'UPDATE' THEN
+             UPDATE stock SET held = NEW.held WHERE id = OLD.id;
+           ELSE
+             NEW.held := NEW.held + 1;
+             INSERT INTO stock VALUES (NEW.id, NEW.held);
+           END IF;
+           RETURN NEW;
+         END $$",
+    );
+    answer(
+        &mut session,
+        "CREATE TRIGGER totals_change INSTEAD OF INSERT OR UPDATE ON totals FOR EACH ROW EXECUTE FUNCTION change_totals()",
+    );
+    let merge = "MERGE INTO totals t USING delivery d ON t.id = d.id \
+         WHEN MATCHED AND amount = 0 THEN DELETE \
+         WHEN MATCHED THEN UPDATE SET held = t.held + amount - 5 \
+         WHEN NOT MATCHED THEN INSERT VALUES (d.id, amount) \
+         RETURNING merge_action() AS act, t.id, old.held AS was, new.held AS now";
+    assert_eq!(refused(&mut session, merge), "0A000");
+    answer(
+        &mut session,
+        "CREATE TRIGGER totals_delete INSTEAD OF DELETE ON totals FOR EACH ROW EXECUTE FUNCTION change_totals()",
+    );
+    assert_eq!(
+        answer(&mut session, merge),
+        "act|id|was|now\nDELETE|3|30|NULL\nUPDATE|1|10|10\nINSERT|7|NULL|71\nINSERT|9|NULL|91\nMERGE 4"
+    );
+    stock_is(&mut session, "1:10 2:20 4:40 7:71 9:91");
+    assert_eq!(
+        answer(&mut session, "INSERT INTO totals VALUES (5, 50), (6, -1) RETURNING id, held, (SELECT count(*) FROM stock) AS n"),
+        "id|held|n\n5|51|5\nINSERT 0 1"
+    );
+    assert_eq!(
+        answer(&mut session, "UPDATE totals SET held = 52 WHERE id = 5 RETURNING old.held AS was, *"),
+        "was|id|held\n51|5|52\nUPDATE 1"
+    );
+    assert_eq!(
+        answer(&mut session, "DELETE FROM totals WHERE id = 5 RETURNING id"),
+        "id\n5\nDELETE 1"
+    );
+}

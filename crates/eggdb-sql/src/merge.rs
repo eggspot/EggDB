@@ -5,24 +5,27 @@ use crate::ast::{
     MergeStatement, MergeUpdate, Name, OnDuplicate, Overriding, SelectItem, TableReference,
 };
 use crate::constraints::PreparedChecks;
-use crate::encoding::{Column, TableDefinition};
+use crate::encoding::{Column, TableDefinition, ViewDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{Evaluator, Scope, Source, Sources, check_columns, reject_aggregates};
-use crate::execute::{self, TableCache};
+use crate::execute::{self, Relation, TableCache};
 use crate::memory::WorkMemory;
 use crate::partition_dml::{Members, MovedRow};
 use crate::session::{OutputColumn, QueryResult};
+use crate::statement_image::{BeforeStatement, RememberingWrite, RowsRead};
 use crate::store::{KeyValueRead, KeyValueWrite};
 use crate::subquery::{Correlation, RowSubqueries};
 use crate::triggers::{Firing, RoutedStatement, RowOutcome, TriggerEvent};
 use crate::types::{SqlType, Value, equality_key};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 pub(crate) const MERGE_ACTION: &str = "*merge_action*";
 pub(crate) const ACTION_SOURCE: &str = "*merge action*";
 pub(crate) const ACTION_COLUMN: &str = "$action";
+const VIEW_CHECK: &str = "\u{2}view check";
 
 fn unstable_rows() -> SqlError {
     if crate::constraints::current_dialect() == Dialect::PostgreSql {
@@ -354,6 +357,31 @@ impl Targets {
         Ok(Some(members))
     }
 
+    /// The rows `view` shows, for a statement its `INSTEAD OF` triggers carry out.
+    fn of_view(
+        reader: &dyn KeyValueRead,
+        tables: &mut TableCache,
+        table: &Arc<TableDefinition>,
+        view: &TableReference,
+        memory: &mut WorkMemory,
+    ) -> SqlResult<Self> {
+        let every_row = crate::parser::every_column_of(view.clone(), view.name.position);
+        let mut rows = Vec::new();
+        for row in execute::select(reader, tables, &every_row, false)?.rows {
+            memory.charge_row(&row)?;
+            rows.push((Vec::new(), row));
+        }
+        let shown = TargetPart {
+            table: Arc::clone(table),
+            columns: None,
+            rows,
+        };
+        Ok(Self {
+            parts: vec![shown],
+            members: None,
+        })
+    }
+
     fn row(&self, place: RowPlace) -> (&TargetPart, &(Vec<u8>, Vec<Value>)) {
         let part = &self.parts[place.part];
         (part, &part.rows[place.row])
@@ -454,10 +482,10 @@ impl<'m> Security<'m> {
     fn prepare(
         reader: &dyn KeyValueRead,
         tables: &mut TableCache,
-        merge: &'m MergeStatement,
+        written: Option<&'m MergeRowSecurity>,
         scope: Scope<'_>,
     ) -> SqlResult<Self> {
-        let Some(written) = merge.row_security.as_deref() else {
+        let Some(written) = written else {
             return Ok(Self {
                 policies: None,
                 subqueries: None,
@@ -472,6 +500,7 @@ impl<'m> Security<'m> {
         ]
         .into_iter()
         .flatten()
+        .chain(policies.checked_by_view.iter_mut().map(|(_, condition)| condition))
         .collect();
         if !conditions
             .iter()
@@ -542,12 +571,12 @@ struct Labels {
 }
 
 impl Labels {
-    fn of(merge: &MergeStatement, table: &TableDefinition) -> SqlResult<Self> {
+    fn of(merge: &MergeStatement, target_name: &str) -> SqlResult<Self> {
         let target = merge
             .target
             .alias
             .clone()
-            .unwrap_or_else(|| crate::schemas::base_name(&table.name).to_owned());
+            .unwrap_or_else(|| crate::schemas::base_name(target_name).to_owned());
         let source = merge.source_label.clone().unwrap_or_default();
         if target == source && crate::constraints::current_dialect() == Dialect::PostgreSql {
             return Err(SqlError::new(
@@ -587,26 +616,216 @@ fn joined_sources<'a>(
     }
 }
 
+/// PostgreSQL's `WHEN NOT MATCHED` clauses read the source alone and its `WHEN NOT MATCHED BY
+/// SOURCE` clauses the target alone, since the other side has no row: an unqualified name is a
+/// column of the side they read, and one of the other side is refused.
+fn name_one_side(
+    merge: &mut MergeStatement,
+    table: &TableDefinition,
+    source_table: &TableDefinition,
+    labels: &Labels,
+    scope: Scope<'_>,
+) -> SqlResult<()> {
+    let width = table.columns.len();
+    for insert in &mut merge.inserts {
+        let mut exprs: Vec<&mut Expr> = insert.condition.iter_mut().collect();
+        if let MergeInsertAction::Values { values, .. } = &mut insert.action {
+            exprs.extend(values.iter_mut().filter_map(assigned_expr));
+        }
+        for expr in exprs {
+            name_columns_of(expr, source_table, &labels.source);
+            refuse_columns_in(expr, scope, &(0..width))?;
+        }
+    }
+    for clause in &mut merge.by_source {
+        let values = clause.assignments.iter_mut().filter_map(|(_, value)| assigned_expr(value));
+        for expr in values.chain(&mut clause.condition) {
+            name_columns_of(expr, table, &labels.target);
+            refuse_columns_in(expr, scope, &(width..usize::MAX))?;
+        }
+    }
+    Ok(())
+}
+
+fn assigned_expr(value: &mut InsertValue) -> Option<&mut Expr> {
+    match value {
+        InsertValue::Expr(expr) => Some(expr),
+        InsertValue::Default => None,
+    }
+}
+
+fn name_columns_of(expr: &mut Expr, table: &TableDefinition, label: &str) {
+    if let ExprKind::Column { qualifier, name } = &mut expr.kind
+        && qualifier.is_none()
+        && table.column_index(name).is_some()
+    {
+        *qualifier = Some(label.to_owned());
+    }
+    for child in crate::eval::children_mut(expr) {
+        name_columns_of(child, table, label);
+    }
+}
+
+fn refuse_columns_in(expr: &Expr, scope: Scope<'_>, absent: &Range<usize>) -> SqlResult<()> {
+    if let ExprKind::Column { qualifier, name } = &expr.kind
+        && let Ok(offset) = scope.column(qualifier.as_deref(), name, expr.position)
+        && absent.contains(&offset)
+    {
+        return Err(column_of_absent_row(qualifier.as_deref(), name).at(expr.position));
+    }
+    for child in crate::eval::children(expr) {
+        refuse_columns_in(child, scope, absent)?;
+    }
+    Ok(())
+}
+
+fn column_of_absent_row(qualifier: Option<&str>, name: &str) -> SqlError {
+    match qualifier {
+        Some(label) => SqlError::new(
+            SqlState::UNDEFINED_TABLE,
+            format!("invalid reference to FROM-clause entry for table \"{label}\""),
+        )
+        .with_detail(format!(
+            "There is an entry for table \"{label}\", but it cannot be referenced from this part of the query."
+        )),
+        None => SqlError::new(
+            SqlState::UNDEFINED_COLUMN,
+            format!("column \"{name}\" does not exist"),
+        )
+        .with_detail(format!(
+            "There is a column named \"{name}\", but it cannot be referenced from this part of the query."
+        )),
+    }
+}
+
 fn check_clauses(merge: &MergeStatement) -> SqlResult<()> {
     for expr in merge.clause_exprs() {
         reject_aggregates(expr, "MERGE")?;
     }
-    for clause in &merge.matched {
-        if let Some(condition) = &clause.delete_condition
-            && !clause.assignments.is_empty()
-            && crate::subquery::mentions_subquery(condition)
-        {
-            return Err(subquery_refused("DELETE WHERE", condition.position));
-        }
+    if crate::constraints::current_dialect() == Dialect::PostgreSql {
+        return Ok(());
     }
     for item in merge.output.iter().flatten() {
         if let SelectItem::Expr { expr, .. } = item
             && crate::subquery::mentions_subquery(expr)
         {
-            return Err(subquery_refused("RETURNING", expr.position));
+            return Err(subquery_refused("OUTPUT", expr.position));
         }
     }
     Ok(())
+}
+
+/// Whether `merge` runs subqueries after its first write: those of `RETURNING`, and of a
+/// `DELETE WHERE` that tests the updated rows.
+fn reads_while_writing(merge: &MergeStatement) -> bool {
+    let tests_updated_rows = |clause: &MergeUpdate| {
+        !clause.assignments.is_empty()
+            && clause
+                .delete_condition
+                .as_ref()
+                .is_some_and(crate::subquery::mentions_subquery)
+    };
+    execute::returning_mentions_subquery(&merge.output)
+        || merge.matched.iter().chain(&merge.by_source).any(tests_updated_rows)
+}
+
+/// What a `MERGE` changes: the table it names, the table under the view it names (with the
+/// statement that changes it), or the view itself when its `INSTEAD OF` triggers do the work.
+enum MergeTarget {
+    Table,
+    TableOfView(Box<MergeStatement>),
+    View(Arc<ViewDefinition>),
+}
+
+impl MergeTarget {
+    fn of(
+        reader: &dyn KeyValueRead,
+        tables: &mut TableCache,
+        merge: &MergeStatement,
+        source_columns: &[OutputColumn],
+    ) -> SqlResult<Self> {
+        if !matches!(crate::constraints::current_dialect(), Dialect::PostgreSql | Dialect::Oracle) {
+            return Ok(Self::Table);
+        }
+        let relation = tables
+            .relation(reader, &merge.target.name.text)
+            .map_err(|error| error.at_if_unplaced(merge.target.name.position))?;
+        let Some(Relation::View(view)) = relation else {
+            return Ok(Self::Table);
+        };
+        Labels::of(merge, &view.name)?;
+        if replaced_by_triggers(reader, merge, &view)? {
+            return Ok(Self::View(view));
+        }
+        let on_table = crate::updatable_views::merge_on_table(reader, tables, merge, source_columns)?;
+        Ok(Self::TableOfView(Box::new(on_table)))
+    }
+
+    fn statement<'m>(&'m self, written: &'m MergeStatement) -> &'m MergeStatement {
+        match self {
+            Self::TableOfView(on_table) => on_table,
+            Self::Table | Self::View(_) => written,
+        }
+    }
+
+    fn definition(
+        &self,
+        reader: &dyn KeyValueRead,
+        tables: &mut TableCache,
+        merge: &MergeStatement,
+    ) -> SqlResult<Arc<TableDefinition>> {
+        match self {
+            Self::View(view) => Ok(Arc::new(crate::triggers::view_table(view))),
+            Self::Table | Self::TableOfView(_) => {
+                tables.require_target(reader, &merge.target.name, "merge into")
+            }
+        }
+    }
+}
+
+fn replaced_by_triggers(
+    reader: &dyn KeyValueRead,
+    merge: &MergeStatement,
+    view: &ViewDefinition,
+) -> SqlResult<bool> {
+    let clauses = || merge.matched.iter().chain(&merge.by_source);
+    let used = [
+        (merge.inserts_rows(), TriggerEvent::Insert),
+        (clauses().any(|clause| !clause.assignments.is_empty()), TriggerEvent::Update),
+        (clauses().any(MergeUpdate::only_deletes), TriggerEvent::Delete),
+    ];
+    let mut replaced = 0usize;
+    let mut kept = 0usize;
+    for (_, event) in used.into_iter().filter(|(is_used, _)| *is_used) {
+        if crate::triggers::has_instead_of(reader, &view.name, event)? {
+            replaced += 1;
+        } else {
+            kept += 1;
+        }
+    }
+    if replaced == 0 {
+        return Ok(false);
+    }
+    let position = merge.target.name.position;
+    if crate::constraints::current_dialect() == Dialect::Oracle {
+        return Err(SqlError::not_supported(
+            "MERGE not supported on join view or view with INSTEAD OF trigger.",
+        )
+        .with_oracle_code(38106)
+        .at(position));
+    }
+    if kept > 0 {
+        return Err(SqlError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("cannot merge into view \"{}\"", crate::schemas::display(&view.name)),
+        )
+        .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")
+        .with_hint(
+            "To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers.",
+        )
+        .at(position));
+    }
+    Ok(true)
 }
 
 pub(crate) fn merge(
@@ -614,17 +833,45 @@ pub(crate) fn merge(
     tables: &mut TableCache,
     merge: &MergeStatement,
 ) -> SqlResult<QueryResult> {
+    merge_reading(writer, tables, merge, RowsRead::AsStored)
+}
+
+/// [`merge`] whose source, target rows and subqueries are the rows `rows_read` tells.
+pub(crate) fn merge_reading(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    merge: &MergeStatement,
+    rows_read: RowsRead,
+) -> SqlResult<QueryResult> {
     check_clauses(merge)?;
-    let written = merge;
-    let source = execute::select(writer, tables, &merge.source, false)?;
+    if rows_read == RowsRead::AsStored && reads_while_writing(merge) {
+        let mut remembering = RememberingWrite::new(writer);
+        return merge_reading(&mut remembering, tables, merge, RowsRead::BeforeStatement);
+    }
+    let postgresql = crate::constraints::current_dialect() == Dialect::PostgreSql;
+    let source = {
+        let image = BeforeStatement::of(&*writer);
+        execute::select(image.reader(rows_read), tables, &merge.source, false)?
+    };
     let source_columns = source.columns.clone().unwrap_or_default();
     let mut memory = WorkMemory::new();
     for row in &source.rows {
         memory.charge_row(row)?;
     }
-    let table = tables.require_target(writer, &merge.target.name, "merge into")?;
-    let mut targets = Targets::read(&*writer, tables, &table, &merge.target, &mut memory)?;
-    let labels = Labels::of(merge, &table)?;
+    let target = MergeTarget::of(&*writer, tables, merge, &source_columns)?;
+    let written = target.statement(merge);
+    let table = target.definition(&*writer, tables, written)?;
+    let mut targets = {
+        let image = BeforeStatement::of(&*writer);
+        let reader = image.reader(rows_read);
+        match &target {
+            MergeTarget::View(_) => Targets::of_view(reader, tables, &table, &written.target, &mut memory)?,
+            MergeTarget::Table | MergeTarget::TableOfView(_) => {
+                Targets::read(reader, tables, &table, &written.target, &mut memory)?
+            }
+        }
+    };
+    let labels = Labels::of(written, &table.name)?;
     let source_table = source_definition(&source_columns, &labels.source);
     let sources = joined_sources(&table, &source_table, &labels);
     let scope = Scope::Many(&sources);
@@ -633,23 +880,39 @@ pub(crate) fn merge(
         label: &labels.target,
         offset: 0,
     });
-    let (prepared, subqueries) = if merge
+    let mut prepared = written.clone();
+    if postgresql {
+        name_one_side(&mut prepared, &table, &source_table, &labels, scope)?;
+    }
+    let mentions_subquery = prepared
         .clause_exprs()
         .into_iter()
-        .any(crate::subquery::mentions_subquery)
-    {
-        let mut prepared = merge.clone();
-        let subqueries =
-            crate::subquery::prepare_in_place(&*writer, tables, prepared.clause_exprs_mut(), scope)?;
-        (Some(prepared), Some(subqueries))
+        .any(crate::subquery::mentions_subquery);
+    let subqueries = if mentions_subquery {
+        let image = BeforeStatement::of(&*writer);
+        let exprs = prepared.clause_exprs_mut();
+        Some(crate::subquery::prepare_in_place(image.reader(rows_read), tables, exprs, scope)?)
     } else {
-        (None, None)
+        None
     };
-    let merge = prepared.as_ref().unwrap_or(merge);
+    let merge = &prepared;
     for expr in merge.clause_exprs() {
         check_columns(expr, scope)?;
     }
-    let security = Security::prepare(&*writer, tables, written, target_scope)?;
+    let security = {
+        let image = BeforeStatement::of(&*writer);
+        Security::prepare(image.reader(rows_read), tables, written.row_security.as_deref(), target_scope)?
+    };
+    let action_table = action_definition();
+    let shows_versions = crate::row_versions::mentions_versions(merge.output.as_deref());
+    let output_sources = returning_sources(&table, &source_table, &action_table, &labels, shows_versions);
+    let output_scope = Scope::Many(&output_sources);
+    let mut returned = merge.output.clone();
+    let output_subqueries = if postgresql {
+        execute::returning_subqueries(&*writer, tables, &mut returned, output_scope, rows_read)?
+    } else {
+        None
+    };
     let mut on_columns = Vec::new();
     if crate::constraints::current_dialect() == Dialect::Oracle {
         target_columns_in(&merge.on, scope, table.columns.len(), &mut on_columns);
@@ -676,7 +939,8 @@ pub(crate) fn merge(
         .map(|insert| inserted_columns(&table, &insert.action, merge.target.name.position))
         .collect::<SqlResult<Vec<_>>>()?;
     let planned = {
-        let reader: &dyn KeyValueRead = &*writer;
+        let image = BeforeStatement::of(&*writer);
+        let reader = image.reader(rows_read);
         let correlation = correlation_of(subqueries.as_ref(), reader);
         let joined = Joined {
             scope,
@@ -701,6 +965,12 @@ pub(crate) fn merge(
             &mut memory,
         )?;
         actions.limit_to(merge.top.as_ref())?;
+        for action in &actions.rows {
+            let (_, (key, _)) = targets.row(action.place);
+            if image.has_changed(key) {
+                return Err(unstable_rows());
+            }
+        }
         plan_writes(
             merge,
             &joined,
@@ -713,25 +983,113 @@ pub(crate) fn merge(
             &mut memory,
         )?
     };
-    let PlannedWrites {
-        actions,
-        deletes,
-        updates,
-        inserts,
-    } = planned;
-    let wants_output = merge.output.is_some();
+    let run = MergeRun {
+        merge,
+        written,
+        table: &table,
+        targets: &targets,
+        scope,
+        target_scope,
+        source_rows: &source.rows,
+        security: &security,
+        subqueries: subqueries.as_ref(),
+        updated_columns: &updated_columns,
+        rows_read,
+    };
     let mut outputs: Vec<OutputRow> = Vec::new();
-    let mut affected = 0usize;
-    let clauses = || merge.matched.iter().chain(&merge.by_source);
-    if clauses().any(MergeUpdate::only_deletes) {
-        let routed = open_route(writer, tables, &table, &targets, TriggerEvent::Delete, &[])?;
-        for (part, rows) in targets.parts.iter().zip(deletes) {
-            if rows.is_empty() && targets.members.is_some() {
+    let affected = match &target {
+        MergeTarget::View(view) => run.fire_instead_of(writer, tables, view, planned, &mut outputs)?,
+        MergeTarget::Table | MergeTarget::TableOfView(_) => {
+            run.write(writer, tables, planned, &mut memory, &mut outputs)?
+        }
+    };
+    let tag = format!("MERGE {affected}");
+    let Some(items) = &merge.output else {
+        return Ok(QueryResult::command(tag));
+    };
+    outputs.sort_by_key(|output| output.order);
+    let (columns, rows) = if postgresql {
+        let rows = returning_input(
+            source_table.columns.len(),
+            table.columns.len(),
+            &source.rows,
+            outputs,
+            shows_versions,
+        );
+        let image = BeforeStatement::of(&*writer);
+        let correlation = correlation_of(output_subqueries.as_ref(), image.reader(rows_read));
+        execute::returned_rows(&returned, output_scope, &rows, correlation.as_ref())?.unwrap_or_default()
+    } else {
+        output_rows(items, &table, &source_table, &labels.source, &source.rows, outputs)?
+    };
+    Ok(QueryResult::rows(tag, columns, rows))
+}
+
+/// A planned `MERGE` on its way to the store: `merge` is the statement with its subqueries
+/// prepared, `written` the one before.
+struct MergeRun<'a> {
+    merge: &'a MergeStatement,
+    written: &'a MergeStatement,
+    table: &'a Arc<TableDefinition>,
+    targets: &'a Targets,
+    scope: Scope<'a>,
+    target_scope: Scope<'a>,
+    source_rows: &'a [Vec<Value>],
+    security: &'a Security<'a>,
+    subqueries: Option<&'a RowSubqueries>,
+    updated_columns: &'a [usize],
+    rows_read: RowsRead,
+}
+
+impl MergeRun<'_> {
+    fn clauses(&self) -> impl Iterator<Item = &MergeUpdate> {
+        self.merge.matched.iter().chain(&self.merge.by_source)
+    }
+
+    fn write(
+        &self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        planned: PlannedWrites,
+        memory: &mut WorkMemory,
+        outputs: &mut Vec<OutputRow>,
+    ) -> SqlResult<usize> {
+        let PlannedWrites {
+            actions,
+            deletes,
+            updates,
+            inserts,
+        } = planned;
+        let mut affected = 0usize;
+        if self.clauses().any(MergeUpdate::only_deletes) {
+            affected += self.delete(writer, tables, &actions, deletes, outputs)?;
+        }
+        if !self.updated_columns.is_empty() {
+            affected += self.update(writer, tables, &actions, updates, memory, outputs)?;
+        }
+        for (overriding, rows) in inserts {
+            affected += insert_planned(writer, tables, self.written, self.table, overriding, rows, outputs)?;
+        }
+        Ok(affected)
+    }
+
+    fn delete(
+        &self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        actions: &[RowAction],
+        deletes: Vec<Vec<PlannedDelete>>,
+        outputs: &mut Vec<OutputRow>,
+    ) -> SqlResult<usize> {
+        let mut affected = 0usize;
+        let routed = open_route(writer, tables, self.table, self.targets, TriggerEvent::Delete, &[])?;
+        for (part, rows) in self.targets.parts.iter().zip(deletes) {
+            if rows.is_empty() && self.targets.members.is_some() {
                 continue;
             }
             for PlannedDelete { row, action, .. } in delete_planned(writer, tables, &part.table, rows)? {
                 affected += 1;
-                if wants_output {
+                if self.merge.output.is_some() {
                     let action = &actions[action];
                     outputs.push(OutputRow {
                         order: action.output_order(true),
@@ -746,17 +1104,39 @@ pub(crate) fn merge(
         if let Some(routed) = routed {
             routed.finish();
         }
+        Ok(affected)
     }
-    if !updated_columns.is_empty() {
-        let deletes_updated = clauses().any(|clause| !clause.only_deletes() && clause.delete_condition.is_some());
-        let routed = open_route(writer, tables, &table, &targets, TriggerEvent::Update, &updated_columns)?;
+
+    fn update(
+        &self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        actions: &[RowAction],
+        updates: Vec<Vec<PlannedUpdate>>,
+        memory: &mut WorkMemory,
+        outputs: &mut Vec<OutputRow>,
+    ) -> SqlResult<usize> {
+        let mut affected = 0usize;
+        let targets = self.targets;
+        let deletes_updated = self
+            .clauses()
+            .any(|clause| !clause.only_deletes() && clause.delete_condition.is_some());
+        let routed = open_route(
+            writer,
+            tables,
+            self.table,
+            targets,
+            TriggerEvent::Update,
+            self.updated_columns,
+        )?;
         let mut moved: Vec<MovedRow> = Vec::new();
         let moves = !deletes_updated && targets.members.as_ref().is_some_and(Members::are_partitions);
         for (part, rows) in targets.parts.iter().zip(updates) {
             if rows.is_empty() && targets.members.is_some() {
                 continue;
             }
-            let columns: Vec<usize> = updated_columns
+            let columns: Vec<usize> = self
+                .updated_columns
                 .iter()
                 .map(|&column| part.column(column))
                 .collect();
@@ -767,102 +1147,193 @@ pub(crate) fn merge(
                 &part.rows,
                 &columns,
                 rows,
-                &mut memory,
+                memory,
                 crate::ast::ConflictResolution::Abort,
                 if moves { Some(&mut moved) } else { None },
             )?;
             affected += stored.changes.len();
-            {
-                let reader: &dyn KeyValueRead = &*writer;
-                let correlation = security.correlation(reader);
-                let policies = PolicyRows {
-                    scope: target_scope,
-                    correlation: correlation.as_ref(),
-                    policies: security.policies(),
-                    table: &table.name,
-                };
-                for (_, _, new_row) in &stored.changes {
-                    policies.check_updated(&part.as_named(new_row))?;
-                }
-            }
-            let mut removed = Vec::new();
-            for (((_, new_key, new_row), old_row), action_index) in stored
-                .changes
-                .into_iter()
-                .zip(stored.old_rows)
-                .zip(stored.sources)
-            {
-                let Some(action) = action_index.and_then(|index| actions.get(index)) else {
-                    continue;
-                };
-                let removes = match &action.clause(merge).delete_condition {
-                    Some(condition) => {
-                        let joined = Joined {
-                            scope,
-                            target_width: table.columns.len(),
-                            correlation: None,
-                        };
-                        let source_row = action
-                            .source_index
-                            .and_then(|index| source.rows.get(index));
-                        let row = joined.row(
-                            &part.as_named(&new_row),
-                            source_row.map_or(&[][..], Vec::as_slice),
-                        );
-                        joined.holds(Some(condition), &row, "DELETE WHERE")?
-                    }
-                    None => false,
-                };
-                if wants_output {
-                    outputs.push(OutputRow {
-                        order: action.output_order(false),
-                        inserted: (!removes).then(|| part.as_named(&new_row).into_owned()),
-                        deleted: Some(part.as_named(&old_row).into_owned()),
-                        source_index: action.source_index,
-                        action: if removes { "DELETE" } else { "UPDATE" },
-                    });
-                }
-                if removes {
-                    removed.push(PlannedDelete {
-                        key: new_key,
-                        row: new_row,
-                        action: 0,
-                    });
-                }
-            }
+            let removed = self.note_updated(&*writer, part, actions, stored, outputs)?;
             if !removed.is_empty() {
                 delete_planned(writer, tables, &part.table, removed)?;
             }
         }
         if let Some(members) = &targets.members {
-            crate::partition_dml::store_moved_rows(writer, tables, members, &merge.target, moved)?;
+            crate::partition_dml::store_moved_rows(writer, tables, members, &self.merge.target, moved)?;
         }
         if let Some(routed) = routed {
             routed.finish();
         }
+        Ok(affected)
     }
-    for (overriding, rows) in inserts {
-        affected += insert_planned(
-            writer,
-            tables,
-            written,
-            &table,
-            overriding,
-            rows,
-            &mut outputs,
-        )?;
+
+    /// Checks the rows an update stored and shows them to `RETURNING`; answers with those its
+    /// `DELETE WHERE` removes.
+    fn note_updated(
+        &self,
+        writer: &dyn KeyValueRead,
+        part: &TargetPart,
+        actions: &[RowAction],
+        stored: StoredUpdates,
+        outputs: &mut Vec<OutputRow>,
+    ) -> SqlResult<Vec<PlannedDelete>> {
+        let image = BeforeStatement::of(writer);
+        let reader = image.reader(self.rows_read);
+        let policy_correlation = self.security.correlation(reader);
+        let policies = PolicyRows {
+            scope: self.target_scope,
+            correlation: policy_correlation.as_ref(),
+            policies: self.security.policies(),
+            table: &self.table.name,
+        };
+        for (_, _, new_row) in &stored.changes {
+            policies.check_updated(&part.as_named(new_row))?;
+        }
+        let correlation = correlation_of(self.subqueries, reader);
+        let joined = Joined {
+            scope: self.scope,
+            target_width: self.table.columns.len(),
+            correlation: correlation.as_ref(),
+        };
+        let mut removed = Vec::new();
+        for (((_, new_key, new_row), old_row), action_index) in stored
+            .changes
+            .into_iter()
+            .zip(stored.old_rows)
+            .zip(stored.sources)
+        {
+            let Some(action) = action_index.and_then(|index| actions.get(index)) else {
+                continue;
+            };
+            let removes = match &action.clause(self.merge).delete_condition {
+                Some(condition) => {
+                    let source_row = action
+                        .source_index
+                        .and_then(|index| self.source_rows.get(index));
+                    let row = joined.row(
+                        &part.as_named(&new_row),
+                        source_row.map_or(&[][..], Vec::as_slice),
+                    );
+                    joined.holds(Some(condition), &row, "DELETE WHERE")?
+                }
+                None => false,
+            };
+            if self.merge.output.is_some() {
+                outputs.push(OutputRow {
+                    order: action.output_order(false),
+                    inserted: (!removes).then(|| part.as_named(&new_row).into_owned()),
+                    deleted: Some(part.as_named(&old_row).into_owned()),
+                    source_index: action.source_index,
+                    action: if removes { "DELETE" } else { "UPDATE" },
+                });
+            }
+            if removes {
+                removed.push(PlannedDelete {
+                    key: new_key,
+                    row: new_row,
+                    action: 0,
+                });
+            }
+        }
+        Ok(removed)
     }
-    let tag = format!("MERGE {affected}");
-    let Some(items) = &merge.output else {
-        return Ok(QueryResult::command(tag));
-    };
-    outputs.sort_by_key(|output| output.order);
-    let (columns, rows) = if crate::constraints::current_dialect() == Dialect::PostgreSql {
-        returned_rows(items, &table, &source_table, &labels, &source.rows, outputs)?
-    } else {
-        output_rows(items, &table, &source_table, &labels.source, &source.rows, outputs)?
-    };
-    Ok(QueryResult::rows(tag, columns, rows))
+
+    /// Fires the `INSTEAD OF` triggers of `view` for each planned action. A row a trigger
+    /// answers `NULL` for is neither counted nor returned.
+    fn fire_instead_of(
+        &self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        view: &ViewDefinition,
+        planned: PlannedWrites,
+        outputs: &mut Vec<OutputRow>,
+    ) -> SqlResult<usize> {
+        let shown = outputs.len();
+        if let Some(mut firing) = Firing::for_view(&mut *writer, tables, view, TriggerEvent::Delete, &[])? {
+            for PlannedDelete { row, action, .. } in planned.deletes.into_iter().flatten() {
+                let action = &planned.actions[action];
+                if firing.instead_row(writer, tables, Some(row.as_slice()), None)? == RowOutcome::Skip {
+                    continue;
+                }
+                outputs.push(OutputRow {
+                    order: action.output_order(true),
+                    inserted: None,
+                    deleted: Some(row),
+                    source_index: action.source_index,
+                    action: "DELETE",
+                });
+            }
+            firing.finish();
+        }
+        let updated: Vec<&str> = self
+            .updated_columns
+            .iter()
+            .filter_map(|&index| self.table.columns.get(index).map(|column| column.name.as_str()))
+            .collect();
+        if !updated.is_empty()
+            && let Some(mut firing) = Firing::for_view(&mut *writer, tables, view, TriggerEvent::Update, &updated)?
+        {
+            for (part, rows) in self.targets.parts.iter().zip(planned.updates) {
+                for PlannedUpdate {
+                    target_index,
+                    mut new_row,
+                    source_index,
+                } in rows
+                {
+                    let (_, old_row) = &part.rows[target_index];
+                    let outcome =
+                        firing.instead_row(writer, tables, Some(old_row.as_slice()), Some(&mut new_row))?;
+                    let action = source_index.and_then(|index| planned.actions.get(index));
+                    let (RowOutcome::Write, Some(action)) = (outcome, action) else {
+                        continue;
+                    };
+                    outputs.push(OutputRow {
+                        order: action.output_order(false),
+                        inserted: Some(new_row),
+                        deleted: Some(old_row.clone()),
+                        source_index: action.source_index,
+                        action: "UPDATE",
+                    });
+                }
+            }
+            firing.finish();
+        }
+        let inserted: Vec<PlannedInsert> = planned.inserts.into_iter().flat_map(|(_, rows)| rows).collect();
+        if self.merge.inserts_rows()
+            && let Some(mut firing) = Firing::for_view(&mut *writer, tables, view, TriggerEvent::Insert, &[])?
+        {
+            for PlannedInsert { source_index, values } in inserted {
+                let mut new_row = self.view_row(values)?;
+                if firing.instead_row(writer, tables, None, Some(&mut new_row))? == RowOutcome::Skip {
+                    continue;
+                }
+                outputs.push(OutputRow {
+                    order: (3, 0),
+                    inserted: Some(new_row),
+                    deleted: None,
+                    source_index: Some(source_index),
+                    action: "INSERT",
+                });
+            }
+            firing.finish();
+        }
+        Ok(outputs.len() - shown)
+    }
+
+    fn view_row(&self, values: Vec<(usize, InsertValue)>) -> SqlResult<Vec<Value>> {
+        let rule = execute::assignment_rule(crate::constraints::current_dialect());
+        let mut row = vec![Value::Null; self.table.columns.len()];
+        for (index, value) in values {
+            if let InsertValue::Expr(Expr {
+                kind: ExprKind::Constant { value, .. },
+                ..
+            }) = value
+                && let Some(column) = self.table.columns.get(index)
+            {
+                row[index] = rule(value, column)?;
+            }
+        }
+        Ok(row)
+    }
 }
 
 fn open_route(
@@ -933,10 +1404,14 @@ impl PolicyRows<'_> {
     }
 
     fn check_updated(&self, row: &[Value]) -> SqlResult<()> {
-        if self.meets(self.policies.and_then(|policies| policies.updated.as_ref()), row)? {
-            Ok(())
-        } else {
-            Err(crate::row_security::new_row_violation(self.table))
+        if !self.meets(self.policies.and_then(|policies| policies.updated.as_ref()), row)? {
+            return Err(crate::row_security::new_row_violation(self.table));
+        }
+        match self.policies.and_then(|policies| policies.checked_by_view.as_ref()) {
+            Some((view, condition)) if !self.meets(Some(condition), row)? => {
+                Err(crate::updatable_views::check_option_violation(view))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -1252,6 +1727,16 @@ fn insert_planned(
             position,
         }]
     });
+    let checked_by_view = merge
+        .row_security
+        .as_ref()
+        .and_then(|policies| policies.checked_by_view.as_ref());
+    if let Some((_, condition)) = checked_by_view {
+        returning.get_or_insert_with(Vec::new).push(SelectItem::Expr {
+            expr: condition.clone(),
+            alias: Some(VIEW_CHECK.to_owned()),
+        });
+    }
     if let Some(check) = merge
         .row_security
         .as_ref()
@@ -1283,7 +1768,12 @@ fn insert_planned(
         },
     )?;
     let count = usize::try_from(crate::partition_dml::affected(&stored.tag)).unwrap_or(usize::MAX);
-    for (inserted, source_index) in stored.rows.into_iter().zip(inserted_sources) {
+    for (mut inserted, source_index) in stored.rows.into_iter().zip(inserted_sources) {
+        if let Some((view, _)) = checked_by_view
+            && inserted.pop() != Some(Value::Boolean(true))
+        {
+            return Err(crate::updatable_views::check_option_violation(view));
+        }
         outputs.push(OutputRow {
             order: (3, 0),
             inserted: Some(inserted),
@@ -1549,27 +2039,32 @@ fn returning_sources<'a>(
     source_table: &'a TableDefinition,
     action_table: &'a TableDefinition,
     labels: &'a Labels,
+    shows_versions: bool,
 ) -> Sources<'a> {
     let source_width = source_table.columns.len();
     let width = source_width + table.columns.len();
+    let mut list = vec![
+        Source {
+            table: source_table,
+            label: &labels.source,
+            offset: 0,
+        },
+        Source {
+            table,
+            label: &labels.target,
+            offset: source_width,
+        },
+        Source {
+            table: action_table,
+            label: ACTION_SOURCE,
+            offset: width,
+        },
+    ];
+    if shows_versions {
+        list.extend(crate::row_versions::version_sources(table, width + 1));
+    }
     Sources {
-        list: vec![
-            Source {
-                table: source_table,
-                label: &labels.source,
-                offset: 0,
-            },
-            Source {
-                table,
-                label: &labels.target,
-                offset: source_width,
-            },
-            Source {
-                table: action_table,
-                label: ACTION_SOURCE,
-                offset: width,
-            },
-        ],
+        list,
         merged: vec![width],
         out_of_reach: Vec::new(),
         star: (0..width).collect(),
@@ -1589,41 +2084,43 @@ pub(crate) fn returned_columns(
     let source_columns = execute::select(reader, tables, &merge.source, true)?
         .columns
         .unwrap_or_default();
-    let table = tables.require_target(reader, &merge.target.name, "merge into")?;
-    let labels = Labels::of(merge, &table)?;
+    let target = MergeTarget::of(reader, tables, merge, &source_columns)?;
+    let merge = target.statement(merge);
+    let table = target.definition(reader, tables, merge)?;
+    let labels = Labels::of(merge, &table.name)?;
     let source_table = source_definition(&source_columns, &labels.source);
     let action_table = action_definition();
-    let sources = returning_sources(&table, &source_table, &action_table, &labels);
+    let shows_versions = crate::row_versions::mentions_versions(merge.output.as_deref());
+    let sources = returning_sources(&table, &source_table, &action_table, &labels, shows_versions);
     execute::returned_columns(&merge.output, Scope::Many(&sources))
 }
 
-fn returned_rows(
-    items: &[SelectItem],
-    table: &TableDefinition,
-    source_table: &TableDefinition,
-    labels: &Labels,
+/// The rows `RETURNING` reads, laid out as [`returning_sources`] tells.
+fn returning_input(
+    source_width: usize,
+    width: usize,
     source_rows: &[Vec<Value>],
     outputs: Vec<OutputRow>,
-) -> SqlResult<(Vec<OutputColumn>, Vec<Vec<Value>>)> {
-    let action_table = action_definition();
-    let sources = returning_sources(table, source_table, &action_table, labels);
-    let source_width = source_table.columns.len();
-    let rows: Vec<Vec<Value>> = outputs
+    shows_versions: bool,
+) -> Vec<Vec<Value>> {
+    outputs
         .into_iter()
         .map(|output| {
             let mut row = match output.source_index.and_then(|index| source_rows.get(index)) {
                 Some(source_row) => source_row.clone(),
                 None => vec![Value::Null; source_width],
             };
-            match output.inserted.or(output.deleted) {
-                Some(target_row) => row.extend(target_row),
-                None => row.resize(source_width + table.columns.len(), Value::Null),
-            }
+            let current = output.inserted.as_ref().or(output.deleted.as_ref());
+            row.extend(current.into_iter().flatten().cloned());
+            row.resize(source_width + width, Value::Null);
             row.push(Value::Text(output.action.to_owned()));
+            if shows_versions {
+                let (old, new) = (output.deleted.as_deref(), output.inserted.as_deref());
+                crate::row_versions::append_versions(&mut row, width, old, new);
+            }
             row
         })
-        .collect();
-    execute::project_rows(items, Scope::Many(&sources), &rows)
+        .collect()
 }
 
 fn output_rows(

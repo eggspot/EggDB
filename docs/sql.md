@@ -1714,7 +1714,7 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   (`ON CONFLICT (lower(email))`) finds the unique index on that expression, and is `42P10` without
   one. `ASC`, `DESC` and `NULLS` are `42601` (D324). `WHERE` on `DO UPDATE` skips the rows it rejects. Not
   yet: `COLLATE` or an operator class on a target column.
-- **`RETURNING [WITH ({OLD | NEW} AS name, ...)] items`**, on `INSERT`, `UPDATE` and `DELETE`: `old.` names
+- **`RETURNING [WITH ({OLD | NEW} AS name, ...)] items`**, on `INSERT`, `UPDATE`, `DELETE` and `MERGE`: `old.` names
   the row before the change and `new.` the row after it, as in PostgreSQL 18; `old.` is `NULL` for an
   inserted row and `new.` for a deleted one. `WITH (OLD AS o)` picks another name, for a table that is
   itself called `old`. Subqueries in `RETURNING`, and in every other clause, read the rows as they
@@ -1880,14 +1880,15 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   the changed row in `SET`, `WHERE` and `RETURNING`, all read before the first row changes;
   `INSERT ... VALUES` takes subqueries that stand alone.
 - **`WITH` queries**: `WITH name [(columns)] AS [[NOT] MATERIALIZED] (query), ...` before a
-  query, a subquery, an `INSERT`, an `UPDATE` or a `DELETE`, each name visible to the ones after
+  query, a subquery, an `INSERT`, an `UPDATE`, a `DELETE` or a `MERGE`, each name visible to the ones after
   it and to the statement; every `WITH` query is run once and its rows kept for the statement,
   however often it is named. At the top of a statement a `WITH` query may also be an `INSERT`,
-  `UPDATE` or `DELETE` with `RETURNING` (`WITH moved AS (DELETE FROM a RETURNING *) INSERT INTO
+  `UPDATE`, `DELETE` or `MERGE` with `RETURNING` (`WITH moved AS (DELETE FROM a RETURNING *) INSERT INTO
   b SELECT * FROM moved`, D151): each runs once, in order, before the statement, and the
   statement reads what it returned; naming one without `RETURNING` and one inside a subquery
-  are `0A000`. They run one after the other on the same data, so the statement and later `WITH`
-  queries see their changes, where PostgreSQL runs them all on the same snapshot.
+  are `0A000`. As in PostgreSQL, all of them read the rows as they were before the whole statement and
+  learn of each other's changes only from what `RETURNING` gives; a row two parts would change is changed
+  by the first one.
   `WITH RECURSIVE name (columns) AS (non-recursive-term UNION [ALL] recursive-term)` repeats the
   recursive term over the rows the last step added until a step adds none (`UNION` drops rows
   seen before); a recursion still adding rows after 1,000,000 steps fails with `54001`.
@@ -2042,7 +2043,9 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `UPDATE` or `DELETE`. The target may be partitioned (an updated row moves to its partition) or have
   tables that inherit from it. Under row security, rows the role may not see count as not matched, a
   row its `UPDATE` or `DELETE` policies refuse is `42501`, and so is a new row that fails their `WITH
-  CHECK`.
+  CHECK`. `WHEN NOT MATCHED` clauses name the source's columns only and `WHEN NOT MATCHED BY SOURCE`
+  clauses the target's only. The target may be a view that is automatically updatable (see Views), or one
+  with `INSTEAD OF` triggers for every action the statement uses (for some of them only, `0A000`).
 - **Joined `UPDATE` and `DELETE`** (D297): `FROM` and `USING` take any `FROM` list (joins,
   subqueries, `VALUES`, functions); `WHERE` joins it to the target, and a target row is changed
   or deleted when at least one combination of rows matches. A target row that matches several
@@ -5118,8 +5121,8 @@ used, as a derived table.
 
 A view that selects from one table or one such view, without `WITH`, `DISTINCT`, `GROUP BY`,
 `HAVING`, `LIMIT`, `OFFSET`, set operations, aggregates, window or set-returning functions, is
-automatically updatable, as PostgreSQL's rules say (D151): `INSERT`, `UPDATE` and `DELETE` on it
-change its table, with `RETURNING` in the view's columns. Its columns that are plain columns of
+automatically updatable, as PostgreSQL's rules say (D151): `INSERT`, `UPDATE`, `DELETE` and, in PostgreSQL
+and Oracle, `MERGE` on it change its table, with `RETURNING` in the view's columns. Its columns that are plain columns of
 the table can be given values (others are `0A000` "cannot update column "c" of view "v""); an
 `UPDATE` or `DELETE` reaches only the rows the view shows; an `INSERT` gives the table's other
 columns their defaults. Any other view is `55000` ("cannot update view "v"", with the reason in
@@ -5129,7 +5132,9 @@ show with `44000` ("new row violates check option for view "v""); `CASCADED` als
 views it reads, `LOCAL` only its own condition and the check options below it. The check option
 is kept in the view's definition, as the two security options are; a release before the one that added
 an option refuses such a view as damaged.
-`TRUNCATE`, `COPY ... FROM` and `MERGE` into a view are `0A000`. `SELECT *` is expanded when the view is created, so columns added to the table
+A statement that an `INSTEAD OF` trigger carries out answers `RETURNING` with the view's row as the trigger
+left it, and a PostgreSQL trigger that returns `NULL` leaves its row out of the count and of `RETURNING`.
+`TRUNCATE` and `COPY ... FROM` into a view are `0A000`. `SELECT *` is expanded when the view is created, so columns added to the table
 later do not appear. `OR REPLACE` keeps the existing columns' names and types and may add
 columns at the end (`42P16` otherwise); a view that would refer to itself, directly or through
 other views, is `42P17`. Views nest to 32 query levels and 1,024 `SELECT`s for a statement and

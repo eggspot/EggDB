@@ -6,7 +6,9 @@ use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::children_mut;
 use crate::execute::{self, TableCache};
 use crate::name_resolution::Binding;
+use crate::routines::Prefetch;
 use crate::session::{OutputColumn, QueryResult};
+use crate::statement_image::{BeforeStatement, RememberingWrite, RowsRead};
 use crate::store::{KeyValueRead, KeyValueWrite};
 use crate::table_variables::TableVariable;
 use std::collections::HashMap;
@@ -31,7 +33,7 @@ fn without_returning(name: &str, position: usize) -> SqlError {
     SqlError::not_supported(format!(
         "WITH query \"{name}\" does not have a RETURNING clause"
     ))
-    .with_hint("Add RETURNING to the INSERT, UPDATE or DELETE that the query names.")
+    .with_hint("Add RETURNING to the INSERT, UPDATE, DELETE or MERGE that the query names.")
     .at(position)
 }
 
@@ -229,6 +231,13 @@ fn replace_in_statement(statement: &mut Statement, materialized: &[Materialized]
             }
             replace_in_returning(&mut delete.returning, materialized)
         }
+        Statement::Merge(merge) => {
+            replace_in_select(&mut merge.source, materialized)?;
+            for expr in merge.clause_exprs_mut() {
+                replace_in_expr(expr, materialized)?;
+            }
+            replace_in_returning(&mut merge.output, materialized)
+        }
         _ => Ok(()),
     }
 }
@@ -336,6 +345,7 @@ fn bind(
         Statement::Insert(insert) => binding.insert(reader, tables, insert),
         Statement::Update(update) => binding.update(reader, tables, update),
         Statement::Delete(delete) => binding.delete(reader, tables, delete),
+        Statement::Merge(merge) => binding.merge(reader, tables, merge),
         _ => Err(SqlError::new(
             SqlState::INTERNAL_ERROR,
             "a WITH statement holds a statement it cannot run",
@@ -343,17 +353,52 @@ fn bind(
     }
 }
 
+/// Finds the routines, casts and operators a PostgreSQL statement calls, as a statement on its
+/// own does before it runs.
+fn prepare_calls(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    binding: &Binding<'_>,
+    statement: &mut Statement,
+) -> SqlResult<()> {
+    if crate::constraints::current_dialect() != crate::Dialect::PostgreSql {
+        return Ok(());
+    }
+    let settings = binding.settings;
+    match statement {
+        Statement::Select(select) => {
+            crate::routines::prepare_select(writer, tables, settings, select, Prefetch::NonVolatile)
+        }
+        Statement::Query(query) => {
+            crate::routines::prepare_query(writer, tables, settings, query, Prefetch::NonVolatile)
+        }
+        Statement::Insert(insert) => crate::routines::prepare_insert(writer, tables, settings, insert),
+        Statement::Update(update) => crate::routines::prepare_update(writer, tables, settings, update),
+        Statement::Delete(delete) => crate::routines::prepare_delete(writer, tables, settings, delete),
+        Statement::Merge(merge) => crate::routines::prepare_merge(writer, tables, settings, merge),
+        _ => Ok(()),
+    }
+}
+
 fn run_statement(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     statement: &Statement,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
     match statement {
-        Statement::Select(select) => execute::select(writer, tables, select, false),
-        Statement::Query(query) => execute::query(writer, tables, query, false),
-        Statement::Insert(insert) => execute::insert(writer, tables, insert),
-        Statement::Update(update) => execute::update(writer, tables, update),
-        Statement::Delete(delete) => execute::delete(writer, tables, delete),
+        Statement::Select(select) => {
+            let image = BeforeStatement::of(&*writer);
+            execute::select(image.reader(rows_read), tables, select, false)
+        }
+        Statement::Query(query) => {
+            let image = BeforeStatement::of(&*writer);
+            execute::query(image.reader(rows_read), tables, query, false)
+        }
+        Statement::Insert(insert) => execute::insert_reading(writer, tables, insert, rows_read),
+        Statement::Update(update) => execute::update_reading(writer, tables, update, rows_read),
+        Statement::Delete(delete) => execute::delete_reading(writer, tables, delete, rows_read),
+        Statement::Merge(merge) => crate::merge::merge_reading(writer, tables, merge, rows_read),
         _ => Err(SqlError::new(
             SqlState::INTERNAL_ERROR,
             "a WITH statement holds a statement it cannot run",
@@ -374,6 +419,7 @@ fn described(
         }
         Statement::Update(update) => crate::joined_dml::update_columns(reader, tables, update),
         Statement::Delete(delete) => crate::joined_dml::delete_columns(reader, tables, delete),
+        Statement::Merge(merge) => crate::merge::returned_columns(reader, tables, merge),
         _ => Ok(None),
     }
 }
@@ -425,6 +471,27 @@ pub(crate) fn run_checking_targets(
     binding: &Binding<'_>,
     check_target: &dyn Fn(&Statement) -> SqlResult<()>,
 ) -> SqlResult<QueryResult> {
+    let changes_rows = with
+        .tables
+        .iter()
+        .any(|table| matches!(table, WithTable::Modifying { .. }));
+    if changes_rows && crate::constraints::current_dialect() == crate::Dialect::PostgreSql {
+        let mut remembering = RememberingWrite::new(writer);
+        return run_parts(&mut remembering, tables, with, binding, check_target, RowsRead::BeforeStatement);
+    }
+    run_parts(writer, tables, with, binding, check_target, RowsRead::AsStored)
+}
+
+/// Runs the parts one after another. In PostgreSQL they all read the rows as they were before
+/// the statement, whatever the parts before them changed.
+fn run_parts(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    with: &WithStatement,
+    binding: &Binding<'_>,
+    check_target: &dyn Fn(&Statement) -> SqlResult<()>,
+    rows_read: RowsRead,
+) -> SqlResult<QueryResult> {
     let mut frame: Frame = (*crate::table_variables::current()).clone();
     let mut materialized: Vec<Materialized> = Vec::with_capacity(with.tables.len());
     for (number, table) in with.tables.iter().enumerate() {
@@ -435,7 +502,8 @@ pub(crate) fn run_checking_targets(
                 let result = {
                     let _entered = entered(&frame);
                     bind(binding, writer, tables, &mut statement)?;
-                    run_statement(writer, tables, &statement)?
+                    prepare_calls(writer, tables, binding, &mut statement)?;
+                    run_statement(writer, tables, &statement, rows_read)?
                 };
                 record(
                     &mut frame,
@@ -457,7 +525,8 @@ pub(crate) fn run_checking_targets(
                     let _entered = entered(&frame);
                     bind(binding, writer, tables, &mut statement)?;
                     check_target(&statement)?;
-                    run_statement(writer, tables, &statement)?
+                    prepare_calls(writer, tables, binding, &mut statement)?;
+                    run_statement(writer, tables, &statement, rows_read)?
                 };
                 record(
                     &mut frame,
@@ -475,7 +544,8 @@ pub(crate) fn run_checking_targets(
     let _entered = entered(&frame);
     bind(binding, writer, tables, &mut body)?;
     check_target(&body)?;
-    run_statement(writer, tables, &body)
+    prepare_calls(writer, tables, binding, &mut body)?;
+    run_statement(writer, tables, &body, rows_read)
 }
 
 pub(crate) fn describe(

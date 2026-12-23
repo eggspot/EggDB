@@ -109,9 +109,83 @@ fn a_with_query_upserts_and_its_conflict_clause_reads_an_earlier_with_query() {
            RETURNING sku, quantity) \
          SELECT sku, quantity FROM merged ORDER BY sku",
     );
-    assert_eq!(output, "sku\tquantity\na\t8\nb\t7\nSELECT 2");
+    assert_eq!(output, "sku|quantity\na|8\nb|7\nSELECT 2");
     assert_eq!(
         answer(&mut session, "SELECT sum(quantity) FROM stock"),
         "sum\n15\nSELECT 1"
+    );
+}
+
+#[test]
+fn every_part_of_a_with_statement_reads_the_rows_from_before_it() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE TABLE stock (id integer PRIMARY KEY, held integer)");
+    answer(&mut session, "INSERT INTO stock VALUES (1, 10), (2, 20)");
+    assert_eq!(
+        answer(
+            &mut session,
+            "WITH raised AS (UPDATE stock SET held = held + 1 RETURNING id, held), \
+             added AS (INSERT INTO stock SELECT id + 10, held FROM stock RETURNING id, held) \
+             SELECT (SELECT sum(held) FROM stock) AS before, (SELECT sum(held) FROM raised) AS raised, \
+               (SELECT string_agg(id || ':' || held, ' ' ORDER BY id) FROM added) AS added"
+        ),
+        "before|raised|added\n30|32|11:10 12:20\nSELECT 1"
+    );
+    assert_eq!(
+        answer(
+            &mut session,
+            "WITH first AS (UPDATE stock SET held = 0 WHERE id = 1 RETURNING id) \
+             UPDATE stock SET held = held + 100 WHERE id <= 2 RETURNING id, held"
+        ),
+        "id|held\n2|121\nUPDATE 1"
+    );
+    assert_eq!(
+        answer(&mut session, "SELECT held FROM stock WHERE id = 1"),
+        "held\n0\nSELECT 1"
+    );
+}
+
+#[test]
+fn a_merge_is_a_part_of_a_with_statement_or_what_follows_it() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    answer(&mut session, "CREATE TABLE stock (id integer PRIMARY KEY, held integer)");
+    answer(&mut session, "INSERT INTO stock VALUES (1, 10), (2, 20)");
+    assert_eq!(
+        answer(
+            &mut session,
+            "WITH delivered (id, amount) AS (VALUES (2, 5), (3, 7)), \
+             merged AS (MERGE INTO stock s USING delivered d ON s.id = d.id \
+               WHEN MATCHED THEN UPDATE SET held = held + amount \
+               WHEN NOT MATCHED THEN INSERT VALUES (id, amount) \
+               RETURNING merge_action() AS act, s.id, s.held) \
+             SELECT act, id, held FROM merged ORDER BY id"
+        ),
+        "act|id|held\nUPDATE|2|25\nINSERT|3|7\nSELECT 2"
+    );
+    assert_eq!(
+        answer(
+            &mut session,
+            "WITH gone AS (DELETE FROM stock WHERE id = 1 RETURNING held) \
+             MERGE INTO stock s USING gone g ON s.id = 2 WHEN MATCHED THEN UPDATE SET held = s.held + g.held \
+             RETURNING s.id, s.held"
+        ),
+        "id|held\n2|35\nMERGE 1"
+    );
+    assert_eq!(
+        state(
+            &mut session,
+            "WITH raised AS (UPDATE stock SET held = 0 WHERE id = 2) \
+             MERGE INTO stock s USING (VALUES (2)) d (id) ON s.id = d.id WHEN MATCHED THEN DELETE"
+        ),
+        "21000"
+    );
+    assert_eq!(
+        state(
+            &mut session,
+            "WITH m AS (MERGE INTO stock s USING stock d ON false WHEN MATCHED THEN DELETE) SELECT * FROM m"
+        ),
+        "0A000"
     );
 }

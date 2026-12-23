@@ -505,7 +505,8 @@ pub(crate) struct MergeStatement {
 }
 
 /// The conditions row security sets for a `MERGE`: which rows of the target it sees, which of
-/// them it may update or delete, and what the rows it writes must meet.
+/// them it may update or delete, and what the rows it writes must meet. A view with a check
+/// option adds its name and what it asks of those rows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct MergeRowSecurity {
     pub(crate) visible: Option<Expr>,
@@ -513,6 +514,7 @@ pub(crate) struct MergeRowSecurity {
     pub(crate) deletable: Option<Expr>,
     pub(crate) updated: Option<Expr>,
     pub(crate) inserted: Option<Expr>,
+    pub(crate) checked_by_view: Option<(String, Expr)>,
 }
 
 fn written_values(values: &[InsertValue]) -> impl Iterator<Item = &Expr> {

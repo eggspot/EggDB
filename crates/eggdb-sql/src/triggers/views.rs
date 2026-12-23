@@ -1,19 +1,23 @@
-use super::{Firing, TriggerEvent};
+use super::{Firing, RowOutcome, TriggerEvent, view_columns};
 use crate::assigned_rows::{AssignedRow, assigned_field};
 use crate::ast::{
     Delete, Expr, ExprKind, FromClause, Insert, InsertSource, InsertValue, Literal, Select,
     SelectItem, TableReference, Update,
 };
-use crate::encoding::ViewDefinition;
+use crate::encoding::{TableDefinition, ViewDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::eval::Scope;
 use crate::execute::{self, Relation, TableCache};
-use crate::session::QueryResult;
-use crate::store::KeyValueWrite;
+use crate::row_versions::RowLayout;
+use crate::session::{OutputColumn, QueryResult};
+use crate::statement_image::{BeforeStatement, RowsRead};
+use crate::store::{KeyValueRead, KeyValueWrite};
+use crate::subquery::RowSubqueries;
 use crate::types::Value;
 use std::sync::Arc;
 
 fn view_of(
-    writer: &dyn crate::store::KeyValueRead,
+    writer: &dyn KeyValueRead,
     tables: &mut TableCache,
     target: &TableReference,
 ) -> SqlResult<Option<Arc<ViewDefinition>>> {
@@ -24,6 +28,115 @@ fn view_of(
         Some(Relation::View(view)) => Some(view),
         _ => None,
     })
+}
+
+/// The columns of `view` as a table, for the expressions of a statement its triggers carry out.
+pub(crate) fn view_table(view: &ViewDefinition) -> TableDefinition {
+    crate::merge::source_definition(&view_columns(view), &view.name)
+}
+
+fn label_of<'l>(view: &'l ViewDefinition, target: &'l TableReference) -> &'l str {
+    target
+        .alias
+        .as_deref()
+        .unwrap_or_else(|| crate::schemas::base_name(&view.name))
+}
+
+/// The columns a statement's `RETURNING` list answers with when `target` is a view with
+/// `INSTEAD OF` triggers; `None` for any other target.
+pub(crate) fn returned_columns_of_view(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    target: &TableReference,
+    items: &Option<Vec<SelectItem>>,
+) -> SqlResult<Option<Vec<OutputColumn>>> {
+    let Some(view) = view_of(reader, tables, target)? else {
+        return Ok(None);
+    };
+    let mut has_triggers = false;
+    for event in [TriggerEvent::Insert, TriggerEvent::Update, TriggerEvent::Delete] {
+        has_triggers |= super::has_instead_of(reader, &view.name, event)?;
+    }
+    if !has_triggers {
+        return Ok(None);
+    }
+    let table = view_table(&view);
+    let sources = RowLayout::of(&table, items.as_deref()).sources(&table, label_of(&view, target));
+    execute::returned_columns(items, Scope::Many(&sources))
+}
+
+/// The rows the `INSTEAD OF` triggers of a view took care of, as the statement's `RETURNING`
+/// list shows them.
+struct TriggeredRows<'t> {
+    table: &'t TableDefinition,
+    label: &'t str,
+    layout: RowLayout,
+    returning: Option<Vec<SelectItem>>,
+    subqueries: Option<RowSubqueries>,
+    rows: Vec<Vec<Value>>,
+    count: usize,
+}
+
+impl<'t> TriggeredRows<'t> {
+    fn new(
+        writer: &dyn KeyValueWrite,
+        tables: &mut TableCache,
+        table: &'t TableDefinition,
+        label: &'t str,
+        returning: &Option<Vec<SelectItem>>,
+        rows_read: RowsRead,
+    ) -> SqlResult<Self> {
+        let layout = RowLayout::of(table, returning.as_deref());
+        let mut returning = returning.clone();
+        let sources = layout.sources(table, label);
+        let scope = Scope::Many(&sources);
+        let subqueries = execute::returning_subqueries(writer, tables, &mut returning, scope, rows_read)?;
+        Ok(Self {
+            table,
+            label,
+            layout,
+            returning,
+            subqueries,
+            rows: Vec::new(),
+            count: 0,
+        })
+    }
+
+    /// Counts a row unless a PostgreSQL trigger gave it up by answering `NULL`.
+    fn note(&mut self, outcome: RowOutcome, old: Option<&[Value]>, new: Option<&[Value]>) {
+        let postgresql = crate::constraints::current_dialect() == crate::Dialect::PostgreSql;
+        if outcome == RowOutcome::Skip && postgresql {
+            return;
+        }
+        self.count += 1;
+        if self.returning.is_some()
+            && let Some(current) = new.or(old)
+        {
+            let shown = self.layout.row(current, || Value::Null, old, new);
+            self.rows.push(shown.into_owned());
+        }
+    }
+
+    fn answer(self, writer: &dyn KeyValueRead, command: &str, rows_read: RowsRead) -> SqlResult<QueryResult> {
+        let tag = format!("{command} {}", self.count);
+        let sources = self.layout.sources(self.table, self.label);
+        let image = BeforeStatement::of(writer);
+        let correlation = self
+            .subqueries
+            .as_ref()
+            .filter(|found| found.is_correlated())
+            .map(|found| found.correlation(image.reader(rows_read)));
+        let returned = execute::returned_rows(
+            &self.returning,
+            Scope::Many(&sources),
+            &self.rows,
+            correlation.as_ref(),
+        )?;
+        Ok(match returned {
+            Some((columns, rows)) => QueryResult::rows(tag, columns, rows),
+            None => QueryResult::command(tag),
+        })
+    }
 }
 
 fn null_expr(position: usize) -> Expr {
@@ -118,6 +231,7 @@ pub(crate) fn insert_instead_of_view(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     insert: &Insert,
+    rows_read: RowsRead,
 ) -> SqlResult<Option<QueryResult>> {
     let Some(view) = view_of(&*writer, tables, &insert.table)? else {
         return Ok(None);
@@ -141,15 +255,21 @@ pub(crate) fn insert_instead_of_view(
                         .map(|value| value_expr(value, position))
                         .collect(),
                 );
-                let result = execute::select(&*writer, tables, &select, false)?;
+                let image = BeforeStatement::of(&*writer);
+                let result = execute::select(image.reader(rows_read), tables, &select, false)?;
                 values.push(result.rows.into_iter().next().unwrap_or_default());
             }
             values
         }
-        InsertSource::Query(query) => execute::query(&*writer, tables, query, false)?.rows,
+        InsertSource::Query(query) => {
+            let image = BeforeStatement::of(&*writer);
+            execute::query(image.reader(rows_read), tables, query, false)?.rows
+        }
         InsertSource::DefaultValues => vec![Vec::new()],
     };
-    let mut count = 0usize;
+    let table = view_table(&view);
+    let label = label_of(&view, &insert.table);
+    let mut changed = TriggeredRows::new(&*writer, tables, &table, label, &insert.returning, rows_read)?;
     for values in given {
         let mut row = vec![Value::Null; view.columns.len()];
         for (value, &target) in values.into_iter().zip(&targets) {
@@ -157,17 +277,18 @@ pub(crate) fn insert_instead_of_view(
                 *slot = value;
             }
         }
-        firing.instead_row(writer, tables, None, Some(row.as_slice()))?;
-        count += 1;
+        let outcome = firing.instead_row(writer, tables, None, Some(&mut row))?;
+        changed.note(outcome, None, Some(row.as_slice()));
     }
     firing.finish();
-    Ok(Some(QueryResult::command(format!("INSERT 0 {count}"))))
+    changed.answer(&*writer, "INSERT 0", rows_read).map(Some)
 }
 
 pub(crate) fn update_instead_of_view(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     update: &Update,
+    rows_read: RowsRead,
 ) -> SqlResult<Option<QueryResult>> {
     let Some(view) = view_of(&*writer, tables, &update.table)? else {
         return Ok(None);
@@ -196,9 +317,14 @@ pub(crate) fn update_instead_of_view(
             }),
     );
     let select = select_over(&update.table, items, update.filter.clone());
-    let rows = execute::select(&*writer, tables, &select, false)?.rows;
+    let rows = {
+        let image = BeforeStatement::of(&*writer);
+        execute::select(image.reader(rows_read), tables, &select, false)?.rows
+    };
     let width = view.columns.len();
-    let mut count = 0usize;
+    let table = view_table(&view);
+    let label = label_of(&view, &update.table);
+    let mut changed = TriggeredRows::new(&*writer, tables, &table, label, &update.returning, rows_read)?;
     for row in rows {
         let old: Vec<Value> = row.iter().take(width).cloned().collect();
         let mut new = old.clone();
@@ -214,17 +340,18 @@ pub(crate) fn update_instead_of_view(
                 *slot = value;
             }
         }
-        firing.instead_row(writer, tables, Some(old.as_slice()), Some(new.as_slice()))?;
-        count += 1;
+        let outcome = firing.instead_row(writer, tables, Some(old.as_slice()), Some(&mut new))?;
+        changed.note(outcome, Some(old.as_slice()), Some(new.as_slice()));
     }
     firing.finish();
-    Ok(Some(QueryResult::command(format!("UPDATE {count}"))))
+    changed.answer(&*writer, "UPDATE", rows_read).map(Some)
 }
 
 pub(crate) fn delete_instead_of_view(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     delete: &Delete,
+    rows_read: RowsRead,
 ) -> SqlResult<Option<QueryResult>> {
     let Some(view) = view_of(&*writer, tables, &delete.table)? else {
         return Ok(None);
@@ -240,12 +367,17 @@ pub(crate) fn delete_instead_of_view(
         vec![wildcard(position)],
         delete.filter.clone(),
     );
-    let rows = execute::select(&*writer, tables, &select, false)?.rows;
-    let mut count = 0usize;
+    let rows = {
+        let image = BeforeStatement::of(&*writer);
+        execute::select(image.reader(rows_read), tables, &select, false)?.rows
+    };
+    let table = view_table(&view);
+    let label = label_of(&view, &delete.table);
+    let mut changed = TriggeredRows::new(&*writer, tables, &table, label, &delete.returning, rows_read)?;
     for row in rows {
-        firing.instead_row(writer, tables, Some(row.as_slice()), None)?;
-        count += 1;
+        let outcome = firing.instead_row(writer, tables, Some(row.as_slice()), None)?;
+        changed.note(outcome, Some(row.as_slice()), None);
     }
     firing.finish();
-    Ok(Some(QueryResult::command(format!("DELETE {count}"))))
+    changed.answer(&*writer, "DELETE", rows_read).map(Some)
 }

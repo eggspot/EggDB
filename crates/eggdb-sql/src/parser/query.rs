@@ -133,6 +133,7 @@ impl Parser<'_> {
         ["insert", "update", "delete"]
             .iter()
             .any(|word| self.is_word(word))
+            || (self.postgresql() && self.is_word("merge") && self.is_word_at(1, "into"))
     }
 
     fn data_modifying_statement(&mut self) -> SqlResult<Statement> {
@@ -140,6 +141,8 @@ impl Parser<'_> {
             self.insert()
         } else if self.is_word("update") {
             self.update()
+        } else if self.is_word("merge") {
+            self.postgresql_merge()
         } else {
             self.delete()
         }
@@ -211,7 +214,7 @@ impl Parser<'_> {
         };
         if !with.is_empty() && self.at_data_modifying_statement() {
             return Err(SqlError::not_supported(
-                "WITH before INSERT, UPDATE or DELETE inside another statement is not supported yet",
+                "WITH before INSERT, UPDATE, DELETE or MERGE inside another statement is not supported yet",
             )
             .at(self.position()));
         }

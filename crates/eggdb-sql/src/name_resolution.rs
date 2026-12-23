@@ -525,6 +525,7 @@ impl<'a> Resolver<'a> {
             deletable: self.row_security_filter(table, PolicyCommand::Delete)?,
             updated: None,
             inserted: None,
+            checked_by_view: None,
         };
         if checks_new_rows
             && self.stack.is_empty()
@@ -2030,6 +2031,38 @@ fn merge_privileges(merge: &MergeStatement) -> Vec<crate::roles::Privilege> {
     privileges
 }
 
+/// The columns of its target `merge` gives values when it uses `privilege`.
+fn merged_columns(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    merge: &MergeStatement,
+    privilege: crate::roles::Privilege,
+) -> SqlResult<Vec<String>> {
+    if privilege != crate::roles::Privilege::Insert {
+        let clauses = merge.matched.iter().chain(&merge.by_source);
+        return Ok(clauses
+            .flat_map(|clause| &clause.assignments)
+            .map(|(name, _)| name.text.clone())
+            .collect());
+    }
+    let mut written = Vec::new();
+    for insert in &merge.inserts {
+        let crate::ast::MergeInsertAction::Values { columns, values, .. } = &insert.action else {
+            continue;
+        };
+        match columns {
+            Some(columns) => written.extend(columns.iter().map(|name| name.text.clone())),
+            None => {
+                if let Some(Relation::View(view)) = tables.relation(reader, &merge.target.name.text)? {
+                    let first = view.columns.iter().take(values.len());
+                    written.extend(first.map(|column| column.name.clone()));
+                }
+            }
+        }
+    }
+    Ok(written)
+}
+
 pub(crate) struct Binding<'a> {
     pub(crate) settings: &'a Settings,
     pub(crate) walk_expressions: bool,
@@ -2310,6 +2343,14 @@ impl Binding<'_> {
                 return Err(crate::roles::permission_denied(&merge.target.name.text)
                     .with_hint("MERGE reads the target's columns: it needs SELECT on the whole target table."));
             }
+        }
+        for privilege in merge_privileges(merge) {
+            let written = merged_columns(resolver.reader, resolver.tables, merge, privilege)?;
+            let mut read = crate::updatable_views::ColumnsRead::of(&merge.output);
+            for expr in merge.clause_exprs() {
+                read.add(expr);
+            }
+            resolver.check_invoker_tables(&merge.target, privilege, &written, &read)?;
         }
         merge.row_security = resolver.merge_row_security(merge, checked.is_some())?.map(Box::new);
         if !self.walk_expressions {

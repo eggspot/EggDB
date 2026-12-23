@@ -1660,7 +1660,7 @@ pub(crate) fn insert_rows(
     }
     if crate::updatable_views::is_view(writer, tables, &insert.table)? {
         crate::partition_selection::refuse_on_unpartitioned(&insert.table)?;
-        if let Some(result) = crate::triggers::insert_instead_of_view(writer, tables, insert)? {
+        if let Some(result) = crate::triggers::insert_instead_of_view(writer, tables, insert, rows_read)? {
             return Ok(result);
         }
         return crate::updatable_views::insert(writer, tables, insert, rows_read);
@@ -5371,7 +5371,7 @@ pub(crate) fn update_rows(
     }
     if crate::updatable_views::is_view(writer, tables, &update.table)? {
         crate::partition_selection::refuse_on_unpartitioned(&update.table)?;
-        if let Some(result) = crate::triggers::update_instead_of_view(writer, tables, update)? {
+        if let Some(result) = crate::triggers::update_instead_of_view(writer, tables, update, rows_read)? {
             return Ok(result);
         }
         if update.conflict_resolution.resolves_row_by_row() {
@@ -5846,7 +5846,7 @@ pub(crate) fn delete_matching(
     if crate::updatable_views::is_view(writer, tables, &delete.table)? {
         crate::partition_selection::refuse_on_unpartitioned(&delete.table)?;
         if fires_triggers
-            && let Some(result) = crate::triggers::delete_instead_of_view(writer, tables, delete)?
+            && let Some(result) = crate::triggers::delete_instead_of_view(writer, tables, delete, rows_read)?
         {
             return Ok(result);
         }
