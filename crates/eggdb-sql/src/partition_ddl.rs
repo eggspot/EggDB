@@ -1,5 +1,5 @@
 use crate::ast::{
-    ColumnDefinition, ConstraintKind, CreateTable, Name, NamedPartition,
+    ColumnDefinition, ConstraintKind, ConstraintSpec, CreateTable, Name, NamedPartition,
     NamedPartitionBound, PartitionBoundSpec, PartitionBoundValue, PartitionBy, PartitionKeyPart,
 };
 use crate::dialect::Dialect;
@@ -83,7 +83,7 @@ pub(crate) fn copied_column(
         on_update_current_timestamp: table.on_update_current_timestamp.contains(&index),
         unique: None,
         unique_nulls_not_distinct: false,
-        constraints: Vec::new(),
+        constraints: crate::not_null_constraints::copied(table, index, position).into_iter().collect(),
         comment: None,
         generated,
     })
@@ -109,7 +109,10 @@ pub(crate) fn copy_of(parent: &TableDefinition, name: Name) -> SqlResult<CreateT
     let constraints = parent
         .checks
         .iter()
-        .map(|check| crate::inheritance::inherited_check(check, position))
+        .map(|check| ConstraintSpec {
+            not_enforced: !parent.is_enforced(&check.name),
+            ..crate::inheritance::inherited_check(check, position)
+        })
         .collect();
     Ok(CreateTable {
         system_versioning: None,
@@ -449,7 +452,9 @@ fn add_own_elements(
         column.not_null |= written.not_null;
         column.unique = written.unique.clone();
         column.unique_nulls_not_distinct = written.unique_nulls_not_distinct;
-        column.constraints = written.constraints.clone();
+        for spec in &written.constraints {
+            add_own_constraint(&mut column.constraints, spec)?;
+        }
         if written.primary_key {
             if own_key.is_some() {
                 return Err(second_primary_key(&create.name, name.position));
@@ -466,6 +471,12 @@ fn add_own_elements(
     }
     child.indexes.extend(create.indexes.iter().cloned());
     for spec in &create.constraints {
+        if let Some(on) = crate::not_null_constraints::column_of(spec)
+            && let Some(column) = child.columns.iter_mut().find(|column| column.name.text == on.text)
+        {
+            add_own_constraint(&mut column.constraints, spec)?;
+            continue;
+        }
         let merges = match (&spec.name, &spec.kind) {
             (Some(name), ConstraintKind::Check { text, .. }) => parent.checks.iter().any(|check| {
                 check.name == name.text && crate::inheritance::same_expression(&check.expression, text)
@@ -482,6 +493,25 @@ fn add_own_elements(
         }
     }
     Ok(notices)
+}
+
+/// Adds a constraint a partition writes for a column to those the column has from the parent. A
+/// `NOT NULL` with a name of its own takes the place of the parent's.
+fn add_own_constraint(constraints: &mut Vec<ConstraintSpec>, spec: &ConstraintSpec) -> SqlResult<()> {
+    let is_not_null = |known: &ConstraintSpec| crate::not_null_constraints::column_of(known).is_some();
+    if let Some(on) = crate::not_null_constraints::column_of(spec)
+        && let Some(at) = constraints.iter().position(is_not_null)
+    {
+        if spec.no_inherit {
+            return Err(crate::inheritance::not_null_already_inherited(on, spec.position));
+        }
+        if spec.name.is_none() {
+            return Ok(());
+        }
+        constraints.remove(at);
+    }
+    constraints.push(spec.clone());
+    Ok(())
 }
 
 pub(crate) fn second_primary_key(table: &Name, position: usize) -> SqlError {

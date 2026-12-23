@@ -68,6 +68,10 @@ const CONSTRAINT_NOT_VALIDATED: u8 = 1;
 const CONSTRAINT_INITIALLY_DEFERRED: u8 = 2;
 const CONSTRAINT_MATCH_FULL: u8 = 4;
 const CONSTRAINT_DELETE_COLUMNS: u8 = 8;
+const CONSTRAINT_NOT_ENFORCED: u8 = 16;
+const CONSTRAINT_PERIOD: u8 = 32;
+const CONSTRAINT_NOT_NULL: u8 = 64;
+const CONSTRAINT_NOT_INHERITED: u8 = 128;
 const FIRST_USER_TYPE_OID: u32 = 16_384;
 const MAX_NESTING: usize = 32;
 const UNIQUE_INDEX_WITHOUT_CONSTRAINT: u8 = 1;
@@ -84,6 +88,7 @@ const COMPUTED_OPERATORS: u8 = 8;
 const COMPUTED_DEFERRABLE: u8 = 16;
 const COMPUTED_INITIALLY_DEFERRED: u8 = 32;
 const COMPUTED_PRIMARY: u8 = 64;
+const COMPUTED_WITHOUT_OVERLAPS: u8 = 128;
 const SEQUENCE_SPACE: u8 = 0x05;
 const REFERENCE_SPACE: u8 = 0x06;
 const NO_PRECISION: u8 = 0xFF;
@@ -766,9 +771,31 @@ pub(crate) struct ConstraintStatus {
     /// The places in a foreign key's columns that `ON DELETE SET NULL` or `SET DEFAULT` changes;
     /// every one when empty.
     pub(crate) delete_places: Vec<usize>,
+    /// False for a `NOT ENFORCED` constraint, which is never checked and so never validated.
+    pub(crate) enforced: bool,
+    /// Whether a foreign key compares its last column as a `PERIOD`.
+    pub(crate) period: bool,
+    /// The column a `NOT NULL` constraint is on.
+    pub(crate) not_null_column: Option<String>,
+    /// Whether a `NOT NULL` constraint is `NO INHERIT`.
+    pub(crate) no_inherit: bool,
 }
 
 impl ConstraintStatus {
+    pub(crate) fn of(name: String) -> Self {
+        Self {
+            name,
+            validated: true,
+            initially_deferred: false,
+            match_full: false,
+            delete_places: Vec::new(),
+            enforced: true,
+            period: false,
+            not_null_column: None,
+            no_inherit: false,
+        }
+    }
+
     fn flags(&self) -> u8 {
         let mut flags = 0;
         if !self.validated {
@@ -782,6 +809,18 @@ impl ConstraintStatus {
         }
         if !self.delete_places.is_empty() {
             flags |= CONSTRAINT_DELETE_COLUMNS;
+        }
+        if !self.enforced {
+            flags |= CONSTRAINT_NOT_ENFORCED;
+        }
+        if self.period {
+            flags |= CONSTRAINT_PERIOD;
+        }
+        if self.not_null_column.is_some() {
+            flags |= CONSTRAINT_NOT_NULL;
+        }
+        if self.no_inherit {
+            flags |= CONSTRAINT_NOT_INHERITED;
         }
         flags
     }
@@ -983,16 +1022,10 @@ impl TableDefinition {
 
     fn status_of(&self, constraint: &str) -> ConstraintStatus {
         let known = self.constraint_statuses.iter().find(|status| status.name == constraint);
-        known.cloned().unwrap_or_else(|| ConstraintStatus {
-            name: constraint.to_owned(),
-            validated: true,
-            initially_deferred: false,
-            match_full: false,
-            delete_places: Vec::new(),
-        })
+        known.cloned().unwrap_or_else(|| ConstraintStatus::of(constraint.to_owned()))
     }
 
-    fn replace_status(&mut self, status: ConstraintStatus) {
+    pub(crate) fn replace_status(&mut self, status: ConstraintStatus) {
         self.constraint_statuses
             .retain(|known| known.name != status.name);
         if status.flags() != 0 {
@@ -1000,6 +1033,38 @@ impl TableDefinition {
             self.constraint_statuses
                 .sort_by(|left, right| left.name.cmp(&right.name));
         }
+    }
+
+    /// Whether rows are checked against `constraint`; false for one marked `NOT ENFORCED`.
+    pub(crate) fn is_enforced(&self, constraint: &str) -> bool {
+        self.constraint_statuses
+            .iter()
+            .find(|status| status.name == constraint)
+            .is_none_or(|status| status.enforced)
+    }
+
+    /// Marks `constraint` as enforced or not. Either way its rows are no longer known to meet it.
+    pub(crate) fn set_enforced(&mut self, constraint: &str, enforced: bool) {
+        self.replace_status(ConstraintStatus {
+            enforced,
+            validated: false,
+            ..self.status_of(constraint)
+        });
+    }
+
+    /// Whether the last column of the foreign key `constraint` is a `PERIOD`.
+    pub(crate) fn has_period(&self, constraint: &str) -> bool {
+        self.constraint_statuses
+            .iter()
+            .find(|status| status.name == constraint)
+            .is_some_and(|status| status.period)
+    }
+
+    pub(crate) fn set_period(&mut self, constraint: &str) {
+        self.replace_status(ConstraintStatus {
+            period: true,
+            ..self.status_of(constraint)
+        });
     }
 
     /// Whether the foreign key `constraint` is `MATCH FULL`: its columns are all NULL or none is.
@@ -1056,9 +1121,13 @@ impl TableDefinition {
     pub(crate) fn forget_missing_statuses(&mut self) {
         let checks = &self.checks;
         let keys = &self.foreign_keys;
-        self.constraint_statuses.retain(|status| {
-            checks.iter().any(|check| check.name == status.name)
-                || keys.iter().any(|key| key.name == status.name)
+        let columns = &self.columns;
+        self.constraint_statuses.retain(|status| match &status.not_null_column {
+            Some(column) => columns.iter().any(|known| known.not_null && known.name == *column),
+            None => {
+                checks.iter().any(|check| check.name == status.name)
+                    || keys.iter().any(|key| key.name == status.name)
+            }
         });
     }
 
@@ -1116,6 +1185,9 @@ impl TableDefinition {
                     put_varint(out, place as u64);
                 }
             }
+            if let Some(column) = &status.not_null_column {
+                put_bytes(out, column.as_bytes());
+            }
         }
     }
 
@@ -1137,14 +1209,30 @@ impl TableDefinition {
             .iter()
             .enumerate()
             .all(|(at, status)| {
+                let is_check = self.checks.iter().any(|check| check.name == status.name);
                 let key = self.foreign_keys.iter().find(|key| key.name == status.name);
-                let names_constraint =
-                    key.is_some() || self.checks.iter().any(|check| check.name == status.name);
+                let names_constraint = match &status.not_null_column {
+                    Some(column) => {
+                        !is_check
+                            && key.is_none()
+                            && status.enforced
+                            && self.columns.iter().any(|known| known.not_null && known.name == *column)
+                            && self
+                                .constraint_statuses
+                                .iter()
+                                .filter(|known| known.not_null_column.as_ref() == Some(column))
+                                .count()
+                                == 1
+                    }
+                    None => !status.no_inherit && (key.is_some() || is_check),
+                };
                 let deferral_fits =
                     !status.initially_deferred || key.is_some_and(|key| key.deferrable);
                 names_constraint
                     && deferral_fits
                     && (!status.match_full || key.is_some())
+                    && (!status.period || key.is_some_and(|key| key.columns.len() > 1))
+                    && (status.enforced || !status.validated)
                     && status
                         .delete_places
                         .iter()
@@ -1181,6 +1269,10 @@ impl TableDefinition {
             || self.foreign_keys.iter().any(|key| key.name == name)
             || self.indexes.iter().any(|index| index.name == name)
             || (!self.primary_key.is_empty() && self.primary_key_constraint_name() == name)
+            || self
+                .constraint_statuses
+                .iter()
+                .any(|status| status.not_null_column.is_some() && status.name == name)
     }
 
     pub(crate) fn identity_of(&self, column: usize) -> Option<IdentityGeneration> {
@@ -1758,20 +1850,13 @@ fn decode_defined(reader: &mut Reader<'_>) -> SqlResult<DefinedParts> {
         domains.push(ColumnDomain { column, oid });
     }
     let count = reader.count()?;
-    if count > 2 * MAX_CONSTRAINTS {
+    if count > 2 * MAX_CONSTRAINTS + MAX_COLUMNS {
         return Err(reader.damaged());
     }
     let mut statuses = Vec::with_capacity(count);
     for _ in 0..count {
         let name = reader.plain_name()?;
         let flags = reader.byte()?;
-        let known = CONSTRAINT_NOT_VALIDATED
-            | CONSTRAINT_INITIALLY_DEFERRED
-            | CONSTRAINT_MATCH_FULL
-            | CONSTRAINT_DELETE_COLUMNS;
-        if flags & !known != 0 {
-            return Err(reader.damaged());
-        }
         let mut delete_places = Vec::new();
         if flags & CONSTRAINT_DELETE_COLUMNS != 0 {
             let count = reader.count()?;
@@ -1782,12 +1867,21 @@ fn decode_defined(reader: &mut Reader<'_>) -> SqlResult<DefinedParts> {
                 delete_places.push(usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?);
             }
         }
+        let not_null_column = if flags & CONSTRAINT_NOT_NULL != 0 {
+            Some(reader.name()?)
+        } else {
+            None
+        };
         statuses.push(ConstraintStatus {
             name,
             validated: flags & CONSTRAINT_NOT_VALIDATED == 0,
             initially_deferred: flags & CONSTRAINT_INITIALLY_DEFERRED != 0,
             match_full: flags & CONSTRAINT_MATCH_FULL != 0,
             delete_places,
+            enforced: flags & CONSTRAINT_NOT_ENFORCED == 0,
+            period: flags & CONSTRAINT_PERIOD != 0,
+            not_null_column,
+            no_inherit: flags & CONSTRAINT_NOT_INHERITED != 0,
         });
     }
     Ok((domains, statuses))
@@ -1887,9 +1981,17 @@ fn decode_options(
         if flags & INDEX_COMPUTED != 0 {
             index.computed = decode_computed(reader, index.columns.len(), column_count)?;
             let constraint = index.is_exclusion() || (index.unique && !without_constraint);
+            let of_columns = index.computed.expressions.is_empty() && index.computed.predicate.is_none();
+            let keyed = index.computed.without_overlaps || (index.unique && !without_constraint);
+            let misses_overlaps = index.computed.without_overlaps
+                && (method != IndexMethod::Gist
+                    || !of_columns
+                    || index.computed.operators.len() != index.columns.len()
+                    || !crate::index_expressions::keeps_periods_apart(&index.computed.operators));
             if (index.unique && index.is_exclusion())
+                || misses_overlaps
                 || (index.computed.deferral.is_deferrable() && !constraint)
-                || (index.computed.primary && (!index.unique || without_constraint || !index.is_over_columns()))
+                || (index.computed.primary && (!keyed || !of_columns))
             {
                 return Err(reader.damaged());
             }
@@ -1942,7 +2044,8 @@ fn encode_computed(out: &mut Vec<u8>, computed: &crate::index_expressions::Compu
             | part(!computed.operators.is_empty(), COMPUTED_OPERATORS)
             | part(computed.deferral.is_deferrable(), COMPUTED_DEFERRABLE)
             | part(computed.deferral == Deferral::InitiallyDeferred, COMPUTED_INITIALLY_DEFERRED)
-            | part(computed.primary, COMPUTED_PRIMARY),
+            | part(computed.primary, COMPUTED_PRIMARY)
+            | part(computed.without_overlaps, COMPUTED_WITHOUT_OVERLAPS),
     );
     for expression in &computed.expressions {
         match expression {
@@ -1974,14 +2077,7 @@ fn decode_computed(
 ) -> SqlResult<crate::index_expressions::Computed> {
     let mut computed = crate::index_expressions::Computed::default();
     let parts = reader.byte()?;
-    let known = COMPUTED_EXPRESSIONS
-        | COMPUTED_PREDICATE
-        | COMPUTED_INCLUDED
-        | COMPUTED_OPERATORS
-        | COMPUTED_DEFERRABLE
-        | COMPUTED_INITIALLY_DEFERRED
-        | COMPUTED_PRIMARY;
-    if parts == 0 || parts & !known != 0 {
+    if parts == 0 {
         return Err(reader.damaged());
     }
     computed.deferral = match (parts & COMPUTED_DEFERRABLE != 0, parts & COMPUTED_INITIALLY_DEFERRED != 0) {
@@ -1991,6 +2087,7 @@ fn decode_computed(
         (false, true) => return Err(reader.damaged()),
     };
     computed.primary = parts & COMPUTED_PRIMARY != 0;
+    computed.without_overlaps = parts & COMPUTED_WITHOUT_OVERLAPS != 0;
     if parts & COMPUTED_EXPRESSIONS != 0 {
         for _ in 0..width {
             computed.expressions.push(match reader.byte()? {

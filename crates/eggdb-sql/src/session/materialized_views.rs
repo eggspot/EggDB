@@ -39,6 +39,7 @@ fn action_refused_on_view(action: &AlterAction) -> Option<&'static str> {
         AlterAction::AddIdentity { .. } => "ALTER COLUMN ... ADD IDENTITY",
         AlterAction::AddConstraint(_) => "ADD CONSTRAINT",
         AlterAction::DropConstraint { .. } => "DROP CONSTRAINT",
+        AlterAction::AlterConstraint { .. } => "ALTER CONSTRAINT",
         AlterAction::ValidateConstraint(_) => "VALIDATE CONSTRAINT",
         AlterAction::AttachPartition { .. } => "ATTACH PARTITION",
         AlterAction::DetachPartition(_) => "DETACH PARTITION",

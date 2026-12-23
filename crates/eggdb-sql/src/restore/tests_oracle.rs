@@ -1058,18 +1058,27 @@ ALTER TABLE emp ADD (email2 VARCHAR2(5) CONSTRAINT emp_e2_ck CHECK (email2 IS NO
     assert!(report.succeeded(), "{report:?}");
     assert_eq!(report.tables, 4);
     assert_eq!(report.rows, 3);
-    assert_eq!(report.constraints, 3, "{report:?}");
+    assert_eq!(report.constraints, 5, "{report:?}");
     let mut objects: Vec<&str> = report
         .differences
         .iter()
         .map(|difference| difference.object.as_str())
         .collect();
     objects.sort_unstable();
-    assert_eq!(
-        objects,
-        vec!["emp.emp_e2_ck", "t.t_qty_ck", "t_p_fk", "w.id"]
-    );
+    assert_eq!(objects, vec!["t_p_fk", "w.id"]);
     let mut session = Session::with_dialect(&store, Dialect::Oracle);
+    let mut states = Vec::new();
+    session
+        .execute(
+            "SELECT constraint_name || ' ' || status || ' ' || validated FROM user_constraints
+             WHERE constraint_name IN ('T_QTY_CK', 'EMP_E2_CK') ORDER BY constraint_name",
+            &mut |result| states.extend(result.rows.iter().map(|row| row[0].to_text().unwrap_or_default())),
+        )
+        .unwrap();
+    assert_eq!(
+        states,
+        vec!["EMP_E2_CK DISABLED NOT VALIDATED", "T_QTY_CK DISABLED NOT VALIDATED"]
+    );
     session
         .execute("INSERT INTO t (qty) VALUES (4)", &mut |_| {})
         .unwrap();

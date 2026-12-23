@@ -1606,7 +1606,9 @@ fn constraint_rows(scope: &Scope<'_>, object: &SqlServerObject) -> Vec<Vec<Value
                 else {
                     continue;
                 };
+                let enabled = if table.is_enforced(&constraint.name) { "Enabled" } else { "Disabled" };
                 match source {
+                    ConstraintSource::NotNull(_) => {}
                     ConstraintSource::Primary => rows.push(not_applicable_row(
                         "PRIMARY KEY (clustered)".to_owned(),
                         &constraint.name,
@@ -1639,7 +1641,7 @@ fn constraint_rows(scope: &Scope<'_>, object: &SqlServerObject) -> Vec<Vec<Value
                             text(&constraint.name),
                             text("(n/a)"),
                             text("(n/a)"),
-                            text("Enabled"),
+                            text(enabled),
                             text("Is_For_Replication"),
                             text(&definition),
                         ]);
@@ -1655,7 +1657,7 @@ fn constraint_rows(scope: &Scope<'_>, object: &SqlServerObject) -> Vec<Vec<Value
                             text(&constraint.name),
                             text(action_name(facts.key.on_delete)),
                             text(action_name(facts.key.on_update)),
-                            text("Enabled"),
+                            text(enabled),
                             text("Is_For_Replication"),
                             text(&column_names(&facts.key.columns)),
                         ]);

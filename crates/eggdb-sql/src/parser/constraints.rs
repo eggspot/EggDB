@@ -1,6 +1,6 @@
 use super::Parser;
 use crate::ast::{
-    AlterAction, AlterSequence, AlterTable, ColumnDefinition, ColumnPlacement, ConstraintKind,
+    AlterAction, AlterSequence, AlterTable, ColumnDefinition, ColumnPlacement, ConstraintChange, ConstraintKind,
     ConstraintSpec, CreateSequence, EngineColumnOption, ForeignKeySpec, Name, ReferentialAction, SequenceOptions,
     Statement,
 };
@@ -17,6 +17,9 @@ pub(super) struct ConstraintTail {
     pub(super) no_inherit: bool,
     pub(super) deferrable: Option<bool>,
     pub(super) initially_deferred: bool,
+    /// Whether any word about when the constraint is checked is written.
+    pub(super) states_deferral: bool,
+    pub(super) enforced: Option<bool>,
 }
 
 impl ConstraintTail {
@@ -39,6 +42,16 @@ impl ConstraintTail {
             _ => Deferral::NotDeferrable,
         }
     }
+}
+
+/// Refuses `[NOT] ENFORCED` on a constraint that is always enforced.
+pub(super) fn never_unenforced(constraint: &str, enforced: Option<bool>, position: usize) -> SqlError {
+    let words = if enforced == Some(true) { "ENFORCED" } else { "NOT ENFORCED" };
+    SqlError::new(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        format!("{constraint} constraints cannot be marked {words}"),
+    )
+    .at(position)
 }
 
 pub(super) enum PostgresqlIdentity {
@@ -138,7 +151,71 @@ const MAX_ALTER_ACTIONS: usize = 1024;
 
 impl Parser<'_> {
     pub(super) fn at_table_constraint(&self) -> bool {
-        self.is_word("check") || self.is_word("foreign")
+        self.is_word("check")
+            || self.is_word("foreign")
+            || (self.postgresql() && self.is_word("not") && self.is_word_at(1, "null"))
+    }
+
+    /// The columns of a key written `(a, b WITHOUT OVERLAPS)`; `None` when the list ahead has no
+    /// such last column.
+    pub(super) fn columns_without_overlaps(&mut self) -> SqlResult<Option<Vec<Name>>> {
+        if !self.postgresql() || self.peek_kind() != &TokenKind::LeftParen {
+            return Ok(None);
+        }
+        let list = self.tokens.get(self.at..).unwrap_or_default();
+        let end = list
+            .iter()
+            .position(|token| token.kind == TokenKind::RightParen)
+            .unwrap_or_default();
+        if end < 3 || !self.is_word_at(end - 2, "without") || !self.is_word_at(end - 1, "overlaps") {
+            return Ok(None);
+        }
+        let position = self.position();
+        self.expect(&TokenKind::LeftParen)?;
+        let mut names = vec![self.name()?];
+        while self.take(&TokenKind::Comma) {
+            names.push(self.name()?);
+        }
+        self.expect_word("without")?;
+        self.expect_word("overlaps")?;
+        self.expect(&TokenKind::RightParen)?;
+        if names.len() < 2 {
+            return Err(SqlError::syntax(
+                "constraint using WITHOUT OVERLAPS needs at least two columns",
+                position,
+            ));
+        }
+        Ok(Some(names))
+    }
+
+    /// The columns of a foreign key or of the key it references, and whether the last is `PERIOD`.
+    fn columns_with_period(&mut self) -> SqlResult<(Vec<Name>, bool)> {
+        self.expect(&TokenKind::LeftParen)?;
+        let mut names = vec![self.name()?];
+        let mut period = false;
+        while !period && self.take(&TokenKind::Comma) {
+            period = self.postgresql()
+                && self.is_word("period")
+                && !matches!(self.peek_kind_at(1), TokenKind::Comma | TokenKind::RightParen);
+            if period {
+                self.at += 1;
+            }
+            names.push(self.name()?);
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok((names, period))
+    }
+
+    /// Refuses a key that is disabled, and forgets that a key's rows aren't checked again: the
+    /// index that holds a key always covers every row.
+    fn settle_key_tail(&self, tail: &mut ConstraintTail) -> SqlResult<()> {
+        if tail.enforced == Some(false) {
+            return Err(self.not_supported("disabled constraints"));
+        }
+        if self.oracle() {
+            tail.not_valid = false;
+        }
+        Ok(())
     }
 
     pub(super) fn table_constraint_body(
@@ -148,6 +225,7 @@ impl Parser<'_> {
     ) -> SqlResult<ConstraintSpec> {
         let mut included = Vec::new();
         let mut deferral = Deferral::default();
+        let mut without_overlaps = false;
         if self.at_constraint_using_index() {
             return self.constraint_using_index(name, position);
         }
@@ -158,15 +236,24 @@ impl Parser<'_> {
             if self.mysql() && self.peek_kind() != &TokenKind::LeftParen {
                 self.name()?;
             }
-            let columns = self.name_list()?;
+            let (columns, period) = self.columns_with_period()?;
             self.expect_word("references")?;
-            ConstraintKind::ForeignKey(self.references_body(columns)?)
+            let mut key = self.references_body(columns)?;
+            key.period = period;
+            ConstraintKind::ForeignKey(key)
+        } else if self.postgresql() && self.take_word("not") {
+            self.expect_word("null")?;
+            ConstraintKind::NotNull(self.name()?)
         } else if self.take_word("primary") {
             self.expect_word("key")?;
             if self.mysql() && self.take_word("using") {
                 self.label()?;
             }
-            let columns = if self.sqlserver() {
+            let periods_apart = self.columns_without_overlaps()?;
+            without_overlaps = periods_apart.is_some();
+            let columns = if let Some(columns) = periods_apart {
+                columns
+            } else if self.sqlserver() {
                 self.sqlserver_key_columns()?
             } else {
                 self.index_column_list(true)?
@@ -176,11 +263,12 @@ impl Parser<'_> {
             ConstraintKind::PrimaryKey(columns)
         } else if self.is_word("unique") {
             let spec = self.unique_constraint(None, position)?;
-            let tail = if self.oracle() {
+            let mut tail = if self.oracle() {
                 self.constraint_tail()?
             } else {
                 ConstraintTail::default()
             };
+            self.settle_key_tail(&mut tail)?;
             return Ok(ConstraintSpec {
                 name: name.or(spec.name),
                 kind: ConstraintKind::Unique(spec.columns),
@@ -189,6 +277,8 @@ impl Parser<'_> {
                 using_index: tail.using_index,
                 not_valid: tail.not_valid,
                 no_inherit: tail.no_inherit,
+                not_enforced: false,
+                without_overlaps: spec.computed.without_overlaps,
                 nulls_not_distinct: spec.nulls_not_distinct,
                 deferral: spec.computed.deferral,
                 included: spec.computed.included,
@@ -198,9 +288,27 @@ impl Parser<'_> {
         } else {
             return Err(self.unexpected());
         };
-        let tail = self.constraint_tail()?;
+        let tail_position = self.position();
+        let mut tail = self.constraint_tail()?;
         let mut kind = kind;
         tail.apply_to(&mut kind);
+        match &kind {
+            ConstraintKind::NotNull(_) if tail.enforced.is_some() => {
+                return Err(never_unenforced("NOT NULL", tail.enforced, tail_position));
+            }
+            ConstraintKind::NotNull(_) if tail.states_deferral => {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "NOT NULL constraints cannot be marked DEFERRABLE",
+                )
+                .at(tail_position));
+            }
+            ConstraintKind::ForeignKey(_) if self.mysql() && tail.enforced.is_some() => {
+                return Err(SqlError::syntax("syntax error at or near \"ENFORCED\"", tail_position));
+            }
+            ConstraintKind::PrimaryKey(_) | ConstraintKind::Exclude(_) => self.settle_key_tail(&mut tail)?,
+            _ => {}
+        }
         Ok(ConstraintSpec {
             name,
             kind,
@@ -209,6 +317,8 @@ impl Parser<'_> {
             using_index: tail.using_index,
             not_valid: tail.not_valid,
             no_inherit: tail.no_inherit,
+            not_enforced: tail.enforced == Some(false),
+            without_overlaps,
             nulls_not_distinct: false,
             included,
             deferral,
@@ -230,6 +340,9 @@ impl Parser<'_> {
                 )
                 .at(position));
             }
+        }
+        if tail.enforced.is_some() {
+            return Err(never_unenforced(constraint, tail.enforced, position));
         }
         Ok(tail.deferral())
     }
@@ -261,6 +374,8 @@ impl Parser<'_> {
             using_index: Some(index),
             not_valid: false,
             no_inherit: false,
+            not_enforced: false,
+            without_overlaps: false,
             nulls_not_distinct: false,
             included: Vec::new(),
             deferral: self.key_deferral(shown)?,
@@ -273,9 +388,12 @@ impl Parser<'_> {
             if self.is_word("not") && self.is_word_at(1, "deferrable") {
                 self.at += 2;
                 tail.deferrable = Some(false);
+                tail.states_deferral = true;
             } else if self.take_word("deferrable") {
                 tail.deferrable = Some(true);
+                tail.states_deferral = true;
             } else if self.take_word("initially") {
+                tail.states_deferral = true;
                 if self.take_word("deferred") {
                     tail.initially_deferred = true;
                 } else {
@@ -289,9 +407,17 @@ impl Parser<'_> {
             } else if self.is_word("no") && self.is_word_at(1, "inherit") {
                 self.at += 2;
                 tail.no_inherit = true;
-            } else if self.mysql() && self.take_word("enforced") {
-            } else if self.mysql() && self.is_word("not") && self.is_word_at(1, "enforced") {
-                return Err(self.not_supported("NOT ENFORCED constraints"));
+            } else if (self.postgresql() || self.mysql())
+                && (self.is_word("enforced") || (self.is_word("not") && self.is_word_at(1, "enforced")))
+            {
+                if tail.enforced.is_some() {
+                    return Err(SqlError::syntax(
+                        "multiple ENFORCED/NOT ENFORCED clauses not allowed",
+                        self.position(),
+                    ));
+                }
+                tail.enforced = Some(!self.take_word("not"));
+                self.expect_word("enforced")?;
             } else if self.oracle()
                 && (self.is_word("enable")
                     || self.is_word("disable")
@@ -303,8 +429,9 @@ impl Parser<'_> {
             {
                 let states = self.oracle_constraint_state_list()?;
                 if !states.enabled {
-                    return Err(self.not_supported("disabled constraints"));
+                    tail.enforced = Some(false);
                 }
+                tail.not_valid |= !states.validated;
                 tail.using_index = states.using_index.or(tail.using_index);
             } else if self.sqlite() && self.is_word("on") && self.is_word_at(1, "conflict") {
                 self.sqlite_conflict_clause()?;
@@ -354,10 +481,11 @@ impl Parser<'_> {
 
     pub(super) fn references_body(&mut self, columns: Vec<Name>) -> SqlResult<ForeignKeySpec> {
         let parent = self.table_name()?;
-        let parent_columns = if self.peek_kind() == &TokenKind::LeftParen {
-            Some(self.name_list()?)
+        let (parent_columns, parent_period) = if self.peek_kind() == &TokenKind::LeftParen {
+            let (columns, period) = self.columns_with_period()?;
+            (Some(columns), period)
         } else {
-            None
+            (None, false)
         };
         let mut spec = ForeignKeySpec {
             columns,
@@ -369,6 +497,8 @@ impl Parser<'_> {
             initially_deferred: false,
             match_full: false,
             delete_columns: Vec::new(),
+            period: false,
+            parent_period,
         };
         loop {
             if self.take_word("match") {
@@ -465,6 +595,8 @@ impl Parser<'_> {
             using_index: None,
             not_valid: tail.not_valid,
             no_inherit: tail.no_inherit,
+            not_enforced: tail.enforced == Some(false),
+            without_overlaps: false,
             nulls_not_distinct: false,
             included: Vec::new(),
             deferral: Deferral::default(),
@@ -804,23 +936,28 @@ impl Parser<'_> {
 
     fn sqlserver_alter_actions(&mut self, actions: &mut Vec<AlterAction>) -> SqlResult<()> {
         let checking = self.take_word("with");
-        if checking && !self.take_word("check") {
+        let checks_rows = checking && self.take_word("check");
+        if checking && !checks_rows {
             self.expect_word("nocheck")?;
         }
-        let position = self.position();
-        if self.take_word("nocheck") {
-            self.expect_word("constraint")?;
-            return Err(super::sqlserver::not_supported("NOCHECK CONSTRAINT").at(position));
-        }
-        if self.take_word("check") {
+        if self.is_word("check") || self.is_word("nocheck") {
+            let change = ConstraintChange {
+                enforced: Some(self.is_word("check")),
+                validates: checks_rows,
+                ..ConstraintChange::default()
+            };
+            self.at += 1;
             self.expect_word("constraint")?;
             if self.take_word("all") {
-                actions.push(AlterAction::Accepted);
+                actions.push(AlterAction::AlterConstraint { name: None, change });
                 return Ok(());
             }
             loop {
                 check_action_count(actions)?;
-                actions.push(AlterAction::EnableConstraint(self.name()?));
+                actions.push(AlterAction::AlterConstraint {
+                    name: Some(self.name()?),
+                    change,
+                });
                 if !self.take(&TokenKind::Comma) {
                     return Ok(());
                 }
@@ -828,13 +965,22 @@ impl Parser<'_> {
         }
         if checking || self.is_word("add") {
             self.expect_word("add")?;
+            let first = actions.len();
             loop {
                 check_action_count(actions)?;
                 self.sqlserver_add_item(actions)?;
                 if !self.take(&TokenKind::Comma) {
-                    return Ok(());
+                    break;
                 }
             }
+            for action in actions.iter_mut().skip(first) {
+                if let AlterAction::AddConstraint(spec) = action
+                    && matches!(spec.kind, ConstraintKind::Check { .. } | ConstraintKind::ForeignKey(_))
+                {
+                    spec.not_valid = checking && !checks_rows;
+                }
+            }
+            return Ok(());
         }
         if self.take_word("drop") {
             return self.sqlserver_drop_items(actions);
@@ -954,6 +1100,10 @@ impl Parser<'_> {
         }
         if self.take_word("drop") {
             return self.drop_action(actions, position);
+        }
+        if self.at_constraint_change() {
+            actions.push(self.constraint_change()?);
+            return Ok(());
         }
         if (self.postgresql() || self.mysql()) && self.take_word("alter") {
             self.take_word("column");
@@ -1102,6 +1252,13 @@ impl Parser<'_> {
             actions.push(AlterAction::Accepted);
             return Ok(());
         }
+        if self.oracle()
+            && (self.is_word("enable") || self.is_word("disable") || self.is_word("modify"))
+            && let Some(change) = self.oracle_constraint_change()?
+        {
+            actions.push(change);
+            return Ok(());
+        }
         if self.oracle() && self.take_word("modify") {
             let parenthesized = self.take(&TokenKind::LeftParen);
             loop {
@@ -1119,8 +1276,81 @@ impl Parser<'_> {
         Err(self.unexpected())
     }
 
+    fn at_constraint_change(&self) -> bool {
+        self.is_word("alter")
+            && ((self.postgresql() && self.is_word_at(1, "constraint"))
+                || (self.mysql() && (self.is_word_at(1, "constraint") || self.is_word_at(1, "check"))))
+    }
+
+    /// `ALTER CONSTRAINT name ...`, or MySQL's `ALTER {CONSTRAINT | CHECK} name [NOT] ENFORCED`.
+    fn constraint_change(&mut self) -> SqlResult<AlterAction> {
+        self.at += 2;
+        let name = Some(self.name()?);
+        if self.mysql() {
+            let enforced = Some(!self.take_word("not"));
+            self.expect_word("enforced")?;
+            return Ok(AlterAction::AlterConstraint {
+                name,
+                change: ConstraintChange {
+                    enforced,
+                    validates: true,
+                    ..ConstraintChange::default()
+                },
+            });
+        }
+        let position = self.position();
+        let tail = self.constraint_tail()?;
+        if tail.not_valid {
+            return Err(SqlError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "constraints cannot be altered to be NOT VALID",
+            )
+            .at(position));
+        }
+        let inherited = (tail.no_inherit || self.take_word("inherit")).then_some(!tail.no_inherit);
+        Ok(AlterAction::AlterConstraint {
+            name,
+            change: ConstraintChange {
+                deferral: tail.states_deferral.then(|| tail.deferral()),
+                enforced: tail.enforced,
+                validates: true,
+                inherited,
+            },
+        })
+    }
+
+    /// `{ENABLE | DISABLE} [VALIDATE | NOVALIDATE] CONSTRAINT name`, or `MODIFY CONSTRAINT name`
+    /// with the same words after it. `None` when the statement changes something else.
+    fn oracle_constraint_change(&mut self) -> SqlResult<Option<AlterAction>> {
+        let modifies = self.is_word("modify");
+        let state = usize::from(!modifies && (self.is_word_at(1, "validate") || self.is_word_at(1, "novalidate")));
+        if !self.is_word_at(1 + state, "constraint") {
+            return Ok(None);
+        }
+        let before = if modifies {
+            self.at += 1;
+            None
+        } else {
+            Some(self.oracle_constraint_state_list()?)
+        };
+        self.expect_word("constraint")?;
+        let name = Some(self.name()?);
+        let after = self.oracle_constraint_state_list()?;
+        self.take_word("cascade");
+        let states = before.unwrap_or(after);
+        Ok(Some(AlterAction::AlterConstraint {
+            name,
+            change: ConstraintChange {
+                enforced: Some(states.enabled),
+                validates: states.validated,
+                ..ConstraintChange::default()
+            },
+        }))
+    }
+
     fn oracle_modify(&mut self, column: Name, actions: &mut Vec<AlterAction>) -> SqlResult<()> {
         let mut changed = false;
+        let mut given = None;
         if !self.is_word("default")
             && !self.is_word("not")
             && !self.is_word("null")
@@ -1146,14 +1376,23 @@ impl Parser<'_> {
                     default: Some((expr, source)),
                 });
             } else if self.take_word("constraint") {
-                self.name()?;
+                given = Some(self.name()?);
                 continue;
             } else if self.take_word("not") {
                 self.expect_word("null")?;
-                let enabled = self.oracle_constraint_states()?;
-                actions.push(AlterAction::SetNotNull {
-                    column: column.clone(),
-                    not_null: enabled,
+                let states = self.oracle_constraint_state_list()?;
+                let named = given.take();
+                actions.push(if states.enabled && (named.is_some() || !states.validated) {
+                    AlterAction::AddConstraint(ConstraintSpec {
+                        name: named,
+                        not_valid: !states.validated,
+                        ..crate::not_null_constraints::named("", column.clone(), false)
+                    })
+                } else {
+                    AlterAction::SetNotNull {
+                        column: column.clone(),
+                        not_null: states.enabled,
+                    }
                 });
             } else if self.take_word("null") {
                 self.oracle_constraint_states()?;
@@ -1236,8 +1475,8 @@ impl Parser<'_> {
         if constraint_name.is_some()
             || self.is_word("primary")
             || self.is_word("unique")
-            || self.is_word("foreign")
-            || self.is_word("check")
+            || self.at_table_constraint()
+            || self.at_exclusion_constraint()
         {
             let spec = self.table_constraint_body(constraint_name, position)?;
             actions.push(AlterAction::AddConstraint(spec));

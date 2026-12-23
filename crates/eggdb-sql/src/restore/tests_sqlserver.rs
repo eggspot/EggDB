@@ -304,6 +304,7 @@ fn the_classifier_runs_skips_or_ignores_by_leading_words() {
             default: "(getdate())".to_owned()
         })
     );
+    assert_eq!(run("ALTER TABLE [a] NOCHECK CONSTRAINT ALL"), Some(Effect::OtherDdl));
     assert_eq!(run("SET ANSI_NULLS ON"), Some(Effect::Setting));
     assert_eq!(run("SET NUMERIC_ROUNDABORT OFF"), Some(Effect::Setting));
     for (text, kind) in [
@@ -311,10 +312,6 @@ fn the_classifier_runs_skips_or_ignores_by_leading_words() {
         ("PRINT N'x'", "PRINT"),
         ("ALTER DATABASE [x] SET QUERY_STORE = ON", "ALTER DATABASE"),
         ("CREATE DATABASE [x]", "CREATE DATABASE"),
-        (
-            "ALTER TABLE [a] NOCHECK CONSTRAINT ALL",
-            "NOCHECK CONSTRAINT",
-        ),
         (
             "EXEC sys.sp_addextendedproperty @name=N'Caption', @value=N'x'",
             "extended properties",
@@ -797,37 +794,25 @@ fn a_constraint_existing_rows_violate_is_reported_and_its_check_is_a_consequence
     let script = b"CREATE TABLE [dbo].[A]([Id] [int] NOT NULL PRIMARY KEY)\nGO\nCREATE TABLE [dbo].[B]([Id] [int] NOT NULL PRIMARY KEY, [A] [int] NOT NULL)\nGO\nINSERT [dbo].[B] ([Id], [A]) VALUES (1, 7)\nGO\nALTER TABLE [dbo].[B]  WITH NOCHECK ADD  CONSTRAINT [FK_B_A] FOREIGN KEY([A])\nREFERENCES [dbo].[A] ([Id])\nGO\nALTER TABLE [dbo].[B] CHECK CONSTRAINT [FK_B_A]\nGO\nALTER TABLE [dbo].[B] ADD CONSTRAINT [DF_B_A] DEFAULT (abs(-1) + 1) FOR [A]\nGO\n";
     let report = restore(&store, script, false);
     assert_eq!(report.error, None, "{report:?}");
-    let differences: Vec<(u64, &str, &str)> = report
-        .differences
-        .iter()
-        .map(|difference| {
-            (
-                difference.line,
-                difference.object.as_str(),
-                difference.difference.as_str(),
-            )
-        })
-        .collect();
-    assert_eq!(differences.len(), 1, "{differences:?}");
-    assert_eq!(differences[0].0, 7);
-    assert_eq!(differences[0].1, "FK_B_A");
-    assert!(
-        differences[0]
-            .2
-            .starts_with("not created: existing rows violate it")
-    );
+    assert!(report.differences.is_empty(), "{:?}", report.differences);
+    assert!(report.consequences.is_empty(), "{:?}", report.consequences);
     let mut session = Session::with_dialect(&store, Dialect::SqlServer);
-    session
+    let orphan = session
         .execute("INSERT [dbo].[B] ([Id]) VALUES (2)", &mut |_| {})
+        .unwrap_err();
+    assert_eq!(orphan.vendor_code(), Some(547), "{orphan}");
+    session
+        .execute("INSERT [dbo].[A] ([Id]) VALUES (2); INSERT [dbo].[B] ([Id]) VALUES (2)", &mut |_| {})
         .unwrap();
     assert_eq!(session.close(), Ok(false));
     assert_eq!(
         query(&store, "SELECT a FROM b WHERE id = 2"),
         "a\n2\nSELECT 1"
     );
-    assert_eq!(report.consequences.len(), 1);
-    assert_eq!(report.consequences[0].line, 10);
-    assert_eq!(report.consequences[0].uses, "constraint FK_B_A");
+    assert_eq!(
+        query(&store, "SELECT convalidated, conenforced FROM pg_constraint WHERE conname = 'FK_B_A'"),
+        "convalidated|conenforced\nf|t\nSELECT 1"
+    );
 }
 
 #[test]

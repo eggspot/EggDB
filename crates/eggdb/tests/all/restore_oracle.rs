@@ -793,13 +793,12 @@ fn sql_plus_statement_rules_and_connect_are_followed_and_secrets_never_shown() {
         "\"command\":\"CONNECT SCOTT\"",
         "\"reason\":\"not run (ended by .)\"",
         "\"reason\":\"not run: no ; or / at the end of the script\"",
-        "\"difference\":\"existing rows are checked here; Oracle's NOVALIDATE doesn't check them\"",
-        "\"difference\":\"not created: existing rows violate it",
         "\"difference\":\"kept enforced: EggDB doesn't disable keys\"",
         "\"object\":\"ROLLBACK\"",
     ] {
         assert!(all.contains(part), "{part:?} in\n{all}");
     }
+    assert!(!all.contains("existing rows"), "{all}");
     assert!(!all.contains("tiger"), "{all}");
     assert!(!all.contains("hunter2"), "{all}");
     let db = Database::open(&target).unwrap();
@@ -810,6 +809,14 @@ fn sql_plus_statement_rules_and_connect_are_followed_and_secrets_never_shown() {
     assert_eq!(
         query(&db, Dialect::PostgreSql, "SELECT count(*) FROM once"),
         "0\n"
+    );
+    assert_eq!(
+        query(
+            &db,
+            Dialect::PostgreSql,
+            "SELECT conenforced, convalidated FROM pg_constraint WHERE conname = 'emp_boss_fk'"
+        ),
+        "t|f\n"
     );
     db.close().unwrap();
     let (output, _) = restore_script(
@@ -863,13 +870,16 @@ fn a_disabled_foreign_key_over_orphan_rows_is_listed_not_failed() {
     let still = "CREATE TABLE p (id NUMBER PRIMARY KEY);\n\
                  CREATE TABLE c (pid NUMBER, CONSTRAINT c_fk FOREIGN KEY (pid) REFERENCES p (id) DISABLE);\n\
                  INSERT INTO c VALUES (7);\n";
-    let (output, _) = restore_script(&directory, still, &[]);
+    let (output, target) = restore_script(&directory, still, &[]);
     let report = text(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{}", everything(&output));
-    assert!(
-        report.contains("disabled in the source: not created here, so not enforced"),
-        "{report}"
+    assert!(!report.contains("disabled in the source"), "{report}");
+    let db = Database::open(&target).unwrap();
+    assert_eq!(
+        query(&db, Dialect::Oracle, "SELECT status FROM user_constraints WHERE constraint_name = 'C_FK'"),
+        "DISABLED\n"
     );
+    db.close().unwrap();
 }
 
 #[test]
@@ -889,11 +899,11 @@ fn identities_column_disabled_constraints_and_a_named_using_index_restore() {
         "\"tables\":2",
         "\"rows\":4",
         "\"indexes\":1",
-        "\"object\":\"shop.tickets.tickets_code_ck\",\"difference\":\"disabled in the source: not created here, so not enforced\"",
     ] {
         assert!(report.contains(part), "{part:?} in\n{report}");
     }
     assert!(!report.contains("identity not kept"), "{report}");
+    assert!(!report.contains("disabled in the source"), "{report}");
     let db = Database::open(&target).unwrap();
     let shop = |sql: &str| {
         query(
@@ -902,6 +912,10 @@ fn identities_column_disabled_constraints_and_a_named_using_index_restore() {
             &format!("ALTER SESSION SET CURRENT_SCHEMA = SHOP; {sql}"),
         )
     };
+    assert_eq!(
+        shop("SELECT status FROM all_constraints WHERE constraint_name = 'TICKETS_CODE_CK'"),
+        "DISABLED\n"
+    );
     assert_eq!(
         shop("SELECT generation_type FROM all_tab_identity_cols WHERE table_name = 'TICKETS'"),
         "ALWAYS\n"

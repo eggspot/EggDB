@@ -252,13 +252,14 @@ impl ObjectKind {
         }
     }
 
-    pub(crate) fn of_constraint(source: ConstraintSource) -> Self {
-        match source {
+    pub(crate) fn of_constraint(source: ConstraintSource) -> Option<Self> {
+        Some(match source {
             ConstraintSource::Primary => Self::PrimaryKey,
             ConstraintSource::Unique(_) | ConstraintSource::Exclusion(_) => Self::Unique,
             ConstraintSource::Check(_) => Self::Check,
             ConstraintSource::Foreign(_) => Self::ForeignKey,
-        }
+            ConstraintSource::NotNull(_) => return None,
+        })
     }
 }
 
@@ -414,7 +415,9 @@ impl SqlServerObjects {
             let Some(owner) = snapshot.relations.get(constraint.table) else {
                 continue;
             };
-            let kind = ObjectKind::of_constraint(constraint.source);
+            let Some(kind) = ObjectKind::of_constraint(constraint.source) else {
+                continue;
+            };
             let schema_id = pending[parent].schema_id;
             pending.push(PendingObject {
                 request: OidRequest {
@@ -839,7 +842,7 @@ pub(crate) fn foreign_key_facts<'a>(
         parent
             .indexes
             .iter()
-            .position(|index| index.is_unique_key() && same(&index.columns))
+            .position(|index| index.is_referenced_key() && same(&index.columns))
             .map(IndexSource::Secondary)
     });
     Some(ForeignKeyFacts {

@@ -514,6 +514,8 @@ fn deferrable_key_of(
         using_index: None,
         not_valid: false,
         no_inherit: false,
+        not_enforced: false,
+        without_overlaps: false,
         nulls_not_distinct: false,
         included: Vec::new(),
         deferral,
@@ -2307,7 +2309,11 @@ impl<'t> Parser<'t> {
                     self.oracle_enabled_constraint()?;
                 } else if self.take_word("primary") {
                     self.expect_word("key")?;
-                    let key = if self.sqlserver() {
+                    let periods_apart = self.columns_without_overlaps()?;
+                    let without_overlaps = periods_apart.is_some();
+                    let key = if let Some(columns) = periods_apart {
+                        columns
+                    } else if self.sqlserver() {
                         self.sqlserver_key_columns()?
                     } else {
                         self.name_list()?
@@ -2315,7 +2321,7 @@ impl<'t> Parser<'t> {
                     if primary_key.is_some() {
                         return Err(multiple_primary_keys(&name, position));
                     }
-                    match self.written_primary_key(constraint, key, position)? {
+                    match self.written_primary_key(constraint, key, without_overlaps, position)? {
                         WrittenPrimaryKey::OfTheRows(name, key) => {
                             primary_key = Some((key, position));
                             primary_key_name = name;
@@ -2500,6 +2506,7 @@ impl<'t> Parser<'t> {
         &mut self,
         name: Option<Name>,
         columns: Vec<Name>,
+        without_overlaps: bool,
         position: usize,
     ) -> SqlResult<WrittenPrimaryKey> {
         let mut spec = crate::ast::ConstraintSpec {
@@ -2510,6 +2517,8 @@ impl<'t> Parser<'t> {
             using_index: None,
             not_valid: false,
             no_inherit: false,
+            not_enforced: false,
+            without_overlaps,
             nulls_not_distinct: false,
             included: self.included_columns(IndexMethod::BTree)?,
             deferral: self.key_deferral("PRIMARY KEY")?,
@@ -2557,7 +2566,11 @@ impl<'t> Parser<'t> {
             }
         }
         let nulls_not_distinct = self.nulls_distinctness()?;
-        let (columns, sort_options) = if self.sqlserver() {
+        let periods_apart = self.columns_without_overlaps()?;
+        let without_overlaps = periods_apart.is_some();
+        let (columns, sort_options) = if let Some(columns) = periods_apart {
+            (columns, SortOptions::default())
+        } else if self.sqlserver() {
             (self.sqlserver_key_columns()?, SortOptions::default())
         } else {
             let listed = self.ordered_index_column_list(true)?;
@@ -2573,7 +2586,7 @@ impl<'t> Parser<'t> {
         }
         let included = self.included_columns(IndexMethod::BTree)?;
         let deferral = self.key_deferral("UNIQUE")?;
-        Ok(IndexSpec {
+        let mut index = IndexSpec {
             name,
             unique: true,
             nulls_not_distinct,
@@ -2588,7 +2601,11 @@ impl<'t> Parser<'t> {
                 deferral,
                 ..Default::default()
             },
-        })
+        };
+        if without_overlaps {
+            index.keep_periods_apart();
+        }
+        Ok(index)
     }
 
     fn name_list(&mut self) -> SqlResult<Vec<Name>> {
@@ -2716,7 +2733,20 @@ impl<'t> Parser<'t> {
                 self.oracle_enabled_constraint()?;
             } else if self.take_word("not") {
                 self.expect_word("null")?;
-                column.not_null = !self.oracle() || self.oracle_constraint_states()?;
+                let states = self.oracle().then(|| self.oracle_constraint_state_list()).transpose()?;
+                column.not_null = states.is_none_or(|states| states.enabled);
+                let no_inherit = self.postgresql() && self.is_word("no") && self.is_word_at(1, "inherit");
+                if no_inherit {
+                    self.at += 2;
+                }
+                let given = constraint.filter(|_| self.postgresql() || self.oracle());
+                if column.not_null && (given.is_some() || no_inherit) {
+                    let on = column.name.clone();
+                    column.constraints.push(crate::ast::ConstraintSpec {
+                        name: given,
+                        ..crate::not_null_constraints::named("", on, no_inherit)
+                    });
+                }
             } else if self.take_word("null") {
                 column.not_null = false;
                 if self.oracle() {

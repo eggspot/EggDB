@@ -1049,7 +1049,7 @@ fn index_methods_orders_unique_indexes_and_identities_show_as_postgresql_16_show
             "SELECT conname, contype FROM pg_constraint \
              WHERE conrelid IN ('tickets'::regclass, 'visits'::regclass) ORDER BY 1"
         )),
-        ["tickets_pkey|p", "visits_pkey|p"]
+        ["tickets_id_not_null|n", "tickets_pkey|p", "visits_id_not_null|n", "visits_pkey|p"]
     );
     assert_eq!(
         rows_of(&last(

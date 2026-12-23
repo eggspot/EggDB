@@ -31,6 +31,18 @@ pub(crate) struct ComputedSpec {
     pub(crate) predicate: Option<ExpressionSpec>,
     pub(crate) included: Vec<Name>,
     pub(crate) operators: Vec<String>,
+    pub(crate) without_overlaps: bool,
+}
+
+/// The operators of a key whose last column, a range, is `WITHOUT OVERLAPS`.
+pub(crate) fn operators_without_overlaps(columns: usize) -> Vec<String> {
+    let mut operators = vec!["=".to_owned(); columns.saturating_sub(1)];
+    operators.push("&&".to_owned());
+    operators
+}
+
+pub(crate) fn keeps_periods_apart(operators: &[String]) -> bool {
+    operators.len() > 1 && *operators == operators_without_overlaps(operators.len())
 }
 
 impl ComputedSpec {
@@ -97,6 +109,9 @@ pub(crate) struct Computed {
     /// Whether the index backs the table's primary key. The rows then keep a hidden key of their
     /// own: the primary key is deferrable, or has included columns.
     pub(crate) primary: bool,
+    /// Whether the index backs a primary key or unique constraint whose last column is
+    /// `WITHOUT OVERLAPS`.
+    pub(crate) without_overlaps: bool,
 }
 
 /// `expr` with no positions and no table names, so two spellings of one expression are equal.
@@ -263,6 +278,12 @@ impl IndexDefinition {
     /// Whether the index makes its columns a key of the table.
     pub(crate) fn is_unique_key(&self) -> bool {
         self.unique && self.is_immediate() && self.is_over_columns()
+    }
+
+    /// Whether a foreign key can reference the index's columns, the last one as a `PERIOD` when
+    /// the index keeps it `WITHOUT OVERLAPS`.
+    pub(crate) fn is_referenced_key(&self) -> bool {
+        self.is_unique_key() || (self.computed.without_overlaps && self.is_immediate())
     }
 
     /// Whether no statement ever sees two rows the index keeps apart.
@@ -495,6 +516,7 @@ pub(crate) fn computed_of(table: &TableDefinition, spec: &IndexSpec, dialect: Di
         operators: written.operators.clone(),
         deferral: written.deferral,
         primary: written.primary,
+        without_overlaps: written.without_overlaps,
     })
 }
 
@@ -559,6 +581,7 @@ pub(crate) fn computed_spec(table: &TableDefinition, index: &IndexDefinition) ->
         operators: index.computed.operators.clone(),
         deferral: index.computed.deferral,
         primary: index.computed.primary,
+        without_overlaps: index.computed.without_overlaps,
     }
 }
 
@@ -586,6 +609,7 @@ pub(crate) fn same_computed(
     left.computed.operators == right.computed.operators
         && left.computed.deferral == right.computed.deferral
         && left.computed.primary == right.computed.primary
+        && left.computed.without_overlaps == right.computed.without_overlaps
         && expressions(left) == expressions(right)
         && predicate(left) == predicate(right)
         && included(left_table, left) == included(right_table, right)

@@ -212,6 +212,7 @@ mod oracle_system_triggers;
 mod blosc;
 mod new_files;
 mod file_readers;
+mod not_null_constraints;
 mod notifications;
 mod numeric;
 mod on_update_timestamps;
@@ -446,6 +447,8 @@ mod index_tests;
 mod index_expression_tests;
 #[cfg(test)]
 mod deferrable_key_tests;
+#[cfg(test)]
+mod postgresql_18_constraint_tests;
 #[cfg(test)]
 mod postgresql_settings_tests;
 #[cfg(test)]

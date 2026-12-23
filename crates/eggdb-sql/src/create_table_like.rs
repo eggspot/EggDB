@@ -243,6 +243,7 @@ fn like_checks(
         .iter()
         .map(|check| ConstraintSpec {
             no_inherit: kept_back.contains(&check.name),
+            not_enforced: !source.is_enforced(&check.name),
             ..crate::inheritance::inherited_check(check, like.source.position)
         })
         .collect())

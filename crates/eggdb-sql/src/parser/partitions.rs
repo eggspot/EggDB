@@ -86,11 +86,16 @@ impl Parser<'_> {
                 own.indexes.push(self.unique_constraint(constraint, position)?);
             } else if self.is_word("primary") && self.is_word_at(1, "key") {
                 self.at += 2;
-                let key = self.name_list()?;
+                let periods_apart = self.columns_without_overlaps()?;
+                let without_overlaps = periods_apart.is_some();
+                let key = match periods_apart {
+                    Some(columns) => columns,
+                    None => self.name_list()?,
+                };
                 if own.primary_key.is_some() {
                     return Err(super::multiple_primary_keys(table, position));
                 }
-                match self.written_primary_key(constraint, key, position)? {
+                match self.written_primary_key(constraint, key, without_overlaps, position)? {
                     super::WrittenPrimaryKey::OfTheRows(name, key) => {
                         own.primary_key = Some((key, position));
                         own.primary_key_name = name;

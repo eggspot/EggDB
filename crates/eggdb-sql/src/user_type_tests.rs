@@ -712,7 +712,7 @@ fn not_valid_constraints_validate_later_and_constraints_rename() {
     assert_eq!(
         ok(
             &mut session,
-            "SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'amounts'::regclass"
+            "SELECT conname, convalidated FROM pg_constraint WHERE conrelid = 'amounts'::regclass AND contype = 'c'"
         ),
         "conname|convalidated\nabove_zero|t\nSELECT 1"
     );

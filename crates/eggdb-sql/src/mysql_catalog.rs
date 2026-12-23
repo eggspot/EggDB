@@ -7,7 +7,7 @@
 use crate::information_schema::{self, InformationRelation};
 use crate::pg_catalog::{CatalogColumn, CatalogSnapshot};
 use crate::types::{SqlType, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const NAME: SqlType = SqlType::Varchar(Some(64));
 const TEXT: SqlType = SqlType::Text;
@@ -595,6 +595,19 @@ fn statement_digest_rows(columns: &'static [CatalogColumn]) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// The schema, table and name of every `NOT NULL` constraint, which MySQL doesn't list.
+fn not_null_names(snapshot: &CatalogSnapshot) -> HashSet<[String; 3]> {
+    snapshot
+        .constraints
+        .iter()
+        .filter(|constraint| matches!(constraint.source, crate::pg_catalog::ConstraintSource::NotNull(_)))
+        .filter_map(|constraint| {
+            let entry = snapshot.relations.get(constraint.table)?;
+            Some([entry.schema.clone(), entry.name.clone(), constraint.name.clone()])
+        })
+        .collect()
+}
+
 fn standard_rows(snapshot: &CatalogSnapshot, relation: InformationRelation) -> Vec<NamedRow> {
     let names: Vec<&'static str> = relation
         .columns()
@@ -1057,13 +1070,13 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MySqlRelation) -> Vec<V
                 .collect()
         }
         MySqlRelation::TableConstraints => {
+            let not_nulls = not_null_names(snapshot);
             standard_rows(snapshot, InformationRelation::TableConstraints)
                 .iter()
                 .filter(|row| {
-                    text_of(row, "constraint_type").as_deref() != Some("CHECK")
-                        || !text_of(row, "constraint_name")
-                            .unwrap_or_default()
-                            .ends_with("_not_null")
+                    let written = ["constraint_schema", "table_name", "constraint_name"]
+                        .map(|column| text_of(row, column).unwrap_or_default());
+                    !not_nulls.contains(&written)
                 })
                 .map(|row| {
                     let kind = text_of(row, "constraint_type").unwrap_or_default();
@@ -1087,7 +1100,7 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MySqlRelation) -> Vec<V
                             ),
                             ("table_name", optional(text_of(row, "table_name"))),
                             ("constraint_type", Value::Text(kind)),
-                            ("enforced", text("YES")),
+                            ("enforced", optional(text_of(row, "enforced"))),
                         ],
                     )
                 })

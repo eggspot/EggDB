@@ -1079,6 +1079,9 @@ fn foreign_key_rows(snapshot: &CatalogSnapshot, objects: &SqlServerObjects) -> V
         let referenced = facts
             .referenced_relation
             .and_then(|relation| objects.relation_object(relation));
+        let table = snapshot.relations.get(object.relation).and_then(|entry| entry.table());
+        let enforced = table.is_none_or(|table| table.is_enforced(&facts.key.name));
+        let trusted = table.is_none_or(|table| table.is_validated(&facts.key.name));
         let (delete, delete_description) = referential_action(facts.key.on_delete);
         let (update, update_description) = referential_action(facts.key.on_update);
         let row = object_row(FOREIGN_KEY_COLUMNS, object)
@@ -1105,6 +1108,8 @@ fn foreign_key_rows(snapshot: &CatalogSnapshot, objects: &SqlServerObjects) -> V
                 ],
                 false,
             )
+            .set("is_disabled", bit(!enforced))
+            .set("is_not_trusted", bit(!trusted))
             .done(),
         );
     }
@@ -1249,6 +1254,8 @@ fn check_constraint_rows(
                     ],
                     false,
                 )
+                .set("is_disabled", bit(!table.is_enforced(&check.name)))
+                .set("is_not_trusted", bit(!table.is_validated(&check.name)))
                 .done(),
             )
         })

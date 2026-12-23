@@ -467,11 +467,12 @@ eggdb sql hr.db --dialect oracle -c "SELECT ename, NVL(TO_CHAR(sal, 'FM99,999.00
   `STORAGE (...)`, `TABLESPACE`, `[NO]LOGGING`, `[NO]COMPRESS`, `[NO]CACHE`, `[NO]PARALLEL`,
   `ROW MOVEMENT`, `INMEMORY`, `ORGANIZATION HEAP | INDEX` with `PCTTHRESHOLD`, `INCLUDING` and
   `OVERFLOW`, `LOB (...) STORE AS`, `COMPUTE STATISTICS`, `REVERSE`, `VISIBLE`, `ONLINE`),
-  constraint states (`ENABLE`, `VALIDATE`, `NOVALIDATE`, `RELY`, `NORELY`, `USING INDEX`),
+  constraint states of keys (`ENABLE`, `VALIDATE`, `NOVALIDATE`, `RELY`, `NORELY`, `USING INDEX`),
   `DEFAULT COLLATION`, `BEQUEATH` and `COLLATE USING_NLS_COMP | BINARY | USING_NLS_SORT`, and
   `SCALE`, `EXTEND` and `NOSHARD` on sequences are accepted with no effect; `PARTITION BY ...`
-  makes one unpartitioned table. `NOT NULL DISABLE` leaves the column nullable; other disabled
-  constraints are `ORA-03001`. `ALTER TABLE t ADD (column, CONSTRAINT ..., ...)` applies each
+  makes one unpartitioned table. `NOT NULL DISABLE` leaves the column nullable; a check or
+  foreign key marked `DISABLE` is kept and not enforced, `ENABLE NOVALIDATE` enforces it without
+  checking the rows there are, and a disabled key is `ORA-03001`. `ALTER TABLE t ADD (column, CONSTRAINT ..., ...)` applies each
   element in order, and `MODIFY (c CONSTRAINT n NOT NULL ENABLE)` works. A primary key named
   like an index of its table on the same columns takes that index over (the separate index is
   gone, and dropping the key later drops it), a unique constraint named like such a unique index
@@ -2884,6 +2885,7 @@ Roles can also log in through a directory or an identity provider (D185). Give `
 ```
 # user   method  settings
 alice    ldap    server=ldap.example.org:389 prefix=uid= suffix=,ou=people,dc=example,dc=org
+bob      oauth   jwks=provider-keys.json issuer=https://login.example.org audience=eggdb discovery=https://login.example.org/.well-known/openid-configuration scope=openid
 all      jwt     jwks=provider-keys.json issuer=https://login.example.org audience=eggdb user_claim=preferred_username
 mallory  reject
 ```
@@ -2891,8 +2893,21 @@ mallory  reject
 The first line naming a user (or `all`) decides; users no line names use their stored password.
 LDAP checks the password with a simple bind; `jwt` takes an OpenID Connect token as the password
 and checks its signature against the key set file, its issuer, audience and expiry, and that it
-names the user. Both need an encrypted connection (`sslmode=require`) or the local socket, and the
-user must exist as a role with `LOGIN`.
+names the user. All of them need an encrypted connection (`sslmode=require`) or the local socket, and
+the user must exist as a role with `LOGIN`.
+
+`oauth` is PostgreSQL 18's sign-in through the browser: the token is checked as `jwt` checks it, but
+it comes through SASL's `OAUTHBEARER`. A client without one is told the `discovery` document and the
+`scope` (`openid` when not written) to ask for, gets a token there, and connects again with it.
+With psql, name the same issuer and a client the provider knows, then open the address it prints and
+enter its code:
+
+```
+psql "host=db.example.org user=bob dbname=shop sslmode=require oauth_issuer=https://login.example.org oauth_client_id=psql"
+```
+
+`user_claim` picks the claim that must equal the role's name (`sub` when not written), and `leeway`
+the seconds of clock difference allowed (60).
 
 ## Statistics: `ANALYZE` and approximate counts
 - `ANALYZE [table, ...]` (PostgreSQL and SQLite), `ANALYZE TABLE t, ...` (MySQL, which answers
@@ -3358,6 +3373,11 @@ and `CHECK constraint failed: name` (an unnamed check is named by its text); MyS
   ...`: existing rows are checked first (`could not create unique index "t_pkey"`, `check
   constraint "c" of relation "t" is violated by some row`). `DROP CONSTRAINT [IF EXISTS] name
   [CASCADE | RESTRICT]` drops a check, foreign key, unique constraint or the primary key.
+- `ADD [CONSTRAINT name] NOT NULL column [NO INHERIT] [NOT VALID]`, `VALIDATE CONSTRAINT`, `RENAME
+  CONSTRAINT` and `DROP CONSTRAINT` work on a column's `NOT NULL` as on any constraint (see
+  "Constraints with names, periods and enforcement").
+- `ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY DEFERRED | IMMEDIATE] [[NOT] ENFORCED]` changes a
+  foreign key, and `ALTER CONSTRAINT name [NO] INHERIT` a `NOT NULL`.
 - A check or foreign key added with `NOT VALID` skips the existing rows and holds for new and
   changed ones; `pg_constraint.convalidated` is false and `pg_get_constraintdef` ends with `NOT
   VALID`. `VALIDATE CONSTRAINT name` checks the existing rows (the same `23514` or `23503` as
@@ -3382,6 +3402,41 @@ name` and `DROP PRIMARY KEY`.
 `DROP COLUMN`, `TYPE` and adding or dropping a primary key rebuild the table's rows and indexes a
 thousand rows at a time within the statement's transaction; `ADD COLUMN` with a default rewrites
 the rows in place; the other actions change only the definition (D114).
+
+## Constraints with names, periods and enforcement
+
+What PostgreSQL 18 added to constraints, and what the other dialects say for the same things:
+
+```sql
+CREATE TABLE rooms (id integer, open daterange,
+                    PRIMARY KEY (id, open WITHOUT OVERLAPS));
+CREATE TABLE bookings (id integer PRIMARY KEY, room integer, stay daterange,
+                       note text CONSTRAINT always_noted NOT NULL NO INHERIT,
+                       CHECK (upper(stay) > lower(stay)) NOT ENFORCED,
+                       FOREIGN KEY (room, PERIOD stay) REFERENCES rooms (id, PERIOD open));
+```
+
+- **`WITHOUT OVERLAPS`** on the last column of a `PRIMARY KEY` or `UNIQUE`, a range or multirange, lets
+  rows share the other columns as long as those ranges don't meet (`23P01` when they do). There must
+  be another column, and an empty range is refused (`23514`).
+- **`PERIOD`** on the last column of a foreign key asks that the rows of the referenced table together
+  cover the whole range; they may be several rows next to each other. Changing or deleting one of
+  those rows is refused only when it leaves part of a referencing range uncovered. Both sides must
+  write `PERIOD`, and the only action is `NO ACTION`.
+- **`NOT ENFORCED`** keeps a check or foreign key in the catalogs and checks no row against it.
+  `ALTER CONSTRAINT name ENFORCED` checks the rows and enforces a foreign key from then on. MySQL's
+  `CHECK (...) NOT ENFORCED` and `ALTER CHECK name [NOT] ENFORCED`, SQL Server's `NOCHECK CONSTRAINT name |
+  ALL` and `[WITH CHECK] CHECK CONSTRAINT`, and Oracle's `DISABLE | ENABLE [NOVALIDATE] CONSTRAINT` do the
+  same. Keys are always enforced (Oracle's `DISABLE PRIMARY KEY` is `ORA-03001`).
+- **`NOT NULL`** is a constraint with a name: the one given, or `<table>_<column>_not_null`. It is
+  listed in `pg_constraint` (`contype` `n`), and can be renamed, dropped by name, kept from inheriting
+  (`NO INHERIT`), and added without checking the rows the table has (`NOT VALID`) until `VALIDATE
+  CONSTRAINT` checks them. A primary key needs its columns' `NOT NULL` to be valid and inherited
+  (`55000`).
+
+`pg_constraint` shows these as `conenforced`, `convalidated`, `conperiod` and `connoinherit`,
+SQL Server's `sys.check_constraints` and `sys.foreign_keys` as `is_disabled` and `is_not_trusted`, and
+Oracle's `USER_CONSTRAINTS` as `STATUS` and `VALIDATED`. `eggdb dump` writes them all.
 
 ## Generated columns
 
@@ -3429,10 +3484,10 @@ would; the catalogs still name it virtual.
   (`0A000`, as in PostgreSQL 18).
 - **ALTER TABLE.** `ADD COLUMN ... GENERATED ALWAYS AS (...)` computes the value of every
   existing row (SQLite refuses a `STORED` one, `Cannot add a STORED column`). PostgreSQL's
-  `ALTER COLUMN c SET EXPRESSION AS (expr)` recomputes every row and the column's indexes
-  (`0A000` for a column in the primary key or a unique index), and `DROP EXPRESSION [IF EXISTS]`
-  keeps the values and makes the column an ordinary one (`55000` when it is not generated)
-  (D385). Renaming a column
+  `ALTER COLUMN c SET EXPRESSION AS (expr)` recomputes every row and the column's indexes and
+  keys (`23505` when two rows get the same key), and `DROP EXPRESSION [IF EXISTS]`
+  keeps the values and makes the column an ordinary one (`55000` when it is not generated,
+  `0A000` for a virtual column). Renaming a column
   rewrites the expressions that read it. Dropping a column a generated column reads fails:
   PostgreSQL's `2BP01` (`cannot drop column a of table t because other objects depend on it`),
   with `CASCADE` dropping the generated column too; MySQL's 3108, SQL Server's 5074, Oracle's
@@ -5824,8 +5879,8 @@ they are read-only (`42501`). What the rows say:
   keys), `referential_constraints` (`match_option` `NONE`, PostgreSQL's rule names),
   `constraint_column_usage` (a foreign key's referenced columns; a check constraint's columns
   are the ones its text names) and `check_constraints` (the clause as `pg_get_constraintdef`
-  shows it). As in PostgreSQL 17, every `NOT NULL` column is also a `CHECK` constraint named
-  `<schema oid>_<table oid>_<column number>_not_null` whose clause is `<column> IS NOT NULL`.
+  shows it). As in PostgreSQL 18, every `NOT NULL` column is also a `CHECK` constraint, under the
+  name of its `NOT NULL` constraint, whose clause is `<column> IS NOT NULL`.
 - `views` gives the stored text of each view and `check_option` `NONE`; `sequences` each
   sequence's type, bounds, increment and cycle; `schemata` each schema with its owner.
 - `routines` and `parameters` list your functions and procedures and what they take.
@@ -5916,7 +5971,10 @@ little-endian type OID; a column's own type is never a domain), then the columns
 the domain's base type) and the constraint statuses (count; each a constraint's name, ascending,
 naming a check or foreign key of the table, and a flag byte, never `0`: `1` not validated, `2`
 initially deferred, only for a `DEFERRABLE` foreign key, `4` a `MATCH FULL` foreign key, `8` an `ON
-DELETE SET` that lists columns: a count and each one's place in the key follow as varints). In rows, an enum value is tag `24` and
+DELETE SET` that lists columns: a count and each one's place in the key follow as varints, `16` a
+constraint that is not enforced, always with `1`, `32` a foreign key whose last column is a `PERIOD`, `64`
+a `NOT NULL` constraint: the name of its column follows, and the constraint's own name is that of no
+check or foreign key, `128` a `NOT NULL` constraint that is not inherited). In rows, an enum value is tag `24` and
 its label's sort order as a 64-bit float, a composite value tag `25` (field count, a byte `1` when
 field names follow, the names, then each field as a nested value), a range tag `26` (a flag byte,
 `1` empty, `2`/`4` lower bound present/inclusive, `8`/`16` upper bound present/inclusive, then
@@ -6662,10 +6720,10 @@ Transact-SQL reference, never SQL Server's software) and D122 list these:
   and `CLUSTERED` on a secondary index are accepted without effect; a non-unique filtered index
   covers every row, and a unique one is accepted only for a `col IS NOT NULL` filter on its key
   (EggDB's unique indexes already allow many NULLs); `COLLATE` names are accepted, but text
-  still compares by code point; `WITH NOCHECK ADD` still checks the existing rows; `ADD DEFAULT
+  still compares by code point; `WITH NOCHECK ADD` leaves the existing rows unchecked and the constraint untrusted; `ADD DEFAULT
   ... FOR` does not keep the constraint's name; `TOP (100) PERCENT ... ORDER BY` in a view reads
-  as neither, as Microsoft documents that the `ORDER BY` there only picks `TOP`'s rows; `NOCHECK
-  CONSTRAINT`, `IGNORE_DUP_KEY = ON`, FILESTREAM, sparse, masked, encrypted, memory-optimized and
+  as neither, as Microsoft documents that the `ORDER BY` there only picks `TOP`'s rows;
+  `IGNORE_DUP_KEY = ON`, FILESTREAM, sparse, masked, encrypted, memory-optimized and
   temporal tables are Msg 40517.
 
 ## Next parts (roadmap)

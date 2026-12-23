@@ -439,6 +439,46 @@ pub(crate) fn aggregate(intersect: bool, values: Vec<Value>) -> SqlResult<Value>
     normalized(found.oid, ranges).map(self::value)
 }
 
+/// Whether the periods in `held` together cover `period`: ranges or multiranges of one type. An
+/// empty period is never covered.
+pub(crate) fn covers(held: &[Value], period: &Value) -> SqlResult<bool> {
+    let mut ranges = Vec::new();
+    for value in held {
+        match (range_of(value), multirange_of(value)) {
+            (Some(range), _) => ranges.push(range.clone()),
+            (None, Some(multirange)) => ranges.extend(multirange.ranges.iter().cloned()),
+            (None, None) => {}
+        }
+    }
+    let union = normalized(0, ranges)?;
+    let is_covered = |range: &RangeValue| union.ranges.iter().any(|holder| contains_range(holder, range));
+    Ok(match (range_of(period), multirange_of(period)) {
+        (Some(range), _) => range.bounds.is_some() && is_covered(range),
+        (None, Some(multirange)) => !multirange.ranges.is_empty() && multirange.ranges.iter().all(is_covered),
+        (None, None) => false,
+    })
+}
+
+fn parts_of(period: &Value) -> Vec<&RangeBounds> {
+    match (range_of(period), multirange_of(period)) {
+        (Some(range), _) => range.bounds.iter().collect(),
+        (None, Some(multirange)) => multirange.ranges.iter().filter_map(|range| range.bounds.as_ref()).collect(),
+        (None, None) => Vec::new(),
+    }
+}
+
+/// Whether two periods, ranges or multiranges, share a moment.
+pub(crate) fn periods_meet(left: &Value, right: &Value) -> bool {
+    let others = parts_of(right);
+    parts_of(left).into_iter().any(|part| others.iter().any(|other| overlaps(part, other)))
+}
+
+/// Whether `period` is a range or multirange that holds nothing.
+pub(crate) fn is_empty_period(period: &Value) -> bool {
+    range_of(period).is_some_and(|range| range.bounds.is_none())
+        || multirange_of(period).is_some_and(|multirange| multirange.ranges.is_empty())
+}
+
 /// The type `range_agg` returns for an argument of type `argument`.
 pub(crate) fn aggregate_type(argument: Option<SqlType>) -> Option<SqlType> {
     let argument = argument?;

@@ -332,7 +332,7 @@ impl Catalog<'_> {
             };
             let default = self.passed_on_default(parent, index);
             let generation = Self::generation_text(parent, index);
-            let not_null = parent.columns[index].not_null;
+            let not_null = parent.passes_on_not_null(index) && parent.never_null(index);
             let Some(known) = &mut found else {
                 found = Some(InheritedColumn {
                     must_be_written: record.local_columns.iter().any(|name| name == column),
@@ -884,8 +884,14 @@ impl Catalog<'_> {
             } else if let Some(default) = self.early_default(table, index) {
                 text.push_str(&format!(" DEFAULT {default}"));
             }
-            if column.not_null {
+            if table.never_null(index) {
+                if let Some(name) = table.given_not_null_name(index) {
+                    text.push_str(&format!(" CONSTRAINT {}", quote_ident(name)));
+                }
                 text.push_str(" NOT NULL");
+                if !table.passes_on_not_null(index) {
+                    text.push_str(" NO INHERIT");
+                }
             }
             if column.auto_increment {
                 let seed = table.identity_seed();
@@ -975,10 +981,11 @@ impl Catalog<'_> {
                     format!(" INCLUDE ({})", self.column_list(table, &index.computed.included))
                 };
                 script.line(&format!(
-                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE{nulls} ({}){included};",
+                    "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE{nulls} ({}{}){included};",
                     sql_name(&table.name),
                     quote_ident(&index.name),
-                    self.column_list(table, &index.columns)
+                    self.column_list(table, &index.columns),
+                    if index.computed.without_overlaps { " WITHOUT OVERLAPS" } else { "" }
                 ));
                 script.report.constraints += 1;
                 continue;
@@ -1053,6 +1060,35 @@ impl Catalog<'_> {
         Ok(())
     }
 
+    /// The `NOT NULL ... NOT VALID` constraints of `table` that no parent passes on to it.
+    fn write_unchecked_not_nulls(&self, script: &mut Script, table: &TableDefinition) {
+        let inherited = self.inheritance.parents_of(&table.name).iter().map(String::as_str);
+        let partitioned = self.partitions.parent_of(&table.name).map(|(parent, _)| parent);
+        let parents: Vec<&TableDefinition> = inherited
+            .chain(partitioned)
+            .filter_map(|parent| self.tables.get(parent))
+            .collect();
+        for (at, column) in table.columns.iter().enumerate() {
+            let Some(name) = table.not_null_name(at).filter(|_| !table.never_null(at)) else {
+                continue;
+            };
+            let comes_with_a_parent = parents
+                .iter()
+                .any(|parent| parent.column_index(&column.name).is_some_and(|at| parent.passes_on_not_null(at)));
+            if comes_with_a_parent {
+                continue;
+            }
+            script.line(&format!(
+                "ALTER TABLE {} ADD CONSTRAINT {} NOT NULL {}{} NOT VALID;",
+                sql_name(&table.name),
+                quote_ident(&name),
+                quote_ident(&column.name),
+                if table.passes_on_not_null(at) { "" } else { " NO INHERIT" }
+            ));
+            script.report.constraints += 1;
+        }
+    }
+
     fn write_constraints(&self, script: &mut Script) {
         for table in self.dumped_tables().filter(|table| !self.in_partition_tree(&table.name)) {
             self.write_indexes(script, table, false);
@@ -1062,9 +1098,11 @@ impl Catalog<'_> {
                 if self.comes_with_a_parent(table, check) {
                     continue;
                 }
-                script.line(&format!("ALTER TABLE {} ADD {} NOT VALID;", sql_name(&table.name), self.check_text(table, check)));
+                let state = if table.is_enforced(&check.name) { "NOT VALID" } else { "NOT ENFORCED" };
+                script.line(&format!("ALTER TABLE {} ADD {} {state};", sql_name(&table.name), self.check_text(table, check)));
                 script.report.constraints += 1;
             }
+            self.write_unchecked_not_nulls(script, table);
         }
         for table in self.dumped_tables() {
             let partitioned = self.partitions.parent_of(&table.name).and_then(|(parent, _)| self.tables.get(parent));
@@ -1075,13 +1113,20 @@ impl Catalog<'_> {
                 if comes_with_its_parent {
                     continue;
                 }
+                let period = table.has_period(&key.name);
                 let mut text = format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
                     sql_name(&table.name),
                     quote_ident(&key.name),
-                    self.column_list(table, &key.columns),
+                    crate::pg_catalog::foreign_key_columns(
+                        key.columns
+                            .iter()
+                            .filter_map(|&at| table.columns.get(at))
+                            .map(|column| column.name.as_str()),
+                        period
+                    ),
                     sql_name(&key.parent),
-                    idents(key.parent_columns.iter().map(String::as_str))
+                    crate::pg_catalog::foreign_key_columns(key.parent_columns.iter().map(String::as_str), period)
                 );
                 if table.is_match_full(&key.name) {
                     text.push_str(" MATCH FULL");
@@ -1101,7 +1146,9 @@ impl Catalog<'_> {
                         text.push_str(" INITIALLY DEFERRED");
                     }
                 }
-                if !table.is_validated(&key.name) {
+                if !table.is_enforced(&key.name) {
+                    text.push_str(" NOT ENFORCED");
+                } else if !table.is_validated(&key.name) {
                     text.push_str(" NOT VALID");
                 }
                 script.line(&format!("{text};"));

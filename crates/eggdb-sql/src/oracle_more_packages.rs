@@ -531,6 +531,7 @@ fn get_dependent_ddl(values: &[Value]) -> SqlResult<Value> {
             let foreign = object_type == "REF_CONSTRAINT";
             for constraint in snapshot.constraints.iter().filter(|constraint| {
                 constraint.table == table_at
+                    && !matches!(constraint.source, crate::pg_catalog::ConstraintSource::NotNull(_))
                     && matches!(constraint.source, crate::pg_catalog::ConstraintSource::Foreign(_)) == foreign
             }) {
                 if let Some(definition) = crate::pg_catalog::constraint_definition(&snapshot, constraint.oid, false) {

@@ -197,6 +197,60 @@ fn excludes(
     Ok(true)
 }
 
+/// Gives `visit` the key and the values of every stored row that the constraint of `index` keeps
+/// from standing beside one with the parts `new`, until it answers false.
+fn for_each_excluded(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    new: &KeyValues<'_>,
+    own_row_key: Option<&[u8]>,
+    visit: &mut dyn FnMut(Vec<u8>, Vec<Value>) -> SqlResult<bool>,
+) -> SqlResult<()> {
+    let mut start = index_prefix(table.id, index.id);
+    push_equal_parts(&mut start, table, index, new);
+    let mut end = prefix_end(&start);
+    let ranged = range_part(table, index);
+    if let Some(position) = ranged {
+        let Some((bounds, subtype)) = bounds_of(new.at(position)) else {
+            return Ok(());
+        };
+        end = end_of_starts(&start, bounds, subtype);
+    }
+    let last_decides = ranged.is_some()
+        && (0..index.columns.len()).all(|position| Some(position) == ranged || is_kept_equal(table, index, position));
+    reader.scan(&start, &end, ScanDirection::Backward, &mut |entry, _| {
+        let key = row_key_of_entry(table, index, entry)?;
+        if own_row_key == Some(key.as_slice()) {
+            return Ok(true);
+        }
+        let bytes = reader.get(&key)?.ok_or_else(|| corrupt("index entry"))?;
+        let other = decode_row(&bytes, &table.columns)?;
+        let values = index.key_values(reader, table, &other)?.ok_or_else(|| corrupt("index entry"))?;
+        if excludes(table, index, new, &values)? {
+            drop(values);
+            return visit(key, other);
+        }
+        Ok(!last_decides)
+    })
+}
+
+fn refuse_empty_period(table: &TableDefinition, index: &IndexDefinition, new: &KeyValues<'_>) -> SqlResult<()> {
+    let last = index.columns.len().saturating_sub(1);
+    if !index.computed.without_overlaps || !crate::ranges::multiranges::is_empty_period(new.at(last)) {
+        return Ok(());
+    }
+    let column = index.key_column(table, last).map_or("", |column| column.name.as_str());
+    Err(SqlError::new(
+        SqlState::CHECK_VIOLATION,
+        format!(
+            "empty WITHOUT OVERLAPS value found in column \"{column}\" in relation \"{}\"",
+            crate::schemas::base_name(&table.name)
+        ),
+    )
+    .with_table(&table.name))
+}
+
 /// The key of a stored row that the constraint of `index` keeps from standing beside `row`.
 pub(crate) fn conflict(
     reader: &dyn KeyValueRead,
@@ -208,35 +262,74 @@ pub(crate) fn conflict(
     let Some(new) = index.key_values(reader, table, row)? else {
         return Ok(None);
     };
+    refuse_empty_period(table, index, &new)?;
     if new.has_null() {
         return Ok(None);
     }
-    let mut start = index_prefix(table.id, index.id);
-    push_equal_parts(&mut start, table, index, &new);
-    let mut end = prefix_end(&start);
-    let ranged = range_part(table, index);
-    if let Some(position) = ranged {
-        let Some((bounds, subtype)) = bounds_of(new.at(position)) else {
-            return Ok(None);
-        };
-        end = end_of_starts(&start, bounds, subtype);
-    }
-    let last_decides = ranged.is_some()
-        && (0..index.columns.len()).all(|position| Some(position) == ranged || is_kept_equal(table, index, position));
     let mut found = None;
-    reader.scan(&start, &end, ScanDirection::Backward, &mut |entry, _| {
-        let key = row_key_of_entry(table, index, entry)?;
-        if key == own_row_key {
-            return Ok(true);
-        }
-        let bytes = reader.get(&key)?.ok_or_else(|| corrupt("index entry"))?;
-        let other = decode_row(&bytes, &table.columns)?;
-        let values = index.key_values(reader, table, &other)?.ok_or_else(|| corrupt("index entry"))?;
-        if excludes(table, index, &new, &values)? {
-            found = Some(key);
-            return Ok(false);
-        }
-        Ok(!last_decides)
+    for_each_excluded(reader, table, index, &new, Some(own_row_key), &mut |key, _| {
+        found = Some(key);
+        Ok(false)
     })?;
     Ok(found)
+}
+
+/// The periods in the last of `columns` that share a moment with the last of `values`, of the rows
+/// whose other `columns` hold the other `values`: what a key `WITHOUT OVERLAPS` keeps of them.
+pub(crate) fn meeting_periods(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    columns: &[usize],
+    values: &[Value],
+) -> SqlResult<Vec<Value>> {
+    let (Some((&period, scalars)), Some((wanted, equal))) = (columns.split_last(), values.split_last()) else {
+        return Err(corrupt("foreign key"));
+    };
+    let mut held = Vec::new();
+    let mut memory = crate::memory::WorkMemory::new();
+    let mut keep = |row: &[Value]| -> SqlResult<()> {
+        if let Some(value) = row.get(period) {
+            memory.charge_row(std::slice::from_ref(value))?;
+            held.push(value.clone());
+        }
+        Ok(())
+    };
+    let is_key = |index: &&IndexDefinition| {
+        index.computed.without_overlaps
+            && !index.building
+            && index.columns.len() == columns.len()
+            && index.columns.last() == Some(&period)
+            && scalars.iter().all(|column| index.columns.contains(column))
+    };
+    let Some(index) = table.indexes.iter().find(is_key) else {
+        let pairs: Vec<(usize, Value)> = scalars.iter().copied().zip(equal.iter().cloned()).collect();
+        crate::execute::for_each_row_with(reader, table, &pairs, &mut |_, row| {
+            if row.get(period).is_some_and(|value| crate::ranges::multiranges::periods_meet(value, wanted)) {
+                keep(&row)?;
+            }
+            Ok(true)
+        })?;
+        return Ok(held);
+    };
+    let mut row = vec![Value::Null; table.columns.len()];
+    for (&column, value) in columns.iter().zip(values) {
+        let Some(definition) = table.columns.get(column) else {
+            return Err(corrupt("foreign key"));
+        };
+        let Ok(value) = crate::execute::assign_to(value.clone(), definition) else {
+            return Ok(held);
+        };
+        row[column] = value;
+    }
+    let Some(new) = index.key_values(reader, table, &row)? else {
+        return Ok(held);
+    };
+    if new.has_null() {
+        return Ok(held);
+    }
+    for_each_excluded(reader, table, index, &new, None, &mut |_, other| {
+        keep(&other)?;
+        Ok(true)
+    })?;
+    Ok(held)
 }

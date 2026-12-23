@@ -1134,7 +1134,7 @@ fn altered(table: &Name, actions: &[AlterAction]) -> Option<DestructiveStatement
             | AlterAction::SetSchema(_)
             | AlterAction::AddIdentity { .. }
             | AlterAction::AddDefault { .. }
-            | AlterAction::EnableConstraint(_)
+            | AlterAction::AlterConstraint { .. }
             | AlterAction::ValidateConstraint(_)
             | AlterAction::RenameConstraint { .. }
             | AlterAction::AlterIdentity { .. }

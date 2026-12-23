@@ -306,7 +306,7 @@ pub(crate) fn index_nulls_not_distinct(table: &TableDefinition, index: IndexSour
 pub(crate) fn index_is_unique(table: &TableDefinition, index: IndexSource) -> bool {
     match index {
         IndexSource::Primary => true,
-        IndexSource::Secondary(at) => table.indexes.get(at).is_some_and(|found| found.unique),
+        IndexSource::Secondary(at) => table.indexes.get(at).is_some_and(|found| found.unique || found.computed.without_overlaps),
     }
 }
 
@@ -503,6 +503,21 @@ fn check_ancestry(
     }
 }
 
+fn not_null_ancestry(snapshot: &CatalogSnapshot, table: &TableDefinition, column: &str) -> Ancestry {
+    let holding = parent_tables(snapshot, &table.name)
+        .into_iter()
+        .filter(|parent| parent.column_index(column).is_some_and(|at| parent.passes_on_not_null(at)))
+        .count();
+    Ancestry {
+        parents: holding,
+        local: holding == 0
+            || snapshot
+                .inheritance
+                .record(&table.name)
+                .is_some_and(|record| record.local_columns.iter().any(|name| name == column)),
+    }
+}
+
 fn index_source(table: &TableDefinition, id: u32) -> Option<ConstraintSource> {
     if id == crate::partitions::PRIMARY_KEY_LINK {
         return Some(ConstraintSource::Primary);
@@ -513,7 +528,7 @@ fn index_source(table: &TableDefinition, id: u32) -> Option<ConstraintSource> {
         .enumerate()
         .find(|(_, index)| index.id == id)
         .map(|(at, index)| {
-            if index.is_exclusion() { ConstraintSource::Exclusion(at) } else { ConstraintSource::Unique(at) }
+            if index.is_exclusion() && !index.computed.without_overlaps { ConstraintSource::Exclusion(at) } else { ConstraintSource::Unique(at) }
         })
 }
 
@@ -528,7 +543,7 @@ fn parent_constraint(
     let at = snapshot.table_named(parent)?;
     let definition = snapshot.relations.get(at)?.table()?;
     let wanted = match source {
-        ConstraintSource::Check(_) => return None,
+        ConstraintSource::Check(_) | ConstraintSource::NotNull(_) => return None,
         ConstraintSource::Foreign(position) => {
             let key = table.foreign_keys.get(position)?;
             ConstraintSource::Foreign(definition.foreign_keys.iter().position(|known| {
@@ -1734,6 +1749,8 @@ fn trigger_constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("contype", text("t"))
                 .set("condeferrable", flag(constraint.deferrable))
                 .set("condeferred", flag(constraint.initially_deferred))
+                .set("conenforced", flag(true))
+                .set("conperiod", flag(false))
                 .set("convalidated", flag(true))
                 .set("conrelid", oid(owner.oid))
                 .set("contypid", oid(0))
@@ -2039,6 +2056,8 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             )
             .set("condeferrable", flag(constraint.is_deferrable(table)))
             .set("condeferred", flag(constraint.is_initially_deferred(table)))
+            .set("conenforced", flag(table.is_enforced(&constraint.name)))
+            .set("conperiod", flag(table.has_period(&constraint.name)))
             .set("convalidated", flag(true))
             .set("conrelid", oid(entry.oid))
             .set("contypid", oid(0))
@@ -2076,6 +2095,12 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             ConstraintSource::Unique(at) => {
                 if let Some(index) = table.indexes.get(at) {
                     row = row.set("conkey", smallints(&index.columns));
+                    if index.computed.without_overlaps {
+                        let operators = ArrayValue::new(ArrayElement::Oid, exclusion_operators(table, index));
+                        row = row
+                            .set("conperiod", flag(true))
+                            .set("conexclop", Value::Array(Box::new(operators)));
+                    }
                 }
             }
             ConstraintSource::Exclusion(at) => {
@@ -2086,6 +2111,16 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         .set("conkey", Value::Array(Box::new(numbers)))
                         .set("conexclop", Value::Array(Box::new(operators)));
                 }
+            }
+            ConstraintSource::NotNull(at) => {
+                let ancestry = table.columns.get(at).map_or(Ancestry::NONE, |column| {
+                    not_null_ancestry(snapshot, table, &column.name)
+                });
+                row = row
+                    .set("conkey", smallints(&[at]))
+                    .set("connoinherit", flag(!table.passes_on_not_null(at)))
+                    .set("conislocal", flag(ancestry.local))
+                    .set("coninhcount", small(ancestry.parents as i64));
             }
             ConstraintSource::Check(at) => {
                 let ancestry = table
@@ -2171,6 +2206,8 @@ fn domain_constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("contype", text("c"))
                 .set("condeferrable", flag(false))
                 .set("condeferred", flag(false))
+                .set("conenforced", flag(true))
+                .set("conperiod", flag(false))
                 .set("convalidated", flag(constraint.check.validated))
                 .set("conrelid", oid(0))
                 .set("contypid", oid(constraint.domain))

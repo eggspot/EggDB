@@ -154,7 +154,7 @@ fn the_ssms_fixture_restores_and_matches_the_hand_written_results() {
         "\"rows\":21",
         "\"views\":2",
         "\"indexes\":2",
-        "\"constraints\":10",
+        "\"constraints\":11",
         "\"comments\":2",
         "\"tables_skipped\":0",
         "\"rows_skipped\":0",
@@ -162,14 +162,11 @@ fn the_ssms_fixture_restores_and_matches_the_hand_written_results() {
         "\"kind\":\"user or role\",\"name\":\"shopapp\"",
         "\"kind\":\"role membership\"",
         "is restored only as existence guards",
-        "\"uses\":\"constraint FK_OrderLines_Products\"",
         "\"object\":\"dbo.Docs.Body\",\"difference\":\"xml column kept as nvarchar(max)",
         "\"object\":\"dbo.Products.Margin\",\"difference\":\"computed column not kept\"",
         "\"object\":\"dbo.Products.Version\",\"difference\":\"rowversion column not kept\"",
         "\"object\":\"sales.Orders.PlacedAt\",\"difference\":\"values are stored in UTC; their offsets are lost\"",
         "\"object\":\"index IX_Orders_Open\",\"difference\":\"INCLUDE columns, the filter (a full index here) not kept\"",
-        "\"object\":\"FK_OrderLines_Products\",\"difference\":\"not created: existing rows violate it",
-        "\"object\":\"sales.Orders\",\"difference\":\"a constraint disabled in the source (NOCHECK CONSTRAINT) is enforced here\"",
         "\"grant\":1",
         "{\"kind\":\"USE\",\"statements\":3}",
         "{\"kind\":\"ALTER DATABASE\",\"statements\":6}",
@@ -195,6 +192,14 @@ fn the_ssms_fixture_restores_and_matches_the_hand_written_results() {
         ),
         "trorders|f\n"
     );
+    assert_eq!(
+        tsql(
+            &db,
+            "SELECT name, CAST(is_disabled AS int), CAST(is_not_trusted AS int) FROM sys.foreign_keys ORDER BY name"
+        ),
+        "FK_OrderLines_Orders|0|0\nFK_OrderLines_Products|0|1\nFK_Orders_Customers|1|1\n"
+    );
+    assert!(!report.contains("existing rows violate it"), "{report}");
     assert!(!report.contains("\"name\":\"dbo.OrderItems\""), "{report}");
     assert!(
         !report.contains("\"name\":\"dbo.TopCustomers\""),

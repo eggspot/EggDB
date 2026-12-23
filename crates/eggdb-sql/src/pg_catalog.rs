@@ -35,6 +35,7 @@ use crate::information_schema::InformationRelation;
 use crate::oracle_dictionary::OracleRelation;
 use crate::sqlserver_catalog::SqlServerRelation;
 pub(crate) use deparse::{check_text, default_text};
+pub(crate) use functions::foreign_key_columns;
 pub(crate) use functions::{
     PARTITION_TREE, PARTITION_TREE_COLUMNS, argument_types, constraint_definition, function, partition_ancestors_rows,
     partition_ancestors_type, partition_tree_records, partition_tree_rows, partition_tree_type,
@@ -751,13 +752,14 @@ const ATTRDEF_COLUMNS: [CatalogColumn; 4] = [
     column("adbin", NODE_TREE),
 ];
 
-const CONSTRAINT_COLUMNS: [CatalogColumn; 26] = [
+const CONSTRAINT_COLUMNS: [CatalogColumn; 28] = [
     column("oid", OID),
     column("conname", NAME),
     column("connamespace", OID),
     column("contype", CHAR),
     column("condeferrable", SqlType::Boolean),
     column("condeferred", SqlType::Boolean),
+    column("conenforced", SqlType::Boolean),
     column("convalidated", SqlType::Boolean),
     column("conrelid", OID),
     column("contypid", OID),
@@ -770,6 +772,7 @@ const CONSTRAINT_COLUMNS: [CatalogColumn; 26] = [
     column("conislocal", SqlType::Boolean),
     column("coninhcount", SqlType::SmallInt),
     column("connoinherit", SqlType::Boolean),
+    column("conperiod", SqlType::Boolean),
     column("conkey", SMALLINTS),
     column("confkey", SMALLINTS),
     column("conpfeqop", OIDS),

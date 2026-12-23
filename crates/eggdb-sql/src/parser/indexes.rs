@@ -279,6 +279,9 @@ impl Parser<'_> {
             None
         };
         let tail = self.constraint_tail()?;
+        if tail.enforced.is_some() {
+            return Err(super::constraints::never_unenforced("EXCLUDE", tail.enforced, position));
+        }
         if tail.not_valid {
             return Err(SqlError::syntax("EXCLUDE constraints cannot be marked NOT VALID", position));
         }
@@ -299,6 +302,7 @@ impl Parser<'_> {
                 operators: columns.operators,
                 deferral: tail.deferral(),
                 primary: false,
+                without_overlaps: false,
             },
         })
     }

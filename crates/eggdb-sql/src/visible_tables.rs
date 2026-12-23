@@ -780,17 +780,17 @@ impl NarrowedWrites {
             tied.extend(kept_among(&index.columns_read(full)));
         }
         for key in &full.foreign_keys {
-            if key.columns.iter().any(|at| hidden.contains(at)) {
+            if full.is_enforced(&key.name) && key.columns.iter().any(|at| hidden.contains(at)) {
                 tied.extend(kept_among(&key.columns));
             }
         }
         let shown_definition = TableDefinition::decode(&full.name, &narrowed.definition)?;
         for check in &full.checks {
-            if shown_definition
+            let still_checked = shown_definition
                 .checks
                 .iter()
-                .any(|kept| kept.name == check.name)
-            {
+                .any(|kept| kept.name == check.name);
+            if still_checked || !full.is_enforced(&check.name) {
                 continue;
             }
             match crate::constraints::parse_check(check) {

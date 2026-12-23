@@ -519,6 +519,7 @@ fn generated_name(
             crate::schemas::base_name(&table.name),
             columns.join("_"),
             match () {
+                () if spec.computed.without_overlaps => "key",
                 () if !spec.computed.operators.is_empty() => "excl",
                 () if constraint => "key",
                 () => "idx",
@@ -703,6 +704,19 @@ pub(crate) fn define_index(
         columns.push(column);
         types.push(sql_type);
     }
+    if spec.computed.without_overlaps
+        && let (Some(name), Some(&sql_type)) = (spec.columns.last(), types.last())
+    {
+        let is_range = matches!(sql_type, SqlType::Defined(defined) if defined.kind == crate::types::DefinedKind::Range)
+            || crate::ranges::multiranges::is_multirange_type(sql_type);
+        if !is_range {
+            return Err(SqlError::new(
+                SqlState::DATATYPE_MISMATCH,
+                format!("column \"{}\" in WITHOUT OVERLAPS is not a range or multirange type", name.text),
+            )
+            .at(name.position));
+        }
+    }
     let inverted = if exclusion {
         Vec::new()
     } else {
@@ -720,6 +734,7 @@ pub(crate) fn define_index(
         .map_err(|error| error.at(spec.position))?;
     if spec.computed.primary {
         for &column in &columns {
+            crate::not_null_constraints::refuse_in_primary_key(table, column)?;
             table.columns[column].not_null = true;
         }
     }

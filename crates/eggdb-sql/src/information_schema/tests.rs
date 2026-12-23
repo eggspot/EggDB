@@ -209,7 +209,7 @@ fn constraints_answer_in_every_constraint_view() {
 }
 
 #[test]
-fn not_null_columns_show_as_check_constraints_named_by_object_identifiers() {
+fn not_null_columns_show_as_check_constraints_under_their_own_names() {
     let store = MemoryStore::default();
     let mut session = shop(&store);
     assert_eq!(
@@ -232,12 +232,10 @@ fn not_null_columns_show_as_check_constraints_named_by_object_identifiers() {
     assert_eq!(
         rows(
             &mut session,
-            "SELECT t.constraint_name = n.oid::text || '_' || c.oid::text || '_2_not_null' \
-             FROM information_schema.table_constraints t, pg_catalog.pg_class c, pg_catalog.pg_namespace n \
-             WHERE c.relname = 'customers' AND n.oid = c.relnamespace AND t.table_name = 'customers' \
-             AND t.constraint_name LIKE '%_2_not_null'"
+            "SELECT constraint_name FROM information_schema.table_constraints \
+             WHERE table_name = 'customers' AND constraint_name LIKE '%not_null' ORDER BY 1"
         ),
-        ["t"]
+        ["customers_id_not_null", "customers_name_not_null"]
     );
 }
 

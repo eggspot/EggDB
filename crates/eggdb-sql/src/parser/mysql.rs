@@ -1539,6 +1539,8 @@ impl MysqlColumnCheck {
             using_index: None,
             not_valid: false,
             no_inherit: false,
+            not_enforced: false,
+            without_overlaps: false,
             nulls_not_distinct: false,
             included: Vec::new(),
             deferral: Deferral::default(),

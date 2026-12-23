@@ -1289,41 +1289,11 @@ fn constraint_table(snapshot: &CatalogSnapshot, at: usize) -> Option<ConstraintT
     })
 }
 
-struct NotNullConstraint<'a> {
-    entry: &'a RelationEntry,
-    column: &'a str,
-    name: String,
-}
-
-fn not_null_constraints(snapshot: &CatalogSnapshot) -> Vec<NotNullConstraint<'_>> {
-    let mut found = Vec::new();
-    for entry in &snapshot.relations {
-        let Some(table) = entry.table() else {
-            continue;
-        };
-        for (position, column) in table.columns.iter().enumerate() {
-            if is_not_null(table, position) {
-                found.push(NotNullConstraint {
-                    entry,
-                    column: &column.name,
-                    name: format!(
-                        "{}_{}_{}_not_null",
-                        entry.namespace,
-                        entry.oid,
-                        position + 1
-                    ),
-                });
-            }
-        }
-    }
-    found
-}
-
 fn constraint_type(source: ConstraintSource) -> &'static str {
     match source {
         ConstraintSource::Primary => "PRIMARY KEY",
         ConstraintSource::Unique(_) => "UNIQUE",
-        ConstraintSource::Check(_) => "CHECK",
+        ConstraintSource::Check(_) | ConstraintSource::NotNull(_) => "CHECK",
         ConstraintSource::Foreign(_) => "FOREIGN KEY",
         ConstraintSource::Exclusion(_) => "EXCLUDE",
     }
@@ -1353,17 +1323,8 @@ fn table_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             &constraint.name,
             if is_primary { "PRIMARY KEY" } else { constraint_type(constraint.source) },
             deferral,
+            owner.table.is_enforced(&constraint.name),
             nulls_distinct,
-        ));
-    }
-    for not_null in not_null_constraints(snapshot) {
-        rows.push(table_constraint_row(
-            snapshot,
-            not_null.entry,
-            &not_null.name,
-            "CHECK",
-            (false, false),
-            Value::Null,
         ));
     }
     rows
@@ -1375,6 +1336,7 @@ fn table_constraint_row(
     name: &str,
     kind: &str,
     (deferrable, initially_deferred): (bool, bool),
+    enforced: bool,
     nulls_distinct: Value,
 ) -> Vec<Value> {
     InformationRow::new(InformationRelation::TableConstraints)
@@ -1387,7 +1349,7 @@ fn table_constraint_row(
         .set("constraint_type", character_data(kind))
         .set("is_deferrable", yes_or_no(deferrable))
         .set("initially_deferred", yes_or_no(initially_deferred))
-        .set("enforced", yes_or_no(true))
+        .set("enforced", yes_or_no(enforced))
         .set("nulls_distinct", nulls_distinct)
         .done()
 }
@@ -1440,7 +1402,7 @@ fn unique_key<'a>(
                 .indexes
                 .iter()
                 .enumerate()
-                .filter(|(_, index)| index.is_unique_key())
+                .filter(|(_, index)| index.is_referenced_key())
                 .map(|(at, index)| (UniqueKey::Index(at), index.columns.as_slice())),
         )
     };
@@ -1482,7 +1444,7 @@ fn key_column_usage_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 Some(index) => (index.columns.as_slice(), None),
                 None => continue,
             },
-            ConstraintSource::Check(_) | ConstraintSource::Exclusion(_) => continue,
+            ConstraintSource::Check(_) | ConstraintSource::Exclusion(_) | ConstraintSource::NotNull(_) => continue,
             ConstraintSource::Foreign(at) => match table.foreign_keys.get(at) {
                 Some(key) => (
                     key.columns.as_slice(),
@@ -1616,7 +1578,7 @@ fn constraint_column_usage_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     None => continue,
                 },
                 ConstraintSource::Check(at) => (owner.entry, table, check_columns(table, at)),
-                ConstraintSource::Exclusion(_) => continue,
+                ConstraintSource::Exclusion(_) | ConstraintSource::NotNull(_) => continue,
                 ConstraintSource::Foreign(at) => {
                     let Some(referenced) = table
                         .foreign_keys
@@ -1651,26 +1613,23 @@ fn constraint_column_usage_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
 fn check_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     for constraint in &snapshot.constraints {
-        let ConstraintSource::Check(at) = constraint.source else {
-            continue;
-        };
         let Some(owner) = constraint_table(snapshot, constraint.table) else {
             continue;
         };
-        let clause = format!("({})", check_text(snapshot, constraint.table, at, false));
+        let clause = match constraint.source {
+            ConstraintSource::Check(at) => format!("({})", check_text(snapshot, constraint.table, at, false)),
+            ConstraintSource::NotNull(at) => {
+                let Some(column) = owner.table.columns.get(at) else {
+                    continue;
+                };
+                format!("{} IS NOT NULL", crate::pg_keywords::quote_ident(&column.name))
+            }
+            _ => continue,
+        };
         rows.push(check_constraint_row(
             snapshot,
             owner.entry,
             &constraint.name,
-            &clause,
-        ));
-    }
-    for not_null in not_null_constraints(snapshot) {
-        let clause = format!("{} IS NOT NULL", not_null.column);
-        rows.push(check_constraint_row(
-            snapshot,
-            not_null.entry,
-            &not_null.name,
             &clause,
         ));
     }

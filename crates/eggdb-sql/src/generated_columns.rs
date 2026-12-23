@@ -202,6 +202,16 @@ fn define_settled(
         {
             return Err(both_default_and_generation(table, column, dialect).at(spec.position));
         }
+        if dialect == Dialect::PostgreSql && !spec.stored && table.domain_of(column).is_some() {
+            return Err(SqlError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!(
+                    "virtual generated column \"{}\" cannot have a domain type",
+                    table.columns.get(column).map_or("", |found| found.name.as_str())
+                ),
+            )
+            .at(spec.position));
+        }
         table.generated.push(GeneratedColumn {
             column,
             dialect: spec.dialect.unwrap_or(dialect),

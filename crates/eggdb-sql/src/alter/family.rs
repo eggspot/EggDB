@@ -1,6 +1,6 @@
-use super::{apply as apply_to_one, column_change, current, save, set_not_null};
+use super::{apply as apply_to_one, column_change, constraint_changes, current, save, set_not_null};
 use crate::ast::{
-    AlterAction, ColumnDefinition, ConstraintKind, ConstraintSpec, CreateIndex, Expr, IndexSpec,
+    AlterAction, ColumnDefinition, ConstraintChange, ConstraintKind, ConstraintSpec, CreateIndex, Expr, IndexSpec,
     Name,
 };
 use crate::constraints;
@@ -198,6 +198,8 @@ fn without_constraints(
             using_index: None,
             not_valid: false,
             no_inherit: false,
+            not_enforced: false,
+            without_overlaps: false,
             nulls_not_distinct,
             included: Vec::new(),
             deferral: Deferral::default(),
@@ -218,7 +220,11 @@ fn without_constraints(
             false,
         );
     }
-    specs.append(&mut plain.constraints);
+    let (own, others): (Vec<ConstraintSpec>, Vec<ConstraintSpec>) = std::mem::take(&mut plain.constraints)
+        .into_iter()
+        .partition(|spec| crate::not_null_constraints::column_of(spec).is_some());
+    plain.constraints = own;
+    specs.extend(others);
     (plain, specs)
 }
 
@@ -264,9 +270,7 @@ impl Reach<'_> {
             }
             AlterAction::AddIdentity { column, .. } => {
                 self.refuse_partial_identity(name, column, only, "add identity to a")?;
-                for table in self.holding(name, &column.text)? {
-                    self.mark_not_null(&table, column)?;
-                }
+                self.pass_on_not_null(name, column, true, false)?;
                 self.change(name, action)?;
             }
             AlterAction::AlterIdentity { column, .. } => {
@@ -287,6 +291,17 @@ impl Reach<'_> {
             AlterAction::RenameConstraint { from, .. } => {
                 self.rename_constraint(name, action, from, only)?;
             }
+            AlterAction::AlterConstraint {
+                name: constraint,
+                change,
+            } => match constraint {
+                Some(constraint) => self.alter_constraint(name, constraint, *change, only)?,
+                None => {
+                    for constraint in constraint_changes::checks_and_foreign_keys(&self.table(name)?) {
+                        self.alter_constraint(name, &constraint, *change, only)?;
+                    }
+                }
+            },
             AlterAction::ValidateConstraint(constraint) => {
                 self.validate_constraint(name, action, constraint, only)?;
             }
@@ -426,8 +441,17 @@ impl Reach<'_> {
                 )
                 .at(column.position));
             }
-            if owner.columns[index].not_null {
-                self.mark_not_null(child, column)?;
+            if owner.passes_on_not_null(index) {
+                let given = owner.next_not_null_name(index);
+                constraint_changes::take_inherited_not_null(
+                    self.writer,
+                    self.tables,
+                    child,
+                    column,
+                    &given,
+                    true,
+                    self.dialect,
+                )?;
             }
             if !added.contains(child) {
                 self.notices.push(format!(
@@ -727,6 +751,71 @@ impl Reach<'_> {
         set_not_null(self.writer, self.tables, table, column, true, self.dialect)
     }
 
+    /// Gives the tables below `name` the `NOT NULL` constraint `column` has there, or is about to
+    /// get, under the same name where that is free.
+    fn pass_on_not_null(
+        &mut self,
+        name: &str,
+        column: &Name,
+        validated: bool,
+        for_primary_key: bool,
+    ) -> SqlResult<()> {
+        let table = self.table(name)?;
+        let Some(at) = table.column_index(&column.text) else {
+            return Ok(());
+        };
+        let given = table.next_not_null_name(at);
+        for member in self.holding(name, &column.text)? {
+            if for_primary_key {
+                let definition = self.table(&member)?;
+                if let Some(at) = definition.column_index(&column.text) {
+                    crate::not_null_constraints::refuse_in_primary_key(&definition, at)?;
+                }
+            }
+            constraint_changes::take_inherited_not_null(
+                self.writer,
+                self.tables,
+                &member,
+                column,
+                &given,
+                validated,
+                self.dialect,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn add_not_null(&mut self, name: &str, spec: &ConstraintSpec, column: &Name, only: bool) -> SqlResult<()> {
+        if spec.no_inherit && self.family.is_partitioned(name) {
+            return Err(inheritance::not_null_of_partitions(spec.position));
+        }
+        let holding = if spec.no_inherit {
+            Vec::new()
+        } else {
+            self.holding(name, &column.text)?
+        };
+        if only && !holding.is_empty() {
+            return Err(invalid("constraint must be added to child tables too", spec.position).with_hint(NO_ONLY));
+        }
+        self.change(name, &AlterAction::AddConstraint(spec.clone()))?;
+        if holding.is_empty() {
+            return Ok(());
+        }
+        self.pass_on_not_null(name, column, !spec.not_valid, false)
+    }
+
+    /// The `NOT NULL` constraint called `constraint` that `name` has, by its column.
+    fn not_null_column(&mut self, name: &str, constraint: &Name) -> SqlResult<Option<Name>> {
+        let table = self.table(name)?;
+        Ok(table
+            .not_null_column_of(&constraint.text, self.dialect)
+            .and_then(|at| table.columns.get(at))
+            .map(|column| Name {
+                text: column.name.clone(),
+                position: constraint.position,
+            }))
+    }
+
     fn set_not_null(
         &mut self,
         name: &str,
@@ -750,11 +839,16 @@ impl Reach<'_> {
                 )
                 .with_hint(NO_ONLY));
             }
-            self.change(name, &action)?;
-            for table in &holding {
-                self.change(table, &action)?;
+            let table = self.table(name)?;
+            if let Some(at) = table.column_index(&column.text)
+                && table.not_null_name(at).is_some()
+                && !table.passes_on_not_null(at)
+                && !holding.is_empty()
+            {
+                return Err(constraint_changes::cannot_change_inheritance(&table, at).at(column.position));
             }
-            return Ok(());
+            self.change(name, &action)?;
+            return self.pass_on_not_null(name, column, true, false);
         }
         if self.not_null_from_parents(name, &column.text)? {
             return Err(invalid(
@@ -768,15 +862,20 @@ impl Reach<'_> {
         if only && self.family.is_partitioned(name) && !holding.is_empty() {
             return Err(constraint_of_partitions(column.position));
         }
+        let table = self.table(name)?;
+        let passed_on = table
+            .column_index(&column.text)
+            .is_some_and(|at| table.passes_on_not_null(at));
         self.change(name, &action)?;
-        if only {
+        if only || !passed_on {
             return Ok(());
         }
         for table in &holding {
             let definition = self.table(table)?;
-            let in_key = definition
-                .column_index(&column.text)
-                .is_some_and(|index| definition.primary_key.contains(&index));
+            let in_key = definition.column_index(&column.text).is_some_and(|index| {
+                definition.primary_key.contains(&index)
+                    || definition.primary_index().is_some_and(|key| key.columns.contains(&index))
+            });
             if !in_key && !self.not_null_from_parents(table, &column.text)? {
                 self.change(table, &action)?;
             }
@@ -789,7 +888,7 @@ impl Reach<'_> {
             let definition = self.table(&parent)?;
             if definition
                 .column_index(column)
-                .is_some_and(|index| definition.columns[index].not_null)
+                .is_some_and(|index| definition.passes_on_not_null(index))
             {
                 return Ok(true);
             }
@@ -804,6 +903,7 @@ impl Reach<'_> {
         }
         match &spec.kind {
             ConstraintKind::Check { expr, text } => self.add_check(name, spec, (expr, text), only),
+            ConstraintKind::NotNull(column) => self.add_not_null(name, spec, column, only),
             ConstraintKind::ForeignKey(key) => {
                 if !self.family.is_partitioned(name) {
                     return self.change(name, &action);
@@ -855,12 +955,11 @@ impl Reach<'_> {
                 crate::indexes::create_index_as(self.writer, self.tables, &create, self.dialect, true).map(|_| ())
             }
             ConstraintKind::PrimaryKey(columns) if spec.is_indexed_primary_key() => {
-                let members = if only { vec![name.to_owned()] } else { self.family.below(name) };
                 for column in columns {
-                    for member in &members {
-                        if self.has_column(member, &column.text)? {
-                            self.mark_not_null(member, column)?;
-                        }
+                    if !only {
+                        self.pass_on_not_null(name, column, true, true)?;
+                    } else if self.has_column(name, &column.text)? {
+                        self.mark_not_null(name, column)?;
                     }
                 }
                 if !only || !self.family.is_partitioned(name) {
@@ -939,6 +1038,7 @@ impl Reach<'_> {
         let mut reached = HashSet::new();
         let mut inherited = inheritance::inherited_check(&added, spec.position);
         inherited.not_valid = spec.not_valid;
+        inherited.not_enforced = spec.not_enforced;
         for child in &children {
             self.add_inherited_check(child, &added, &inherited, &mut reached)?;
         }
@@ -987,7 +1087,13 @@ impl Reach<'_> {
                         .at(spec.position),
                 );
             }
-            if !spec.not_valid && !definition.is_validated(&check.name) {
+            if !spec.not_enforced && !definition.is_enforced(&check.name) {
+                return Err(
+                    inheritance::conflicting_check(&check.name, "NOT ENFORCED", table)
+                        .at(spec.position),
+                );
+            }
+            if !spec.not_valid && !spec.not_enforced && !definition.is_validated(&check.name) {
                 return Err(
                     inheritance::conflicting_check(&check.name, "NOT VALID", table)
                         .at(spec.position),
@@ -1033,9 +1139,7 @@ impl Reach<'_> {
         }
         if !only {
             for column in columns {
-                for member in self.holding(name, &column.text)? {
-                    self.mark_not_null(&member, column)?;
-                }
+                self.pass_on_not_null(name, column, true, true)?;
             }
         }
         self.change(name, action)?;
@@ -1132,6 +1236,12 @@ impl Reach<'_> {
         cascade: bool,
         only: bool,
     ) -> SqlResult<()> {
+        if let Some(column) = self.not_null_column(name, constraint)? {
+            if self.not_null_from_parents(name, &column.text)? {
+                return Err(inherited_constraint(name, &constraint.text, constraint.position));
+            }
+            return self.set_not_null(name, &column, false, only);
+        }
         let table = self.table(name)?;
         let partitions = self.family.partitions_of(name);
         if table
@@ -1278,6 +1388,200 @@ impl Reach<'_> {
         Ok(())
     }
 
+    /// The foreign keys partitions below `name` have from `key` of it, each with its table.
+    fn shared_foreign_keys(&mut self, name: &str, key: &ForeignKey) -> SqlResult<Vec<(String, String)>> {
+        let mut found = Vec::new();
+        let mut waiting = vec![(name.to_owned(), key.clone())];
+        while let Some((owner, key)) = waiting.pop() {
+            let table = self.table(&owner)?;
+            for partition in self.family.partitions_of(&owner) {
+                let definition = self.table(&partition)?;
+                if let Some(shared) = definition
+                    .foreign_keys
+                    .iter()
+                    .find(|known| same_foreign_key(&table, &key, &definition, known))
+                {
+                    found.push((partition, shared.name.clone()));
+                    let below = (definition.name.clone(), shared.clone());
+                    waiting.push(below);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// The parent's foreign key that `key` of the partition `name` comes from.
+    fn foreign_key_above(&mut self, name: &str, key: &ForeignKey) -> SqlResult<Option<(String, String)>> {
+        let Some((parent, _)) = self.family.partitions.parent_of(name) else {
+            return Ok(None);
+        };
+        let parent = parent.to_owned();
+        let (above, table) = (self.table(&parent)?, self.table(name)?);
+        Ok(above
+            .foreign_keys
+            .iter()
+            .find(|known| same_foreign_key(&above, known, &table, key))
+            .map(|known| (known.name.clone(), parent)))
+    }
+
+    fn alter_constraint(
+        &mut self,
+        name: &str,
+        constraint: &Name,
+        change: ConstraintChange,
+        only: bool,
+    ) -> SqlResult<()> {
+        let alter = |constraint: Name| AlterAction::AlterConstraint {
+            name: Some(constraint),
+            change,
+        };
+        let action = alter(constraint.clone());
+        let table = self.table(name)?;
+        if let Some(key) = table.foreign_keys.iter().find(|key| key.name == constraint.text) {
+            if let Some((above, parent)) = self.foreign_key_above(name, key)? {
+                return Err(SqlError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot alter constraint \"{}\" on relation \"{}\"", constraint.text, shown(name)),
+                )
+                .with_detail(format!(
+                    "Constraint \"{}\" is derived from constraint \"{above}\" of relation \"{}\".",
+                    constraint.text,
+                    shown(&parent)
+                ))
+                .with_hint("You may alter the constraint it derives from instead.")
+                .at(constraint.position));
+            }
+            let shared = self.shared_foreign_keys(name, key)?;
+            self.change(name, &action)?;
+            for (partition, key) in shared {
+                self.change(&partition, &alter(unplaced(&key)))?;
+            }
+            return Ok(());
+        }
+        if table.checks.iter().any(|check| check.name == constraint.text) {
+            self.change(name, &action)?;
+            if only || !self.family.inheritance.passes_on_check(name, &constraint.text) {
+                return Ok(());
+            }
+            for member in self.family.below(name) {
+                let definition = self.table(&member)?;
+                if definition.checks.iter().any(|check| check.name == constraint.text) {
+                    self.change(&member, &action)?;
+                }
+            }
+            return Ok(());
+        }
+        let Some(column) = self
+            .not_null_column(name, constraint)?
+            .filter(|_| change.inherited.is_some())
+        else {
+            return self.change(name, &action);
+        };
+        if self.not_null_from_parents(name, &column.text)? {
+            return Err(SqlError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!(
+                    "cannot alter inherited constraint \"{}\" on relation \"{}\"",
+                    constraint.text,
+                    shown(name)
+                ),
+            )
+            .at(constraint.position));
+        }
+        if change.inherited == Some(false) {
+            if self.family.is_partitioned(name) {
+                return Err(inheritance::not_null_of_partitions(constraint.position));
+            }
+            return self.change(name, &action);
+        }
+        if only && !self.holding(name, &column.text)?.is_empty() {
+            return Err(
+                invalid("constraint must be added to child tables too", constraint.position).with_hint(NO_ONLY)
+            );
+        }
+        self.change(name, &action)?;
+        let table = self.table(name)?;
+        let validated = table
+            .column_index(&column.text)
+            .is_some_and(|at| table.never_null(at));
+        self.pass_on_not_null(name, &column, validated, false)
+    }
+
+    /// Renames the `NOT NULL` constraint of `column`, and the ones of the same name that the tables
+    /// below have from it.
+    fn rename_not_null(
+        &mut self,
+        name: &str,
+        action: &AlterAction,
+        from: &Name,
+        column: &Name,
+        only: bool,
+    ) -> SqlResult<()> {
+        if self.not_null_from_parents(name, &column.text)? {
+            return Err(invalid(
+                format!("cannot rename inherited constraint \"{}\"", from.text),
+                from.position,
+            ));
+        }
+        let table = self.table(name)?;
+        let passed_on = table
+            .column_index(&column.text)
+            .is_some_and(|at| table.passes_on_not_null(at));
+        let mut renamed = Vec::new();
+        if passed_on {
+            for member in self.holding(name, &column.text)? {
+                if self
+                    .not_null_column(&member, from)?
+                    .is_some_and(|found| found.text == column.text)
+                {
+                    renamed.push(member);
+                }
+            }
+        }
+        if only && !renamed.is_empty() {
+            return Err(invalid(
+                format!(
+                    "inherited constraint \"{}\" must be renamed in child tables too",
+                    from.text
+                ),
+                from.position,
+            ));
+        }
+        self.change(name, action)?;
+        for member in &renamed {
+            self.change(member, action)?;
+        }
+        Ok(())
+    }
+
+    fn validate_not_null(&mut self, name: &str, action: &AlterAction, column: &Name, only: bool) -> SqlResult<()> {
+        let table = self.table(name)?;
+        let passed_on = table
+            .column_index(&column.text)
+            .is_some_and(|at| table.passes_on_not_null(at));
+        let mut waiting = Vec::new();
+        if passed_on {
+            for member in self.holding(name, &column.text)? {
+                let definition = self.table(&member)?;
+                let own = definition
+                    .column_index(&column.text)
+                    .filter(|&at| !definition.never_null(at))
+                    .and_then(|at| definition.not_null_name(at));
+                waiting.extend(own.map(|own| (member, own)));
+            }
+        }
+        if only && !waiting.is_empty() {
+            return Err(invalid(
+                "constraint must be validated on child tables too",
+                column.position,
+            ));
+        }
+        for (member, own) in &waiting {
+            self.change(member, &AlterAction::ValidateConstraint(unplaced(own)))?;
+        }
+        self.change(name, action)
+    }
+
     fn rename_constraint(
         &mut self,
         name: &str,
@@ -1288,6 +1592,9 @@ impl Reach<'_> {
         let AlterAction::RenameConstraint { to, .. } = action else {
             return self.change(name, action);
         };
+        if let Some(column) = self.not_null_column(name, from)? {
+            return self.rename_not_null(name, action, from, &column, only);
+        }
         let is_check = self
             .table(name)?
             .checks
@@ -1354,8 +1661,11 @@ impl Reach<'_> {
         constraint: &Name,
         only: bool,
     ) -> SqlResult<()> {
+        if let Some(column) = self.not_null_column(name, constraint)? {
+            return self.validate_not_null(name, action, &column, only);
+        }
         let table = self.table(name)?;
-        if table.is_validated(&constraint.text) {
+        if table.is_validated(&constraint.text) || !table.is_enforced(&constraint.text) {
             return self.change(name, action);
         }
         if let Some(key) = table
@@ -1430,6 +1740,8 @@ pub(crate) fn same_foreign_key(
         && left_key.on_delete == right_key.on_delete
         && left_key.on_update == right_key.on_update
         && left_key.deferrable == right_key.deferrable
+        && left.is_enforced(&left_key.name) == right.is_enforced(&right_key.name)
+        && left.has_period(&left_key.name) == right.has_period(&right_key.name)
         && left.is_match_full(&left_key.name) == right.is_match_full(&right_key.name)
         && left.delete_places(&left_key.name) == right.delete_places(&right_key.name)
         && names_at(left, &left_key.columns) == names_at(right, &right_key.columns)
@@ -1489,6 +1801,12 @@ fn share_foreign_key(
             table.set_status(&name, validated, owner.is_initially_deferred(&key.name));
             if owner.is_match_full(&key.name) {
                 table.set_match_full(&name);
+            }
+            if owner.has_period(&key.name) {
+                table.set_period(&name);
+            }
+            if !owner.is_enforced(&key.name) {
+                table.set_enforced(&name, false);
             }
             let places = owner.delete_places(&key.name);
             if !places.is_empty() {
@@ -1565,6 +1883,8 @@ pub(crate) fn share_primary_key(
         using_index: None,
         not_valid: false,
         no_inherit: false,
+        not_enforced: false,
+        without_overlaps: false,
         nulls_not_distinct: false,
         included: Vec::new(),
         deferral: Deferral::default(),

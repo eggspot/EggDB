@@ -130,7 +130,7 @@ pub(crate) fn comment_on(
         }
         CommentTarget::Constraint { table, name } => {
             let definition = tables.require(writer, table)?;
-            if !definition.constraint_name_taken(&name.text) {
+            if !definition.takes_constraint_name(&name.text, crate::constraints::current_dialect()) {
                 return Err(SqlError::new(
                     SqlState::UNDEFINED_OBJECT,
                     format!(

@@ -452,6 +452,13 @@ pub(crate) fn require_matching_child(
 ) -> SqlResult<()> {
     let shown = crate::schemas::base_name(&child.name);
     let mismatch = |message: String| error_at(SqlState::DATATYPE_MISMATCH, message, position);
+    let conflicts = |name: &str, kind: &str| {
+        error_at(
+            SqlState::INVALID_OBJECT_DEFINITION,
+            format!("constraint \"{name}\" conflicts with {kind} constraint on child table \"{shown}\""),
+            position,
+        )
+    };
     for (index, column) in parent.columns.iter().enumerate() {
         let name = &column.name;
         let Some(at) = child.column_index(name) else {
@@ -462,10 +469,19 @@ pub(crate) fn require_matching_child(
                 "child table \"{shown}\" has different type for column \"{name}\""
             )));
         }
-        if column.not_null && !child.columns[at].not_null {
-            return Err(mismatch(format!(
-                "column \"{name}\" in child table \"{shown}\" must be marked NOT NULL"
-            )));
+        if parent.passes_on_not_null(index) {
+            if !child.columns[at].not_null {
+                return Err(mismatch(format!(
+                    "column \"{name}\" in child table \"{shown}\" must be marked NOT NULL"
+                )));
+            }
+            let own = child.not_null_name(at).unwrap_or_default();
+            if !child.passes_on_not_null(at) {
+                return Err(conflicts(&own, "non-inherited"));
+            }
+            if parent.never_null(index) && !child.never_null(at) {
+                return Err(conflicts(&own, "NOT VALID"));
+            }
         }
         if parent.is_generated_column(index) != child.is_generated_column(at) {
             return Err(mismatch(format!(
@@ -496,18 +512,14 @@ pub(crate) fn require_matching_child(
         }
         let conflict = if child_kept_back.contains(name) {
             "non-inherited"
+        } else if parent.is_enforced(name) && !child.is_enforced(name) {
+            "NOT ENFORCED"
         } else if parent.is_validated(name) && !child.is_validated(name) {
             "NOT VALID"
         } else {
             continue;
         };
-        return Err(error_at(
-            SqlState::INVALID_OBJECT_DEFINITION,
-            format!(
-                "constraint \"{name}\" conflicts with {conflict} constraint on child table \"{shown}\""
-            ),
-            position,
-        ));
+        return Err(conflicts(name, conflict));
     }
     Ok(())
 }
@@ -586,6 +598,10 @@ pub(crate) fn inherited_column(
     if parent.identity_of(index) == Some(IdentityGeneration::Always) {
         column.default = None;
     }
+    if !parent.passes_on_not_null(index) {
+        column.not_null = false;
+        column.constraints.clear();
+    }
     Ok(column)
 }
 
@@ -604,6 +620,8 @@ pub(crate) fn inherited_check(check: &CheckConstraint, position: usize) -> Const
         using_index: None,
         not_valid: false,
         no_inherit: false,
+        not_enforced: false,
+        without_overlaps: false,
         nulls_not_distinct: false,
         included: Vec::new(),
         deferral: Deferral::default(),
@@ -688,6 +706,9 @@ fn merge_parent_column(
         ));
     }
     known.column.not_null |= column.not_null;
+    if known.column.constraints.is_empty() {
+        known.column.constraints = column.constraints;
+    }
     if known.column.default.is_none() && column.default.is_some() {
         known.column.default = column.default;
         known.column.default_dialect = column.default_dialect;
@@ -763,6 +784,7 @@ fn merge_declared_column(
     }
     let mut column = declared.clone();
     column.not_null |= known.column.not_null;
+    column.constraints.append(&mut known.column.constraints);
     if column.default.is_some() || column.generated.is_some() || numbered {
         known.default_conflicts = false;
     } else {
@@ -790,6 +812,8 @@ struct Parents {
     names: Vec<String>,
     columns: Vec<Merged>,
     checks: Vec<CheckConstraint>,
+    /// The checks that no parent enforces.
+    unenforced: Vec<String>,
 }
 
 fn read_parents(
@@ -802,6 +826,7 @@ fn read_parents(
         names: Vec::new(),
         columns: Vec::new(),
         checks: Vec::new(),
+        unenforced: Vec::new(),
     };
     for written in &create.inherits {
         let position = written.position;
@@ -826,8 +851,17 @@ fn read_parents(
                 continue;
             }
             match parents.checks.iter().find(|known| known.name == check.name) {
-                None => parents.checks.push(check.clone()),
-                Some(known) if same_check(known, check) => {}
+                None => {
+                    parents.checks.push(check.clone());
+                    if !parent.is_enforced(&check.name) {
+                        parents.unenforced.push(check.name.clone());
+                    }
+                }
+                Some(known) if same_check(known, check) => {
+                    if parent.is_enforced(&check.name) {
+                        parents.unenforced.retain(|name| *name != check.name);
+                    }
+                }
                 Some(_) => {
                     return Err(error_at(
                         SqlState::DUPLICATE_OBJECT,
@@ -863,6 +897,13 @@ pub(crate) fn create_table(
     let mut kept_back = Vec::new();
     for spec in &mut written {
         if !spec.no_inherit {
+            continue;
+        }
+        let is_not_null = crate::not_null_constraints::column_of(spec).is_some();
+        if create.partition_by.is_some() && is_not_null {
+            return Err(not_null_of_partitions(spec.position));
+        }
+        if is_not_null {
             continue;
         }
         if create.partition_by.is_some() {
@@ -928,9 +969,24 @@ pub(crate) fn create_table(
     let mut constraints: Vec<ConstraintSpec> = parents
         .checks
         .iter()
-        .map(|check| inherited_check(check, create.name.position))
+        .map(|check| ConstraintSpec {
+            not_enforced: parents.unenforced.contains(&check.name),
+            ..inherited_check(check, create.name.position)
+        })
         .collect();
     for spec in written {
+        if let Some(on) = crate::not_null_constraints::column_of(&spec)
+            && let Some(column) = plain.columns.iter_mut().find(|column| column.name.text == on.text)
+            && !column.constraints.is_empty()
+        {
+            if spec.no_inherit {
+                return Err(not_null_already_inherited(on, spec.position));
+            }
+            if spec.name.is_some() {
+                column.constraints = vec![spec];
+            }
+            continue;
+        }
         let inherited = match (&spec.name, &spec.kind) {
             (Some(name), ConstraintKind::Check { text, .. }) => parents
                 .checks
@@ -950,6 +1006,17 @@ pub(crate) fn create_table(
         if !same {
             constraints.push(spec);
             continue;
+        }
+        let is_unenforced = parents.unenforced.contains(&name.text);
+        if spec.not_enforced && !is_unenforced {
+            return Err(conflicting_check(&name.text, "NOT ENFORCED", &create.name.text)
+                .at(name.position));
+        }
+        if let Some(inherited) = constraints
+            .iter_mut()
+            .find(|known| known.name.as_ref().is_some_and(|known| known.text == name.text))
+        {
+            inherited.not_enforced = spec.not_enforced;
         }
         notices.push(format!(
             "NOTICE:  merging constraint \"{}\" with inherited definition",
@@ -981,6 +1048,24 @@ pub(crate) fn create_table(
         result = result.with_notice(notice);
     }
     Ok(result)
+}
+
+/// Refuses a `NOT NULL ... NO INHERIT` of a column whose parents pass one on.
+pub(crate) fn not_null_already_inherited(column: &Name, position: usize) -> SqlError {
+    error_at(
+        SqlState::DATATYPE_MISMATCH,
+        format!("cannot define not-null constraint on column \"{}\" with NO INHERIT", column.text),
+        position,
+    )
+    .with_detail("The column has an inherited not-null constraint.")
+}
+
+pub(crate) fn not_null_of_partitions(position: usize) -> SqlError {
+    error_at(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "not-null constraints on partitioned tables cannot be NO INHERIT".to_owned(),
+        position,
+    )
 }
 
 pub(crate) fn conflicting_check(check: &str, with: &str, table: &str) -> SqlError {

@@ -20,6 +20,7 @@ use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::types::{Conversion, SqlType, Value, convert};
 use std::sync::Arc;
 
+mod constraint_changes;
 pub(crate) mod family;
 
 const REWRITE_BATCH: usize = 1024;
@@ -437,17 +438,11 @@ fn apply(
             dialect,
         )
         .map(|()| None),
-        AlterAction::EnableConstraint(constraint) => {
-            if current(writer, tables, name)?.constraint_name_taken(&constraint.text) {
-                return Ok(None);
-            }
-            Err(SqlError::new(
-                SqlState::UNDEFINED_OBJECT,
-                format!("Constraint '{}' does not exist.", constraint.text),
-            )
-            .with_sqlserver_code(4917)
-            .at(constraint.position))
-        }
+        AlterAction::AlterConstraint {
+            name: constraint,
+            change,
+        } => constraint_changes::alter_constraint(writer, tables, name, constraint.as_ref(), *change, dialect)
+            .map(|()| None),
         AlterAction::SetNotNull { column, not_null } => {
             set_not_null(writer, tables, name, column, *not_null, dialect).map(|()| None)
         }
@@ -564,11 +559,12 @@ fn rebuild(
         return Err(crate::encoding::corrupt("table numbering"));
     }
     let checks = PreparedChecks::of_validated(&new)?;
+    let accepting = new.with_unchecked_nulls();
     let prefix = rows_prefix(old.id);
     let end = prefix_end(&prefix);
     let mut memory = WorkMemory::new();
     {
-        let mut stored = execute::StoredRows::new(&new);
+        let mut stored = execute::StoredRows::new(&accepting);
         loop {
             let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
             let mut charged = 0;
@@ -737,6 +733,8 @@ fn add_column(
                 using_index: None,
                 not_valid: false,
                 no_inherit: false,
+                not_enforced: false,
+                without_overlaps: false,
                 nulls_not_distinct: false,
                 included: Vec::new(),
                 deferral: Deferral::default(),
@@ -788,6 +786,11 @@ fn add_column(
     table.set_default_dialect(added, definition.default_dialect);
     table.set_domain(added, domain);
     table.set_on_update_current_timestamp(added, definition.on_update_current_timestamp);
+    for spec in &definition.constraints {
+        if let Some(on) = crate::not_null_constraints::column_of(spec) {
+            crate::not_null_constraints::define(&mut table, spec, on, dialect)?;
+        }
+    }
     let generator = match &definition.generated {
         Some(spec) if dialect == Dialect::Sqlite && spec.stored => {
             return Err(SqlError::new(
@@ -868,6 +871,8 @@ fn add_column(
                 using_index: None,
                 not_valid: false,
                 no_inherit: false,
+                not_enforced: false,
+                without_overlaps: false,
                 nulls_not_distinct: definition.unique_nulls_not_distinct,
                 included: Vec::new(),
                 deferral: Deferral::default(),
@@ -876,7 +881,9 @@ fn add_column(
         )?;
     }
     for spec in &definition.constraints {
-        add_constraint(writer, tables, name, spec, dialect)?;
+        if crate::not_null_constraints::column_of(spec).is_none() {
+            add_constraint(writer, tables, name, spec, dialect)?;
+        }
     }
     Ok(None)
 }
@@ -1011,13 +1018,13 @@ fn release_dependents(
         Dropping::PrimaryKey(_) => table
             .indexes
             .iter()
-            .filter(|index| index.is_unique_key())
+            .filter(|index| index.is_referenced_key())
             .map(|index| names_of(&index.columns))
             .collect(),
         Dropping::Index(name) | Dropping::LooseIndex(name) => table
             .indexes
             .iter()
-            .filter(|index| index.is_unique_key() && index.name != *name)
+            .filter(|index| index.is_referenced_key() && index.name != *name)
             .map(|index| names_of(&index.columns))
             .chain((!table.primary_key.is_empty()).then(|| names_of(&table.primary_key)))
             .collect(),
@@ -1066,7 +1073,7 @@ pub(crate) fn release_index_dependents(
     position: usize,
     cascade: bool,
 ) -> SqlResult<(Vec<String>, TableDefinition)> {
-    let Some(index) = table.indexes.get(position).filter(|index| index.is_unique_key()) else {
+    let Some(index) = table.indexes.get(position).filter(|index| index.is_referenced_key()) else {
         return Ok((Vec::new(), table.clone()));
     };
     let columns: Vec<String> = index
@@ -1188,7 +1195,7 @@ fn drop_column(
     };
     let in_key = table.primary_key.contains(&index)
         || table.indexes.iter().any(|index_definition| {
-            index_definition.is_unique_key() && index_definition.columns.contains(&index)
+            index_definition.is_referenced_key() && index_definition.columns.contains(&index)
         });
     let notices = if in_key {
         release_dependents(
@@ -1433,6 +1440,10 @@ fn rename_column(
         return Err(duplicate_column(&table, to));
     }
     crate::masking::rename_column(writer, &table.name, &table.columns[index].name, &to.text)?;
+    if dialect == Dialect::PostgreSql {
+        table.keep_not_null_names(Some(index));
+    }
+    table.rename_not_null_column(&from.text, &to.text);
     table.columns[index].name = to.text.clone();
     for definition in &mut table.indexes {
         definition.rename_column(&from.text, &to.text);
@@ -1614,6 +1625,11 @@ fn rename_table(
     let old_name = table.name.clone();
     if !table.primary_key.is_empty() && table.primary_key_name.is_none() {
         table.primary_key_name = Some(table.primary_key_constraint_name());
+    }
+    if dialect == Dialect::PostgreSql
+        && crate::schemas::base_name(&table.name) != crate::schemas::base_name(&to.text)
+    {
+        table.keep_not_null_names(None);
     }
     table.name = to.text.clone();
     for key in &mut table.foreign_keys {
@@ -1902,49 +1918,59 @@ fn set_not_null(
                 format!("column \"{}\" is in a primary key", column.text),
             ));
         }
-        table.columns[index].not_null = false;
+        table.allow_null(index);
         return save(writer, &table);
     }
-    if !table.columns[index].not_null {
-        let prefix = rows_prefix(table.id);
-        let mut found_null = false;
-        let columns = table.columns.clone();
-        writer.scan(
-            &prefix,
-            &prefix_end(&prefix),
-            ScanDirection::Forward,
-            &mut |_, bytes| {
-                let row = decode_row(bytes, &columns)?;
-                if row.get(index).is_none_or(Value::is_null) {
-                    found_null = true;
-                    return Ok(false);
-                }
-                Ok(true)
-            },
-        )?;
-        if found_null {
-            return Err(match dialect {
-                Dialect::Oracle => SqlError::new(
-                    SqlState::NOT_NULL_VIOLATION,
-                    format!(
-                        "cannot enable ({}) - null values found",
-                        crate::lexer::swap_uniform_case(&column.text)
-                    ),
-                )
-                .with_oracle_code(2296),
-                _ => SqlError::new(
-                    SqlState::NOT_NULL_VIOLATION,
-                    format!(
-                        "column \"{}\" of relation \"{}\" contains null values",
-                        column.text, table.name
-                    ),
-                )
-                .with_table(&table.name),
-            });
-        }
+    if table.never_null(index) {
+        return Ok(());
     }
-    table.columns[index].not_null = true;
+    refuse_nulls(&*writer, &table, index, dialect)?;
+    let no_inherit = table.columns[index].not_null && !table.passes_on_not_null(index);
+    table.mark_not_null(index, None, true, no_inherit);
     save(writer, &table)
+}
+
+/// Refuses to go on when a row of `table` has NULL in the column at `index`.
+fn refuse_nulls(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: usize,
+    dialect: Dialect,
+) -> SqlResult<()> {
+    let prefix = rows_prefix(table.id);
+    let mut found_null = false;
+    reader.scan(
+        &prefix,
+        &prefix_end(&prefix),
+        ScanDirection::Forward,
+        &mut |_, bytes| {
+            let row = decode_row(bytes, &table.columns)?;
+            if row.get(index).is_none_or(Value::is_null) {
+                found_null = true;
+                return Ok(false);
+            }
+            Ok(true)
+        },
+    )?;
+    if !found_null {
+        return Ok(());
+    }
+    let column = table.columns.get(index).map_or("", |column| column.name.as_str());
+    Err(match dialect {
+        Dialect::Oracle => SqlError::new(
+            SqlState::NOT_NULL_VIOLATION,
+            format!(
+                "cannot enable ({}) - null values found",
+                crate::lexer::swap_uniform_case(column)
+            ),
+        )
+        .with_oracle_code(2296),
+        _ => SqlError::new(
+            SqlState::NOT_NULL_VIOLATION,
+            format!("column \"{column}\" of relation \"{}\" contains null values", table.name),
+        )
+        .with_table(&table.name),
+    })
 }
 
 fn set_type(
@@ -2371,8 +2397,10 @@ fn redefine(
         execute::check_default_expr(expr)?;
         crate::sequences::check_default_sequences(writer, text)?;
     }
+    if !column.not_null && !in_key {
+        table.allow_null(index);
+    }
     let target = &mut table.columns[index];
-    target.not_null = column.not_null || in_key;
     if !target.auto_increment {
         target.default = column.default.as_ref().map(|(_, text)| text.clone());
         table.set_default_dialect(index, column.default_dialect);
@@ -2393,6 +2421,8 @@ fn redefine(
                 using_index: None,
                 not_valid: false,
                 no_inherit: false,
+                not_enforced: false,
+                without_overlaps: false,
                 nulls_not_distinct: column.unique_nulls_not_distinct,
                 included: Vec::new(),
                 deferral: Deferral::default(),
@@ -2413,6 +2443,8 @@ fn redefine(
                 using_index: None,
                 not_valid: false,
                 no_inherit: false,
+                not_enforced: false,
+                without_overlaps: false,
                 nulls_not_distinct: false,
                 included: Vec::new(),
                 deferral: Deferral::default(),
@@ -2444,9 +2476,12 @@ fn add_constraint(
     {
         return adopt_index(writer, tables, name, spec, index);
     }
+    if let ConstraintKind::NotNull(column) = &spec.kind {
+        return constraint_changes::add_not_null(writer, tables, name, spec, column, dialect);
+    }
     let mut table = current(writer, tables, name)?;
     if let Some(given) = &spec.name
-        && table.constraint_name_taken(&given.text)
+        && table.takes_constraint_name(&given.text, dialect)
     {
         return Err(match dialect {
             Dialect::MySql => SqlError::new(
@@ -2489,10 +2524,10 @@ fn add_constraint(
     match &spec.kind {
         ConstraintKind::Check { expr, text } => {
             let position = constraints::define_check(&*writer, &mut table, spec, expr, text, dialect)?;
-            if spec.not_valid {
+            if spec.not_valid && !spec.not_enforced {
                 let name = table.checks[position].name.clone();
                 table.set_status(&name, false, false);
-            } else {
+            } else if !spec.not_enforced {
                 constraints::validate_existing(writer, tables, &table, Some(position), None)?;
             }
             save(writer, &table)
@@ -2500,16 +2535,17 @@ fn add_constraint(
         ConstraintKind::ForeignKey(key) => {
             let position =
                 constraints::define_foreign_key(writer, tables, &mut table, spec, key, dialect)?;
-            if spec.not_valid {
+            if spec.not_valid && !spec.not_enforced {
                 let name = table.foreign_keys[position].name.clone();
                 let deferred = table.is_initially_deferred(&name);
                 table.set_status(&name, false, deferred);
-            } else {
+            } else if !spec.not_enforced {
                 constraints::validate_existing(writer, tables, &table, None, Some(position))?;
             }
             save(writer, &table)?;
             constraints::register_references(writer, tables, &table)
         }
+        ConstraintKind::NotNull(_) => Ok(()),
         ConstraintKind::Unique(_) => add_key_index(writer, tables, name, spec, false, dialect),
         ConstraintKind::Exclude(index) => {
             let create = CreateIndex {
@@ -2554,7 +2590,10 @@ fn add_constraint(
             let mut key = Vec::with_capacity(columns.len());
             for column in columns {
                 let index = column_index(&table, column, dialect)?;
-                indexes::check_orderable(table.columns[index].sql_type, column.position)?;
+                if !spec.without_overlaps {
+                    indexes::check_orderable(table.columns[index].sql_type, column.position)?;
+                }
+                crate::not_null_constraints::refuse_in_primary_key(&table, index)?;
                 if !key.contains(&index) {
                     key.push(index);
                 }
@@ -2650,6 +2689,7 @@ fn adopt_index(
             return Err(crate::partition_ddl::second_primary_key(&shown, spec.position));
         }
         for &column in &index.columns {
+            crate::not_null_constraints::refuse_in_primary_key(&table, column)?;
             let column = Name {
                 text: table.columns[column].name.clone(),
                 position: spec.position,
@@ -2927,7 +2967,7 @@ fn drop_constraint(
             .iter()
             .map(|&column| table.columns[column].name.clone())
             .collect();
-        if index.unique {
+        if index.unique || index.computed.without_overlaps {
             release_dependents(
                 writer,
                 tables,
@@ -2952,12 +2992,12 @@ fn drop_constraint(
         indexes::drop_index(writer, tables, &drop, dialect)?;
         return Ok(None);
     }
-    if dialect == Dialect::Oracle
-        && let Some(position) =
-            crate::oracle_dictionary::not_null_constraint_column(&table, &constraint.text)
-    {
-        table.columns[position].not_null = false;
-        save(writer, &table)?;
+    if let Some(at) = table.not_null_column_of(&constraint.text, dialect) {
+        let column = Name {
+            text: table.columns[at].name.clone(),
+            position: constraint.position,
+        };
+        set_not_null(writer, tables, name, &column, false, dialect)?;
         return Ok(None);
     }
     if if_exists {
@@ -3010,6 +3050,15 @@ fn validate_constraint(
     constraint: &Name,
 ) -> SqlResult<()> {
     let mut table = current(writer, tables, name)?;
+    if let Some(at) = table.not_null_column_of(&constraint.text, Dialect::PostgreSql) {
+        if table.never_null(at) {
+            return Ok(());
+        }
+        refuse_nulls(&*writer, &table, at, Dialect::PostgreSql)?;
+        let no_inherit = !table.passes_on_not_null(at);
+        table.mark_not_null(at, None, true, no_inherit);
+        return save(writer, &table);
+    }
     let check = table
         .checks
         .iter()
@@ -3032,6 +3081,13 @@ fn validate_constraint(
         }
         return Err(missing_constraint(&table, constraint));
     }
+    if !table.is_enforced(&constraint.text) {
+        return Err(SqlError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            "cannot validate NOT ENFORCED constraint",
+        )
+        .at(constraint.position));
+    }
     if table.is_validated(&constraint.text) {
         return Ok(());
     }
@@ -3050,10 +3106,11 @@ fn rename_constraint(
 ) -> SqlResult<()> {
     constraints::check_identifier(to)?;
     let mut table = current(writer, tables, name)?;
-    if !table.constraint_name_taken(&from.text) {
+    let not_null = table.not_null_column_of(&from.text, Dialect::PostgreSql);
+    if not_null.is_none() && !table.constraint_name_taken(&from.text) {
         return Err(missing_constraint(&table, from));
     }
-    if table.constraint_name_taken(&to.text) {
+    if table.takes_constraint_name(&to.text, Dialect::PostgreSql) {
         return Err(SqlError::new(
             SqlState::DUPLICATE_OBJECT,
             format!(
@@ -3064,7 +3121,10 @@ fn rename_constraint(
         )
         .at(to.position));
     }
-    if let Some(check) = table
+    if let Some(at) = not_null {
+        let (validated, no_inherit) = (table.never_null(at), !table.passes_on_not_null(at));
+        table.mark_not_null(at, Some(&to.text), validated, no_inherit);
+    } else if let Some(check) = table
         .checks
         .iter_mut()
         .find(|check| check.name == from.text)
@@ -3091,7 +3151,9 @@ fn rename_constraint(
             index.name = to.text.clone();
         }
     }
-    table.rename_status(&from.text, &to.text);
+    if not_null.is_none() {
+        table.rename_status(&from.text, &to.text);
+    }
     save(writer, &table)?;
     crate::comments::move_part(writer, name, CommentKind::Constraint, &from.text, &to.text)
 }
@@ -3337,17 +3399,15 @@ fn set_expression(
     let Some(entry) = table.generation_of(index).cloned() else {
         return Err(not_generated(&table, column));
     };
-    let keyed = table.primary_key.contains(&index)
-        || table
+    let key = if table.primary_key.contains(&index) {
+        Some(table.primary_key_constraint_name())
+    } else {
+        table
             .indexes
             .iter()
-            .any(|found| (found.unique || !found.is_over_columns()) && found.reads(&table, index));
-    if keyed {
-        return Err(SqlError::not_supported(
-            "SET EXPRESSION on a generated column in a primary key or unique index",
-        )
-        .at(column.position));
-    }
+            .find(|found| (found.unique || !found.is_over_columns()) && found.reads(&table, index))
+            .map(|found| found.name.clone())
+    };
     let old = table.clone();
     table.generated.retain(|found| found.column != index);
     let spec = crate::ast::GenerationSpec {
@@ -3355,8 +3415,13 @@ fn set_expression(
         ..generation.clone()
     };
     crate::generated_columns::define(&*writer, &mut table, &[(index, &spec)], dialect)?;
+    if key.is_some() {
+        rebuild(writer, &old, table, &mut |row| Ok(row), key)?;
+        return revalidate_keys(writer, tables, name, &column.text);
+    }
     let generator = crate::generated_columns::Generator::of(&table)?;
-    let checks = PreparedChecks::of(&table)?;
+    let checks = PreparedChecks::of_validated(&table)?;
+    let accepting = table.with_unchecked_nulls();
     let indexed = !table.indexes.is_empty();
     if indexed {
         indexes::delete_every_index_entry(writer, &old)?;
@@ -3366,7 +3431,7 @@ fn set_expression(
         if let Some(generator) = &generator {
             generator.fill(reader, &table, row)?;
         }
-        execute::check_not_null_of(&table, row)?;
+        execute::check_not_null_of(&accepting, row)?;
         if !checks.is_empty() {
             checks.check(reader, &table, row)?;
         }
@@ -3400,6 +3465,19 @@ fn drop_expression(
             )));
         }
         return Err(not_generated(&table, column));
+    }
+    let is_virtual = table.generation_of(index).is_some_and(|entry| !entry.stored);
+    if dialect == Dialect::PostgreSql && is_virtual {
+        return Err(SqlError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+        )
+        .with_detail(format!(
+            "Column \"{}\" of relation \"{}\" is a virtual generated column.",
+            column.text,
+            crate::schemas::base_name(&table.name)
+        ))
+        .at(column.position));
     }
     let dependents = crate::generated_columns::dependents_of(&table, index);
     if dependents.iter().any(|&other| other != index) {

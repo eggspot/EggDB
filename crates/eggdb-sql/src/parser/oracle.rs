@@ -2101,6 +2101,7 @@ impl Parser<'_> {
     pub(super) fn oracle_constraint_state_list(&mut self) -> SqlResult<ConstraintStates> {
         let mut states = ConstraintStates {
             enabled: true,
+            validated: true,
             using_index: None,
         };
         loop {
@@ -2108,9 +2109,11 @@ impl Parser<'_> {
                 states.enabled = true;
             } else if self.take_word("disable") {
                 states.enabled = false;
-            } else if self.take_word("validate")
-                || self.take_word("novalidate")
-                || self.take_word("rely")
+            } else if self.take_word("validate") {
+                states.validated = true;
+            } else if self.take_word("novalidate") {
+                states.validated = false;
+            } else if self.take_word("rely")
                 || self.take_word("norely")
             {
             } else if self.is_word("using") && self.is_word_at(1, "index") {
@@ -2319,6 +2322,7 @@ fn oracle_identity_seed(
 
 pub(super) struct ConstraintStates {
     pub(super) enabled: bool,
+    pub(super) validated: bool,
     pub(super) using_index: Option<Name>,
 }
 

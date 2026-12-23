@@ -1084,7 +1084,7 @@ fn constraint_code(source: ConstraintSource) -> &'static str {
     match source {
         ConstraintSource::Primary => "P",
         ConstraintSource::Unique(_) | ConstraintSource::Exclusion(_) => "U",
-        ConstraintSource::Check(_) => "C",
+        ConstraintSource::Check(_) | ConstraintSource::NotNull(_) => "C",
         ConstraintSource::Foreign(_) => "R",
     }
 }
@@ -1144,20 +1144,33 @@ pub(crate) fn not_null_constraint_column(table: &TableDefinition, name: &str) ->
     })
 }
 
-fn not_null_constraints(table: &TableDefinition) -> Vec<(String, &Column)> {
+struct NotNullConstraint<'t> {
+    name: String,
+    given: bool,
+    column: &'t Column,
+}
+
+fn not_null_constraints(table: &TableDefinition) -> Vec<NotNullConstraint<'_>> {
     table
         .columns
         .iter()
         .enumerate()
         .filter(|(position, column)| column.not_null && !table.primary_key.contains(position))
-        .map(|(position, column)| (not_null_constraint_name(table.id, position), column))
+        .map(|(position, column)| {
+            let given = table.given_not_null_name(position);
+            NotNullConstraint {
+                name: given.map_or_else(|| not_null_constraint_name(table.id, position), swap_uniform_case),
+                given: given.is_some(),
+                column,
+            }
+        })
         .collect()
 }
 
 fn not_null_constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     for (_, entry, table) in dictionary.tables() {
-        for (name, column) in not_null_constraints(table) {
+        for NotNullConstraint { name, given, column } in not_null_constraints(table) {
             let condition = format!("\"{}\" IS NOT NULL", swap_uniform_case(&column.name));
             rows.push(
                 dictionary
@@ -1170,12 +1183,9 @@ fn not_null_constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                     .set("search_condition_vc", text(&condition))
                     .set("status", text("ENABLED"))
                     .set("deferrable", text("NOT DEFERRABLE"))
-                    .set(
-                "deferred",
-                text(if constraint.is_initially_deferred(table) { "DEFERRED" } else { "IMMEDIATE" }),
-            )
+                    .set("deferred", text("IMMEDIATE"))
                     .set("validated", text("VALIDATED"))
-                    .set("generated", text("GENERATED NAME"))
+                    .set("generated", flag(!given, "GENERATED NAME", "USER NAME"))
                     .set("last_change", UNKNOWN_DATE)
                     .done(),
             );
@@ -1187,7 +1197,7 @@ fn not_null_constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
 fn not_null_constraint_column_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     for (_, entry, table) in dictionary.tables() {
-        for (name, column) in not_null_constraints(table) {
+        for NotNullConstraint { name, column, .. } in not_null_constraints(table) {
             rows.push(
                 dictionary
                     .row()
@@ -1225,9 +1235,15 @@ fn constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                 text(if constraint.source.is_primary_key_of(table) { "P" } else { constraint_code(constraint.source) }),
             )
             .set("table_name", shown(&entry.name))
-            .set("status", text("ENABLED"))
-            .set("deferred", text("IMMEDIATE"))
-            .set("validated", text("VALIDATED"))
+            .set("status", flag(table.is_enforced(&constraint.name), "ENABLED", "DISABLED"))
+            .set(
+                "deferred",
+                flag(constraint.is_initially_deferred(table), "DEFERRED", "IMMEDIATE"),
+            )
+            .set(
+                "validated",
+                flag(table.is_validated(&constraint.name), "VALIDATED", "NOT VALIDATED"),
+            )
             .set(
                 "generated",
                 flag(
@@ -1263,6 +1279,7 @@ fn constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                 }
             }
             ConstraintSource::Primary => {}
+            ConstraintSource::NotNull(_) => continue,
         }
         rows.push(
             row.set(
@@ -1306,6 +1323,7 @@ fn constraint_column_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                     .unwrap_or_default(),
                 true,
             ),
+            ConstraintSource::NotNull(_) => continue,
             ConstraintSource::Check(at) => {
                 (crate::information_schema::check_columns(table, at), false)
             }

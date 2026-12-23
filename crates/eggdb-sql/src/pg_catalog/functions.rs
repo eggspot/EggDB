@@ -576,6 +576,15 @@ fn action(action: ReferentialAction) -> Option<&'static str> {
     }
 }
 
+/// The columns of one side of a foreign key as SQL, the last marked `PERIOD` when `period` is set.
+pub(crate) fn foreign_key_columns<'a>(names: impl Iterator<Item = &'a str>, period: bool) -> String {
+    let mut shown: Vec<String> = names.map(quote_ident).collect();
+    if period && let Some(last) = shown.last_mut() {
+        last.insert_str(0, "PERIOD ");
+    }
+    shown.join(", ")
+}
+
 pub(crate) fn constraint_definition(
     snapshot: &CatalogSnapshot,
     oid: u32,
@@ -604,8 +613,9 @@ pub(crate) fn constraint_definition(
                 () => "UNIQUE",
             };
             format!(
-                "{kind} ({}){}{}",
+                "{kind} ({}{}){}{}",
                 column_list(table, &index.columns),
+                if index.computed.without_overlaps { " WITHOUT OVERLAPS" } else { "" },
                 included_text(table, index),
                 index.computed.deferral.words()
             )
@@ -628,6 +638,10 @@ pub(crate) fn constraint_definition(
                 index.computed.deferral.words()
             )
         }
+        ConstraintSource::NotNull(at) => {
+            let no_inherit = if table.passes_on_not_null(at) { "" } else { " NO INHERIT" };
+            format!("NOT NULL {}{no_inherit}", quote_ident(&table.columns.get(at)?.name))
+        }
         ConstraintSource::Check(at) => format!(
             "CHECK ({})",
             deparse::check_text(snapshot, constraint.table, at, pretty)
@@ -636,13 +650,15 @@ pub(crate) fn constraint_definition(
             let key = table.foreign_keys.get(at)?;
             let mut shown = format!(
                 "FOREIGN KEY ({}) REFERENCES {}({})",
-                column_list(table, &key.columns),
+                foreign_key_columns(
+                    key.columns
+                        .iter()
+                        .filter_map(|&at| table.columns.get(at))
+                        .map(|column| column.name.as_str()),
+                    table.has_period(&key.name)
+                ),
                 snapshot.display_internal(&key.parent),
-                key.parent_columns
-                    .iter()
-                    .map(|name| quote_ident(name))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                foreign_key_columns(key.parent_columns.iter().map(String::as_str), table.has_period(&key.name))
             );
             if table.is_match_full(&key.name) {
                 shown.push_str(" MATCH FULL");
@@ -676,7 +692,9 @@ pub(crate) fn constraint_definition(
         {
             shown.push_str(" NO INHERIT");
         }
-        if !table.is_validated(&constraint.name) {
+        if !table.is_enforced(&constraint.name) {
+            shown.push_str(" NOT ENFORCED");
+        } else if !table.is_validated(&constraint.name) {
             shown.push_str(" NOT VALID");
         }
         shown

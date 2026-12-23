@@ -657,6 +657,7 @@ fn constraint_columns(snapshot: &CatalogSnapshot, object: &SqlServerObject) -> V
         ConstraintSource::Check(position) => {
             crate::information_schema::check_columns(table, position)
         }
+        ConstraintSource::NotNull(position) => vec![position],
     }
 }
 

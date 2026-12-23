@@ -162,6 +162,8 @@ pub(crate) fn length_check(column: &crate::ast::Name, length: u32) -> crate::ast
         using_index: None,
         not_valid: false,
         no_inherit: false,
+        not_enforced: false,
+        without_overlaps: false,
         nulls_not_distinct: false,
         included: Vec::new(),
         deferral: Deferral::default(),

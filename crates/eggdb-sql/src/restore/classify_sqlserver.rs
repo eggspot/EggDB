@@ -562,8 +562,7 @@ fn alter_table(tokens: &[Token], mut at: usize, text: &str) -> Action {
         at += 2;
     }
     match word_at(tokens, at) {
-        Some("nocheck") if is(tokens, at + 1, "constraint") => ignore("NOCHECK CONSTRAINT"),
-        Some("check") if is(tokens, at + 1, "constraint") => Action::Run(Effect::OtherDdl),
+        Some("nocheck" | "check") if is(tokens, at + 1, "constraint") => Action::Run(Effect::OtherDdl),
         Some("enable" | "disable") if is(tokens, at + 1, "trigger") => {
             Action::Run(Effect::OtherDdl)
         }
@@ -661,20 +660,6 @@ pub(crate) fn sqlserver_differences(text: &str) -> Vec<DifferenceNote> {
             vec![DifferenceNote::new(
                 format!("SET {}", option.to_ascii_uppercase()),
                 "OFF in the source; EggDB always runs with it ON",
-            )]
-        }
-        (Some("alter"), Some("table")) => {
-            let nocheck = tokens
-                .windows(2)
-                .any(|pair| pair[0].is_word("nocheck") && pair[1].is_word("constraint"));
-            if !nocheck {
-                return Vec::new();
-            }
-            let mut at = 2;
-            let table = name_at(&tokens, &mut at);
-            vec![DifferenceNote::new(
-                table,
-                "a constraint disabled in the source (NOCHECK CONSTRAINT) is enforced here",
             )]
         }
         _ => Vec::new(),

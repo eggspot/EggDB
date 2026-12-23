@@ -51,6 +51,8 @@ pub struct IndexSchema {
     pub nulls_not_distinct: bool,
     /// Whether it backs the table's primary key: one that is deferrable or has included columns.
     pub primary: bool,
+    /// Whether it backs a key whose last column is `WITHOUT OVERLAPS`.
+    pub without_overlaps: bool,
     /// Whether it backs a `DEFERRABLE` constraint, checked when the statement ends.
     pub deferrable: bool,
     /// Whether that constraint is `INITIALLY DEFERRED`: checked when the transaction commits.
@@ -155,7 +157,7 @@ impl IndexSchema {
             String::new()
         };
         let deferral = self.deferral_words();
-        if postgresql && self.unique && (self.primary || self.deferrable) {
+        if postgresql && (self.without_overlaps || (self.unique && (self.primary || self.deferrable))) {
             let kind = match (self.primary, self.nulls_not_distinct) {
                 (true, _) => "PRIMARY KEY",
                 (false, true) => "UNIQUE NULLS NOT DISTINCT",
@@ -163,9 +165,10 @@ impl IndexSchema {
             };
             let columns: Vec<String> = self.columns.iter().map(|column| name(column)).collect();
             return format!(
-                "ALTER TABLE {on} ADD CONSTRAINT {} {kind} ({}){included}{deferral};",
+                "ALTER TABLE {on} ADD CONSTRAINT {} {kind} ({}{}){included}{deferral};",
                 name(&self.name),
-                columns.join(", ")
+                columns.join(", "),
+                if self.without_overlaps { " WITHOUT OVERLAPS" } else { "" }
             );
         }
         if postgresql && !self.exclusion_operators.is_empty() {
@@ -546,6 +549,7 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
                 exclusion_operators: index.computed.operators.clone(),
                 nulls_not_distinct: index.nulls_not_distinct,
                 primary: index.computed.primary,
+                without_overlaps: index.computed.without_overlaps,
                 deferrable: index.computed.deferral.is_deferrable(),
                 initially_deferred: index.computed.deferral == crate::index_expressions::Deferral::InitiallyDeferred,
             })

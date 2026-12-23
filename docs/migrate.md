@@ -314,8 +314,8 @@ the other objects created, and `MS_Description` properties with the comments.
   ignored; new rows must give the value); `INCLUDE` columns, a non-unique index's filter and
   `DESC`;
   `datetimeoffset` offsets (values are kept in UTC); non-binary collations (text compares by code
-  point); constraints disabled with `NOCHECK CONSTRAINT` (enforced here); constraints the restored
-  rows violate (not created); an index whose name another table's index already has (EggDB's
+  point); constraints the restored rows violate (not created; one added `WITH NOCHECK` is created and
+  stays untrusted, and one turned off with `NOCHECK CONSTRAINT` stays off); an index whose name another table's index already has (EggDB's
   index names are unique per schema, not per table: not created); `SET ANSI_NULLS`,
   `QUOTED_IDENTIFIER` or `ANSI_PADDING OFF`.
 - **Not kept, without a note:** default-constraint names; extended properties other than
@@ -506,10 +506,11 @@ EggDB compiles a unit when it is created) and the `ALTER SESSION` parameters Egg
 as `hr_populate.sql line 61`.
 
 A constraint disabled with `ALTER TABLE ... DISABLE CONSTRAINT` is dropped and added again by the
-matching `ENABLE` (HR loads its departments that way), checking the rows then. A constraint written
+matching `ENABLE` (HR loads its departments that way), checking the rows then unless it says
+`NOVALIDATE`. A constraint written
 `DISABLE` in `CREATE TABLE` or `ALTER TABLE ... ADD (...)`, at the table level or inside a column
 (`qty NUMBER CONSTRAINT qty_ck CHECK (qty > 0) DISABLE`), is remembered the same way and added at
-its `ENABLE`.
+its `ENABLE`. A check or foreign key still disabled at the end of the script is created disabled.
 
 Identity columns are kept with their kind: `GENERATED ALWAYS AS IDENTITY` refuses values given
 after the restore (`ORA-32795`), while the restore itself loads the values the export holds.
@@ -522,9 +523,8 @@ index has more columns. Known differences:
 
 ```
 known differences (restored, but not as the source had it)
-  line 12   emp.emp_boss_fk  existing rows are checked here; Oracle's NOVALIDATE doesn't check them
   line 13   emp              kept enforced: EggDB doesn't disable keys
-  end       c.c_fk           disabled in the source: not created here, so not enforced
+  end       c.c_uk           disabled in the source: not created here, so not enforced
 ```
 
 ### Limits
@@ -540,8 +540,8 @@ known differences (restored, but not as the source had it)
   unique constraint, by name or by `USING INDEX` (its name becomes the constraint's); collations
   other than binary; where an identity's sequence had got to (new rows continue after the
   largest value).
-- **Not kept, and listed as known differences:** constraints left disabled (not created);
-  disabled keys (enforced); `ENABLE NOVALIDATE` (rows are checked); identity columns EggDB cannot
+- **Not kept, and listed as known differences:** keys written `DISABLE` (not
+  created) or disabled later (enforced); identity columns EggDB cannot
   keep (a `MAXVALUE` or `MINVALUE` inside the column's range, `CYCLE`, or an identity that is not
   the first column of the primary key: the column and its values are kept, the identity is not);
   virtual columns (left out);

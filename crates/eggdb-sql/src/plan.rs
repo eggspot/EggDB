@@ -845,12 +845,7 @@ fn reads_nulls_apart(
         return None;
     }
     remaining
-        .all(|column| {
-            table
-                .columns
-                .get(column)
-                .is_some_and(|definition| definition.not_null)
-        })
+        .all(|column| table.never_null(column))
         .then_some(true)
 }
 

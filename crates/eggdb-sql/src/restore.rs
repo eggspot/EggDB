@@ -650,7 +650,7 @@ impl<'a, 's> Restore<'a, 's> {
     fn run(mut self) -> RestoreReport {
         self.run_items();
         if self.report.error.is_none() {
-            self.note_still_disabled();
+            self.create_still_disabled();
         }
         let names = self.reader.script_names();
         if !names.is_empty() {
@@ -1200,15 +1200,7 @@ impl<'a, 's> Restore<'a, 's> {
             let Some(disabled) = self.disabled.remove(&key) else {
                 return Flow::Continue;
             };
-            if novalidate {
-                self.note_difference(
-                    statement,
-                    format!("{table}.{name}"),
-                    "existing rows are checked here; Oracle's NOVALIDATE doesn't check them"
-                        .to_owned(),
-                );
-            }
-            return self.re_add(statement, &disabled, &name);
+            return self.re_add(statement, &disabled, &name, novalidate);
         }
         if self.disabled.contains_key(&key) {
             return Flow::Continue;
@@ -1262,6 +1254,7 @@ impl<'a, 's> Restore<'a, 's> {
         statement: &ScriptStatement,
         disabled: &DisabledConstraint,
         name: &str,
+        novalidate: bool,
     ) -> Flow {
         let switch = disabled.default_schema != self.default_schema;
         let current = self.default_schema.clone();
@@ -1270,6 +1263,9 @@ impl<'a, 's> Restore<'a, 's> {
         }
         let mut adding = statement.clone();
         adding.text = disabled.statement.clone();
+        if novalidate {
+            adding.text.push_str(" ENABLE NOVALIDATE");
+        }
         let effect = Effect::AddConstraint {
             table: disabled.table.clone(),
             name: Some(name.to_owned()),
@@ -1281,9 +1277,23 @@ impl<'a, 's> Restore<'a, 's> {
         flow
     }
 
-    fn note_still_disabled(&mut self) {
+    fn create_disabled(&mut self, constraint: &DisabledConstraint) -> SqlResult<()> {
+        if constraint.default_schema != self.default_schema {
+            self.use_schema(&constraint.default_schema)?;
+        }
+        self.session
+            .execute(&format!("{} DISABLE", constraint.statement), &mut |_| {})
+            .and_then(|()| self.end_transaction(true))
+    }
+
+    fn create_still_disabled(&mut self) {
         let disabled = std::mem::take(&mut self.disabled);
         for ((_, name), constraint) in disabled {
+            if self.create_disabled(&constraint).is_ok() {
+                self.report.constraints += 1;
+                continue;
+            }
+            let _ = self.end_transaction(false);
             if self.report.differences.len() < MAX_LISTED {
                 self.report.differences.push(KnownDifference {
                     line: 0,

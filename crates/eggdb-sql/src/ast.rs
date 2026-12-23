@@ -1071,6 +1071,10 @@ pub(crate) struct ForeignKeySpec {
     pub(crate) deferrable: bool,
     pub(crate) initially_deferred: bool,
     pub(crate) match_full: bool,
+    /// Whether the last referencing column is written `PERIOD`.
+    pub(crate) period: bool,
+    /// Whether the last referenced column is written `PERIOD`.
+    pub(crate) parent_period: bool,
     /// The columns `ON DELETE SET NULL` or `SET DEFAULT` changes; all of them when empty.
     pub(crate) delete_columns: Vec<Name>,
 }
@@ -1082,6 +1086,7 @@ pub(crate) enum ConstraintKind {
     Check { expr: Expr, text: String },
     ForeignKey(ForeignKeySpec),
     Exclude(Box<IndexSpec>),
+    NotNull(Name),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1097,6 +1102,9 @@ pub(crate) struct ConstraintSpec {
     /// The columns the index of a key constraint includes.
     pub(crate) included: Vec<Name>,
     pub(crate) deferral: Deferral,
+    pub(crate) not_enforced: bool,
+    /// Whether the last column of a key is `WITHOUT OVERLAPS`.
+    pub(crate) without_overlaps: bool,
 }
 
 impl ConstraintSpec {
@@ -1104,7 +1112,7 @@ impl ConstraintSpec {
     /// under a key that two of them may share for a while, or that names more than its columns.
     pub(crate) fn is_indexed_primary_key(&self) -> bool {
         matches!(self.kind, ConstraintKind::PrimaryKey(_))
-            && (self.deferral.is_deferrable() || !self.included.is_empty())
+            && (self.deferral.is_deferrable() || !self.included.is_empty() || self.without_overlaps)
     }
 
     /// The index that backs a primary key or unique constraint; `None` for any other.
@@ -1114,7 +1122,7 @@ impl ConstraintSpec {
             ConstraintKind::Unique(columns) => (columns, false),
             _ => return None,
         };
-        Some(IndexSpec {
+        let mut index = IndexSpec {
             name: self.name.clone(),
             unique: true,
             nulls_not_distinct: self.nulls_not_distinct,
@@ -1130,8 +1138,22 @@ impl ConstraintSpec {
                 primary,
                 ..Default::default()
             },
-        })
+        };
+        if self.without_overlaps {
+            index.keep_periods_apart();
+        }
+        Some(index)
     }
+}
+
+/// What `ALTER TABLE` changes about a constraint a table has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ConstraintChange {
+    pub(crate) deferral: Option<Deferral>,
+    pub(crate) enforced: Option<bool>,
+    /// Whether enforcing the constraint again also checks the rows the table has.
+    pub(crate) validates: bool,
+    pub(crate) inherited: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1206,7 +1228,11 @@ pub(crate) enum AlterAction {
         source: String,
         position: usize,
     },
-    EnableConstraint(Name),
+    /// Changes one constraint, or every check and foreign key when no name is given.
+    AlterConstraint {
+        name: Option<Name>,
+        change: ConstraintChange,
+    },
     ValidateConstraint(Name),
     RenameConstraint {
         from: Name,
@@ -1332,6 +1358,18 @@ pub(crate) struct IndexSpec {
     pub(crate) sort_options: crate::encoding::SortOptions,
     /// Its expressions, predicate, included columns and exclusion operators.
     pub(crate) computed: crate::index_expressions::ComputedSpec,
+}
+
+impl IndexSpec {
+    /// Makes this the index of a key whose last column is `WITHOUT OVERLAPS`.
+    pub(crate) fn keep_periods_apart(&mut self) {
+        self.unique = false;
+        self.nulls_not_distinct = false;
+        self.method = crate::encoding::IndexMethod::Gist;
+        self.sort_options = crate::encoding::SortOptions::default();
+        self.computed.operators = crate::index_expressions::operators_without_overlaps(self.columns.len());
+        self.computed.without_overlaps = true;
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

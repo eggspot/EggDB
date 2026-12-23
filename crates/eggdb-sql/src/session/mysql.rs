@@ -115,9 +115,10 @@ fn constraint_lines(table: &TableDefinition) -> Vec<String> {
     }
     for check in &table.checks {
         lines.push(format!(
-            "  CONSTRAINT {} CHECK ({})",
+            "  CONSTRAINT {} CHECK ({}){}",
             backticked(&check.name),
-            check.expression
+            check.expression,
+            if table.is_enforced(&check.name) { "" } else { " /*!80016 NOT ENFORCED */" }
         ));
     }
     lines

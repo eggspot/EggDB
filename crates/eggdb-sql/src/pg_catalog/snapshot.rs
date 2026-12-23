@@ -458,6 +458,8 @@ pub(crate) enum ConstraintSource {
     Foreign(usize),
     /// An `EXCLUDE` constraint, by the place of its index in the table's indexes.
     Exclusion(usize),
+    /// A column's `NOT NULL`, by the column's place.
+    NotNull(usize),
 }
 
 impl ConstraintSource {
@@ -468,6 +470,7 @@ impl ConstraintSource {
             Self::Check(_) => "c",
             Self::Foreign(_) => "f",
             Self::Exclusion(_) => "x",
+            Self::NotNull(_) => "n",
         }
     }
 
@@ -1179,7 +1182,7 @@ impl CatalogSnapshot {
                 );
             }
             for (position, index) in table.indexes.iter().enumerate() {
-                if index.unique && index.backs_unique_constraint {
+                if (index.unique || index.computed.without_overlaps) && index.backs_unique_constraint {
                     add(
                         if index.computed.primary { b'p' } else { b'u' },
                         index.name.clone(),
@@ -1212,6 +1215,9 @@ impl CatalogSnapshot {
                 );
             }
             for (column_at, column) in table.columns.iter().enumerate() {
+                if let Some(name) = table.not_null_name(column_at) {
+                    add(b'n', name, None, ConstraintSource::NotNull(column_at));
+                }
                 if (column.default.is_some() || table.is_generated(column_at))
                     && table.identity_of(column_at).is_none()
                 {

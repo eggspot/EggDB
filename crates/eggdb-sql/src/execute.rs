@@ -480,7 +480,7 @@ pub(crate) fn create_table(
             &mut table,
             &spec,
             dialect,
-            spec.unique,
+            spec.unique || spec.computed.without_overlaps,
             orders,
         )?;
     }
@@ -509,6 +509,9 @@ pub(crate) fn create_table(
                 constraints::define_check(&*writer, &mut table, spec, expr, text, dialect)?;
             }
             ConstraintKind::ForeignKey(key) => foreign_keys.push((spec, key)),
+            ConstraintKind::NotNull(column) => {
+                crate::not_null_constraints::define(&mut table, spec, column, dialect)?;
+            }
             ConstraintKind::PrimaryKey(_) | ConstraintKind::Unique(_) | ConstraintKind::Exclude(_) => {}
         }
     }
@@ -4785,7 +4788,7 @@ fn order_request(
         };
         let nulls_first = item.nulls_first.unwrap_or(item.descending);
         if nulls_first != item.descending
-            && !table.columns.get(column).is_some_and(|found| found.not_null)
+            && !table.never_null(column)
             && !plan::rejects_null(select.filter.as_ref(), scope, column)
         {
             nulls_at_other_end.push(column);

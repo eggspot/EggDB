@@ -530,7 +530,7 @@ disk. `crates/eggdb/tests/data/oracle-sample.sql` is the smoke test's sample.
 Developer's shape) restores a `GENERATED ALWAYS` identity with SQL Developer's bare options, two
 constraints disabled inside columns and a primary key added `USING INDEX` another index; the test
 checks the identity is kept (`ALL_TAB_IDENTITY_COLS`, `ORA-32795`, the next value 41), the index
-taken over, the foreign key enabled (`ORA-02291`) and the still-disabled `CHECK` listed. Unit
+taken over, the foreign key enabled (`ORA-02291`) and the `CHECK` created disabled. Unit
 tests in `tests_oracle.rs` cover the column-level rewrites, `ALTER TABLE ... ADD (...)`, the
 refused-identity retry, a restore with all three and `SqlPlusScript`'s steps; `oracle_tests.rs`
 covers identity options, `ORA-32795`/`ORA-32796` and `USING INDEX` in a session; the hostile
