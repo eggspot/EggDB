@@ -111,10 +111,17 @@ fn placements_that_do_not_run_yet_are_0a000() {
         "SELECT * FROM generate_series(1, unnest(ARRAY[3]))",
         "SELECT * FROM generate_series(1.5, 3)",
         "UPDATE t SET n = generate_series(1, 2)",
-        "SELECT (SELECT generate_series(1, t.n)) FROM t",
     ] {
         assert_eq!(state(&mut session, sql), "0A000", "{sql}");
     }
+    assert_eq!(
+        run(&mut session, "SELECT (SELECT generate_series(1, t.n)) AS g FROM t WHERE n = 1").unwrap(),
+        "g\n1\nSELECT 1"
+    );
+    assert_eq!(
+        state(&mut session, "SELECT (SELECT generate_series(1, t.n)) FROM t"),
+        "21000"
+    );
     assert_eq!(
         state(&mut session, "SELECT * FROM t, generate_series(1, nosuch)"),
         "42703"
@@ -234,7 +241,7 @@ fn generated_rows_feed_aggregates_and_regular_expressions() {
 }
 
 #[test]
-fn a_function_naming_a_later_sibling_or_an_outer_query_is_0a000() {
+fn a_function_names_an_earlier_sibling_and_an_outer_query_but_no_later_sibling() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);
     run(&mut session, "CREATE TABLE t1 (x integer PRIMARY KEY)").unwrap();
@@ -244,10 +251,16 @@ fn a_function_naming_a_later_sibling_or_an_outer_query_is_0a000() {
     for sql in [
         "SELECT t2.y, (SELECT count(*) FROM t2, generate_series(t1.x, t2.y) g) FROM t1, t2 ORDER BY 1",
         "SELECT t2.y, (SELECT count(*) FROM t2, generate_series(t1.x, y) g) FROM t1, t2 ORDER BY 1",
-        "SELECT * FROM generate_series(1, g.g) h, generate_series(1, 2) g",
     ] {
-        assert_eq!(state(&mut session, sql), "0A000", "{sql}");
+        assert_eq!(run(&mut session, sql).unwrap(), "y|count\n2|5\n3|5\nSELECT 2", "{sql}");
     }
+    assert_eq!(
+        state(
+            &mut session,
+            "SELECT * FROM generate_series(1, g.g) h, generate_series(1, 2) g"
+        ),
+        "0A000"
+    );
 }
 
 #[test]
@@ -316,15 +329,24 @@ fn rows_go_into_the_intermediate_once_and_every_copy_held_is_charged() {
 }
 
 #[test]
-fn a_function_in_from_naming_a_sibling_through_a_subquery_is_0a000() {
+fn a_function_in_from_names_a_sibling_through_a_subquery() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);
-    for sql in [
-        "SELECT * FROM (VALUES (2)) w(x), generate_series(1, (SELECT x)) g",
-        "SELECT * FROM (VALUES (2)) w(x), unnest((SELECT ARRAY[x])) g",
-        "SELECT * FROM (VALUES (2)) w(x), generate_series(1, (SELECT w.x)) g",
+    for (sql, expected) in [
+        (
+            "SELECT * FROM (VALUES (2)) w(x), generate_series(1, (SELECT x)) g ORDER BY g",
+            "x|g\n2|1\n2|2\nSELECT 2",
+        ),
+        (
+            "SELECT * FROM (VALUES (2)) w(x), unnest((SELECT ARRAY[x])) g",
+            "x|g\n2|2\nSELECT 1",
+        ),
+        (
+            "SELECT * FROM (VALUES (2)) w(x), generate_series(1, (SELECT w.x)) g ORDER BY g",
+            "x|g\n2|1\n2|2\nSELECT 2",
+        ),
     ] {
-        assert_eq!(state(&mut session, sql), "0A000", "{sql}");
+        assert_eq!(run(&mut session, sql).unwrap(), expected, "{sql}");
     }
     assert_eq!(
         run(

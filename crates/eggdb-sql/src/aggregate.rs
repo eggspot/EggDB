@@ -310,7 +310,38 @@ pub(crate) fn bind(expr: &Expr, scope: Scope<'_>) -> SqlResult<Expr> {
     }
 }
 
+fn without_positions(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut parts = text.split("position: ");
+    kept.extend(parts.next());
+    for part in parts {
+        kept.push_str(part.trim_start_matches(|character: char| character.is_ascii_digit()));
+    }
+    kept
+}
+
+/// What makes two correlated subqueries of one query the same grouping expression: the same text
+/// over the same outer columns, wherever each stands.
+fn correlated_shape(subquery: &crate::ast::Subquery, reads: &[usize]) -> Expr {
+    let text = without_positions(&format!("{:?} {:?} {reads:?}", subquery.test, subquery.query));
+    Expr {
+        kind: ExprKind::Function {
+            name: "*subquery shape*".to_owned(),
+            arguments: vec![Expr {
+                kind: ExprKind::Literal(Literal::String(text)),
+                position: 0,
+            }],
+        },
+        position: 0,
+    }
+}
+
 pub(crate) fn shape_of(expr: &Expr) -> Expr {
+    if let ExprKind::Subquery(subquery) = &expr.kind
+        && let SubqueryState::Correlated { reads, .. } = &subquery.state
+    {
+        return correlated_shape(subquery, reads);
+    }
     let mut stripped = rebuild(expr, &mut |child| Ok(shape_of(child))).unwrap_or(Expr {
         kind: ExprKind::Literal(Literal::Null),
         position: 0,
@@ -616,33 +647,13 @@ pub(crate) fn output_items(items: &[SelectItem], scope: Scope<'_>) -> SqlResult<
                         *position,
                     ));
                 }
-                let offsets: Vec<usize> = match qualifier {
-                    None => scope.star(),
-                    Some(qualifier) => {
-                        let source = scope
-                            .sources()
-                            .iter()
-                            .find(|source| source.label == qualifier)
-                            .ok_or_else(|| {
-                                SqlError::new(
-                                    SqlState::UNDEFINED_TABLE,
-                                    format!("missing FROM-clause entry for table \"{qualifier}\""),
-                                )
-                                .at(*position)
-                            })?;
-                        (source.offset..source.offset + source.table.columns.len())
-                            .filter(|&offset| !scope.is_hidden(offset))
-                            .collect()
-                    }
-                };
-                for offset in offsets {
+                for (offset, name) in scope.wildcard_columns(qualifier.as_deref(), *position)? {
                     if let Some((source, index)) = scope.source_of(offset) {
-                        let name = source.table.columns[index].name.clone();
                         outputs.push(OutputItem {
                             expr: Expr {
                                 kind: ExprKind::Column {
                                     qualifier: Some(source.label.to_owned()),
-                                    name: name.clone(),
+                                    name: source.table.columns[index].name.clone(),
                                 },
                                 position: *position,
                             },
@@ -674,7 +685,10 @@ impl Analyzer<'_> {
     fn shown_column(&self, offset: usize) -> String {
         match self.scope.source_of(offset) {
             Some((source, index)) => {
-                format!("{}.{}", source.label, source.table.columns[index].name)
+                let name = &source.table.columns[index].name;
+                let (label, column) =
+                    crate::temp_tables::part_of(name).unwrap_or((source.label, name.as_str()));
+                format!("{label}.{column}")
             }
             None => format!("column {offset}"),
         }

@@ -25,6 +25,7 @@ mod sqlserver_fulltext;
 mod grouping_sets;
 mod hierarchy;
 mod indexes;
+mod join_groups;
 mod joined_dml;
 mod column_lists;
 mod merge;
@@ -587,6 +588,8 @@ pub(crate) fn is_reserved(word: &str) -> bool {
             | "with"
     )
 }
+
+pub(crate) use merge::every_column_of;
 
 impl<'t> Parser<'t> {
     pub(crate) fn new(text: &'t str, tokens: &'t [Token]) -> Self {
@@ -3439,6 +3442,17 @@ impl<'t> Parser<'t> {
                     derived.lateral = true;
                     Ok(reference)
                 }
+                None if matches!(
+                    reference.generated.as_deref(),
+                    Some(crate::ast::GeneratedTable::Values(_))
+                ) => {
+                    self.count_query()?;
+                    let mut lateral = self.with_column_names(reference, Vec::new());
+                    if let Some(derived) = &mut lateral.derived {
+                        derived.lateral = true;
+                    }
+                    Ok(lateral)
+                }
                 None if reference.generated.is_some() => Ok(reference),
                 None => Err(SqlError::syntax(
                     "LATERAL must be followed by a subquery or a function call",
@@ -4123,34 +4137,6 @@ impl<'t> Parser<'t> {
         Ok(expressions)
     }
 
-    fn leading_join_group(&mut self) -> SqlResult<FromClause> {
-        let position = self.position();
-        self.expect(&TokenKind::LeftParen)?;
-        self.depth += 1;
-        if self.depth > MAX_NESTING {
-            return Err(SqlError::new(
-                SqlState::STATEMENT_TOO_COMPLEX,
-                "stack depth limit exceeded",
-            )
-            .at(position));
-        }
-        let group = self.joined_tables();
-        self.depth -= 1;
-        let group = group?;
-        self.expect(&TokenKind::RightParen)?;
-        if group.joins.is_empty()
-            || group.joins.iter().any(|join| join.kind == JoinKind::Comma)
-            || self.is_word("as")
-            || self.at_bare_alias()
-        {
-            return Err(SqlError::not_supported(
-                "parenthesized joins in FROM other than a leading join group is not supported yet",
-            )
-            .at(position));
-        }
-        Ok(group)
-    }
-
     fn natural_join_kind(&mut self) -> SqlResult<JoinKind> {
         let kind = if self.take_word("left") {
             JoinKind::Left
@@ -4170,15 +4156,7 @@ impl<'t> Parser<'t> {
     }
 
     fn joined_tables(&mut self) -> SqlResult<FromClause> {
-        let (first, mut joins) = if self.peek_kind() == &TokenKind::LeftParen
-            && !self.at_derived_table()
-            && !self.sqlite()
-        {
-            let group = self.leading_join_group()?;
-            (group.first, group.joins)
-        } else {
-            (self.table_or_function()?, Vec::new())
-        };
+        let FromClause { first, mut joins } = self.leading_from_item()?;
         loop {
             if self.sqlserver()
                 && (self.is_word("cross") || self.is_word("outer"))
@@ -4186,13 +4164,7 @@ impl<'t> Parser<'t> {
             {
                 let outer = self.is_word("outer");
                 let position = self.position();
-                if joins.len() + 1 >= MAX_JOINED_TABLES {
-                    return Err(SqlError::new(
-                        SqlState::PROGRAM_LIMIT_EXCEEDED,
-                        format!("a FROM clause can join at most {MAX_JOINED_TABLES} tables"),
-                    )
-                    .at(position));
-                }
+                self.check_joined_table_count(joins.len() + 1)?;
                 self.at += 2;
                 let mut table = if self.at_xml_nodes() {
                     self.sqlserver_xml_nodes()?
@@ -4217,17 +4189,12 @@ impl<'t> Parser<'t> {
                     kind,
                     table,
                     condition,
+                    lateral_keys: None,
                 });
                 continue;
             }
             if self.at_asof_join() {
-                if joins.len() + 1 >= MAX_JOINED_TABLES {
-                    return Err(SqlError::new(
-                        SqlState::PROGRAM_LIMIT_EXCEEDED,
-                        format!("a FROM clause can join at most {MAX_JOINED_TABLES} tables"),
-                    )
-                    .at(self.position()));
-                }
+                self.check_joined_table_count(joins.len() + 1)?;
                 let left_label =
                     joined_dml::label_of(joins.last().map_or(&first, |join| &join.table)).to_owned();
                 let join = self.asof_join(&left_label)?;
@@ -4263,14 +4230,8 @@ impl<'t> Parser<'t> {
             } else {
                 break;
             };
-            if joins.len() + 1 >= MAX_JOINED_TABLES {
-                return Err(SqlError::new(
-                    SqlState::PROGRAM_LIMIT_EXCEEDED,
-                    format!("a FROM clause can join at most {MAX_JOINED_TABLES} tables"),
-                )
-                .at(self.position()));
-            }
-            let table = self.table_or_function()?;
+            self.check_joined_table_count(joins.len() + 1)?;
+            let item = self.from_item()?;
             let condition = match kind {
                 _ if natural => JoinCondition::Natural,
                 JoinKind::Comma | JoinKind::Cross => JoinCondition::Always,
@@ -4280,22 +4241,31 @@ impl<'t> Parser<'t> {
                         JoinCondition::On(self.condition(condition))
                     } else if self.take_word("using") {
                         let names = self.name_list()?;
-                        if self.is_word("as") {
-                            return Err(self.not_supported("an alias for USING"));
-                        }
-                        JoinCondition::Using(names)
+                        let alias = if self.postgresql() && self.take_word("as") {
+                            Some(self.name()?.text)
+                        } else {
+                            None
+                        };
+                        JoinCondition::Using { names, alias }
                     } else {
                         return Err(self.unexpected());
                     }
                 }
             };
-            joins.push(Join {
-                kind,
-                table,
-                condition,
-            });
+            match item {
+                join_groups::FromItem::Table(table) => joins.push(Join {
+                    kind,
+                    table,
+                    condition,
+                    lateral_keys: None,
+                }),
+                join_groups::FromItem::Group { tables, position } => {
+                    crate::join_groups::add(&mut joins, kind, tables, condition, position);
+                    self.check_joined_table_count(joins.len())?;
+                }
+            }
         }
-        Ok(FromClause { first, joins })
+        Ok(crate::join_groups::with_separate_items(FromClause { first, joins }))
     }
 
     fn is_clause_end(&self) -> bool {

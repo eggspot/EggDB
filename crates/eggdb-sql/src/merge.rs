@@ -583,6 +583,7 @@ fn joined_sources<'a>(
         merged: Vec::new(),
         out_of_reach: Vec::new(),
         star: (0..target_width + source_table.columns.len()).collect(),
+        merged_names: Vec::new(),
     }
 }
 
@@ -1572,6 +1573,7 @@ fn returning_sources<'a>(
         merged: vec![width],
         out_of_reach: Vec::new(),
         star: (0..width).collect(),
+        merged_names: Vec::new(),
     }
 }
 
@@ -1660,6 +1662,7 @@ fn output_rows(
         merged: Vec::new(),
         out_of_reach: Vec::new(),
         star: (0..width * 2 + source_table.columns.len()).collect(),
+        merged_names: Vec::new(),
     };
     let mut rows = Vec::with_capacity(outputs.len());
     for output in outputs {

@@ -1228,12 +1228,7 @@ pub(crate) fn whole_row(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlRes
     if let Ok(index) = evaluator.scope.column(None, label, *position) {
         return Ok(evaluator.row.get(index).cloned().unwrap_or(Value::Null));
     }
-    let Some(source) = evaluator
-        .scope
-        .sources()
-        .iter()
-        .find(|source| source.label == label.as_str())
-    else {
+    let Some(columns) = evaluator.scope.labelled_columns(label) else {
         return Err(SqlError::new(
             SqlState::UNDEFINED_COLUMN,
             format!("column \"{label}\" does not exist"),
@@ -1241,15 +1236,18 @@ pub(crate) fn whole_row(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlRes
         .at(*position));
     };
     let mut out = String::from("{");
-    for (index, column) in source.table.columns.iter().enumerate() {
+    let shown = columns
+        .iter()
+        .filter(|(_, name)| !crate::temp_tables::is_hidden_column(name));
+    for (index, (offset, name)) in shown.enumerate() {
         if index > 0 {
             out.push(',');
         }
-        json::write_string(crate::temp_tables::display_name(&column.name), &mut out);
+        json::write_string(crate::temp_tables::display_name(name), &mut out);
         out.push(':');
         let value = evaluator
             .row
-            .get(source.offset + index)
+            .get(*offset)
             .cloned()
             .unwrap_or(Value::Null);
         out.push_str(&to_json_text(&value)?);
@@ -1282,11 +1280,12 @@ pub(crate) fn is_whole_row(expr: &Expr) -> bool {
 fn labels(from: &FromClause) -> Vec<String> {
     std::iter::once(&from.first)
         .chain(from.joins.iter().map(|join| &join.table))
-        .map(|reference| {
-            reference.alias.clone().unwrap_or_else(|| {
-                let name = &reference.name.text;
-                name.rsplit('.').next().unwrap_or(name).to_owned()
-            })
+        .flat_map(|reference| {
+            if reference.alias.is_some() {
+                return crate::join_groups::labels_of(reference);
+            }
+            let name = &reference.name.text;
+            vec![name.rsplit('.').next().unwrap_or(name).to_owned()]
         })
         .collect()
 }

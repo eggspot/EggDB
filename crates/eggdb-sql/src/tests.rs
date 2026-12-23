@@ -1496,7 +1496,7 @@ fn join_errors_follow_postgresql() {
             "SELECT * FROM a JOIN b ON b.k = c.k JOIN people c ON true",
             "42P01",
         ),
-        ("SELECT * FROM a JOIN (a JOIN b ON true) ON true", "0A000"),
+        ("SELECT * FROM a JOIN (a JOIN b ON true) ON true", "42712"),
         ("SELECT * FROM nope JOIN a ON true", "42P01"),
         ("SELECT * FROM a JOIN nope ON true", "42P01"),
     ];

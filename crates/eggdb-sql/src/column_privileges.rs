@@ -14,6 +14,7 @@ pub(crate) struct ScopeItem {
     relation: String,
     columns: Option<Vec<String>>,
     unreadable: Vec<String>,
+    joined: Vec<ScopeItem>,
 }
 
 impl ScopeItem {
@@ -29,6 +30,7 @@ impl ScopeItem {
             relation,
             columns: Some(columns),
             unreadable,
+            joined: Vec::new(),
         }
     }
 
@@ -40,6 +42,24 @@ impl ScopeItem {
             relation: String::new(),
             columns: None,
             unreadable: Vec::new(),
+            joined: Vec::new(),
+        }
+    }
+
+    /// A parenthesized join without an alias, whose `items` the query around it names itself.
+    pub(crate) fn joined(items: Vec<ScopeItem>) -> Self {
+        Self {
+            joined: items,
+            ..Self::opaque(None)
+        }
+    }
+
+    fn collect_named<'i>(&'i self, found: &mut Vec<&'i ScopeItem>) {
+        if self.joined.is_empty() {
+            found.push(self);
+        }
+        for item in &self.joined {
+            item.collect_named(found);
         }
     }
 
@@ -78,6 +98,14 @@ impl ScopeItem {
     }
 }
 
+fn named_items(level: &[ScopeItem]) -> Vec<&ScopeItem> {
+    let mut found = Vec::with_capacity(level.len());
+    for item in level {
+        item.collect_named(&mut found);
+    }
+    found
+}
+
 /// The `FROM` lists in reach of the expression being resolved, innermost last, so a column
 /// reference is checked against the entry it binds to, as PostgreSQL binds it.
 #[derive(Debug, Default)]
@@ -90,8 +118,8 @@ impl ColumnScopes {
         self.levels.push(Vec::new());
     }
 
-    pub(crate) fn close(&mut self) {
-        self.levels.pop();
+    pub(crate) fn close(&mut self) -> Vec<ScopeItem> {
+        self.levels.pop().unwrap_or_default()
     }
 
     pub(crate) fn add(&mut self, item: ScopeItem) {
@@ -114,7 +142,7 @@ impl ColumnScopes {
     pub(crate) fn has_unreadable(&self) -> bool {
         self.levels
             .iter()
-            .flatten()
+            .flat_map(|level| named_items(level))
             .any(|item| !item.unreadable.is_empty())
     }
 
@@ -133,7 +161,7 @@ impl ColumnScopes {
     fn check_qualified(&self, qualifier: &str, name: &str) -> SqlResult<()> {
         for level in self.levels.iter().rev() {
             let mut matched = false;
-            for item in level.iter().filter(|item| item.answers_to(qualifier)) {
+            for item in named_items(level).into_iter().filter(|item| item.answers_to(qualifier)) {
                 matched = true;
                 if item.hides(name) {
                     return Err(permission_denied(&item.relation));
@@ -148,8 +176,9 @@ impl ColumnScopes {
 
     fn check_unqualified(&self, name: &str) -> SqlResult<()> {
         for level in self.levels.iter().rev() {
+            let level = named_items(level);
             let mut bound = false;
-            for item in level {
+            for item in &level {
                 if item.hides(name) {
                     return Err(permission_denied(&item.relation));
                 }
@@ -166,7 +195,7 @@ impl ColumnScopes {
                 whole_row = true;
                 item.check_whole()?;
             }
-            if whole_row && !level.iter().any(ScopeItem::is_opaque) {
+            if whole_row && !level.iter().any(|item| item.is_opaque()) {
                 return Ok(());
             }
         }
@@ -187,7 +216,7 @@ impl ColumnScopes {
                 } else {
                     self.levels.iter().collect()
                 };
-                for item in levels.into_iter().flatten() {
+                for item in levels.into_iter().flat_map(|level| named_items(level)) {
                     item.check_whole()?;
                 }
                 Ok(())
@@ -195,7 +224,7 @@ impl ColumnScopes {
             Some(qualifier) => {
                 for level in self.levels.iter().rev() {
                     let mut matched = false;
-                    for item in level.iter().filter(|item| item.answers_to(qualifier)) {
+                    for item in named_items(level).into_iter().filter(|item| item.answers_to(qualifier)) {
                         matched = true;
                         item.check_whole()?;
                     }
@@ -215,7 +244,7 @@ impl ColumnScopes {
             return Ok(());
         };
         for column in columns {
-            for item in level {
+            for item in named_items(level) {
                 if item.hides(&column.text) {
                     return Err(permission_denied(&item.relation));
                 }
@@ -236,22 +265,19 @@ impl ColumnScopes {
         else {
             return Ok(());
         };
+        let left = named_items(left);
+        let right = named_items(std::slice::from_ref(right));
         let may_have = |item: &ScopeItem, column: &str| item.is_opaque() || item.has_column(column);
-        for item in left {
-            if item
-                .unreadable
-                .iter()
-                .any(|column| may_have(right, column.as_str()))
-            {
-                return Err(permission_denied(&item.relation));
+        for (one, others) in [(&left, &right), (&right, &left)] {
+            for item in one {
+                if item
+                    .unreadable
+                    .iter()
+                    .any(|column| others.iter().any(|other| may_have(other, column)))
+                {
+                    return Err(permission_denied(&item.relation));
+                }
             }
-        }
-        if right
-            .unreadable
-            .iter()
-            .any(|column| left.iter().any(|item| may_have(item, column.as_str())))
-        {
-            return Err(permission_denied(&right.relation));
         }
         Ok(())
     }

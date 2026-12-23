@@ -512,6 +512,7 @@ pub(crate) fn order_inner_joins(reader: &dyn KeyValueRead, select: &mut Select) 
             kind: JoinKind::Cross,
             table,
             condition: JoinCondition::Always,
+            lateral_keys: None,
         })
         .chain(kept)
         .collect();

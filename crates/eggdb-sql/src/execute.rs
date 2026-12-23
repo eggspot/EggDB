@@ -3052,36 +3052,12 @@ impl<'a> Projection<'a> {
                             *position,
                         ));
                     }
-                    let offsets: Vec<usize> = match qualifier {
-                        None => scope.star(),
-                        Some(qualifier) => {
-                            let source = scope
-                                .sources()
-                                .iter()
-                                .find(|source| source.label == qualifier)
-                                .ok_or_else(|| {
-                                    SqlError::new(
-                                        SqlState::UNDEFINED_TABLE,
-                                        format!(
-                                            "missing FROM-clause entry for table \"{qualifier}\""
-                                        ),
-                                    )
-                                    .at(*position)
-                                })?;
-                            (source.offset..source.offset + source.table.columns.len())
-                                .filter(|&offset| !scope.is_hidden(offset))
-                                .collect()
-                        }
-                    };
-                    for offset in offsets {
-                        if let Some((source, index)) = scope.source_of(offset) {
-                            let column = &source.table.columns[index];
-                            columns.push(OutputColumn {
-                                name: crate::temp_tables::display_name(&column.name).to_owned(),
-                                sql_type: Some(column.sql_type),
-                            });
-                            projected.push(ProjectedItem::Column(offset));
-                        }
+                    for (offset, name) in scope.wildcard_columns(qualifier.as_deref(), *position)? {
+                        columns.push(OutputColumn {
+                            name: crate::temp_tables::display_name(&name).to_owned(),
+                            sql_type: scope.column_type(offset),
+                        });
+                        projected.push(ProjectedItem::Column(offset));
                     }
                 }
                 SelectItem::Expr { expr, alias } => {
@@ -3936,32 +3912,11 @@ pub(crate) fn select_prepared(
     select_or_explain(reader, tables, select, columns_only, None, correlation)
 }
 
-fn correlated_unsupported(where_: &str, position: usize) -> SqlError {
-    SqlError::not_supported(format!(
-        "a subquery that refers to the outer query in {where_} is not supported yet"
-    ))
-    .at(position)
-}
-
-fn split_correlated(select: &Select) -> SqlResult<Option<(Select, Expr)>> {
+fn split_correlated(select: &Select) -> Option<(Select, Expr)> {
     let correlated = crate::subquery::mentions_correlated;
-    if let Some(from) = &select.from {
-        for join in &from.joins {
-            if let crate::ast::JoinCondition::On(on) = &join.condition
-                && correlated(on)
-            {
-                return Err(correlated_unsupported("a JOIN condition", on.position));
-            }
-        }
-    }
-    if let Some(key) = select.group_by.iter().find(|key| correlated(key)) {
-        return Err(correlated_unsupported("GROUP BY", key.position));
-    }
-    let Some(filter) = &select.filter else {
-        return Ok(None);
-    };
+    let filter = select.filter.as_ref()?;
     if !correlated(filter) {
-        return Ok(None);
+        return None;
     }
     let position = filter.position;
     let parts = match &filter.kind {
@@ -3979,10 +3934,7 @@ fn split_correlated(select: &Select) -> SqlResult<Option<(Select, Expr)>> {
     };
     let mut early_select = select.clone();
     early_select.filter = joined(early);
-    match joined(late) {
-        Some(late) => Ok(Some((early_select, late))),
-        None => Ok(None),
-    }
+    joined(late).map(|late| (early_select, late))
 }
 
 pub(crate) struct ExplainedSource {
@@ -4190,10 +4142,7 @@ fn select_or_explain(
     explain: Option<&mut ExplainedQuery>,
     correlation: Option<&Correlation<'_>>,
 ) -> SqlResult<QueryResult> {
-    let split = match correlation {
-        Some(_) => split_correlated(select)?,
-        None => None,
-    };
+    let split = correlation.and_then(|_| split_correlated(select));
     let (select, late) = match &split {
         Some((early, late)) => (early, Some(late)),
         None => (select, None),
@@ -4368,6 +4317,7 @@ fn select_or_explain(
                 first_key,
                 joined.needed_columns(select, late),
                 joined.filters_by_level(bound_filter.as_ref()),
+                correlation,
                 &mut tables.row_counts,
                 &mut memory,
             )?)
@@ -5227,6 +5177,7 @@ pub(crate) fn update_rows(
         merged: Vec::new(),
         out_of_reach: Vec::new(),
         star: (0..table.columns.len()).collect(),
+        merged_names: Vec::new(),
     };
     let returning_scope = if returns_old_values {
         Scope::Many(&old_and_new)

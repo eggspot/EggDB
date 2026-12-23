@@ -1,6 +1,6 @@
 use crate::aggregate::{bind, rebuild};
 use crate::ast::{
-    BinaryOperator, Expr, ExprKind, FromClause, JoinCondition, JoinKind, Select, SelectItem,
+    BinaryOperator, Expr, ExprKind, FromClause, JoinCondition, JoinKind, Select, SelectItem, SubqueryState,
 };
 use crate::encoding::{
     TableDefinition, decode_row_into, encode_column_key, index_prefix, prefix_end, rows_prefix,
@@ -8,7 +8,7 @@ use crate::encoding::{
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{
-    Evaluator, Scope, Source, Sources, check_columns, children, compare_truth, reject_aggregates,
+    Evaluator, MergedNames, Scope, Source, Sources, check_columns, children, compare_truth, reject_aggregates,
 };
 use crate::hash_index::HashIndex;
 use crate::index_expressions::KeyValues;
@@ -40,6 +40,7 @@ fn sources_between<'a>(
     list: &[Source<'a>],
     visible: std::ops::Range<usize>,
     merged: &[usize],
+    merged_names: &[MergedNames<'a>],
 ) -> Sources<'a> {
     Sources {
         list: list[visible.clone()].to_vec(),
@@ -49,7 +50,36 @@ fn sources_between<'a>(
             .map(|source| source.label)
             .collect(),
         star: Vec::new(),
+        merged_names: merged_names.to_vec(),
     }
+}
+
+fn labelled_twice(label: &str, position: usize) -> SqlError {
+    SqlError::new(
+        SqlState::DUPLICATE_ALIAS,
+        format!("table name \"{label}\" specified more than once"),
+    )
+    .at(position)
+}
+
+/// Refuses a subquery in a join condition that reads a table the condition cannot see: one
+/// joined later, or one before the last comma.
+fn check_correlated_reads(on: &Expr, visible: &Sources<'_>) -> SqlResult<()> {
+    if let ExprKind::Subquery(subquery) = &on.kind
+        && let SubqueryState::Correlated { reads, .. } = &subquery.state
+        && reads
+            .iter()
+            .any(|&offset| Scope::Many(visible).source_of(offset).is_none())
+    {
+        return Err(SqlError::new(
+            SqlState::UNDEFINED_TABLE,
+            "a subquery in a JOIN condition names a table that is not part of the join",
+        )
+        .at(on.position));
+    }
+    children(on)
+        .into_iter()
+        .try_for_each(|child| check_correlated_reads(child, visible))
 }
 
 fn shown_columns_of<'s>(source: &'s Source<'_>) -> impl Iterator<Item = usize> + 's {
@@ -129,15 +159,16 @@ pub(crate) fn resolve<'a>(
         .chain(from.joins.iter().map(|join| &join.table))
         .collect();
     let mut list: Vec<Source<'a>> = Vec::with_capacity(references.len());
+    let mut labels: Vec<&str> = Vec::with_capacity(references.len());
     let mut offset = 0;
     for (reference, table) in references.iter().zip(tables) {
         let label = reference.alias.as_deref().unwrap_or(&table.name);
-        if list.iter().any(|source| source.label == label) {
-            return Err(SqlError::new(
-                SqlState::DUPLICATE_ALIAS,
-                format!("table name \"{label}\" specified more than once"),
-            )
-            .at(reference.name.position));
+        let parts = crate::temp_tables::part_labels(table);
+        for name in std::iter::once(label).chain(parts) {
+            if labels.contains(&name) {
+                return Err(labelled_twice(name, reference.name.position));
+            }
+            labels.push(name);
         }
         list.push(Source {
             table,
@@ -147,6 +178,7 @@ pub(crate) fn resolve<'a>(
         offset += table.columns.len();
     }
     let mut merged = Vec::new();
+    let mut merged_names: Vec<MergedNames<'a>> = Vec::new();
     let mut star = Vec::new();
     let mut group_start = 0;
     let mut group_star: Vec<usize> = shown_columns_of(&list[0]).collect();
@@ -164,25 +196,28 @@ pub(crate) fn resolve<'a>(
                 on: None,
                 using: Vec::new(),
                 where_keys: Vec::new(),
-                visible: sources_between(&list, right_index..right_index + 1, &merged),
+                visible: sources_between(&list, right_index..right_index + 1, &merged, &merged_names),
             });
             continue;
         }
-        let visible = sources_between(&list, group_start..right_index + 1, &merged);
+        let visible = sources_between(&list, group_start..right_index + 1, &merged, &merged_names);
         let mut using = Vec::new();
-        let mut on = None;
+        let mut on = join.lateral_keys.as_ref();
+        let mut alias = None;
         match &join.condition {
             JoinCondition::On(expr) => {
                 reject_aggregates(expr, "JOIN conditions")?;
                 check_columns(expr, Scope::Many(&visible))?;
+                check_correlated_reads(expr, &visible)?;
                 on = Some(expr);
             }
-            JoinCondition::Using(names) => {
-                let left = sources_between(&list, group_start..right_index, &merged);
+            JoinCondition::Using { names, alias: given } => {
+                alias = given.as_deref();
+                let left = sources_between(&list, group_start..right_index, &merged, &merged_names);
                 using = using_pairs(&left, right, names)?;
             }
             JoinCondition::Natural => {
-                let left = sources_between(&list, group_start..right_index, &merged);
+                let left = sources_between(&list, group_start..right_index, &merged, &merged_names);
                 let names = natural_columns(&list, &group_star, right, join.table.name.position);
                 using = using_pairs(&left, right, &names)?;
             }
@@ -198,6 +233,16 @@ pub(crate) fn resolve<'a>(
             } else {
                 (&lefts, &rights)
             };
+            if let Some(label) = alias {
+                if labels.contains(&label) {
+                    return Err(labelled_twice(label, join.table.name.position));
+                }
+                labels.push(label);
+                merged_names.push(MergedNames {
+                    label,
+                    offsets: shown.clone(),
+                });
+            }
             let mut reordered = shown.clone();
             reordered.extend(group_star.iter().filter(|offset| !lefts.contains(offset)));
             reordered.extend(shown_columns_of(&right).filter(|offset| !rights.contains(offset)));
@@ -220,6 +265,7 @@ pub(crate) fn resolve<'a>(
             merged,
             out_of_reach: Vec::new(),
             star,
+            merged_names,
         },
         shapes,
     };
@@ -283,7 +329,10 @@ fn using_pairs(
             .table
             .columns
             .iter()
-            .filter(|column| crate::temp_tables::display_name(&column.name) == name.text)
+            .filter(|column| {
+                !crate::temp_tables::is_hidden_column(&column.name)
+                    && crate::temp_tables::display_name(&column.name) == name.text
+            })
             .nth(1)
             .is_some()
         {
@@ -350,12 +399,13 @@ pub(crate) fn has_full_using(from: &FromClause) -> bool {
         join.kind == JoinKind::Full
             && matches!(
                 join.condition,
-                JoinCondition::Using(_) | JoinCondition::Natural
+                JoinCondition::Using { .. } | JoinCondition::Natural
             )
     })
 }
 
 struct MergedColumn {
+    alias: Option<String>,
     name: String,
     merged: Expr,
 }
@@ -371,11 +421,10 @@ fn qualified_column(label: &str, name: &str, position: usize) -> Expr {
 }
 
 fn with_merged_columns(expr: &Expr, merged: &[MergedColumn]) -> SqlResult<Expr> {
-    if let ExprKind::Column {
-        qualifier: None,
-        name,
-    } = &expr.kind
-        && let Some(column) = merged.iter().find(|column| &column.name == name)
+    if let ExprKind::Column { qualifier, name } = &expr.kind
+        && let Some(column) = merged.iter().find(|column| {
+            &column.name == name && (qualifier.is_none() || *qualifier == column.alias)
+        })
     {
         let mut replaced = column.merged.clone();
         replaced.position = expr.position;
@@ -400,10 +449,16 @@ pub(crate) fn merge_full_using(
             if shape.kind != JoinKind::Full || shape.using.is_empty() {
                 continue;
             }
-            let position = from
-                .joins
-                .get(index)
-                .map_or(0, |join| join.table.name.position);
+            let (position, alias) = match from.joins.get(index) {
+                Some(join) => (
+                    join.table.name.position,
+                    match &join.condition {
+                        JoinCondition::Using { alias, .. } => alias.clone(),
+                        _ => None,
+                    },
+                ),
+                None => (0, None),
+            };
             let mut equalities = Vec::with_capacity(shape.using.len());
             for &(left, right) in &shape.using {
                 let (Some((left_source, left_index)), Some((right_source, right_index))) =
@@ -418,6 +473,7 @@ pub(crate) fn merge_full_using(
                 merged.push((
                     left,
                     MergedColumn {
+                        alias: alias.clone(),
                         name: crate::temp_tables::display_name(left_name).to_owned(),
                         merged: Expr {
                             kind: ExprKind::Function {
@@ -485,16 +541,47 @@ pub(crate) fn merge_full_using(
                 }
                 other => other,
             })),
+            SelectItem::Wildcard {
+                qualifier: Some(qualifier),
+                position,
+            } => {
+                let part = crate::temp_tables::wildcard_part(&qualifier);
+                let label = part.unwrap_or(&qualifier);
+                let named: Vec<&MergedColumn> = merged
+                    .iter()
+                    .filter(|column| column.alias.as_deref() == Some(label))
+                    .collect();
+                if named.is_empty() {
+                    items.push(SelectItem::Wildcard {
+                        qualifier: Some(qualifier),
+                        position,
+                    });
+                    continue;
+                }
+                items.extend(named.into_iter().map(|column| {
+                    let mut expr = column.merged.clone();
+                    expr.position = position;
+                    SelectItem::Expr {
+                        expr,
+                        alias: Some(match part {
+                            Some(label) => crate::temp_tables::part_column(label, &column.name),
+                            None => column.name.clone(),
+                        }),
+                    }
+                }));
+            }
             SelectItem::Expr { expr, alias } => {
                 let alias = match (&expr.kind, alias) {
                     (_, Some(alias)) => Some(alias),
                     (
-                        ExprKind::Column {
-                            qualifier: None,
-                            name,
-                        },
+                        ExprKind::Column { qualifier, name },
                         None,
-                    ) if merged.iter().any(|column| &column.name == name) => Some(name.clone()),
+                    ) if merged.iter().any(|column| {
+                        &column.name == name && (qualifier.is_none() || *qualifier == column.alias)
+                    }) =>
+                    {
+                        Some(name.clone())
+                    }
                     (_, None) => None,
                 };
                 items.push(SelectItem::Expr {
@@ -502,7 +589,6 @@ pub(crate) fn merge_full_using(
                     alias,
                 });
             }
-            other => items.push(other),
         }
     }
     select.items = items;
@@ -805,6 +891,7 @@ struct Step<'a> {
     on: Option<Expr>,
     using: &'a [(usize, usize)],
     scope: Scope<'a>,
+    correlation: Option<&'a crate::subquery::Correlation<'a>>,
     access: Access,
     adaptive: RefCell<Adaptive>,
 }
@@ -934,9 +1021,33 @@ fn scan_table(
     )
 }
 
+fn mark_part(source: &Source<'_>, columns: &mut [bool], label: &str, name: &str) -> bool {
+    if !crate::temp_tables::is_temp_table(&source.table.name) {
+        return false;
+    }
+    let mut found = false;
+    for (column, slot) in source.table.columns.iter().zip(columns) {
+        if let Some((part, inner)) = crate::temp_tables::part_of(&column.name)
+            && part == label
+        {
+            found = true;
+            *slot |= name == "*" || inner == name || crate::temp_tables::system_column(name) == Some(inner);
+        }
+    }
+    found
+}
+
 fn mark_column(list: &[Source<'_>], needed: &mut [Vec<bool>], qualifier: Option<&str>, name: &str) {
+    let label = qualifier.map(|qualifier| crate::temp_tables::wildcard_part(qualifier).unwrap_or(qualifier));
+    let label = label.filter(|label| {
+        let mut named = false;
+        for (source, columns) in list.iter().zip(needed.iter_mut()) {
+            named |= source.label == *label || mark_part(source, columns, label, name);
+        }
+        named
+    });
     for (source, columns) in list.iter().zip(needed.iter_mut()) {
-        if qualifier.is_some_and(|qualifier| qualifier != source.label) {
+        if label.is_some_and(|label| label != source.label) {
             continue;
         }
         match name {
@@ -1254,12 +1365,14 @@ fn is_lookup_equality(expr: &Expr, exact: &[(usize, usize)]) -> bool {
 }
 
 impl<'a> JoinedRows<'a> {
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         reader: &'a dyn KeyValueRead,
         joined: &'a JoinedFrom<'a>,
         first_key: Option<Vec<u8>>,
         needed: NeededColumns,
         mut filters: Vec<Vec<Expr>>,
+        correlation: Option<&'a crate::subquery::Correlation<'a>>,
         hints: &mut RowCountHints,
         memory: &mut WorkMemory,
     ) -> SqlResult<Self> {
@@ -1458,6 +1571,7 @@ impl<'a> JoinedRows<'a> {
                 on,
                 using,
                 scope,
+                correlation,
                 access,
                 adaptive: RefCell::new(Adaptive::default()),
             });
@@ -1884,7 +1998,7 @@ impl Step<'_> {
         let evaluator = Evaluator {
             scope: self.scope,
             row,
-            correlation: None,
+            correlation: self.correlation,
         };
         Ok(evaluator.boolean(on, "JOIN/ON")? == Some(true))
     }
@@ -1925,7 +2039,7 @@ impl JoinedFrom<'_> {
             for (join, shape) in from.joins.iter().zip(&self.shapes) {
                 match &join.condition {
                     JoinCondition::On(expr) => condition_exprs.push(expr),
-                    JoinCondition::Using(names) => {
+                    JoinCondition::Using { names, .. } => {
                         for name in names {
                             mark_column(list, &mut needed, None, &name.text);
                         }
@@ -1939,6 +2053,7 @@ impl JoinedFrom<'_> {
                     }
                     JoinCondition::Always => {}
                 }
+                condition_exprs.extend(join.lateral_keys.iter());
             }
         }
         mark_exprs(list, &mut needed, &condition_exprs);

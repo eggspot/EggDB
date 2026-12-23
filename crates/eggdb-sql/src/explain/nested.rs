@@ -207,7 +207,7 @@ fn explain_select(
     for table in std::iter::once(&from.first).chain(from.joins.iter().map(|join| &join.table)) {
         match &table.derived {
             Some(derived) => {
-                let label = table.alias.clone().unwrap_or_else(|| "unnamed_subquery".to_owned());
+                let label = crate::join_groups::shown_label(table.alias.as_deref().unwrap_or("unnamed_subquery")).to_owned();
                 let plan = explain_query(reader, tables, &derived.query, ctes)?;
                 explained.derived_plans.push((label, plan));
             }

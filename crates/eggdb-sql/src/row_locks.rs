@@ -150,6 +150,7 @@ struct TargetFinder<'r> {
     named: Vec<String>,
     found_named: Vec<String>,
     hidden_columns: usize,
+    named_inside: bool,
 }
 
 impl TargetFinder<'_> {
@@ -213,14 +214,23 @@ impl TargetFinder<'_> {
         let references = std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
         let mut targets = Vec::new();
         for (reference, nullable) in references.zip(nullable) {
-            if chosen_by_name {
+            let inside = chosen_by_name && crate::join_groups::members(reference).is_some();
+            if inside {
+                if !crate::join_groups::labels_of(reference)
+                    .iter()
+                    .any(|label| self.named.contains(label))
+                {
+                    continue;
+                }
+                self.named_inside = true;
+            } else if chosen_by_name {
                 let label = label_of(reference);
                 if !self.named.contains(&label) {
                     continue;
                 }
                 self.found_named.push(label);
             }
-            targets.extend(self.reference_targets(tables, reference, ctes, nullable, chosen_by_name)?);
+            targets.extend(self.reference_targets(tables, reference, ctes, nullable, chosen_by_name && !inside)?);
         }
         Ok(targets)
     }
@@ -301,6 +311,7 @@ impl TargetFinder<'_> {
         ctes: &[String],
         nullable: bool,
     ) -> SqlResult<Vec<LockTarget>> {
+        let named_inside = std::mem::take(&mut self.named_inside);
         let mut inner_ctes = ctes.to_vec();
         inner_ctes.extend(query.with.iter().map(|table| table.name.text.clone()));
         if let SetExpr::Query(inner) = &mut query.body {
@@ -314,7 +325,7 @@ impl TargetFinder<'_> {
         for select in &mut branches {
             self.check_shape(select, false)?;
             scoped.push(match select.from.as_mut() {
-                Some(from) => self.from_targets(tables, from, &inner_ctes, nullable, false)?,
+                Some(from) => self.from_targets(tables, from, &inner_ctes, nullable, named_inside)?,
                 None => Vec::new(),
             });
         }
@@ -493,6 +504,7 @@ fn lock_rows(
         named: locking.of,
         found_named: Vec::new(),
         hidden_columns: 0,
+        named_inside: false,
     };
     finder.check_shape(select, true)?;
     let targets = match select.from.as_mut() {

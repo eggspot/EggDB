@@ -504,7 +504,7 @@ fn expanded_wildcard(
     for (reference, condition) in from_items(select) {
         if matches!(
             condition,
-            Some(JoinCondition::Using(_) | JoinCondition::Natural)
+            Some(JoinCondition::Using { .. } | JoinCondition::Natural)
         ) {
             return Err(SqlError::not_supported(
                 "SELECT * over a join with USING or NATURAL in the recursive term of a query with SEARCH or CYCLE",

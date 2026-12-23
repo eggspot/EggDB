@@ -211,12 +211,14 @@ impl Parser<'_> {
                     kind: ExprKind::Literal(Literal::Boolean(true)),
                     position,
                 }),
+                lateral_keys: None,
             }
         } else {
             Join {
                 kind: JoinKind::Cross,
                 table: derived,
                 condition: JoinCondition::Always,
+                lateral_keys: None,
             }
         })
     }

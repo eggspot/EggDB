@@ -2342,7 +2342,10 @@ pub(crate) enum JoinKind {
 pub(crate) enum JoinCondition {
     Always,
     On(Expr),
-    Using(Vec<Name>),
+    Using {
+        names: Vec<Name>,
+        alias: Option<String>,
+    },
     Natural,
 }
 
@@ -2351,6 +2354,7 @@ pub(crate) struct Join {
     pub(crate) kind: JoinKind,
     pub(crate) table: TableReference,
     pub(crate) condition: JoinCondition,
+    pub(crate) lateral_keys: Option<Expr>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -81,6 +81,71 @@ pub(crate) fn display_name(name: &str) -> &str {
     name.split(TEMP_TABLE_MARKER).next().unwrap_or(name)
 }
 
+/// The hidden name a parenthesized join gives the column `column` of its table `label`.
+pub(crate) fn part_column(label: &str, column: &str) -> String {
+    format!("{HIDDEN_COLUMN_MARKER}part {label}{HIDDEN_COLUMN_MARKER}{column}")
+}
+
+/// The table and column a hidden name made by [`part_column`] stands for.
+pub(crate) fn part_of(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix(HIDDEN_COLUMN_MARKER)?
+        .strip_prefix("part ")?
+        .split_once(HIDDEN_COLUMN_MARKER)
+}
+
+/// The qualifier of the wildcard that gives every column of `label` its [`part_column`] name.
+pub(crate) fn part_wildcard(label: &str) -> String {
+    format!("{HIDDEN_COLUMN_MARKER}part {label}")
+}
+
+/// The table a [`part_wildcard`] reads.
+pub(crate) fn wildcard_part(qualifier: &str) -> Option<&str> {
+    qualifier.strip_prefix(HIDDEN_COLUMN_MARKER)?.strip_prefix("part ")
+}
+
+/// The names of the tables whose columns `table`, the rows of a parenthesized join, gives.
+pub(crate) fn part_labels(table: &TableDefinition) -> Vec<&str> {
+    let mut labels = Vec::new();
+    if is_temp_table(&table.name) {
+        for column in &table.columns {
+            if let Some((label, _)) = part_of(&column.name)
+                && !labels.contains(&label)
+            {
+                labels.push(label);
+            }
+        }
+    }
+    labels
+}
+
+/// Where the column `name` of the joined table `label` stands in `table`; `None` when `table`
+/// is not the rows of a parenthesized join that has `label`.
+pub(crate) fn part_index(
+    table: &TableDefinition,
+    label: &str,
+    name: &str,
+    position: usize,
+) -> Option<SqlResult<usize>> {
+    if !part_labels(table).contains(&label) {
+        return None;
+    }
+    let wanted = part_column(label, name);
+    let system = system_column(name).map(|hidden| part_column(label, hidden));
+    let found = table
+        .columns
+        .iter()
+        .position(|column| column.name == wanted || system.as_ref() == Some(&column.name));
+    Some(match found {
+        Some(_) if is_repeated(table, &wanted) => Err(ambiguous(name, position)),
+        Some(index) => Ok(index),
+        None => Err(SqlError::new(
+            SqlState::UNDEFINED_COLUMN,
+            format!("column \"{label}.{name}\" does not exist"),
+        )
+        .at(position)),
+    })
+}
+
 pub(crate) fn is_repeated(table: &TableDefinition, name: &str) -> bool {
     is_temp_table(&table.name)
         && table.columns.iter().any(|column| {

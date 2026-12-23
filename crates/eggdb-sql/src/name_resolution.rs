@@ -49,6 +49,7 @@ pub(crate) struct Resolver<'a> {
     resolution: Resolution,
     target_privilege: Option<crate::roles::Privilege>,
     columns: ColumnScopes,
+    joined_items: Vec<ScopeItem>,
     system_columns_named: bool,
 }
 
@@ -127,6 +128,7 @@ impl<'a> Resolver<'a> {
             resolution: Resolution::default(),
             target_privilege: None,
             columns: ColumnScopes::default(),
+            joined_items: Vec::new(),
             system_columns_named: false,
         })
     }
@@ -767,7 +769,10 @@ impl<'a> Resolver<'a> {
     ) -> SqlResult<()> {
         self.columns.open();
         let walked = self.walk_select_scoped(select, ctes, query_order);
-        self.columns.close();
+        let items = self.columns.close();
+        if crate::join_groups::is_group_select(select) {
+            self.joined_items = items;
+        }
         walked
     }
 
@@ -783,7 +788,8 @@ impl<'a> Resolver<'a> {
         }
         {
             let named = matches!(crate::constraints::current_dialect(), Dialect::PostgreSql | Dialect::Oracle)
-                && crate::system_columns::named_in(select, query_order);
+                && (crate::system_columns::named_in(select, query_order)
+                    || self.system_columns_named && crate::join_groups::is_group_select(select));
             let outer = std::mem::replace(&mut self.system_columns_named, named);
             let walked = self.walk_from(select, ctes);
             self.system_columns_named = outer;
@@ -844,15 +850,17 @@ impl<'a> Resolver<'a> {
     }
 
     fn check_select_columns(&self, select: &Select) -> SqlResult<()> {
-        for item in &select.items {
-            if let SelectItem::Wildcard { qualifier, .. } = item {
-                self.columns.check_wildcard(qualifier.as_deref(), true)?;
+        if !crate::join_groups::is_group_select(select) {
+            for item in &select.items {
+                if let SelectItem::Wildcard { qualifier, .. } = item {
+                    self.columns.check_wildcard(qualifier.as_deref(), true)?;
+                }
             }
         }
         if let Some(from) = &select.from {
             for (at, join) in from.joins.iter().enumerate() {
                 match &join.condition {
-                    JoinCondition::Using(columns) => self.columns.check_using(columns)?,
+                    JoinCondition::Using { names, .. } => self.columns.check_using(names)?,
                     JoinCondition::Natural => self.columns.check_natural(at + 1)?,
                     JoinCondition::On(_) | JoinCondition::Always => {}
                 }
@@ -1036,6 +1044,9 @@ impl<'a> Resolver<'a> {
     ) -> SqlResult<ScopeItem> {
         if let Some(derived) = &mut reference.derived {
             self.nested_query(&mut derived.query, ctes, reference.name.position)?;
+            if self.checks_columns() && crate::join_groups::members(reference).is_some() {
+                return Ok(ScopeItem::joined(std::mem::take(&mut self.joined_items)));
+            }
             return Ok(self.opaque_item(reference));
         }
         if let Some(generated) = &mut reference.generated {

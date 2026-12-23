@@ -73,6 +73,7 @@ pub(crate) fn full_from(target: &TableReference, joined: &JoinedTables) -> FromC
         kind: JoinKind::Comma,
         table: joined.tables.first.clone(),
         condition: JoinCondition::Always,
+        lateral_keys: None,
     });
     joins.extend(joined.tables.joins.iter().cloned());
     FromClause {
@@ -255,6 +256,7 @@ impl JoinedSource {
             merged: Vec::new(),
             out_of_reach: Vec::new(),
             star,
+            merged_names: Vec::new(),
         }
     }
 

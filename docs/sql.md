@@ -1806,8 +1806,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   a column list a one-column function's column takes the alias (`FROM generate_series(1, 3) s`
   makes `s` a column). The arguments are constants, parameters, the outer query's columns in a
   correlated subquery (the rows are made again for each outer value), or the columns of the
-  items before it in the same `FROM` (PostgreSQL's implicit `LATERAL`, below); naming an item
-  after it is `0A000`. A `VALUES` list in `FROM` may name the outer query's columns and the items
+  items before it in the same `FROM` (PostgreSQL's implicit `LATERAL`, below), directly or in a
+  subquery among them; naming an item after it is `0A000`. A `VALUES` list in `FROM` may name the outer query's columns and the items
   before it too. Set-returning functions may also stand as items of a select list, several in
   lock-step (D131), each input row giving as many rows as the longest one; one inside an
   expression and one in `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` or an aggregate answer `0A000`,
@@ -1824,7 +1824,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   values it names (the earlier items, joined as written, give those sets) and its rows are joined
   back on those values, NULLs matching NULLs, so a `LEFT JOIN LATERAL` keeps the left rows it gave
   nothing to. A lateral item may hold subqueries of its own, correlated with it or with the items
-  before it. `RIGHT` and `FULL JOIN LATERAL` naming an earlier item are `42P10`, as in
+  before it, may name the queries around its own, may be `LATERAL (VALUES (a.x), (a.y))`, and
+  joins with `ON`, `USING` or `NATURAL`. `RIGHT` and `FULL JOIN LATERAL` naming an earlier item are `42P10`, as in
   PostgreSQL. Transact-SQL's `CROSS APPLY` and `OUTER APPLY` are lateral joins too.
 - **Joins**: `a [INNER] JOIN b ON cond`, `a LEFT [OUTER] JOIN b ON cond`, `a RIGHT [OUTER] JOIN
   b ON cond`, `a FULL [OUTER] JOIN b ON cond`, `JOIN ... USING (columns)`,
@@ -1842,6 +1843,13 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   matches nothing with NULLs; conditions in `ON` decide the match, conditions in `WHERE`
   filter afterwards. A `JOIN` binds tighter than a comma, so `FROM a, b JOIN c ON ...` cannot
   name `a` in its `ON` (`42P01`, "invalid reference to FROM-clause entry").
+- **Joins in parentheses**: `a LEFT JOIN (b JOIN c ON ...) ON ...`, anywhere in the list and
+  nested. The names inside stay usable outside (`b.x`, `c.*`, `FOR UPDATE OF b`), and `*` gives
+  the columns in the order they are written. In PostgreSQL the group takes an alias and column
+  names (`(b JOIN c ON ...) AS j (x, y)`), after which only the alias names its columns, and
+  `JOIN ... USING (k) AS m` names the merged columns (`m.k`, `m.*`). SQLite's group takes an
+  alias too, and MySQL and SQLite also read a list or one table in parentheses (`a LEFT JOIN (b,
+  c) ON ...`, `(a) JOIN (b) ON ...`). Two tables with one name are `42712`, inside a group too.
 - **Subqueries**: a scalar subquery `(SELECT ...)` anywhere a value goes (NULL when it returns
   no row, `21000` "more than one row returned by a subquery used as an expression" when it
   returns two, `42601` when it has more than one column); `expr [NOT] IN (SELECT ...)`,
@@ -1852,8 +1860,9 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   A derived table or `WITH` query may have two columns of one name (`SELECT * FROM t x, t y`):
   `*` returns both, and naming that column is `42702` ("column reference "a" is ambiguous").
   A subquery may name the columns of any query around it, however many levels out (a correlated
-  subquery), in its own select list, `WHERE`, `HAVING` and `JOIN ... ON`, and stand in that
-  query's select list, `WHERE`, `HAVING` or `ORDER BY`; in a grouped query it may name the
+  subquery), in every clause of its own, in its derived tables, `WITH` queries, `LATERAL` items and
+  set-returning functions, and stand in that query's select list, `JOIN ... ON`, `WHERE`, `GROUP
+  BY`, `HAVING` or `ORDER BY`; in a grouped query it may name the
   `GROUP BY` columns and the columns they determine (otherwise `42803` "subquery uses ungrouped
   column"). It runs once for each distinct set of the outer values it names, read by key or index
   where its conditions allow, and the others run once per statement; an `EXISTS` whose outer
@@ -5945,17 +5954,15 @@ The other differences:
   owns a sequence (format version 6), but it does not know sequences: on a file this release
   wrote, it ignores them, so it could create a table under a sequence's name or call a dropped
   table's sequence a stranger's. Open such a file with this release or a newer one.
-- Subqueries and `WITH` (item 30, D112, D151): a correlated subquery may not stand in `GROUP BY`
-  or a `JOIN ... ON` of the query it names (`0A000`); an aggregate inside a subquery whose
+- Subqueries and `WITH` (item 30, D112, D151): an aggregate inside a subquery whose
   argument names only the outer query's columns (`SELECT (SELECT sum(t.b) FROM u) FROM t`), which
   belongs to the outer query in PostgreSQL and SQLite, answers `0A000`; a correlated subquery
   runs once per distinct outer value, so one over a million distinct values runs a million
   times, with no statement timeout yet, unless it is an `EXISTS`, `IN`, `= ANY`, `<> ALL` or an
   aggregate subquery whose outer references are only `inner = outer_column` conditions, which
-  runs once and is looked up by key (D112, D155); a derived table or `WITH` query cannot name
-  the outer query's columns (a `LATERAL` one can name the items before it, but not a query around
-  its own `SELECT`, `0A000`), a set-returning or window function in the select list of a
-  correlated subquery is `0A000`, and `INSERT ... VALUES` cannot have a subquery that names the
+  runs once and is looked up by key (D112, D155); one that names the outer row in a derived table,
+  a `WITH` query, `ORDER BY`, `LIMIT` or a set-returning function is planned again for each
+  distinct outer value, which costs more than one that names it in `WHERE`; and `INSERT ... VALUES` cannot have a subquery that names the
   inserted row. Subqueries nest at most 32 levels and a statement holds at most 1,024 `SELECT`s
   (`54001`). Every `WITH` query runs, even one nothing names, and `MATERIALIZED` and `NOT
   MATERIALIZED` change nothing; a data-modifying `WITH` query may resolve conflicts (`ON CONFLICT`, whose clauses may name earlier `WITH` queries, D1141), while `EXPLAIN` of a query with
@@ -5964,8 +5971,8 @@ The other differences:
   limit, and a correlated subquery keeps up to 32 MiB of results by outer value. A `LATERAL` item
   runs once per distinct set of the values it names, like a correlated subquery, and its join
   back to them compares with `IS NOT DISTINCT FROM` (no hash join) when one of those values is
-  NULL. `LATERAL ... USING` and a `LATERAL` item after a comma and a `RIGHT` or `FULL` join answer
-  `0A000`; `FULL JOIN ... USING` columns cannot be named unqualified from a subquery (`42702`). An `IN` list of constants is compared item by item (a list of
+  NULL. In a joined `UPDATE` or `DELETE`, a `LATERAL` item after a comma and a `RIGHT` or `FULL`
+  join answers `0A000`; `FULL JOIN ... USING` columns cannot be named unqualified from a subquery (`42702`). An `IN` list of constants is compared item by item (a list of
   more than 256 items is not used to choose a key range either), so a very long list against
   many rows is slow; `IN (SELECT ...)` looks values up in a hash set.
 - `percentile_cont` and `percentile_disc` over an array of fractions and `percentile_cont`
@@ -6380,7 +6387,7 @@ Transact-SQL reference, never SQL Server's software) and D122 list these:
 - `JSON_TABLE`'s `PLAN` clause, and Oracle's `IS JSON`, `JSON_SERIALIZE` and `JSON_SCALAR`.
 - Point `SELECT`s as fast as SQLite's everywhere: an AST that borrows the SQL text and a plan
   cache; table statistics for choosing between key lookups and hash joins.
-- `DISTINCT ON` over any expression in a grouped query and beside window functions; `LATERAL ... NATURAL JOIN`.
+- `DISTINCT ON` over any expression in a grouped query and beside window functions.
 - Then the other dialects (item 23), each with its own correctness suite; for the PostgreSQL protocol,
   TLS, `information_schema` and the catalog queries of GUI tools beyond psql's `\d` family,
   and `LISTEN`/`NOTIFY` (M6a).

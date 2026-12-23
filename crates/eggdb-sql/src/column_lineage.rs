@@ -59,6 +59,15 @@ fn column_refs(expr: &Expr, out: &mut Vec<(Option<String>, String)>, depth: usiz
 
 fn add_reference(table: &TableReference, scope: &mut Scope, with: &BTreeMap<String, Vec<(String, Sources)>>, depth: usize) {
     let alias = table.alias.clone().unwrap_or_else(|| crate::schemas::base_name(&table.name.text).to_owned());
+    if let Some(from) = crate::join_groups::members(table)
+        && depth <= MOST_DEPTH
+    {
+        add_reference(&from.first, scope, with, depth + 1);
+        for join in &from.joins {
+            add_reference(&join.table, scope, with, depth + 1);
+        }
+        return;
+    }
     if let Some(derived) = &table.derived {
         let outputs = query_outputs(&derived.query, with, depth + 1);
         scope.derived.insert(alias, outputs.into_iter().map(|output| (output.name, output.sources)).collect());

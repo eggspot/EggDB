@@ -130,6 +130,7 @@ mod interval_style;
 mod date_style;
 pub mod jobs;
 mod join;
+mod join_groups;
 mod joined_dml;
 pub mod json;
 mod json_functions;
@@ -402,6 +403,8 @@ mod index_expression_tests;
 mod view_option_tests;
 #[cfg(test)]
 mod column_list_tests;
+#[cfg(test)]
+mod join_group_tests;
 #[cfg(test)]
 mod merge_tests;
 #[cfg(test)]

@@ -28,6 +28,14 @@ pub(crate) struct Sources<'a> {
     pub(crate) merged: Vec<usize>,
     pub(crate) out_of_reach: Vec<&'a str>,
     pub(crate) star: Vec<usize>,
+    pub(crate) merged_names: Vec<MergedNames<'a>>,
+}
+
+/// The name `JOIN ... USING (columns) AS label` gives its merged columns, by their places.
+#[derive(Clone)]
+pub(crate) struct MergedNames<'a> {
+    pub(crate) label: &'a str,
+    pub(crate) offsets: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,6 +93,102 @@ impl<'a> Scope<'a> {
         }
     }
 
+    fn merged_names(&self) -> &[MergedNames<'a>] {
+        match self {
+            Scope::Many(sources) => &sources.merged_names,
+            _ => &[],
+        }
+    }
+
+    fn column_name(&self, offset: usize) -> Option<&str> {
+        self.source_of(offset)
+            .map(|(source, index)| source.table.columns[index].name.as_str())
+    }
+
+    /// Every column `label` names, with its place and its name: those of the table with that
+    /// label, of a table inside a parenthesized join, or of a `USING` list's alias. Hidden
+    /// columns are among them.
+    pub(crate) fn labelled_columns(&self, label: &str) -> Option<Vec<(usize, String)>> {
+        if let Some(source) = self.sources().iter().find(|source| source.label == label) {
+            return Some(
+                source
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(index, column)| (source.offset + index, column.name.clone()))
+                    .collect(),
+            );
+        }
+        if let Some(merged) = self.merged_names().iter().find(|merged| merged.label == label) {
+            return Some(
+                merged
+                    .offsets
+                    .iter()
+                    .filter_map(|&offset| Some((offset, self.column_name(offset)?.to_owned())))
+                    .collect(),
+            );
+        }
+        let parts: Vec<(usize, String)> = self
+            .sources()
+            .iter()
+            .filter(|source| crate::temp_tables::is_temp_table(&source.table.name))
+            .flat_map(|source| {
+                source
+                    .table
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, column)| (source.offset + index, &column.name))
+            })
+            .filter_map(|(offset, name)| {
+                crate::temp_tables::part_of(name)
+                    .filter(|(part, _)| *part == label)
+                    .map(|(_, column)| (offset, column.to_owned()))
+            })
+            .collect();
+        (!parts.is_empty()).then_some(parts)
+    }
+
+    /// The columns `*` or `qualifier.*` stands for, with the names they give the output.
+    pub(crate) fn wildcard_columns(
+        &self,
+        qualifier: Option<&str>,
+        position: usize,
+    ) -> SqlResult<Vec<(usize, String)>> {
+        let Some(qualifier) = qualifier else {
+            return Ok(self
+                .star()
+                .into_iter()
+                .filter_map(|offset| Some((offset, self.column_name(offset)?.to_owned())))
+                .collect());
+        };
+        let part = crate::temp_tables::wildcard_part(qualifier);
+        let label = part.unwrap_or(qualifier);
+        let columns = self
+            .labelled_columns(label)
+            .ok_or_else(|| missing_table(label, position))?;
+        Ok(match part {
+            Some(label) => columns
+                .into_iter()
+                .filter(|(_, name)| crate::temp_tables::part_of(name).is_none())
+                .map(|(offset, name)| (offset, crate::temp_tables::part_column(label, &name)))
+                .collect(),
+            None => columns
+                .into_iter()
+                .filter(|(offset, name)| {
+                    !crate::temp_tables::is_hidden_column(name)
+                        && (!self.is_hidden(*offset) || self.is_part_column(*offset))
+                })
+                .collect(),
+        })
+    }
+
+    fn is_part_column(&self, offset: usize) -> bool {
+        self.column_name(offset)
+            .is_some_and(|name| crate::temp_tables::part_of(name).is_some())
+    }
+
     pub(crate) fn is_hidden(&self, offset: usize) -> bool {
         self.source_of(offset).is_some_and(|(source, index)| {
             let name = &source.table.columns[index].name;
@@ -121,6 +225,9 @@ impl<'a> Scope<'a> {
                 if let Some(qualifier) = qualifier
                     && qualifier != source.label
                 {
+                    if let Some(found) = crate::temp_tables::part_index(source.table, qualifier, name, position) {
+                        return found.map(|index| source.offset + index);
+                    }
                     return Err(missing_table(qualifier, position));
                 }
                 let index = source
@@ -141,6 +248,21 @@ impl Sources<'_> {
     fn column(&self, qualifier: Option<&str>, name: &str, position: usize) -> SqlResult<usize> {
         if let Some(qualifier) = qualifier {
             let Some(source) = self.list.iter().find(|source| source.label == qualifier) else {
+                if let Some(merged) = self.merged_names.iter().find(|merged| merged.label == qualifier) {
+                    let scope = Scope::Many(self);
+                    return merged
+                        .offsets
+                        .iter()
+                        .copied()
+                        .find(|&offset| scope.column_name(offset) == Some(name))
+                        .ok_or_else(|| missing_column(Some(qualifier), name, position));
+                }
+                if let Some(found) = self.list.iter().find_map(|source| {
+                    crate::temp_tables::part_index(source.table, qualifier, name, position)
+                        .map(|found| found.map(|index| source.offset + index))
+                }) {
+                    return found;
+                }
                 if self.out_of_reach.contains(&qualifier) {
                     return Err(SqlError::new(
                         SqlState::UNDEFINED_TABLE,

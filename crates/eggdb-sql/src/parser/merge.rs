@@ -477,7 +477,7 @@ fn check_second_clause(
     Ok(())
 }
 
-pub(super) fn every_column_of(source: TableReference, position: usize) -> Select {
+pub(crate) fn every_column_of(source: TableReference, position: usize) -> Select {
     Select {
         distinct: false,
         items: vec![SelectItem::Wildcard {
