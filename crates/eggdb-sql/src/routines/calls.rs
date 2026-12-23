@@ -308,7 +308,7 @@ pub(crate) fn correlated_table_function_rows(
     let settings = crate::pg_catalog::statement_settings();
     let mut writer = ReadOnlyWrite { inner: reader };
     let untyped = untyped_arguments(&function.arguments);
-    let (returned, _) = call_function(
+    let (returned, definition) = call_function(
         &mut writer,
         tables,
         &settings,
@@ -324,6 +324,7 @@ pub(crate) fn correlated_table_function_rows(
         Returned::Set(elements) => elements,
         Returned::Value(value) => vec![value],
     };
+    let elements = in_listed_order(elements, &definition, function)?;
     let mut rows: Vec<Vec<Value>> = elements.into_iter().map(row_of).collect();
     if function.ordinality {
         for (number, row) in rows.iter_mut().enumerate() {
@@ -447,9 +448,12 @@ pub(crate) fn run_do(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     settings: &Settings,
-    code: &str,
+    block: &crate::ast::DoBlock,
 ) -> SqlResult<QueryResult> {
-    crate::plpgsql::run_inline(writer, tables, settings, code)?;
+    match block.language {
+        Some(language) => crate::plpgsql::run_script_inline(writer, tables, settings, language, &block.code)?,
+        None => crate::plpgsql::run_inline(writer, tables, settings, &block.code)?,
+    }
     Ok(QueryResult::command("DO"))
 }
 
@@ -457,9 +461,12 @@ pub(crate) fn run_do_nonatomic(
     control: &mut dyn TransactionControl,
     tables: &mut TableCache,
     settings: &Settings,
-    code: &str,
+    block: &crate::ast::DoBlock,
 ) -> SqlResult<QueryResult> {
-    crate::plpgsql::run_inline_nonatomic(control, tables, settings, code)?;
+    match block.language {
+        Some(language) => crate::plpgsql::run_script_inline(control, tables, settings, language, &block.code)?,
+        None => crate::plpgsql::run_inline_nonatomic(control, tables, settings, &block.code)?,
+    }
     Ok(QueryResult::command("DO"))
 }
 
@@ -1368,6 +1375,7 @@ impl Preparing<'_> {
             }
             Returned::Value(value) => vec![value],
         };
+        let elements = in_listed_order(elements, &definition, function)?;
         let label = base_name(&function.name).to_owned();
         let (mut columns, mut types) = if elements.is_empty() && is_inline_tsql_table(&definition) {
             let found = crate::tsql::inline_table_columns(
@@ -2030,6 +2038,21 @@ fn check_listed_columns(definition: &RoutineDefinition, function: &TableFunction
         "a column definition list is only allowed for functions returning \"record\"",
     )
     .at(function.position))
+}
+
+/// A script's rows name their columns, in whatever order its language keeps them: the order its
+/// caller listed is the one that counts.
+fn in_listed_order(
+    elements: Vec<Value>,
+    definition: &RoutineDefinition,
+    function: &TableFunction,
+) -> SqlResult<Vec<Value>> {
+    if function.column_types.is_empty() || !matches!(definition.language, RoutineLanguage::Script(_)) {
+        return Ok(elements);
+    }
+    let names: Vec<String> = function.column_names.iter().map(|name| name.text.clone()).collect();
+    crate::script_routines::in_listed_columns(elements, &names, &function.column_types)
+        .map_err(|error| error.at_if_unplaced(function.position))
 }
 
 /// The rows of a function that returns `record`, in the types its caller listed; a row number

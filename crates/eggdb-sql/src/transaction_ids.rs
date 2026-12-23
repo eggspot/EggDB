@@ -196,7 +196,11 @@ pub(crate) struct SessionOrigin {
 
 /// A session's place among the running transactions, shared by every copy of its settings.
 #[derive(Debug, Default)]
-pub(crate) struct TransactionIdentity(Mutex<Current>, crate::remote_links::RemoteLinks);
+pub(crate) struct TransactionIdentity(
+    Mutex<Current>,
+    crate::remote_links::RemoteLinks,
+    crate::script_routines::ScriptStates,
+);
 
 impl TransactionIdentity {
     fn current(&self) -> std::sync::MutexGuard<'_, Current> {
@@ -206,6 +210,11 @@ impl TransactionIdentity {
     /// The session's connections to other servers.
     pub(crate) fn remotes(&self) -> &crate::remote_links::RemoteLinks {
         &self.1
+    }
+
+    /// What the session's scripts keep between calls.
+    pub(crate) fn scripts(&self) -> &crate::script_routines::ScriptStates {
+        &self.2
     }
 
     /// Notes that what the next statement reads is fixed from here on.

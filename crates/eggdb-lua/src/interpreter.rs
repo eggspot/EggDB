@@ -1,12 +1,16 @@
 use crate::LuaError;
-use crate::ast::{BinaryOp, Block, Expr, Stat, TableField, UnaryOp};
+use crate::ast::{BinaryOp, Block, Expr, FunctionBody, Stat, TableField, UnaryOp};
 use crate::host::Host;
-use crate::value::{Closure, Function, TableRef, Value, number_text};
-use std::cell::RefCell;
-use std::rc::Rc;
+use crate::value::{Closure, Function, TableRef, Value, live_table_bytes, number_text, release};
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 const MOST_CALL_DEPTH: usize = 200;
+const MOST_STRING_BYTES: usize = 512 << 20;
 const MOST_METATABLE_CHAIN: usize = 100;
+const STEPS_BETWEEN_MEMORY_CHECKS: u64 = 1024;
+/// Strings this long are counted one by one; shorter ones with the table that holds them.
+const LONG_STRING_BYTES: usize = crate::value::SHORT_STRING_BYTES + 1;
 
 /// A native function: it gets the interpreter, the host, its arguments and the calling line.
 pub type Native = fn(&mut Interpreter, &mut dyn Host, Vec<Value>, u32) -> Result<Vec<Value>, Unwind>;
@@ -31,6 +35,20 @@ pub struct Frame {
     variables: RefCell<Vec<(String, Rc<RefCell<Value>>)>>,
     parent: Option<Rc<Frame>>,
     varargs: Option<Rc<Vec<Value>>>,
+    is_captured: Cell<bool>,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        let mut values = Vec::new();
+        for (_, slot) in self.variables.get_mut().drain(..) {
+            values.extend(Rc::try_unwrap(slot).map(RefCell::into_inner));
+        }
+        if let Some(extra) = self.varargs.take() {
+            values.extend(Rc::try_unwrap(extra).unwrap_or_default());
+        }
+        release(values);
+    }
 }
 
 impl Frame {
@@ -39,7 +57,15 @@ impl Frame {
             variables: RefCell::default(),
             parent: Some(Rc::clone(parent)),
             varargs: None,
+            is_captured: Cell::new(false),
         })
+    }
+
+    /// Drops the variables of a frame that a function made in it holds, and so breaks the
+    /// circle.
+    pub(crate) fn clear(&self) {
+        let variables = std::mem::take(&mut *self.variables.borrow_mut());
+        release(variables.into_iter().filter_map(|(_, slot)| Rc::try_unwrap(slot).ok()).map(RefCell::into_inner).collect());
     }
 
     fn declare(&self, name: &str, value: Value) {
@@ -70,7 +96,8 @@ enum Flow {
     Return(Vec<Value>),
 }
 
-/// A Lua state: its globals, and the step budget of the script running in it.
+/// A Lua state: its globals, and the step budget of the script running in it. The states of one
+/// thread end in the reverse order they began: a state's tables are emptied with it.
 pub struct Interpreter {
     pub(crate) globals: TableRef,
     pub(crate) string_library: TableRef,
@@ -78,12 +105,34 @@ pub struct Interpreter {
     pub(crate) registered_functions: TableRef,
     steps_left: u64,
     depth: usize,
+    most_bytes: usize,
+    bytes_before: usize,
+    long_strings: Vec<Weak<[u8]>>,
+    bytes_since_sweep: usize,
+    owner: (u64, u64),
 }
 
 impl std::fmt::Debug for Interpreter {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.debug_struct("Interpreter").finish_non_exhaustive()
     }
+}
+
+impl Drop for Interpreter {
+    /// Empties the tables and frames the script leaves behind, which may hold each other.
+    fn drop(&mut self) {
+        crate::value::end_owner(self.owner);
+    }
+}
+
+/// A function made in `frame`. The frame, and those around it, may come to hold the function.
+fn closure(body: &Rc<FunctionBody>, frame: &Rc<Frame>) -> Value {
+    let mut next = Some(frame);
+    while let Some(frame) = next.filter(|frame| !frame.is_captured.replace(true)) {
+        crate::value::track(crate::value::Tracked::Frame(Rc::downgrade(frame)));
+        next = frame.parent.as_ref();
+    }
+    Value::Function(Function::Lua(Rc::new(Closure { body: Rc::clone(body), frame: Rc::clone(frame) })))
 }
 
 fn adjusted(mut values: Vec<Value>, count: usize) -> Vec<Value> {
@@ -99,6 +148,7 @@ impl Interpreter {
     /// A state with the base library (and, through [`crate::stdlib`], the libraries Redis gives
     /// scripts) in its globals.
     pub fn new() -> Self {
+        let owner = crate::value::new_owner();
         let mut interpreter = Self {
             globals: TableRef::new(),
             string_library: TableRef::new(),
@@ -106,6 +156,11 @@ impl Interpreter {
             registered_functions: TableRef::new(),
             steps_left: 0,
             depth: 0,
+            most_bytes: usize::MAX,
+            bytes_before: live_table_bytes(),
+            long_strings: Vec::new(),
+            bytes_since_sweep: 0,
+            owner,
         };
         crate::stdlib::install(&mut interpreter);
         interpreter
@@ -121,19 +176,44 @@ impl Interpreter {
         let _ = self.globals.set(Value::string(name), value);
     }
 
-    pub(crate) fn register(&mut self, table: &TableRef, name: &'static str, native: Native) {
+    /// Puts the native function `native` in `table` as `name`.
+    pub fn register(&mut self, table: &TableRef, name: &'static str, native: Native) {
         let _ = table.set(Value::string(name), Value::Function(Function::Native(native, name)));
     }
 
     /// Runs `source` as a chunk against `host`, allowing at most `step_budget` steps, and
     /// returns what it returns.
     pub fn run(&mut self, source: &[u8], host: &mut dyn Host, step_budget: u64) -> Result<Vec<Value>, LuaError> {
+        self.run_with(source, Vec::new(), host, step_budget)
+    }
+
+    /// Lets the script's tables and strings take at most `bytes`, and stops it when they take
+    /// more.
+    pub fn limit_memory(&mut self, bytes: usize) {
+        self.most_bytes = bytes;
+    }
+
+    /// Runs `source` as [`run`](Self::run) does, with `arguments` as the chunk's `...`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `source` does not parse, raises an error, or takes too many steps or too much
+    /// memory.
+    pub fn run_with(
+        &mut self,
+        source: &[u8],
+        arguments: Vec<Value>,
+        host: &mut dyn Host,
+        step_budget: u64,
+    ) -> Result<Vec<Value>, LuaError> {
         let block = crate::parser::parse(source)?;
         self.steps_left = step_budget;
         self.depth = 0;
         let frame = Rc::new(Frame {
-            varargs: Some(Rc::default()),
-            ..Frame::default()
+            variables: RefCell::default(),
+            parent: None,
+            varargs: Some(Rc::new(arguments)),
+            is_captured: Cell::new(false),
         });
         match self.exec_block(&block, &frame, host) {
             Ok(Flow::Return(values)) => Ok(values),
@@ -170,7 +250,47 @@ impl Interpreter {
             ));
         }
         self.steps_left -= 1;
+        if self.steps_left.is_multiple_of(STEPS_BETWEEN_MEMORY_CHECKS) {
+            self.check_memory(0)?;
+        }
         Ok(())
+    }
+
+    fn check_memory(&self, more: usize) -> Result<(), Unwind> {
+        let tables = live_table_bytes().saturating_sub(self.bytes_before);
+        if tables.saturating_add(more) > self.most_bytes {
+            return Err(Unwind::Kill("ERR the script uses too much memory and was stopped".to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Counts the long strings among `values`, which live outside the tables that are counted.
+    fn count_strings(&mut self, values: &[Value]) -> Result<(), Unwind> {
+        if self.most_bytes == usize::MAX {
+            return Ok(());
+        }
+        for value in values {
+            if let Value::String(bytes) = value
+                && bytes.len() >= LONG_STRING_BYTES
+            {
+                self.long_strings.push(Rc::downgrade(bytes));
+                self.bytes_since_sweep = self.bytes_since_sweep.saturating_add(bytes.len());
+            }
+        }
+        if self.bytes_since_sweep <= self.most_bytes / 4 {
+            return Ok(());
+        }
+        self.bytes_since_sweep = 0;
+        self.long_strings.retain(|string| string.strong_count() > 0);
+        let mut counted = std::collections::HashSet::new();
+        let held = self
+            .long_strings
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|string| counted.insert(Rc::as_ptr(string).cast::<u8>()))
+            .map(|string| string.len())
+            .fold(0, usize::saturating_add);
+        self.check_memory(held)
     }
 
     fn exec_block(&mut self, block: &Block, frame: &Rc<Frame>, host: &mut dyn Host) -> Result<Flow, Unwind> {
@@ -325,10 +445,7 @@ impl Interpreter {
                 }
             }
             Stat::Function(path, method, body) => {
-                let closure = Value::Function(Function::Lua(Rc::new(Closure {
-                    body: Rc::clone(body),
-                    frame: Rc::clone(frame),
-                })));
+                let closure = closure(body, frame);
                 match (path.as_slice(), method) {
                     ([name], None) => self.assign_name(name, closure, frame),
                     ([first, rest @ ..], _) => {
@@ -350,10 +467,7 @@ impl Interpreter {
             }
             Stat::LocalFunction(name, body) => {
                 frame.declare(name, Value::Nil);
-                let closure = Value::Function(Function::Lua(Rc::new(Closure {
-                    body: Rc::clone(body),
-                    frame: Rc::clone(frame),
-                })));
+                let closure = closure(body, frame);
                 self.assign_name(name, closure, frame);
             }
             Stat::Return(values) => return Ok(Flow::Return(self.eval_list(values, frame, host)?)),
@@ -404,10 +518,7 @@ impl Interpreter {
             Expr::Number(number) => Value::Number(*number),
             Expr::String(bytes) => Value::String(Rc::clone(bytes)),
             Expr::VarArgs | Expr::Call(..) | Expr::Method(..) => first(self.eval_multi(expr, frame, host)?),
-            Expr::Function(body) => Value::Function(Function::Lua(Rc::new(Closure {
-                body: Rc::clone(body),
-                frame: Rc::clone(frame),
-            }))),
+            Expr::Function(body) => closure(body, frame),
             Expr::Table(fields) => self.table(fields, frame, host)?,
             Expr::Binary(op, left, right) => self.binary(*op, left, right, frame, host)?,
             Expr::Unary(op, operand) => {
@@ -497,8 +608,13 @@ impl Interpreter {
             BinaryOp::Concat => match (left.to_bytes(), right.to_bytes()) {
                 (Some(mut joined), Some(tail)) => {
                     self.step()?;
+                    if joined.len().saturating_add(tail.len()) > MOST_STRING_BYTES.min(self.most_bytes) {
+                        return raise(0, "string length overflow");
+                    }
                     joined.extend_from_slice(&tail);
-                    Value::String(joined.into())
+                    let joined = Value::String(joined.into());
+                    self.count_strings(std::slice::from_ref(&joined))?;
+                    joined
                 }
                 (None, _) => return raise(0, format!("attempt to concatenate a {} value", left.type_name())),
                 (_, None) => return raise(0, format!("attempt to concatenate a {} value", right.type_name())),
@@ -581,7 +697,11 @@ impl Interpreter {
     }
 
     /// Calls `function` with `arguments` and returns all its results.
-    pub(crate) fn call(&mut self, function: &Value, arguments: Vec<Value>, host: &mut dyn Host, line: u32) -> Result<Vec<Value>, Unwind> {
+    ///
+    /// # Errors
+    ///
+    /// Fails as the function does, or when calls nest too deeply.
+    pub fn call(&mut self, function: &Value, arguments: Vec<Value>, host: &mut dyn Host, line: u32) -> Result<Vec<Value>, Unwind> {
         self.step()?;
         if self.depth >= MOST_CALL_DEPTH {
             return raise(line, "stack overflow");
@@ -594,7 +714,11 @@ impl Interpreter {
 
     fn call_inner(&mut self, function: &Value, mut arguments: Vec<Value>, host: &mut dyn Host, line: u32) -> Result<Vec<Value>, Unwind> {
         match function {
-            Value::Function(Function::Native(native, _)) => native(self, host, arguments, line),
+            Value::Function(Function::Native(native, _)) => {
+                let values = native(self, host, arguments, line)?;
+                self.count_strings(&values)?;
+                Ok(values)
+            }
             Value::Function(Function::Lua(closure)) => {
                 let body = &closure.body;
                 let extra = if arguments.len() > body.parameters.len() {
@@ -606,6 +730,7 @@ impl Interpreter {
                     variables: RefCell::default(),
                     parent: Some(Rc::clone(&closure.frame)),
                     varargs: Some(Rc::new(if body.variadic { extra } else { Vec::new() })),
+                    is_captured: Cell::new(false),
                 });
                 let mut supplied = arguments.into_iter();
                 for parameter in &body.parameters {

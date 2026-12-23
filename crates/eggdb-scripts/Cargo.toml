@@ -1,0 +1,14 @@
+[package]
+name = "eggdb-scripts"
+description = "EggDB's own interpreters of Python, JavaScript, Perl, Tcl and Lua for functions written in those languages, sandboxed: with limits on steps and memory, and nothing outside the database within reach."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+eggdb-crypto = { path = "../eggdb-crypto" }
+eggdb-lua = { path = "../eggdb-lua" }

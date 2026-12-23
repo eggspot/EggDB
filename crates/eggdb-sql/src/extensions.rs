@@ -40,7 +40,7 @@ pub(crate) fn is_built_in(name: &str) -> bool {
     built_in_named(name).is_some()
 }
 
-pub(crate) const BUILT_IN: [BuiltInExtension; 45] = [
+pub(crate) const BUILT_IN: [BuiltInExtension; 53] = [
     built_in("citext", "1.6", "data type for case-insensitive character strings"),
     built_in("hstore", "1.8", "data type for storing sets of (key, value) pairs"),
     built_in("vector", "0.8.0", "vector data type and ivfflat and hnsw access methods"),
@@ -86,6 +86,14 @@ pub(crate) const BUILT_IN: [BuiltInExtension; 45] = [
     built_in("pg_freespacemap", "1.2", "the free space in each page of a relation"),
     built_in("pg_visibility", "1.2", "which pages hold only rows everyone sees"),
     built_in("pg_walinspect", "1.1", "the records of the write-ahead log"),
+    built_in("plpython3u", "1.0", "PL/Python procedural language"),
+    built_in("plperl", "1.0", "PL/Perl procedural language"),
+    built_in("plperlu", "1.0", "PL/Perl procedural language, sandboxed like plperl"),
+    built_in("pltcl", "1.0", "PL/Tcl procedural language"),
+    built_in("pltclu", "1.0", "PL/Tcl procedural language, sandboxed like pltcl"),
+    built_in("plv8", "3.2.3", "PL/JavaScript procedural language"),
+    built_in("pllua", "2.0", "PL/Lua procedural language"),
+    built_in("plluau", "2.0", "PL/Lua procedural language, sandboxed like pllua"),
 ];
 
 pub(crate) const SCRIPTS: [ScriptExtension; 36] = [

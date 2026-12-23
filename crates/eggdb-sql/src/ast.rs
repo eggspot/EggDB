@@ -246,6 +246,8 @@ pub(crate) struct DoBlock {
     /// The dialect `DO LANGUAGE mysql` and the like run the code in, as a script of that
     /// dialect's own statements.
     pub(crate) dialect: Option<crate::dialect::Dialect>,
+    /// The language of the code when it isn't PL/pgSQL.
+    pub(crate) language: Option<crate::script_routines::ScriptLanguage>,
     pub(crate) position: usize,
 }
 

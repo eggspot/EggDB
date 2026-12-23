@@ -317,6 +317,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "eggdb-scripts"
+version = "0.5.0"
+dependencies = [
+ "eggdb-crypto",
+ "eggdb-lua",
+]
+
+[[package]]
 name = "eggdb-search"
 version = "0.5.0"
 
@@ -335,6 +343,7 @@ dependencies = [
  "eggdb-graph",
  "eggdb-parquet",
  "eggdb-platform-core",
+ "eggdb-scripts",
  "eggdb-search",
  "eggdb-sqlite-format",
  "eggdb-storage",

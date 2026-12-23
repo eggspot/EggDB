@@ -8,9 +8,11 @@ mod dbms_sql;
 pub(crate) use dbms_sql::DynamicCursors;
 mod plsql;
 mod plsql_triggers;
+mod scripts;
 
 pub(crate) use plsql::{TransactionEnd, local_program, local_routines, take_transaction_end};
 pub(crate) use plsql_triggers::{PlsqlTriggerCall, PlsqlTriggerEnd, run_plsql_trigger};
+pub(crate) use scripts::run_script_inline;
 
 use super::frame::{
     FrameVariable, RoutineFrame, Slot, is_composite_type, missing_field, record_of, row_record,
@@ -196,10 +198,13 @@ fn invoke_in(
         ));
     }
     let _timed = settings
-        .tracks_calls_of(definition.language == RoutineLanguage::PlPgSql)
+        .tracks_calls_of(matches!(definition.language, RoutineLanguage::PlPgSql | RoutineLanguage::Script(_)))
         .then(|| crate::usage_counters::function_called(usage_name(&definition)));
     let label = match definition.language {
         RoutineLanguage::PlPgSql => format!("PL/pgSQL function {}", definition.signature()),
+        RoutineLanguage::Script(language) => {
+            format!("{} function \"{}\"", language.label(), base_name(&definition.name))
+        }
         RoutineLanguage::Sql => format!("SQL function \"{}\"", base_name(&definition.name)),
         RoutineLanguage::PlSql => format!("\"{}\"", crate::plsql::shown_object(&definition.name)),
         RoutineLanguage::MySql => format!(
@@ -270,7 +275,7 @@ fn run_definition(
         RoutineLanguage::PlPgSql | RoutineLanguage::PlSql | RoutineLanguage::MySql => {
             Some(crate::routines::compiled_program(run.tables, definition)?)
         }
-        RoutineLanguage::Sql | RoutineLanguage::Tsql | RoutineLanguage::Wasm => None,
+        RoutineLanguage::Sql | RoutineLanguage::Tsql | RoutineLanguage::Wasm | RoutineLanguage::Script(_) => None,
     };
     if run.oracle {
         run.attach_local(definition);
@@ -781,7 +786,10 @@ impl<'r> Run<'r> {
             self.bind_declared_parameters()?;
         }
         let Some(program) = program else {
-            return self.sql_body();
+            return match definition.language {
+                RoutineLanguage::Script(language) => self.script_body(language, trigger),
+                _ => self.sql_body(),
+            };
         };
         if let Some(trigger) = trigger {
             self.bind_trigger(trigger);

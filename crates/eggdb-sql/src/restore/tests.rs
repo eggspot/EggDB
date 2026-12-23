@@ -748,7 +748,7 @@ fn every_kind_eggdb_cannot_create_yet_is_reported_with_its_name() {
             "s.f(…)",
         ),
         (
-            "CREATE PROCEDURE p() LANGUAGE plperl AS $$ return; $$;",
+            "CREATE PROCEDURE p() LANGUAGE plsh AS $$ return; $$;",
             "procedure",
             "p()",
         ),
@@ -768,9 +768,9 @@ fn every_kind_eggdb_cannot_create_yet_is_reported_with_its_name() {
             "sub",
         ),
         (
-            "CREATE EXTENSION IF NOT EXISTS plperlu WITH SCHEMA public;",
+            "CREATE EXTENSION IF NOT EXISTS plsh WITH SCHEMA public;",
             "extension",
-            "plperlu",
+            "plsh",
         ),
         (
             "CREATE FOREIGN TABLE public.f (a integer) SERVER s;",

@@ -1,8 +1,8 @@
 use crate::ast::FunctionBody;
 use crate::interpreter::{Frame, Native};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// A Lua value.
 #[derive(Clone)]
@@ -179,7 +179,9 @@ pub struct TableRef(pub(crate) Rc<RefCell<Table>>);
 impl TableRef {
     /// A new empty table.
     pub fn new() -> Self {
-        TableRef(Rc::new(RefCell::new(Table::default())))
+        let table = Rc::new(RefCell::new(Table::default()));
+        track(Tracked::Table(Rc::downgrade(&table)));
+        TableRef(table)
     }
 
     /// The value at `key`, without metamethods.
@@ -197,7 +199,8 @@ impl TableRef {
         self.0.borrow().length()
     }
 
-    pub(crate) fn pairs(&self) -> Vec<(Value, Value)> {
+    /// Every key with its value: the array part, then the rest in the order it was added.
+    pub fn pairs(&self) -> Vec<(Value, Value)> {
         let table = self.0.borrow();
         let mut pairs = Vec::new();
         let mut key = Value::Nil;
@@ -249,6 +252,128 @@ pub struct Table {
     pub(crate) entries: Vec<(Value, Value)>,
     pub(crate) index: HashMap<Key, usize>,
     pub(crate) metatable: Option<TableRef>,
+    counted: usize,
+}
+
+/// The longest string a table counts among its own bytes.
+pub(crate) const SHORT_STRING_BYTES: usize = 1024;
+const ENTRY_BYTES: usize = 112;
+
+thread_local! {
+    static LIVE_TABLE_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The bytes every table of this thread takes, long strings left out.
+pub(crate) fn live_table_bytes() -> usize {
+    LIVE_TABLE_BYTES.get()
+}
+
+fn string_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(bytes) if bytes.len() <= SHORT_STRING_BYTES => bytes.len(),
+        _ => 0,
+    }
+}
+
+impl Drop for Table {
+    fn drop(&mut self) {
+        let _ = LIVE_TABLE_BYTES.try_with(|live| live.set(live.get().saturating_sub(self.counted)));
+        let mut values = std::mem::take(&mut self.array);
+        values.extend(std::mem::take(&mut self.entries).into_iter().flat_map(|(key, value)| [key, value]));
+        values.extend(self.metatable.take().map(Value::Table));
+        release(values);
+    }
+}
+
+thread_local! {
+    static RELEASED: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
+    static IS_RELEASING: Cell<bool> = const { Cell::new(false) };
+    static TRACKED: RefCell<Vec<(u64, Tracked)>> = const { RefCell::new(Vec::new()) };
+    static SWEEP_AT: Cell<usize> = const { Cell::new(FIRST_SWEEP) };
+    static OWNER: Cell<u64> = const { Cell::new(0) };
+    static LAST_OWNER: Cell<u64> = const { Cell::new(0) };
+}
+
+const FIRST_SWEEP: usize = 4096;
+
+/// Drops `values` in a loop: a list of a million linked tables must not take a million nested
+/// calls.
+pub(crate) fn release(mut values: Vec<Value>) {
+    values.retain(|value| matches!(value, Value::Table(_) | Value::Function(Function::Lua(_))));
+    if values.is_empty() {
+        return;
+    }
+    let is_waiting = RELEASED.try_with(|released| released.borrow_mut().append(&mut values)).is_ok();
+    if !is_waiting || IS_RELEASING.replace(true) {
+        return;
+    }
+    while let Some(value) = RELEASED.with_borrow_mut(Vec::pop) {
+        drop(value);
+    }
+    IS_RELEASING.set(false);
+}
+
+/// What may be part of a circle of tables and functions that hold each other.
+pub(crate) enum Tracked {
+    Table(Weak<RefCell<Table>>),
+    Frame(Weak<Frame>),
+}
+
+impl Tracked {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Table(table) => table.strong_count() > 0,
+            Self::Frame(frame) => frame.strong_count() > 0,
+        }
+    }
+
+    fn clear(&self) {
+        match self {
+            Self::Table(table) => {
+                if let Some(table) = table.upgrade() {
+                    let held = std::mem::take(&mut *table.borrow_mut());
+                    drop(held);
+                }
+            }
+            Self::Frame(frame) => {
+                if let Some(frame) = frame.upgrade() {
+                    frame.clear();
+                }
+            }
+        }
+    }
+}
+
+/// Notes a table or a frame for the state that is running.
+pub(crate) fn track(tracked: Tracked) {
+    TRACKED.with_borrow_mut(|all| {
+        all.push((OWNER.get(), tracked));
+        if all.len() >= SWEEP_AT.get() {
+            all.retain(|(_, tracked)| tracked.is_alive());
+            SWEEP_AT.set((all.len() * 2).max(FIRST_SWEEP));
+        }
+    });
+}
+
+/// Starts a state: its number and the one that ran before it.
+pub(crate) fn new_owner() -> (u64, u64) {
+    let owner = LAST_OWNER.get() + 1;
+    LAST_OWNER.set(owner);
+    (owner, OWNER.replace(owner))
+}
+
+/// Ends a state and empties what it left.
+pub(crate) fn end_owner((owner, before): (u64, u64)) {
+    let left = TRACKED.with_borrow_mut(|all| {
+        let (left, kept) = std::mem::take(all).into_iter().partition(|(of, _)| *of == owner);
+        *all = kept;
+        let left: Vec<(u64, Tracked)> = left;
+        left
+    });
+    for (_, tracked) in &left {
+        tracked.clear();
+    }
+    OWNER.set(before);
 }
 
 fn array_slot(key: &Value) -> Option<usize> {
@@ -261,6 +386,11 @@ fn array_slot(key: &Value) -> Option<usize> {
 }
 
 impl Table {
+    fn count(&mut self, bytes: usize) {
+        self.counted = self.counted.saturating_add(bytes);
+        LIVE_TABLE_BYTES.set(LIVE_TABLE_BYTES.get().saturating_add(bytes));
+    }
+
     pub(crate) fn get(&self, key: &Value) -> Value {
         if let Some(slot) = array_slot(key)
             && let Some(value) = self.array.get(slot)
@@ -273,8 +403,10 @@ impl Table {
     }
 
     pub(crate) fn set(&mut self, key: Value, value: Value) -> Result<(), String> {
+        let grown = string_bytes(&value);
         if let Some(slot) = array_slot(&key) {
             if slot < self.array.len() {
+                self.count(grown.saturating_sub(string_bytes(&self.array[slot])));
                 self.array[slot] = value;
                 while matches!(self.array.last(), Some(Value::Nil)) {
                     self.array.pop();
@@ -282,6 +414,7 @@ impl Table {
                 return Ok(());
             }
             if slot == self.array.len() && !matches!(value, Value::Nil) {
+                self.count(size_of::<Value>() + grown);
                 self.array.push(value);
                 if let Some(key) = Key::of(&key)
                     && let Some(at) = self.index.get(&key).copied()
@@ -309,9 +442,14 @@ impl Table {
             });
         };
         match self.index.get(&hashed) {
-            Some(at) => self.entries[*at].1 = value,
+            Some(at) => {
+                let at = *at;
+                self.count(grown.saturating_sub(string_bytes(&self.entries[at].1)));
+                self.entries[at].1 = value;
+            }
             None if matches!(value, Value::Nil) => {}
             None => {
+                self.count(ENTRY_BYTES + string_bytes(&key) + grown);
                 self.index.insert(hashed, self.entries.len());
                 self.entries.push((key, value));
             }

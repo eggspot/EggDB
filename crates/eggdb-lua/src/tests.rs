@@ -182,3 +182,40 @@ fn cmsgpack_packs_and_unpacks() {
     assert_eq!(values[3].to_number(), Some(-5.0));
     assert_eq!(values[4].to_number(), Some(1.5));
 }
+
+#[test]
+fn a_long_chain_and_a_circle_are_dropped_without_nesting() {
+    let source = "local chain = {} for i = 1, 50000 do chain = {chain} end chain = nil \
+        local ring = {} ring.ring = ring local function again(n) if n > 0 then return again(n - 1) end return n end \
+        ring.again = again return again(3)";
+    let mut interpreter = crate::Interpreter::new();
+    let before = crate::value::live_table_bytes();
+    let values = interpreter.run(source.as_bytes(), &mut crate::NoHost, 10_000_000).expect("runs");
+    assert!(matches!(values.as_slice(), [crate::Value::Number(0.0)]));
+    drop(values);
+    drop(interpreter);
+    assert!(crate::value::live_table_bytes() < before);
+}
+
+#[test]
+fn a_script_that_takes_too_much_memory_is_stopped() {
+    for source in [
+        "local all = {} for i = 1, 10000000 do all[i] = {i} end",
+        "local text = 'x' while true do text = text .. text end",
+        "local all = {} for i = 1, 100000 do all[i] = string.rep('x', 100000) end",
+    ] {
+        let mut interpreter = crate::Interpreter::new();
+        interpreter.limit_memory(8 << 20);
+        let error = interpreter.run(source.as_bytes(), &mut crate::NoHost, 100_000_000).expect_err(source);
+        assert!(error.message.contains("memory") || error.message.contains("overflow"), "{}", error.message);
+    }
+}
+
+#[test]
+fn a_chunk_reads_its_arguments() {
+    let mut interpreter = crate::Interpreter::new();
+    let values = interpreter
+        .run_with(b"local a, b = ... return a + b", vec![crate::Value::Number(2.0), crate::Value::Number(3.0)], &mut crate::NoHost, 100)
+        .expect("runs");
+    assert!(matches!(values.as_slice(), [crate::Value::Number(5.0)]));
+}

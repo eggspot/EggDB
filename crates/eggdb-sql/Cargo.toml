@@ -21,6 +21,7 @@ eggdb-geo = { path = "../eggdb-geo" }
 eggdb-graph = { path = "../eggdb-graph" }
 eggdb-arrow = { path = "../eggdb-arrow" }
 eggdb-parquet = { path = "../eggdb-parquet" }
+eggdb-scripts = { path = "../eggdb-scripts" }
 eggdb-search = { path = "../eggdb-search" }
 eggdb-storage = { path = "../eggdb-storage" }
 eggdb-sqlite-format = { path = "../eggdb-sqlite-format" }

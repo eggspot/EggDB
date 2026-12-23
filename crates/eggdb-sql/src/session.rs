@@ -1246,6 +1246,7 @@ impl<'s> Session<'s> {
         settings.login_role = Some(role.name);
         settings.role_limits = limits;
         settings.wasm_ceiling = crate::wasm_routines::WasmCeiling::of_settings(&login_settings);
+        settings.script_ceiling = crate::script_routines::ScriptCeiling::of_settings(&login_settings);
         for (name, value) in login_settings {
             if is_dialect_setting(&name) {
                 continue;
@@ -4464,7 +4465,7 @@ impl<'s> Session<'s> {
             }
             Statement::Do(block) if self.runs_procedures_nonatomic() => {
                 self.write_nonatomic("DO", |control, tables| {
-                    crate::routines::run_do_nonatomic(control, tables, &settings, &block.code)
+                    crate::routines::run_do_nonatomic(control, tables, &settings, &block)
                 })
             }
             Statement::Call(call) => self.write_plsql("CALL", |writer, tables| {
@@ -4474,7 +4475,7 @@ impl<'s> Session<'s> {
                 crate::routines::call_procedure(writer, tables, &settings, call)
             }),
             Statement::Do(block) => self.write("DO", |writer, tables| {
-                crate::routines::run_do(writer, tables, &settings, &block.code)
+                crate::routines::run_do(writer, tables, &settings, &block)
             }),
             Statement::OracleContext(command) => self.run_oracle_context(&command),
             Statement::TextSearch(command) => self.write(command.tag(), |writer, _| {

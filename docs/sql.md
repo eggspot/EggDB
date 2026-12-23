@@ -3679,6 +3679,51 @@ parameters, D288) and its text and binary forms on the wire.
 `hstore_to_matrix(h)` and `%# h` give the pairs as a two-dimensional `text[]`,
 `{{key,value},...}`, and `{}` for an empty one.
 
+## Functions in Python, JavaScript, Perl, Tcl and Lua
+
+`CREATE FUNCTION`, `CREATE PROCEDURE` and `DO` take `LANGUAGE plpython3u`, `plv8`, `plperl` and `plperlu`, `pltcl` and
+`pltclu`, `pllua` and `plluau`. EggDB runs them in its own interpreters, inside the server, and they are sandboxed:
+a script reaches the database it runs in and nothing else (no files, no network, no processes, no outside modules).
+That makes the untrusted languages (`plpython3u`, `plperlu`, `pltclu`, `plluau`) as safe as the trusted ones, so any role
+may create functions in all of them. `CREATE EXTENSION plpython3u` and the like are accepted and not needed.
+
+```sql
+CREATE FUNCTION slug(title text) RETURNS text LANGUAGE plpython3u AS $$
+import re
+return re.sub(r'[^a-z0-9]+', '-', title.lower()).strip('-')
+$$;
+
+CREATE FUNCTION totals(doc jsonb) RETURNS TABLE(item text, total numeric) LANGUAGE plv8 AS $$
+for (const line of doc.lines) plv8.return_next({ item: line.item, total: line.price * line.count });
+$$;
+```
+
+- **What each one offers**: functions, procedures, `SETOF` and `TABLE` results, `OUT` parameters, trigger and event trigger
+  functions, `DO` blocks, queries, prepared statements, cursors over their rows, messages, errors with their SQLSTATE,
+  subtransactions, and values kept for the session.
+
+| | database | trigger data | kept in the session |
+|---|---|---|---|
+| Python | `plpy.execute`, `prepare`, `cursor`, `subtransaction`, `notice`, `error`, `SPIError`, `spiexceptions` | `TD` | `SD`, `GD` |
+| JavaScript | `plv8.execute`, `prepare`, `subtransaction`, `elog`, `return_next`, `find_function` | `NEW`, `OLD`, `TG_*` | `globalThis`, `plv8` |
+| Perl | `spi_exec_query`, `spi_query`, `spi_fetchrow`, `spi_prepare`, `elog`, `return_next` | `$_TD` | `%_SHARED` |
+| Tcl | `spi_exec`, `spi_prepare`, `spi_execp`, `subtransaction`, `elog`, `return_next` | `NEW`, `OLD`, `TG_*` | `GD`, globals |
+| Lua | `server.execute`, `rows`, `prepare`, `pcall` as a subtransaction, `notice`, `error` | `trigger` | `shared` |
+
+- **Values**: numbers, truth values, arrays, rows and `bytea` arrive as the language's own. `json` and `jsonb` arrive parsed
+  in JavaScript and Lua and as text in the others; a list or a mapping returned for a `jsonb` result becomes JSON. A row is
+  returned as names with values or as a list in the columns' order.
+- **Standard modules**: Python has `json`, `re`, `math`, `random`, `datetime`, `decimal`, `collections`, `itertools`,
+  `functools`, `string`, `base64`, `hashlib`, `uuid`, `time` and the like; `import` of anything else is an `ImportError`.
+- **Limits**: each call has a budget of steps and memory, `eggdb.script_steps` (2,000,000,000) and `eggdb.script_memory`
+  (256 megabytes). A session may lower them, and `ALTER ROLE ... SET` caps a role's. Passing one answers `54000`;
+  `statement_timeout` and a cancel stop a script like any statement.
+- **Differences**: values a role keeps for the session are apart from other roles' in every language. A script can't end a
+  transaction (`commit` and `rollback` answer `2D000`). Perl's `print` goes to the log and its `localtime` is UTC. Tcl's
+  regular expressions take the leftmost alternative that fits, as Perl's do, and its integers hold 128 bits. In PL/Lua
+  `coroutine.yield` returns a row and nothing else. A mistake in the source is found by `CREATE FUNCTION` unless
+  `check_function_bodies` is off.
+
 ## WebAssembly functions
 
 `CREATE FUNCTION name (arguments) RETURNS type LANGUAGE wasm AS '\x0061736d...', 'export'` runs
@@ -3773,7 +3818,8 @@ types)` removes one.
   `OWNER TO`, `SET`) and `DROP TABLESPACE` keep tablespaces in `pg_tablespace`, and `TABLESPACE
   name` and `ALTER TABLE | INDEX ... SET TABLESPACE` place tables and indexes in one. EggDB keeps every database in its one data directory,
   so the location is recorded and the data stays there.
-- `CREATE [OR REPLACE] LANGUAGE` accepts `plpgsql` and `sql`, the languages routines run in;
+- `CREATE [OR REPLACE] LANGUAGE` accepts `plpgsql`, `sql` and the languages of "Functions in Python, JavaScript, Perl,
+  Tcl and Lua", the ones routines run in;
   other languages answer `0A000`. `CREATE TRANSFORM` and `DROP TRANSFORM` keep transforms for
   those languages.
 - `CREATE ACCESS METHOD name TYPE TABLE | INDEX HANDLER handler` adds a name for a built-in

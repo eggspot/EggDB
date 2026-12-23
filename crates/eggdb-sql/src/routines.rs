@@ -68,6 +68,7 @@ pub(crate) enum RoutineLanguage {
     PlSql,
     MySql,
     Wasm,
+    Script(crate::script_routines::ScriptLanguage),
 }
 
 impl RoutineLanguage {
@@ -79,6 +80,7 @@ impl RoutineLanguage {
             Self::PlSql => "plsql",
             Self::MySql => "mysql",
             Self::Wasm => "wasm",
+            Self::Script(language) => language.name(),
         }
     }
 }
@@ -634,7 +636,7 @@ fn check_returns(
             ));
         }
         RoutineReturns::One(ReturnType::EventTrigger)
-            if definition.language != RoutineLanguage::PlPgSql =>
+            if !matches!(definition.language, RoutineLanguage::PlPgSql | RoutineLanguage::Script(_)) =>
         {
             return Err(SqlError::new(
                 SqlState::INVALID_FUNCTION_DEFINITION,
@@ -653,7 +655,7 @@ fn check_returns(
 }
 
 fn check_body(definition: &RoutineDefinition, body_position: Option<usize>) -> SqlResult<()> {
-    if definition.language != RoutineLanguage::Wasm
+    if !matches!(definition.language, RoutineLanguage::Wasm | RoutineLanguage::Script(_))
         && definition.body.contains(crate::wasm_routines::SYMBOL_SEPARATOR)
     {
         return Err(SqlError::not_supported(
@@ -662,6 +664,7 @@ fn check_body(definition: &RoutineDefinition, body_position: Option<usize>) -> S
     }
     match definition.language {
         RoutineLanguage::Wasm => crate::wasm_routines::check(definition),
+        RoutineLanguage::Script(language) => crate::script_routines::check(definition, language),
         RoutineLanguage::Sql => tokenize_in(&definition.body, definition.dialect).map(drop),
         RoutineLanguage::PlPgSql => crate::plpgsql::check(definition, body_position),
         RoutineLanguage::MySql => crate::parser::mysql_program(definition).map(drop),

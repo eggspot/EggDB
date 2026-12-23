@@ -110,7 +110,7 @@ fn run_statement(
         Statement::Do(block) if block.dialect.is_some() => Err(SqlError::not_supported(
             "DO LANGUAGE with another dialect inside a function",
         )),
-        Statement::Do(block) => routines::run_do(writer, tables, settings, &block.code),
+        Statement::Do(block) => routines::run_do(writer, tables, settings, &block),
         Statement::Merge(mut merge) => {
             binding.merge(&*writer, tables, &mut merge)?;
             if dialect == crate::Dialect::PostgreSql {

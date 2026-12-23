@@ -489,7 +489,7 @@ fn reserved_tablespace(name: &str) -> bool {
 }
 
 fn language_exists(name: &str) -> bool {
-    LANGUAGES.contains(&name)
+    LANGUAGES.contains(&name) || crate::script_routines::ScriptLanguage::named(name).is_some()
 }
 
 pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> SqlResult<crate::session::QueryResult> {
@@ -562,7 +562,7 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                     SqlState::FEATURE_NOT_SUPPORTED,
                     format!("language \"{}\" is not available", name.text),
                 )
-                .with_hint("EggDB runs routines written in SQL and PL/pgSQL, and WebAssembly functions.")
+                .with_hint("EggDB runs routines written in SQL, PL/pgSQL, PL/Python, PL/Perl, PL/Tcl, PL/v8 and PL/Lua, and WebAssembly functions.")
                 .at(name.position));
             }
             if !*or_replace {

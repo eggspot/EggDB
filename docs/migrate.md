@@ -95,7 +95,7 @@ rows per table
   public.users      12,480
 skipped (EggDB does not have them)
   line 19     extension postgres_fdw                    extension "postgres_fdw" is not supported
-  line 23     function public.slugify(text)             EggDB runs routines in SQL, PL/pgSQL and WebAssembly
+  line 23     function public.slugify(text)             EggDB has no such language: it runs SQL, PL/pgSQL, …
 consequences (fail only because of a skipped object)
   line 2,240  CREATE VIEW public.slugs AS …             uses function public.slugify(text)
 ignored

@@ -1,3 +1,6 @@
+use crate::interpreter::Unwind;
+use crate::value::Value;
+
 /// A reply of the server a script calls into, in RESP's shapes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -21,6 +24,16 @@ pub enum Reply {
 pub trait Host {
     /// Runs one command, its name first, and returns its reply.
     fn command(&mut self, arguments: &[Vec<u8>]) -> Reply;
+
+    /// Runs a function the host itself gave the script, by its name.
+    ///
+    /// # Errors
+    ///
+    /// Fails when there is no such function, or as the function does.
+    fn call(&mut self, name: &'static str, arguments: Vec<Value>, line: u32) -> Result<Vec<Value>, Unwind> {
+        let _ = arguments;
+        Err(Unwind::Error(Value::string(format!("the host has no function {name}")), line))
+    }
 
     /// A line the script logged with `redis.log`, at a level from 0 (debug) to 3 (warning).
     fn log(&mut self, level: u8, message: &[u8]) {

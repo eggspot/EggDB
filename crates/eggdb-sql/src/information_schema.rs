@@ -1830,7 +1830,10 @@ fn routines_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         RoutineLanguage::Sql | RoutineLanguage::Tsql | RoutineLanguage::MySql => {
                             "SQL"
                         }
-                        RoutineLanguage::PlPgSql | RoutineLanguage::PlSql | RoutineLanguage::Wasm => {
+                        RoutineLanguage::PlPgSql
+                        | RoutineLanguage::PlSql
+                        | RoutineLanguage::Wasm
+                        | RoutineLanguage::Script(_) => {
                             "EXTERNAL"
                         }
                     }),

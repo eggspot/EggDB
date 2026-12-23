@@ -1,6 +1,6 @@
 use super::CursorDeclaration;
 use super::collections::{CollectionShape, PlsqlFrame};
-use crate::ast::{Expr, ExprKind};
+use crate::ast::{Expr, ExprKind, Literal};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::parser::parameter_number;
 use crate::records::{self, RECORD_OID, RecordValue};
@@ -26,6 +26,8 @@ pub(crate) struct FrameVariable {
     pub(crate) not_null: bool,
     pub(crate) alias: Option<usize>,
     pub(crate) qualified_only: bool,
+    /// Whether a query sees the value as a quoted string whose type is still to be found.
+    pub(crate) is_literal: bool,
 }
 
 impl FrameVariable {
@@ -39,6 +41,7 @@ impl FrameVariable {
             not_null: false,
             alias: None,
             qualified_only: false,
+            is_literal: false,
         }
     }
 
@@ -202,6 +205,9 @@ impl RoutineFrame {
     pub(crate) fn numbered_expr(&self, number: usize, position: usize) -> Option<Expr> {
         let index = self.positional_index(number)?;
         let variable = &self.variables[index];
+        if let (true, Value::Text(text)) = (variable.is_literal, &variable.value) {
+            return Some(Expr { kind: ExprKind::Literal(Literal::String(text.clone())), position });
+        }
         Some(constant(
             variable.value.clone(),
             variable.sql_type(),

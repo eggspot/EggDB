@@ -167,6 +167,9 @@ mod mysql_spatial;
 mod mysql_variables;
 mod name_resolution;
 mod wasm_routines;
+mod script_routines;
+#[cfg(test)]
+mod script_routines_tests;
 mod current_query;
 mod current_row;
 mod native_functions;

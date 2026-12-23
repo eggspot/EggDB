@@ -164,7 +164,16 @@ fn pg_proc_and_pg_language_describe_user_routines() {
             "sql|f|t",
             "plpgsql|t|t",
             "tsql|t|t",
-            "plsql|t|t"
+            "plsql|t|t",
+            "wasm|t|t",
+            "plpython3u|t|t",
+            "plperl|t|t",
+            "plperlu|t|t",
+            "pltcl|t|t",
+            "pltclu|t|t",
+            "plv8|t|t",
+            "pllua|t|t",
+            "plluau|t|t"
         ]
     );
     assert_eq!(

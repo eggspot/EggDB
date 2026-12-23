@@ -253,17 +253,21 @@ impl<'t> Parser<'t> {
             }
             break;
         }
-        if let Some((position, RoutineLanguage::Sql)) = language {
-            return Err(SqlError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "language \"sql\" does not support inline code execution",
-            )
-            .at(position));
-        }
+        let language = match language {
+            Some((position, named @ (RoutineLanguage::Sql | RoutineLanguage::Wasm))) => {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("language \"{}\" does not support inline code execution", named.name()),
+                )
+                .at(position));
+            }
+            Some((_, RoutineLanguage::Script(language))) => Some(language),
+            _ => None,
+        };
         let Some((code, position)) = code else {
             return Err(SqlError::syntax("no inline code specified", start));
         };
-        Ok(Statement::Do(DoBlock { code, dialect, position }))
+        Ok(Statement::Do(DoBlock { code, dialect, language, position }))
     }
 
     fn script_dialect(&mut self) -> Option<Dialect> {
@@ -698,10 +702,10 @@ impl<'t> Parser<'t> {
             "sql" => Ok(RoutineLanguage::Sql),
             "plpgsql" => Ok(RoutineLanguage::PlPgSql),
             "wasm" => Ok(RoutineLanguage::Wasm),
-            other => Err(SqlError::not_supported(format!(
+            other => crate::script_routines::ScriptLanguage::named(other).map(RoutineLanguage::Script).ok_or_else(|| SqlError::not_supported(format!(
                 "routines in LANGUAGE {other} are not supported"
             ))
-            .with_hint("EggDB runs routines written in SQL, PL/pgSQL and WebAssembly (LANGUAGE wasm).")
+            .with_hint("EggDB runs routines written in SQL, PL/pgSQL, PL/Python, PL/Perl, PL/Tcl, PL/v8, PL/Lua and WebAssembly (LANGUAGE wasm).")
             .at(position)),
         }
     }

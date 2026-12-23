@@ -89,7 +89,7 @@ fn tablespaces_languages_access_methods_and_security_labels_are_kept() {
     answer(&mut session, "DROP TABLESPACE quick");
     answer(&mut session, "DROP TABLESPACE IF EXISTS quick");
     answer(&mut session, "CREATE OR REPLACE PROCEDURAL LANGUAGE plpgsql");
-    assert_eq!(state(&mut session, "CREATE LANGUAGE plperl"), "0A000");
+    assert_eq!(state(&mut session, "CREATE LANGUAGE plsh"), "0A000");
     answer(&mut session, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
     assert_eq!(answer(&mut session, "SELECT amtype FROM pg_am WHERE amname = 'heap2'"), "amtype\nt\nSELECT 1");
     assert_eq!(state(&mut session, "CREATE ACCESS METHOD odd TYPE INDEX HANDLER my_handler"), "42883");

@@ -379,9 +379,10 @@ fn routine(tokens: &[Token], mut at: usize, kind: &'static str) -> Action {
     let name = routine_name(tokens, &mut at);
     match routine_language(tokens) {
         Some(language)
-            if !matches!(language, "sql" | "plpgsql" | "wasm" | "mysql" | "tsql" | "plsql") =>
+            if !matches!(language, "sql" | "plpgsql" | "wasm" | "mysql" | "tsql" | "plsql")
+                && crate::script_routines::ScriptLanguage::named(language).is_none() =>
         {
-            skip(kind, name, "EggDB runs routines in SQL, PL/pgSQL and WebAssembly")
+            skip(kind, name, "EggDB has no such language: it runs SQL, PL/pgSQL, PL/Python, PL/Perl, PL/Tcl, PL/v8, PL/Lua and WebAssembly")
         }
         _ => Action::Run(Effect::Routine { kind, name }),
     }

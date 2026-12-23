@@ -15,6 +15,7 @@ const PLPGSQL_LANGUAGE: u32 = 13576;
 const TSQL_LANGUAGE: u32 = 13577;
 const PLSQL_LANGUAGE: u32 = 13578;
 const WASM_LANGUAGE: u32 = 13579;
+const FIRST_SCRIPT_LANGUAGE: u32 = 13590;
 const VOID_TYPE: u32 = 2278;
 const TRIGGER_TYPE: u32 = 2279;
 const EVENT_TRIGGER_TYPE: u32 = 3838;
@@ -28,7 +29,16 @@ pub(crate) struct Language {
     pub(crate) trusted: bool,
 }
 
-pub(crate) const LANGUAGES: [Language; 7] = [
+const fn script_language(language: ScriptLanguage) -> Language {
+    Language {
+        oid: FIRST_SCRIPT_LANGUAGE + language as u32,
+        name: language.name(),
+        procedural: true,
+        trusted: true,
+    }
+}
+
+pub(crate) const LANGUAGES: [Language; 15] = [
     Language {
         oid: INTERNAL_LANGUAGE,
         name: "internal",
@@ -71,6 +81,14 @@ pub(crate) const LANGUAGES: [Language; 7] = [
         procedural: true,
         trusted: true,
     },
+    script_language(ScriptLanguage::PlPython3u),
+    script_language(ScriptLanguage::PlPerl),
+    script_language(ScriptLanguage::PlPerlu),
+    script_language(ScriptLanguage::PlTcl),
+    script_language(ScriptLanguage::PlTclu),
+    script_language(ScriptLanguage::PlV8),
+    script_language(ScriptLanguage::PlLua),
+    script_language(ScriptLanguage::PlLuau),
 ];
 
 pub(crate) fn language_oid(language: RoutineLanguage) -> u32 {
@@ -81,6 +99,7 @@ pub(crate) fn language_oid(language: RoutineLanguage) -> u32 {
         RoutineLanguage::PlSql => PLSQL_LANGUAGE,
         RoutineLanguage::MySql => SQL_LANGUAGE,
         RoutineLanguage::Wasm => WASM_LANGUAGE,
+        RoutineLanguage::Script(language) => FIRST_SCRIPT_LANGUAGE + language as u32,
     }
 }
 
