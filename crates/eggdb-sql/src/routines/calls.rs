@@ -589,8 +589,15 @@ pub(crate) fn prepare_insert(
         writer,
         tables,
         settings,
-        crate::execute::insert_exprs(insert),
+        crate::execute::value_exprs(insert),
         Prefetch::Everything,
+    )?;
+    prepare_exprs(
+        writer,
+        tables,
+        settings,
+        crate::execute::exprs_of_stored_rows(insert),
+        Prefetch::NonVolatile,
     )?;
     if crate::constraints::current_dialect() != Dialect::PostgreSql {
         return Ok(());

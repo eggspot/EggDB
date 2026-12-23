@@ -16,6 +16,8 @@ impl SqlState {
     pub const INVALID_AUTHORIZATION_SPECIFICATION: Self = Self(*b"28000");
     /// `28P01` invalid_password.
     pub const INVALID_PASSWORD: Self = Self(*b"28P01");
+    /// `24000` invalid_cursor_state: the cursor is not on a row the statement can change.
+    pub const INVALID_CURSOR_STATE: Self = Self(*b"24000");
     /// `34000` invalid_cursor_name: no portal by that name.
     pub const INVALID_CURSOR_NAME: Self = Self(*b"34000");
     /// `3D000` invalid_catalog_name: no database by that name.

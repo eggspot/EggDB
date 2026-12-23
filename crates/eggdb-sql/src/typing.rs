@@ -301,6 +301,7 @@ fn defined_function_type(
         | crate::assigned_rows::ROW_OF_VALUES => {
             return Some(Some(SqlType::Defined(crate::types::DefinedType::RECORD)));
         }
+        crate::assigned_parts::ASSIGNED_PART => return Some(first()),
         crate::records::FIELD_FUNCTION => {
             let Some(ExprKind::Literal(Literal::String(field))) =
                 arguments.get(1).map(|field| &field.kind)
@@ -451,6 +452,9 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     }
     if name == crate::system_columns::ROW_VERSION_FUNCTION {
         return Some(crate::system_columns::ROW_VERSION_TYPE);
+    }
+    if name == crate::system_columns::ROW_ADDRESS_FUNCTION {
+        return Some(crate::system_columns::ROW_ADDRESS_TYPE);
     }
     if name == crate::system_columns::ORACLE_ROWID_FUNCTION {
         return Some(SqlType::Text);

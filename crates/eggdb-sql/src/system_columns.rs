@@ -18,7 +18,7 @@ const CID: SqlType = SqlType::Catalog(CatalogType::Cid);
 const COLUMNS: [(&str, &str, SqlType); 6] = [
     ("tableoid", crate::temp_tables::TABLE_OID_COLUMN, OID),
     ("ctid", ROW_ADDRESS_COLUMN, TID),
-    ("xmin", "\u{2}xmin", XID),
+    ("xmin", ROW_VERSION_COLUMN, XID),
     ("cmin", "\u{2}cmin", CID),
     ("xmax", "\u{2}xmax", XID),
     ("cmax", "\u{2}cmax", CID),
@@ -29,11 +29,14 @@ pub(crate) const ROW_ADDRESS_COLUMN: &str = "\u{2}ctid";
 /// The type of [`ROW_ADDRESS_COLUMN`].
 pub(crate) const ROW_ADDRESS_TYPE: SqlType = TID;
 
+const ROW_VERSION_COLUMN: &str = "\u{2}xmin";
 const ORACLE_ROWID: (&str, &str) = ("rowid", "\u{2}rowid");
 const ROWID_DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 pub(crate) const ROW_VERSION_FUNCTION: &str = "\u{2}row_version";
 pub(crate) const ORACLE_ROWID_FUNCTION: &str = "\u{2}oracle_rowid";
+/// The address, as `ctid` shows it, of the row whose primary key its arguments give.
+pub(crate) const ROW_ADDRESS_FUNCTION: &str = "\u{2}row_address";
 pub(crate) const ROW_VERSION_TYPE: SqlType = XID;
 
 const MAX_HEAP_TUPLES_PER_PAGE: u64 = 291;
@@ -57,6 +60,53 @@ pub(crate) fn written_and_hidden() -> Vec<(&'static str, &'static str)> {
         .iter()
         .map(|(written, hidden, _)| (*written, *hidden))
         .collect()
+}
+
+fn hidden_columns() -> impl Iterator<Item = OutputColumn> {
+    let postgresql = COLUMNS.iter().map(|(_, hidden, sql_type)| (*hidden, *sql_type));
+    postgresql
+        .chain(std::iter::once((ORACLE_ROWID.1, SqlType::Text)))
+        .map(|(name, sql_type)| OutputColumn {
+            name: name.to_owned(),
+            sql_type: Some(sql_type),
+        })
+}
+
+/// `table` with its system columns after its own, as the relation that shows them lists them.
+pub(crate) fn with_system_columns(table: &TableDefinition) -> TableDefinition {
+    let hidden: Vec<OutputColumn> = hidden_columns().collect();
+    let mut shown = table.clone();
+    shown
+        .columns
+        .extend(crate::merge::source_definition(&hidden, &table.name).columns);
+    shown
+}
+
+/// Whether one of `exprs`, or a subquery of one, names a system column.
+pub(crate) fn named_among<'e>(exprs: impl IntoIterator<Item = &'e Expr>) -> bool {
+    let mut named = false;
+    for expr in exprs {
+        crate::expression_walk::visit(expr, &mut |part| {
+            named |= matches!(&part.kind, ExprKind::Column { name, .. } if hidden_name(name).is_some());
+        });
+    }
+    named
+}
+
+/// Gives the system columns in `shown`, a row of [`with_system_columns`] of `table`, what they
+/// are after the row changed to `changed`.
+pub(crate) fn renew(shown: &mut [Value], table: &TableDefinition, changed: &[Value]) {
+    let Some([table_oid, address, version, _, _, _, rowid]) = shown.get_mut(table.columns.len()..) else {
+        return;
+    };
+    *version = row_version_of(changed);
+    if table.primary_key.is_empty() {
+        return;
+    }
+    *address = row_address(table, &crate::execute::row_key(table, changed));
+    let key = table.primary_key.iter().filter_map(|&at| changed.get(at).cloned());
+    let identified: Vec<Value> = std::iter::once(table_oid.clone()).chain(key).collect();
+    *rowid = oracle_rowid_of(&identified);
 }
 
 pub(crate) fn named_in(select: &Select, query_order: &[OrderItem]) -> bool {
@@ -111,14 +161,7 @@ pub(crate) fn generated_rows(
             sql_type: Some(column.sql_type),
         })
         .collect();
-    columns.extend(COLUMNS.iter().map(|(_, hidden, sql_type)| OutputColumn {
-        name: (*hidden).to_owned(),
-        sql_type: Some(*sql_type),
-    }));
-    columns.push(OutputColumn {
-        name: ORACLE_ROWID.1.to_owned(),
-        sql_type: Some(SqlType::Text),
-    });
+    columns.extend(hidden_columns());
     if columns_only {
         return Ok(GeneratedRows::empty(columns));
     }
@@ -194,6 +237,32 @@ fn place_of(number: u64) -> (u64, u64) {
     (number / MAX_HEAP_TUPLES_PER_PAGE, number % MAX_HEAP_TUPLES_PER_PAGE + 1)
 }
 
+fn shown_address((block, offset): (u64, u64)) -> Value {
+    Value::Text(format!("({block},{offset})"))
+}
+
+/// What `ctid` shows for the row of `table` stored at `key`.
+pub(crate) fn row_address(table: &TableDefinition, key: &[u8]) -> Value {
+    shown_address(tuple_place(table, &rows_prefix(table.id), key))
+}
+
+/// What `ctid` shows for the row whose primary key holds `values`; `NULL` for no row.
+pub(crate) fn row_address_of(values: &[Value]) -> Value {
+    if values.iter().any(Value::is_null) {
+        return Value::Null;
+    }
+    let mut suffix = Vec::new();
+    for value in values {
+        crate::encoding::encode_key_value(&mut suffix, value);
+    }
+    shown_address(keyed_place(&suffix))
+}
+
+/// Whether `expr` reads the address that stands after the `width` columns of a row.
+pub(crate) fn is_address_slot(expr: &Expr, width: usize) -> bool {
+    matches!(&expr.kind, ExprKind::Slot { index, sql_type: Some(TID) } if *index == width)
+}
+
 /// The stored key of the row of `table`, a table without a primary key, whose address
 /// [`ROW_ADDRESS_COLUMN`] shows as `address`; `None` for an address no row of it can have.
 pub(crate) fn row_key_at_address(table: &TableDefinition, address: &str) -> Option<Vec<u8>> {
@@ -236,6 +305,13 @@ pub(crate) fn row_version_of(values: &[Value]) -> Value {
     Value::Oid(row_version(values))
 }
 
+fn assigned_exprs(update: &Update) -> impl Iterator<Item = &Expr> {
+    update.assignments.iter().filter_map(|(_, value)| match value {
+        InsertValue::Expr(expr) => Some(expr),
+        InsertValue::Default => None,
+    })
+}
+
 pub(crate) fn rewrite_update(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -244,14 +320,14 @@ pub(crate) fn rewrite_update(
     let Some(table) = plain_table(reader, tables, &update.table)? else {
         return Ok(());
     };
-    let assigned = update.assignments.iter().filter_map(|(_, value)| match value {
-        InsertValue::Expr(expr) => Some(expr),
-        InsertValue::Default => None,
-    });
-    if !dml_names_them(&table, update.filter.as_ref(), &update.returning, assigned) {
+    if !dml_names_them(&table, update.filter.as_ref(), &update.returning, assigned_exprs(update)) {
         return Ok(());
     }
-    let replacements = Replacements::of(reader, &table, &update.returning, update.filter.as_ref())?;
+    let named: Vec<&Expr> = assigned_exprs(update)
+        .chain(update.filter.as_ref())
+        .chain(returned(&update.returning))
+        .collect();
+    let replacements = Replacements::of(reader, &table, named)?;
     keep_output_names(&mut update.returning);
     for expr in crate::execute::update_exprs(update) {
         replacements.apply(expr);
@@ -270,7 +346,11 @@ pub(crate) fn rewrite_delete(
     if !dml_names_them(&table, delete.filter.as_ref(), &delete.returning, std::iter::empty()) {
         return Ok(());
     }
-    let replacements = Replacements::of(reader, &table, &delete.returning, delete.filter.as_ref())?;
+    let named: Vec<&Expr> = delete.filter.iter().chain(returned(&delete.returning)).collect();
+    let replacements = Replacements {
+        missing: Some(crate::row_versions::NEW_LABEL),
+        ..Replacements::of(reader, &table, named)?
+    };
     keep_output_names(&mut delete.returning);
     for expr in crate::execute::delete_exprs(delete) {
         replacements.apply(expr);
@@ -310,7 +390,7 @@ pub(crate) fn described_returning(
     if !wanted_for(&table) {
         return Ok(described);
     }
-    let replacements = Replacements::of(reader, &table, returning, None)?;
+    let replacements = Replacements::of(reader, &table, returned(returning))?;
     keep_output_names(&mut described);
     for item in described.iter_mut().flatten() {
         if let SelectItem::Expr { expr, .. } = item {
@@ -337,7 +417,8 @@ pub(crate) fn inserted_returning<'r>(
     }
     let replacements = Replacements {
         replaces_a_row: updated,
-        ..Replacements::of(reader, table, returning, None)?
+        missing: (!updated).then_some(crate::row_versions::OLD_LABEL),
+        ..Replacements::of(reader, table, returned(returning))?
     };
     let mut shown = returning.clone();
     keep_output_names(&mut shown);
@@ -410,22 +491,20 @@ fn returned(returning: &Option<Vec<SelectItem>>) -> impl Iterator<Item = &Expr> 
 struct Replacements {
     table_oid: u32,
     columns: Vec<String>,
-    oracle_key: Option<Vec<String>>,
+    key: Vec<String>,
+    oracle: bool,
     replaces_a_row: bool,
+    missing: Option<&'static str>,
 }
 
 impl Replacements {
-    fn of(
+    fn of<'e>(
         reader: &dyn KeyValueRead,
         table: &TableDefinition,
-        returning: &Option<Vec<SelectItem>>,
-        filter: Option<&Expr>,
+        exprs: impl IntoIterator<Item = &'e Expr>,
     ) -> SqlResult<Self> {
         let oracle = crate::constraints::current_dialect() == crate::Dialect::Oracle;
-        let names_table_oid = filter
-            .into_iter()
-            .chain(returned(returning))
-            .any(|expr| names_column(expr, "tableoid"));
+        let names_table_oid = exprs.into_iter().any(|expr| names_column(expr, "tableoid"));
         let table_oid = if names_table_oid || oracle {
             crate::pg_catalog::snapshot_for(reader)?
                 .table_oid(&table.name)
@@ -436,20 +515,20 @@ impl Replacements {
         Ok(Self {
             table_oid,
             columns: table.columns.iter().map(|column| column.name.clone()).collect(),
-            oracle_key: oracle.then(|| {
-                table
-                    .primary_key
-                    .iter()
-                    .map(|at| table.columns[*at].name.clone())
-                    .collect()
-            }),
+            key: table
+                .primary_key
+                .iter()
+                .map(|at| table.columns[*at].name.clone())
+                .collect(),
+            oracle,
             replaces_a_row: false,
+            missing: None,
         })
     }
 
     fn apply(&self, expr: &mut Expr) {
-        if let ExprKind::Column { name, .. } = &expr.kind
-            && let Some(replacement) = self.replacement(name, expr.position)
+        if let ExprKind::Column { qualifier, name } = &expr.kind
+            && let Some(replacement) = self.replacement(qualifier.as_deref(), name, expr.position)
         {
             *expr = replacement;
             return;
@@ -459,53 +538,59 @@ impl Replacements {
         }
     }
 
-    fn replacement(&self, name: &str, position: usize) -> Option<Expr> {
+    fn replacement(&self, qualifier: Option<&str>, name: &str, position: usize) -> Option<Expr> {
         let constant = |sql_type: SqlType, value: u32| Expr {
             kind: ExprKind::Constant {
-                sql_type,
+                sql_type: Some(sql_type),
                 value: Value::Oid(value),
             },
             position,
         };
-        let column = |name: &str| Expr {
+        let column = |name: &String| Expr {
             kind: ExprKind::Column {
-                qualifier: None,
-                name: name.to_owned(),
+                qualifier: qualifier.map(str::to_owned),
+                name: name.clone(),
             },
             position,
         };
-        if let Some(key) = &self.oracle_key {
-            return (name == ORACLE_ROWID.0).then(|| Expr {
-                kind: ExprKind::Function {
-                    name: ORACLE_ROWID_FUNCTION.to_owned(),
-                    arguments: std::iter::once(constant(OID, self.table_oid))
-                        .chain(key.iter().map(|name| column(name)))
-                        .collect(),
+        let call = |function: &str, arguments: Vec<Expr>| Expr {
+            kind: ExprKind::Function {
+                name: function.to_owned(),
+                arguments,
+            },
+            position,
+        };
+        if self.missing.is_some()
+            && self.missing == qualifier
+            && let Some((_, _, sql_type)) = COLUMNS.iter().find(|(written, _, _)| *written == name)
+        {
+            return Some(Expr {
+                kind: ExprKind::Constant {
+                    sql_type: Some(*sql_type),
+                    value: Value::Null,
                 },
                 position,
+            });
+        }
+        if self.oracle {
+            return (name == ORACLE_ROWID.0).then(|| {
+                let arguments = std::iter::once(constant(OID, self.table_oid)).chain(self.key.iter().map(column));
+                call(ORACLE_ROWID_FUNCTION, arguments.collect())
             });
         }
         Some(match name {
             "tableoid" => constant(OID, self.table_oid),
             "xmax" if !self.replaces_a_row => constant(XID, 0),
             "cmin" | "cmax" => constant(CID, 0),
-            "xmin" | "xmax" => Expr {
-                kind: ExprKind::Function {
-                    name: ROW_VERSION_FUNCTION.to_owned(),
-                    arguments: self
-                        .columns
-                        .iter()
-                        .map(|column| Expr {
-                            kind: ExprKind::Column {
-                                qualifier: None,
-                                name: column.clone(),
-                            },
-                            position,
-                        })
-                        .collect(),
+            "xmin" | "xmax" => call(ROW_VERSION_FUNCTION, self.columns.iter().map(column).collect()),
+            "ctid" if self.key.is_empty() => Expr {
+                kind: ExprKind::Slot {
+                    index: self.columns.len(),
+                    sql_type: Some(TID),
                 },
                 position,
             },
+            "ctid" => call(ROW_ADDRESS_FUNCTION, self.key.iter().map(column).collect()),
             _ => return None,
         })
     }

@@ -766,16 +766,16 @@ SELECT @@VERSION
 - `GROUP BY ROLLUP (...)`, `CUBE (...)`, `GROUPING SETS (...)` and `()`, the older `GROUP BY a, b
   WITH ROLLUP` and `WITH CUBE`, `GROUPING(column)` and `GROUPING_ID(column, ...)` (D298).
 - `ORDER BY ... OFFSET n ROWS [FETCH {FIRST | NEXT} m ROWS ONLY]`, `OUTPUT inserted.*` on
-  `INSERT` and `UPDATE` and `OUTPUT deleted.*` on `DELETE` (columns, expressions and constants
+  `INSERT` and `UPDATE` and `OUTPUT deleted.*` on `UPDATE` and `DELETE` (columns, expressions and constants
   such as EF Core's `OUTPUT 1`), `INSERT ... [OUTPUT ...] SELECT ...`, `(VALUES (...), ...) AS
   alias (columns)` as a table, and `SELECT total = qty * price`.
 - `UPDATE target SET [alias.]column = expr, ... [OUTPUT ...] FROM table_source [WHERE ...]` and
   `DELETE [FROM] target [OUTPUT ...] FROM table_source [WHERE ...]` (D297): the target is the
   table in `FROM` whose alias it names, or the one reference to it there; otherwise it joins the
   `FROM` list as one more table, as in PostgreSQL. A target row that joins several rows is
-  changed once, from one of them, as SQL Server's manual warns. `OUTPUT inserted.` (and, in a
-  `DELETE`, `deleted.`) names the target's row and the other tables' columns can be output too;
-  `deleted.` in a joined `UPDATE` is Msg 40517 for now, as in a single-table one. A column
+  changed once, from one of them, as SQL Server's manual warns. `OUTPUT inserted.` and
+  `deleted.` name the target's row after and before the change, and the other tables' columns can be
+  output too. A column
   qualified by another name is Msg 4104, and a target named by its table name when the `FROM`
   lists that table more than once, each under an alias, is Msg 8154.
 - **`MERGE`** (D138): `MERGE [TOP (n) [PERCENT]] [INTO] target [[AS] alias] USING source [[AS]
@@ -1699,7 +1699,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `INSERT ... VALUES` (conversions, defaults, identity, constraints, `RETURNING`), in every
   dialect (D138).
 - `INSERT ... ON CONFLICT [(columns) [WHERE predicate] | ON CONSTRAINT name] DO NOTHING | DO
-  UPDATE SET column = expr, ...` (`EXCLUDED` names the row that was proposed; `DO UPDATE` needs
+  UPDATE SET {column = expr | DEFAULT | (column, ...) = (expr | DEFAULT, ...) | (column, ...) =
+  (SELECT ...)}, ...`, through an updatable view too (`EXCLUDED` names the row that was proposed; `DO UPDATE` needs
   the columns or a constraint name, as in PostgreSQL). `RETURNING` gives the inserted and the
   updated rows, not the skipped ones, and each counts once in the tag. The columns must be those
   of the primary key or a unique index (`42P10` otherwise); a conflict on another unique key
@@ -1713,6 +1714,14 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   (`ON CONFLICT (lower(email))`) finds the unique index on that expression, and is `42P10` without
   one. `ASC`, `DESC` and `NULLS` are `42601` (D324). `WHERE` on `DO UPDATE` skips the rows it rejects. Not
   yet: `COLLATE` or an operator class on a target column.
+- **`RETURNING [WITH ({OLD | NEW} AS name, ...)] items`**, on `INSERT`, `UPDATE` and `DELETE`: `old.` names
+  the row before the change and `new.` the row after it, as in PostgreSQL 18; `old.` is `NULL` for an
+  inserted row and `new.` for a deleted one. `WITH (OLD AS o)` picks another name, for a table that is
+  itself called `old`. Subqueries in `RETURNING`, and in every other clause, read the rows as they
+  were before the statement, in partitioned and inherited tables and joined statements too.
+- **Assigning to a part of a column**: `SET a[1] = 5`, `SET a[2:3] = '{8,9}'`, `SET place.x = 3` and
+  `SET data['key'] = '1'` (`jsonb`) in `UPDATE`, `DO UPDATE` and `MERGE`, and the same parts in the column
+  list of an `INSERT`. The other parts keep their values, and an array grows to the new subscript.
 - `VALUES (expr, ...), (expr, ...) [ORDER BY ...] [LIMIT ...] [OFFSET ...]` as a statement, an
   operand of `UNION`, `INTERSECT` and `EXCEPT`, a subquery (`x IN (VALUES (1), (2))`), a `WITH`
   query and a `FROM` item (`(VALUES (1, 'a')) AS v(n, s)`): its columns are `column1`,
@@ -2035,9 +2044,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   rows is changed once, from one of them, as PostgreSQL's manual says (which one is not defined).
   `SET`, `WHERE` and `RETURNING` read the other tables' columns, `RETURNING *` returns the
   target's columns and then theirs, and naming the target again in the list without an alias is
-  `42712`, as in PostgreSQL. Subqueries in `SET` and `RETURNING` of a joined statement, a view,
-  partitioned table or table with row-level security as its target, and `EXPLAIN` of it are
-  `0A000`.
+  `42712`, as in PostgreSQL. A view or a table with row-level security as its target, and `EXPLAIN` of
+  it are `0A000`.
 - `BEGIN [WORK | TRANSACTION] [READ ONLY | READ WRITE] [ISOLATION LEVEL ...]`,
   `START TRANSACTION`, `COMMIT`/`END`, `ROLLBACK`/`ABORT`. `SET SESSION CHARACTERISTICS AS
   TRANSACTION ...` and `SET TRANSACTION ...` take every isolation level and `[NOT] DEFERRABLE`

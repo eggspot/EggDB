@@ -276,6 +276,11 @@ fn point_excluded_values(expr: &mut Expr) {
         };
         return;
     }
+    if let ExprKind::Subquery(subquery) = &mut expr.kind {
+        crate::expression_walk::replace_in_query(&mut subquery.query, &mut |inner| {
+            crate::row_versions::relabelled(inner, "excluded", crate::row_versions::EXCLUDED_LABEL)
+        });
+    }
     for child in children_mut(expr) {
         point_excluded_values(child);
     }
@@ -732,7 +737,10 @@ impl<'t> Parser<'t> {
         Ok(resolution)
     }
 
-    pub(super) fn sqlite_upsert(&mut self) -> SqlResult<(OnDuplicate, Option<ConflictTarget>)> {
+    pub(super) fn sqlite_upsert(
+        &mut self,
+        table: &crate::ast::TableReference,
+    ) -> SqlResult<(OnDuplicate, Option<ConflictTarget>)> {
         self.expect_word("on")?;
         self.expect_word("conflict")?;
         let target = if self.postgresql() && self.take_word("on") {
@@ -762,38 +770,18 @@ impl<'t> Parser<'t> {
         let mut assignments = Vec::new();
         loop {
             if self.peek_kind() == &TokenKind::LeftParen {
-                let position = self.position();
-                let assigned = self.column_list_assignment()?;
-                if assigned
-                    .iter()
-                    .any(|(_, value)| crate::assigned_rows::assigned_field(value).is_some())
-                {
-                    return Err(SqlError::not_supported(
-                        "assigning a subquery to several columns in DO UPDATE is not supported yet",
-                    )
-                    .at(position));
-                }
-                for (name, value) in assigned {
-                    let InsertValue::Expr(mut expr) = value else {
-                        return Err(SqlError::not_supported("DEFAULT in DO UPDATE is not supported yet").at(position));
-                    };
-                    point_excluded_values(&mut expr);
-                    assignments.push((name, expr));
-                }
-                if self.take(&TokenKind::Comma) {
-                    continue;
-                }
-                break;
+                assignments.extend(self.column_list_assignment()?);
+            } else {
+                let name = self.name()?;
+                self.assignment_to(name, table, &mut assignments)?;
             }
-            let name = self.name()?;
-            if !self.take_operator("=") {
-                return Err(self.unexpected());
-            }
-            let mut expr = self.expression()?;
-            point_excluded_values(&mut expr);
-            assignments.push((name, expr));
             if !self.take(&TokenKind::Comma) {
                 break;
+            }
+        }
+        for (_, value) in &mut assignments {
+            if let InsertValue::Expr(expr) = value {
+                point_excluded_values(expr);
             }
         }
         let filter = if self.take_word("where") {

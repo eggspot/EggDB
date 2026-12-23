@@ -684,8 +684,10 @@ fn inserted(insert: &Insert, keys: &mut CatalogLookup<'_>) -> Option<Destructive
         InsertSource::DefaultValues => {}
     }
     if let OnDuplicate::Update(assignments, filter) = &insert.on_duplicate {
-        for (_, expr) in assignments {
-            user_functions(expr, keys, &mut functions);
+        for (_, value) in assignments {
+            if let InsertValue::Expr(expr) = value {
+                user_functions(expr, keys, &mut functions);
+            }
         }
         if let Some(filter) = filter {
             user_functions(filter, keys, &mut functions);

@@ -59,7 +59,7 @@ impl Parser<'_> {
         Ok(first)
     }
 
-    fn merge_update(&mut self, rules: &MergeRules) -> SqlResult<MergeUpdate> {
+    fn merge_update(&mut self, rules: &MergeRules, target: &TableReference) -> SqlResult<MergeUpdate> {
         self.expect_word("update")?;
         self.expect_word("set")?;
         let mut assignments = Vec::new();
@@ -71,11 +71,12 @@ impl Parser<'_> {
                 }
                 break;
             }
-            let column = self.merge_column()?;
-            if !self.take_operator("=") {
-                return Err(self.unexpected());
-            }
-            assignments.push((column, self.insert_value()?));
+            let column = if self.postgresql() {
+                self.name()?
+            } else {
+                self.merge_column()?
+            };
+            self.assignment_to(column, target, &mut assignments)?;
             if !self.take(&TokenKind::Comma) {
                 break;
             }
@@ -100,6 +101,11 @@ impl Parser<'_> {
 
     fn merge_insert_values(&mut self) -> SqlResult<MergeInsertAction> {
         self.expect_word("insert")?;
+        let listed = if self.postgresql() && self.peek_kind() == &TokenKind::LeftParen {
+            Some(self.listed_columns()?)
+        } else {
+            None
+        };
         let columns = if self.take(&TokenKind::LeftParen) {
             let mut columns = Vec::new();
             loop {
@@ -125,7 +131,7 @@ impl Parser<'_> {
         } else {
             None
         };
-        if !self.oracle() && columns.is_none() && overriding.is_none() && self.take_word("default") {
+        if !self.oracle() && columns.is_none() && listed.is_none() && overriding.is_none() && self.take_word("default") {
             self.expect_word("values")?;
             return Ok(MergeInsertAction::DefaultValues);
         }
@@ -139,6 +145,13 @@ impl Parser<'_> {
             }
         }
         self.expect(&TokenKind::RightParen)?;
+        let (columns, values) = match listed {
+            Some(listed) => {
+                let (columns, values) = Self::merge_inserted_columns(listed, values)?;
+                (Some(columns), values)
+            }
+            None => (columns, values),
+        };
         Ok(MergeInsertAction::Values {
             columns,
             values,
@@ -195,7 +208,7 @@ impl Parser<'_> {
             self.expect_word("matched")?;
             self.expect_word("then")?;
             if when_matched && matched.is_empty() {
-                matched.push(self.merge_update(rules)?);
+                matched.push(self.merge_update(rules, &target)?);
             } else if !when_matched && insert.is_none() {
                 insert = Some(self.merge_insert()?);
             } else {
@@ -258,7 +271,7 @@ impl Parser<'_> {
             };
             self.expect_word("then")?;
             if source_side {
-                let clause = self.sqlserver_merge_matched(condition)?;
+                let clause = self.sqlserver_merge_matched(condition, &target)?;
                 check_second_clause(
                     "WHEN NOT MATCHED BY SOURCE",
                     &by_source,
@@ -267,7 +280,7 @@ impl Parser<'_> {
                 )?;
                 by_source.push(clause);
             } else if when_matched {
-                let clause = self.sqlserver_merge_matched(condition)?;
+                let clause = self.sqlserver_merge_matched(condition, &target)?;
                 check_second_clause("WHEN MATCHED", &matched, &clause, clause_position)?;
                 matched.push(clause);
             } else if insert.is_none() {
@@ -370,7 +383,7 @@ impl Parser<'_> {
                     delete_condition: None,
                 }
             } else {
-                self.sqlserver_merge_matched(condition)?
+                self.sqlserver_merge_matched(condition, &target)?
             };
             if kind == 0 {
                 matched.push(clause);
@@ -381,7 +394,7 @@ impl Parser<'_> {
         if matched.is_empty() && inserts.is_empty() && by_source.is_empty() {
             return Err(self.unexpected());
         }
-        let mut output = self.returning()?;
+        let mut output = self.returning(&target, source_label.iter().cloned().collect())?;
         for item in output.iter_mut().flatten() {
             if let SelectItem::Expr { expr, alias } = item {
                 if alias.is_none() && is_merge_action(expr) {
@@ -416,7 +429,11 @@ impl Parser<'_> {
         Ok(Some(sqlserver::top_limit(count, percent, false, position)))
     }
 
-    fn sqlserver_merge_matched(&mut self, condition: Option<Expr>) -> SqlResult<MergeUpdate> {
+    fn sqlserver_merge_matched(
+        &mut self,
+        condition: Option<Expr>,
+        target: &TableReference,
+    ) -> SqlResult<MergeUpdate> {
         if self.is_word("delete") {
             let position = self.position();
             self.at += 1;
@@ -429,7 +446,7 @@ impl Parser<'_> {
                 }),
             });
         }
-        let mut update = self.merge_update(&MergeRules::sqlserver())?;
+        let mut update = self.merge_update(&MergeRules::sqlserver(), target)?;
         update.condition = condition;
         Ok(update)
     }

@@ -28,7 +28,7 @@ use super::{
     OpenSource, Program, QuerySource, Raise, RaiseCondition, RaiseItem, RaiseLevel, Step, StepKind,
     Target, TargetPart, VariableConflict, VariableType, is_trigger_function, line_of,
 };
-use crate::arrays::{ArrayElement, ArrayValue};
+use crate::arrays::{ArrayElement, ArrayValue, MAX_ARRAY_GROWTH};
 use crate::ast::Statement;
 use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -52,7 +52,6 @@ use std::sync::Arc;
 
 pub(crate) const MAX_ROUTINE_DEPTH: usize = 32;
 const MAX_OPEN_CURSORS: usize = 1_000;
-const MAX_ARRAY_GROWTH: i64 = 1 << 20;
 const INLINE_NAME: &str = "inline_code_block";
 
 thread_local! {

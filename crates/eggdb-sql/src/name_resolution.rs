@@ -345,7 +345,77 @@ impl<'a> Resolver<'a> {
             }
             Err(error) => return Err(error),
         };
+        for version in [
+            crate::row_versions::OLD_LABEL,
+            crate::row_versions::NEW_LABEL,
+            crate::row_versions::EXCLUDED_LABEL,
+        ] {
+            self.columns.add(item.relabelled(version));
+        }
         self.columns.add(item);
+        Ok(())
+    }
+
+    /// Checks that the session may read what `returning` names of the row before and after the
+    /// change, which the joined tables do not list.
+    fn check_version_reads(
+        &mut self,
+        reference: &TableReference,
+        returning: &Option<Vec<SelectItem>>,
+    ) -> SqlResult<()> {
+        if !self.checks_columns() || !crate::row_versions::mentions_versions(returning.as_deref()) {
+            return Ok(());
+        }
+        self.open_target_scope(reference)?;
+        let checked = self.version_reads_allowed(returning);
+        self.columns.close();
+        checked
+    }
+
+    fn version_reads_allowed(&self, returning: &Option<Vec<SelectItem>>) -> SqlResult<()> {
+        let mut checked = Ok(());
+        for item in returning.iter().flatten() {
+            match item {
+                SelectItem::Wildcard {
+                    qualifier: Some(qualifier),
+                    ..
+                } if crate::row_versions::is_version(qualifier) => {
+                    self.columns.check_wildcard(Some(qualifier), true)?;
+                }
+                SelectItem::Wildcard { .. } => {}
+                SelectItem::Expr { expr, .. } => crate::expression_walk::visit(expr, &mut |part| {
+                    if checked.is_ok()
+                        && let ExprKind::Column {
+                            qualifier: Some(qualifier),
+                            name,
+                        } = &part.kind
+                        && crate::row_versions::is_version(qualifier)
+                    {
+                        checked = self.columns.check_column(Some(qualifier), name);
+                    }
+                }),
+            }
+        }
+        checked
+    }
+
+    /// Tells assignments to a part of a column, as in `SET a[1] = 5`, the column's type.
+    fn give_part_types(&mut self, table: &str, parts: Vec<(&str, &mut Expr)>) -> SqlResult<()> {
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let relation = self.tables.relation(self.reader, table)?;
+        crate::assigned_parts::give_types(parts, &|name| match &relation {
+            Some(Relation::Table(table)) => {
+                let index = table.column_index(name)?;
+                table.columns.get(index).map(|column| column.sql_type)
+            }
+            Some(Relation::View(view)) => {
+                let column = view.columns.iter().find(|column| column.name == name)?;
+                column.sql_type
+            }
+            None => None,
+        });
         Ok(())
     }
 
@@ -2038,6 +2108,10 @@ impl Binding<'_> {
         let mut resolver = self.resolver(reader, tables)?;
         resolver.resolve_target(&mut insert.table)?;
         let table = insert.table.name.text.clone();
+        resolver.give_part_types(&table, inserted_parts(insert))?;
+        if let OnDuplicate::Update(assignments, _) = &mut insert.on_duplicate {
+            resolver.give_part_types(&table, assigned_parts(assignments))?;
+        }
         if resolver.target_privilege.is_some() {
             let written = inserted_columns(reader, &table, insert)?;
             resolver.check_written_columns(&table, crate::roles::Privilege::Insert, &written)?;
@@ -2046,7 +2120,9 @@ impl Binding<'_> {
             if let OnDuplicate::Update(assignments, filter) = &insert.on_duplicate {
                 for (name, value) in assignments {
                     changed.push(name.text.clone());
-                    read.add(value);
+                    if let InsertValue::Expr(value) = value {
+                        read.add(value);
+                    }
                 }
                 if let Some(filter) = filter {
                     read.add(filter);
@@ -2083,7 +2159,10 @@ impl Binding<'_> {
         }
         let mut reads: Vec<&mut Expr> = Vec::new();
         if let OnDuplicate::Update(assignments, filter) = &mut insert.on_duplicate {
-            reads.extend(assignments.iter_mut().map(|(_, expr)| expr));
+            reads.extend(assignments.iter_mut().filter_map(|(_, value)| match value {
+                InsertValue::Expr(expr) => Some(expr),
+                InsertValue::Default => None,
+            }));
             reads.extend(filter.as_mut());
         }
         let conflict_columns: Vec<Name> = insert
@@ -2120,6 +2199,7 @@ impl Binding<'_> {
         resolver.resolve_target(&mut update.table)?;
         crate::system_columns::rewrite_update(resolver.reader, resolver.tables, update)?;
         let table = update.table.name.text.clone();
+        resolver.give_part_types(&table, assigned_parts(&mut update.assignments))?;
         if resolver.target_privilege.is_some() {
             let written: Vec<String> = update
                 .assignments
@@ -2183,6 +2263,21 @@ impl Binding<'_> {
         let mut resolver = self.resolver(reader, tables)?;
         let checked = resolver.target_privilege.take();
         resolver.target(&mut merge.target)?;
+        let target = merge.target.name.text.clone();
+        for clause in merge.matched.iter_mut().chain(&mut merge.by_source) {
+            resolver.give_part_types(&target, assigned_parts(&mut clause.assignments))?;
+        }
+        for insert in &mut merge.inserts {
+            if let crate::ast::MergeInsertAction::Values {
+                columns: Some(columns),
+                values,
+                ..
+            } = &mut insert.action
+            {
+                let parts = crate::assigned_parts::parts_among(columns.iter().zip(values));
+                resolver.give_part_types(&target, parts)?;
+            }
+        }
         if checked.is_some() {
             for privilege in merge_privileges(merge) {
                 resolver.check_privilege(&merge.target.name.text, privilege)?;
@@ -2382,6 +2477,40 @@ fn mentions_column(expr: &Expr) -> bool {
         pending.extend(crate::eval::children(next));
     }
     false
+}
+
+fn assigned_parts(assignments: &mut [(Name, InsertValue)]) -> Vec<(&str, &mut Expr)> {
+    crate::assigned_parts::parts_among(assignments.iter_mut().map(|(name, value)| (&*name, value)))
+}
+
+/// The values of `insert` that assign to a part of a column, in its rows or in the query that
+/// gives them.
+fn inserted_parts(insert: &mut Insert) -> Vec<(&str, &mut Expr)> {
+    let Some(columns) = insert.columns.as_deref() else {
+        return Vec::new();
+    };
+    match &mut insert.source {
+        InsertSource::Values(rows) => rows
+            .iter_mut()
+            .flat_map(|row| crate::assigned_parts::parts_among(columns.iter().zip(row)))
+            .collect(),
+        InsertSource::Query(query) => {
+            let SetExpr::Select(select) = &mut query.body else {
+                return Vec::new();
+            };
+            columns
+                .iter()
+                .zip(&mut select.items)
+                .filter_map(|(column, item)| match item {
+                    SelectItem::Expr { expr, .. } if crate::assigned_parts::assigns_part(expr) => {
+                        Some((column.text.as_str(), expr))
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+        InsertSource::DefaultValues => Vec::new(),
+    }
 }
 
 fn returning_exprs(returning: &mut Option<Vec<SelectItem>>) -> impl Iterator<Item = &mut Expr> {
@@ -2617,6 +2746,9 @@ impl Binding<'_> {
         let mut resolver = self.resolver(reader, tables)?;
         let update_command = crate::row_security::PolicyCommand::Update;
         resolver.joined_target(&mut update.table, update_command, Some(&main_columns))?;
+        resolver.check_version_reads(&update.table, &update.returning)?;
+        let target = update.table.name.text.clone();
+        resolver.give_part_types(&target, assigned_parts(&mut update.assignments))?;
         for at in written_at.into_iter().flatten() {
             if Some(at) == main {
                 continue;
@@ -2649,6 +2781,7 @@ impl Binding<'_> {
         let mut resolver = self.resolver(reader, tables)?;
         let delete_command = crate::row_security::PolicyCommand::Delete;
         resolver.joined_target(table, delete_command, None)?;
+        resolver.check_version_reads(table, returning)?;
         for &at in &joined.more_targets_at {
             if let Some(mut reference) = listed_reference(&written, at).cloned() {
                 resolver.joined_target(&mut reference, delete_command, None)?;

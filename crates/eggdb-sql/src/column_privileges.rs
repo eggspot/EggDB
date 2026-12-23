@@ -34,6 +34,14 @@ impl ScopeItem {
         }
     }
 
+    /// The same relation under another label, as `old` and `new` name the changed table.
+    pub(crate) fn relabelled(&self, label: &str) -> Self {
+        Self {
+            label: Some(label.to_owned()),
+            ..self.clone()
+        }
+    }
+
     /// A derived table, function, common table or catalog relation: readable, with columns
     /// these checks do not know.
     pub(crate) fn opaque(label: Option<String>) -> Self {

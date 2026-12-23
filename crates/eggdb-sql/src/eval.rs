@@ -286,6 +286,9 @@ impl Sources<'_> {
         }
         let mut found = None;
         for source in &self.list {
+            if crate::row_versions::needs_qualifier(source.label) {
+                continue;
+            }
             let Some(index) = source.table.column_index(name) else {
                 continue;
             };
@@ -1689,6 +1692,7 @@ impl Evaluator<'_> {
                 return crate::records::construct(self.arguments(arguments)?);
             }
             crate::records::FIELD_FUNCTION => return self.field_selection(arguments),
+            crate::assigned_parts::ASSIGNED_PART => return crate::assigned_parts::assigned(self, arguments),
             name if crate::row_values::is_internal_call(name) => {
                 return crate::row_values::evaluate_internal_call(self, name, arguments);
             }
@@ -1870,6 +1874,9 @@ impl Evaluator<'_> {
         }
         if name == crate::system_columns::ROW_VERSION_FUNCTION {
             return Ok(crate::system_columns::row_version_of(&values));
+        }
+        if name == crate::system_columns::ROW_ADDRESS_FUNCTION {
+            return Ok(crate::system_columns::row_address_of(&values));
         }
         if name == crate::system_columns::ORACLE_ROWID_FUNCTION {
             return Ok(crate::system_columns::oracle_rowid_of(&values));

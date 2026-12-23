@@ -395,8 +395,14 @@ fn output_returns_the_rows_a_statement_changed() {
         values(&mut session, "DELETE FROM o OUTPUT deleted.* WHERE id = 2"),
         vec![vec![Value::Integer(2), Value::Integer(6)]]
     );
+    assert_eq!(
+        values(
+            &mut session,
+            "UPDATE o SET qty = 1 OUTPUT deleted.qty, inserted.qty WHERE id = 1"
+        ),
+        vec![vec![Value::Integer(10), Value::Integer(1)]]
+    );
     for (text, code) in [
-        ("UPDATE o SET qty = 1 OUTPUT deleted.qty", 40517),
         ("DELETE FROM o OUTPUT inserted.qty", 4104),
         (
             "INSERT INTO o (qty) OUTPUT inserted.id INTO x VALUES (1)",

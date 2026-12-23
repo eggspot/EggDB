@@ -322,6 +322,9 @@ fn too_many_items() -> SqlError {
 
 /// Refuses an array starting at `lower_bound` with `length` elements when its upper bound would
 /// pass `i32::MAX`, with PostgreSQL's `54000`.
+/// How many elements one assignment to an array may add.
+pub(crate) const MAX_ARRAY_GROWTH: i64 = 1 << 20;
+
 pub(crate) fn check_upper_bound(lower_bound: i32, length: usize) -> SqlResult<()> {
     let length = i64::try_from(length).unwrap_or(i64::MAX);
     if i64::from(lower_bound)

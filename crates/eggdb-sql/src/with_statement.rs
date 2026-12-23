@@ -189,7 +189,9 @@ fn replace_in_statement(statement: &mut Statement, materialized: &[Materialized]
             }
             if let crate::ast::OnDuplicate::Update(assignments, predicate) = &mut insert.on_duplicate {
                 for (_, value) in assignments.iter_mut() {
-                    replace_in_expr(value, materialized)?;
+                    if let InsertValue::Expr(expr) = value {
+                        replace_in_expr(expr, materialized)?;
+                    }
                 }
                 if let Some(predicate) = predicate {
                     replace_in_expr(predicate, materialized)?;

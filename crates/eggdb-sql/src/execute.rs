@@ -17,7 +17,7 @@ use crate::encoding::{
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{
-    Evaluator, Scope, Source, Sources, check_columns, children_mut, compare_truth, output_name,
+    Evaluator, Scope, Source, check_columns, children_mut, compare_truth, output_name,
     reject_aggregates,
 };
 use crate::index_expressions::without_places;
@@ -28,7 +28,9 @@ use crate::memory::WorkMemory;
 use crate::mysql_errors::Warning;
 use crate::parser::{LiteralRows, LiteralToken, Parser};
 use crate::plan::{self, Access, OrderRequest, Path};
+use crate::row_versions::{self, RowLayout};
 use crate::session::{OutputColumn, QueryResult};
+use crate::statement_image::{BeforeStatement, RememberingWrite, RowsRead};
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::subquery::Correlation;
 use crate::triggers::{Firing, RowOutcome, TriggerEvent};
@@ -1210,7 +1212,7 @@ fn returning_exprs(items: &mut Option<Vec<SelectItem>>) -> impl Iterator<Item = 
     })
 }
 
-fn returning_mentions_subquery(items: &Option<Vec<SelectItem>>) -> bool {
+pub(crate) fn returning_mentions_subquery(items: &Option<Vec<SelectItem>>) -> bool {
     items.iter().flatten().any(|item| match item {
         SelectItem::Expr { expr, .. } => crate::subquery::mentions_subquery(expr),
         SelectItem::Wildcard { .. } => false,
@@ -1221,15 +1223,24 @@ fn value_mentions_subquery(value: &InsertValue) -> bool {
     matches!(value, InsertValue::Expr(expr) if crate::subquery::mentions_subquery(expr))
 }
 
-fn insert_mentions_subquery(insert: &Insert) -> bool {
-    let values = match &insert.source {
+fn values_mention_subquery(insert: &Insert) -> bool {
+    match &insert.source {
         InsertSource::Values(rows) => rows.iter().flatten().any(value_mentions_subquery),
         InsertSource::Query(_) | InsertSource::DefaultValues => false,
-    };
-    values || returning_mentions_subquery(&insert.returning)
+    }
 }
 
-fn update_mentions_subquery(update: &Update) -> bool {
+fn conflict_action_mentions_subquery(insert: &Insert) -> bool {
+    match &insert.on_duplicate {
+        OnDuplicate::Update(assignments, filter) => {
+            assignments.iter().any(|(_, value)| value_mentions_subquery(value))
+                || filter.iter().any(crate::subquery::mentions_subquery)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn update_mentions_subquery(update: &Update) -> bool {
     update
         .assignments
         .iter()
@@ -1238,16 +1249,51 @@ fn update_mentions_subquery(update: &Update) -> bool {
         || returning_mentions_subquery(&update.returning)
 }
 
-pub(crate) fn insert_exprs(insert: &mut Insert) -> Vec<&mut Expr> {
-    let mut exprs: Vec<&mut Expr> = Vec::new();
-    if let InsertSource::Values(rows) = &mut insert.source {
-        for value in rows.iter_mut().flatten() {
-            if let InsertValue::Expr(expr) = value {
-                exprs.push(expr);
-            }
-        }
+pub(crate) fn delete_mentions_subquery(delete: &Delete) -> bool {
+    delete.filter.iter().any(crate::subquery::mentions_subquery) || returning_mentions_subquery(&delete.returning)
+}
+
+fn exprs_of(value: &mut InsertValue) -> Option<&mut Expr> {
+    match value {
+        InsertValue::Expr(expr) => Some(expr),
+        InsertValue::Default => None,
     }
-    exprs.extend(returning_exprs(&mut insert.returning));
+}
+
+fn exprs_in_values(source: &mut InsertSource) -> Vec<&mut Expr> {
+    match source {
+        InsertSource::Values(rows) => rows.iter_mut().flatten().filter_map(exprs_of).collect(),
+        InsertSource::Query(_) | InsertSource::DefaultValues => Vec::new(),
+    }
+}
+
+fn exprs_after_values<'i>(
+    on_duplicate: &'i mut OnDuplicate,
+    returning: &'i mut Option<Vec<SelectItem>>,
+) -> Vec<&'i mut Expr> {
+    let mut exprs: Vec<&mut Expr> = Vec::new();
+    if let OnDuplicate::Update(assignments, filter) = on_duplicate {
+        exprs.extend(assignments.iter_mut().filter_map(|(_, value)| exprs_of(value)));
+        exprs.extend(filter.iter_mut());
+    }
+    exprs.extend(returning_exprs(returning));
+    exprs
+}
+
+/// The expressions in the `VALUES` lists of `insert`, which each run once.
+pub(crate) fn value_exprs(insert: &mut Insert) -> Vec<&mut Expr> {
+    exprs_in_values(&mut insert.source)
+}
+
+/// The expressions of `insert` that run for each stored row: those of `DO UPDATE` and
+/// `RETURNING`.
+pub(crate) fn exprs_of_stored_rows(insert: &mut Insert) -> Vec<&mut Expr> {
+    exprs_after_values(&mut insert.on_duplicate, &mut insert.returning)
+}
+
+pub(crate) fn insert_exprs(insert: &mut Insert) -> Vec<&mut Expr> {
+    let mut exprs = exprs_in_values(&mut insert.source);
+    exprs.extend(exprs_after_values(&mut insert.on_duplicate, &mut insert.returning));
     exprs
 }
 
@@ -1287,19 +1333,25 @@ fn with_subqueries_run<T: Clone>(
     tables: &mut TableCache,
     statement: &T,
     target: &TableReference,
-    values_only: bool,
+    returning: Option<&[SelectItem]>,
     exprs: fn(&mut T) -> Vec<&mut Expr>,
 ) -> SqlResult<(T, crate::subquery::RowSubqueries)> {
+    let table = tables.require(reader, &target.name)?;
+    let sources = RowLayout::of(&table, returning).sources(&table, label_of(&table, target));
     let mut copy = statement.clone();
     let found = exprs(&mut copy);
-    let table = tables.require(reader, &target.name)?;
-    let scope = if values_only {
-        Scope::empty()
-    } else {
-        scope_of(&table, target)
-    };
-    let subqueries = crate::subquery::prepare_in_place(reader, tables, found, scope)?;
+    let subqueries =
+        crate::subquery::prepare_in_place(reader, tables, found, Scope::Many(&sources))?;
     Ok((copy, subqueries))
+}
+
+fn label_of<'a>(table: &'a TableDefinition, reference: &'a TableReference) -> &'a str {
+    reference.alias.as_deref().unwrap_or(&table.name)
+}
+
+/// The subqueries that have to run again for each row.
+pub(crate) fn repeated(subqueries: Option<&crate::subquery::RowSubqueries>) -> Option<&crate::subquery::RowSubqueries> {
+    subqueries.filter(|found| found.is_correlated())
 }
 
 fn rows_being_changed(position: usize) -> SqlError {
@@ -1319,24 +1371,73 @@ fn joined_conjuncts(mut parts: Vec<Expr>, position: usize) -> Option<Expr> {
     }
 }
 
-fn split_row_filter(filter: Option<&Expr>) -> (Option<Expr>, Option<Expr>) {
+/// `filter` split into what the scan of `table` can test and what needs the row's subqueries or
+/// its address.
+fn split_row_filter(table: &TableDefinition, filter: Option<&Expr>) -> (Option<Expr>, Option<Expr>) {
     let Some(filter) = filter else {
         return (None, None);
     };
-    if !crate::subquery::mentions_correlated(filter) {
+    let is_late = |expr: &Expr| {
+        crate::subquery::mentions_correlated(expr) || row_versions::mentions_address(table, [expr])
+    };
+    if !is_late(filter) {
         return (Some(filter.clone()), None);
     }
     let parts = match &filter.kind {
         ExprKind::And(parts) => parts.clone(),
         _ => vec![filter.clone()],
     };
-    let (late, early): (Vec<Expr>, Vec<Expr>) = parts
-        .into_iter()
-        .partition(crate::subquery::mentions_correlated);
+    let (late, early): (Vec<Expr>, Vec<Expr>) = parts.into_iter().partition(is_late);
     (
         joined_conjuncts(early, filter.position),
         joined_conjuncts(late, filter.position),
     )
+}
+
+fn constant_address<'e>(table: &TableDefinition, late: &'e Expr) -> Option<&'e str> {
+    match &late.kind {
+        ExprKind::And(parts) => parts.iter().find_map(|part| constant_address(table, part)),
+        ExprKind::Binary(BinaryOperator::Equal, left, right) => {
+            let is_address =
+                |expr: &Expr| crate::system_columns::is_address_slot(expr, table.columns.len());
+            let given = if is_address(left) {
+                right
+            } else if is_address(right) {
+                left
+            } else {
+                return None;
+            };
+            match &given.kind {
+                ExprKind::Literal(crate::ast::Literal::String(text))
+                | ExprKind::Constant {
+                    value: Value::Text(text),
+                    ..
+                } => Some(text),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The rows of `table` that `early` matches, read at one address when `late` names it.
+fn rows_to_change(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    scope: Scope<'_>,
+    early: Option<&Expr>,
+    late: Option<&Expr>,
+) -> SqlResult<Vec<(Vec<u8>, Vec<Value>)>> {
+    let Some(address) = late.and_then(|late| constant_address(table, late)) else {
+        return matching_rows(reader, table, scope, early);
+    };
+    let Some(key) = crate::system_columns::row_key_at_address(table, address) else {
+        return Ok(Vec::new());
+    };
+    Ok(match stored_row(reader, table, &key)? {
+        Some(row) if filter_matches(scope, early, &row)? => vec![(key, row)],
+        _ => Vec::new(),
+    })
 }
 
 fn cast_selected_rows(
@@ -1380,8 +1481,10 @@ fn with_selected_rows(
     tables: &mut TableCache,
     insert: &Insert,
     query: &crate::ast::Query,
+    rows_read: RowsRead,
 ) -> SqlResult<Insert> {
-    let mut selected = self::query(writer, tables, query, false)?;
+    let image = BeforeStatement::of(&*writer);
+    let mut selected = self::query(image.reader(rows_read), tables, query, false)?;
     let columns = selected.columns.take().unwrap_or_default();
     cast_selected_rows(&*writer, tables, insert, &mut selected.rows)?;
     let rows = selected
@@ -1421,8 +1524,18 @@ pub(crate) fn insert(
     tables: &mut TableCache,
     insert: &Insert,
 ) -> SqlResult<QueryResult> {
+    insert_reading(writer, tables, insert, RowsRead::AsStored)
+}
+
+/// [`insert`] whose query and subqueries read the rows `rows_read` tells.
+pub(crate) fn insert_reading(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    insert: &Insert,
+    rows_read: RowsRead,
+) -> SqlResult<QueryResult> {
     let check_appended = crate::row_security::has_new_row_check(insert.returning.as_deref());
-    let result = insert_rows(writer, tables, insert)?;
+    let result = insert_rows(writer, tables, insert, rows_read)?;
     crate::row_security::checked_new_rows(result, &insert.table.name.text, check_appended)
 }
 
@@ -1521,13 +1634,20 @@ pub(crate) fn insert_rows(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     insert: &Insert,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
+    if rows_read == RowsRead::AsStored
+        && (returning_mentions_subquery(&insert.returning) || conflict_action_mentions_subquery(insert))
+    {
+        let mut remembering = RememberingWrite::new(writer);
+        return insert_rows(&mut remembering, tables, insert, RowsRead::BeforeStatement);
+    }
     if let Some(limit) = crate::dml_row_limit::take() {
         if crate::updatable_views::is_view(writer, tables, &insert.table)? {
             return Err(SqlError::not_supported("TOP in an INSERT into a view"));
         }
         let mut limited = match &insert.source {
-            InsertSource::Query(query) => with_selected_rows(writer, tables, insert, query)?,
+            InsertSource::Query(query) => with_selected_rows(writer, tables, insert, query, rows_read)?,
             InsertSource::Values(_) | InsertSource::DefaultValues => insert.clone(),
         };
         if let InsertSource::Values(rows) = &mut limited.source {
@@ -1536,22 +1656,28 @@ pub(crate) fn insert_rows(
                 return Ok(QueryResult::command("INSERT 0 0".to_owned()));
             }
         }
-        return insert_rows(writer, tables, &limited);
+        return insert_rows(writer, tables, &limited, rows_read);
     }
     if crate::updatable_views::is_view(writer, tables, &insert.table)? {
         crate::partition_selection::refuse_on_unpartitioned(&insert.table)?;
         if let Some(result) = crate::triggers::insert_instead_of_view(writer, tables, insert)? {
             return Ok(result);
         }
-        return crate::updatable_views::insert(writer, tables, insert);
+        return crate::updatable_views::insert(writer, tables, insert, rows_read);
     }
     if let InsertSource::Query(query) = &insert.source {
-        let selected = with_selected_rows(writer, tables, insert, query)?;
-        return insert_rows(writer, tables, &selected);
+        let selected = with_selected_rows(writer, tables, insert, query, rows_read)?;
+        return insert_rows(writer, tables, &selected, rows_read);
     }
-    let prepared = if insert_mentions_subquery(insert) {
-        let (prepared, subqueries) =
-            with_subqueries_run(writer, tables, insert, &insert.table, true, insert_exprs)?;
+    let prepared = if values_mention_subquery(insert) {
+        let mut prepared = insert.clone();
+        let image = BeforeStatement::of(&*writer);
+        let subqueries = crate::subquery::prepare_in_place(
+            image.reader(rows_read),
+            tables,
+            value_exprs(&mut prepared),
+            Scope::empty(),
+        )?;
         if subqueries.is_correlated() {
             return Err(rows_being_changed(insert.table.name.position));
         }
@@ -1562,7 +1688,7 @@ pub(crate) fn insert_rows(
     let insert = prepared.as_ref().unwrap_or(insert);
     let table = tables.require_target(writer, &insert.table.name, "insert into")?;
     if let Some(partitioned) = crate::partitions::partitioned(writer, tables, &table)? {
-        return crate::partition_dml::insert(writer, tables, insert, &table, &partitioned);
+        return crate::partition_dml::insert(writer, tables, insert, &table, &partitioned, rows_read);
     }
     crate::partition_selection::refuse_on_unpartitioned(&insert.table)?;
     let numbered = crate::partition_dml::numbered_for_partition(writer, tables, insert, &table)?;
@@ -1580,14 +1706,29 @@ pub(crate) fn insert_rows(
         identity.is_some() && constraints::identity_insert_is_on(&insert.table.name.text);
     let rule = assignment_rule(dialect);
     let targets = insert_targets(&table, insert, dialect)?;
-    let returned = crate::system_columns::inserted_returning(&*writer, &table, &insert.returning, false)?;
-    let returned_when_updated =
-        crate::system_columns::inserted_returning(&*writer, &table, &insert.returning, true)?;
-    let updated_returning = match (&insert.on_duplicate, &returned_when_updated) {
-        (OnDuplicate::Update(..), std::borrow::Cow::Owned(items)) => returning(items, scope)?,
+    let mut returned =
+        crate::system_columns::inserted_returning(&*writer, &table, &insert.returning, false)?.into_owned();
+    let mut returned_when_updated = match &insert.on_duplicate {
+        OnDuplicate::Update(..) => {
+            crate::system_columns::inserted_returning(&*writer, &table, &insert.returning, true)?.into_owned()
+        }
         _ => None,
     };
-    let returning = returning(&returned, scope)?;
+    let layout = RowLayout::of(&table, returned.as_deref())
+        .with(RowLayout::of(&table, returned_when_updated.as_deref()));
+    let returning_sources = layout.sources(&table, label_of(&table, &insert.table));
+    let returning_scope = Scope::Many(&returning_sources);
+    let returned_subqueries =
+        returning_subqueries(&*writer, tables, &mut returned, returning_scope, rows_read)?;
+    let updated_subqueries = returning_subqueries(
+        &*writer,
+        tables,
+        &mut returned_when_updated,
+        returning_scope,
+        rows_read,
+    )?;
+    let updated_returning = returning(&returned_when_updated, returning_scope)?;
+    let returning = returning(&returned, returning_scope)?;
     let empty_row: Vec<Vec<InsertValue>> = vec![Vec::new()];
     let rows = match &insert.source {
         InsertSource::Values(rows) => rows,
@@ -1621,15 +1762,37 @@ pub(crate) fn insert_rows(
         row: &[],
         correlation: None,
     };
-    let (updates, update_filter) = match &insert.on_duplicate {
-        OnDuplicate::Update(assignments, filter) => (
-            Some(resolved_updates(&table, scope, assignments)?),
-            filter
+    let conflict_sources = row_versions::conflict_sources(&table, label_of(&table, &insert.table));
+    let conflict_scope = Scope::Many(&conflict_sources);
+    let (updates, update_filter, update_subqueries) = match &insert.on_duplicate {
+        OnDuplicate::Update(assignments, filter) => {
+            let mut updates = resolved_updates(&table, conflict_scope, assignments)?;
+            let mut filter = filter
                 .as_ref()
-                .map(|filter| resolved_update_filter(&table, scope, filter))
-                .transpose()?,
-        ),
-        _ => (None, None),
+                .map(|filter| resolved_update_filter(&table, conflict_scope, filter))
+                .transpose()?;
+            let subqueries = if conflict_action_mentions_subquery(insert) {
+                let exprs = updates
+                    .iter_mut()
+                    .filter_map(|(_, value)| match value {
+                        InsertValue::Expr(expr) => Some(expr),
+                        InsertValue::Default => None,
+                    })
+                    .chain(filter.iter_mut())
+                    .collect();
+                let image = BeforeStatement::of(&*writer);
+                Some(crate::subquery::prepare_in_place(
+                    image.reader(rows_read),
+                    tables,
+                    exprs,
+                    conflict_scope,
+                )?)
+            } else {
+                None
+            };
+            (Some(updates), filter, subqueries)
+        }
+        _ => (None, None, None),
     };
     let arbiter = match &insert.conflict_target {
         Some(target) => Some(ConflictArbiter::of(
@@ -1807,16 +1970,27 @@ pub(crate) fn insert_rows(
                             filter: update_filter.as_ref(),
                             inserted: &row,
                             existing_key: &conflict.row_key,
+                            subqueries: repeated(update_subqueries.as_ref()),
+                            rows_read,
                         };
                         let fired = update_firing.as_mut().map(|firing| (firing, &mut *tables));
-                        let outcome = stored.update_existing(writer, scope, upsert, fired)?;
+                        let outcome = stored.update_existing(writer, conflict_scope, upsert, fired)?;
                         stored.forget_generated_ids();
                         affected += outcome.affected_rows();
                         let Some(updated) = outcome.into_row() else {
                             continue;
                         };
-                        if let Some(projection) = updated_returning.as_ref().or(returning.as_ref()) {
-                            result_rows.push(projection.project(&updated)?);
+                        if let Some(projection) = &updated_returning {
+                            let image = BeforeStatement::of(&*writer);
+                            let correlation = repeated(updated_subqueries.as_ref())
+                                .map(|found| found.correlation(image.reader(rows_read)));
+                            let shown = layout.row(
+                                &updated.new,
+                                || crate::system_columns::row_address(&table, &updated.key),
+                                Some(&updated.old),
+                                Some(&updated.new),
+                            );
+                            result_rows.push(projection.project_reading(&shown, correlation.as_ref())?);
                         }
                         continue;
                     }
@@ -1825,7 +1999,16 @@ pub(crate) fn insert_rows(
             }
         }
         if let Some(projection) = &returning {
-            result_rows.push(projection.project(&row)?);
+            let image = BeforeStatement::of(&*writer);
+            let correlation = repeated(returned_subqueries.as_ref())
+                .map(|found| found.correlation(image.reader(rows_read)));
+            let shown = layout.row(
+                &row,
+                || crate::system_columns::row_address(&table, &stored.key),
+                None,
+                Some(&row),
+            );
+            result_rows.push(projection.project_reading(&shown, correlation.as_ref())?);
         }
     }
     let changes = std::mem::take(&mut stored.changes);
@@ -1861,10 +2044,32 @@ pub(crate) fn insert_rows(
     Ok(result)
 }
 
+/// Prepares the subqueries of a `RETURNING` list, which read the rows `rows_read` tells.
+pub(crate) fn returning_subqueries(
+    writer: &dyn KeyValueWrite,
+    tables: &mut TableCache,
+    returning: &mut Option<Vec<SelectItem>>,
+    scope: Scope<'_>,
+    rows_read: RowsRead,
+) -> SqlResult<Option<crate::subquery::RowSubqueries>> {
+    if !returning_mentions_subquery(returning) {
+        return Ok(None);
+    }
+    let image = BeforeStatement::of(writer);
+    let exprs = returning_exprs(returning).collect();
+    crate::subquery::prepare_in_place(image.reader(rows_read), tables, exprs, scope).map(Some)
+}
+
+struct UpsertedRow {
+    key: Vec<u8>,
+    old: Vec<Value>,
+    new: Vec<Value>,
+}
+
 enum UpsertOutcome {
     Skipped,
-    Unchanged(Vec<Value>),
-    Changed(Vec<Value>),
+    Unchanged(UpsertedRow),
+    Changed(UpsertedRow),
 }
 
 impl UpsertOutcome {
@@ -1878,7 +2083,7 @@ impl UpsertOutcome {
         }
     }
 
-    fn into_row(self) -> Option<Vec<Value>> {
+    fn into_row(self) -> Option<UpsertedRow> {
         match self {
             Self::Skipped => None,
             Self::Unchanged(row) | Self::Changed(row) => Some(row),
@@ -2039,16 +2244,27 @@ impl<'t> ChildRows<'t> {
 fn resolved_updates(
     table: &TableDefinition,
     scope: Scope<'_>,
-    assignments: &[(Name, Expr)],
-) -> SqlResult<Vec<(usize, Expr)>> {
+    assignments: &[(Name, InsertValue)],
+) -> SqlResult<Vec<(usize, InsertValue)>> {
+    let targets = if constraints::current_dialect() == Dialect::PostgreSql {
+        updated_columns(table, assignments)?
+    } else {
+        let mut targets = Vec::with_capacity(assignments.len());
+        for (name, _) in assignments {
+            targets.extend(target_columns(table, std::slice::from_ref(name))?);
+        }
+        targets
+    };
+    check_updated_to_default(table, &targets, assignments)?;
     let mut updates = Vec::with_capacity(assignments.len());
-    for (name, expr) in assignments {
-        let index = target_columns(table, std::slice::from_ref(name))?[0];
-        let mut expr = expr.clone();
-        point_inserted_values(&mut expr, table)?;
-        reject_aggregates(&expr, "ON DUPLICATE KEY UPDATE")?;
-        check_columns(&expr, scope)?;
-        updates.push((index, expr));
+    for (index, (_, value)) in targets.into_iter().zip(assignments) {
+        let mut value = value.clone();
+        if let InsertValue::Expr(expr) = &mut value {
+            point_inserted_values(expr, table)?;
+            reject_aggregates(expr, "ON DUPLICATE KEY UPDATE")?;
+            check_columns(expr, scope)?;
+        }
+        updates.push((index, value));
     }
     Ok(updates)
 }
@@ -2539,6 +2755,8 @@ impl<'a> StoredRows<'a> {
             filter,
             inserted,
             existing_key,
+            subqueries,
+            rows_read,
         } = upsert;
         let table = self.table;
         let existing_bytes = writer
@@ -2546,33 +2764,43 @@ impl<'a> StoredRows<'a> {
             .ok_or_else(|| crate::encoding::corrupt("row"))?;
         let existing = decode_row(&existing_bytes, &table.columns)?;
         let mut combined = existing.clone();
-        combined.extend_from_slice(inserted);
-        if let Some(filter) = filter {
-            let passes = Evaluator {
-                scope,
-                row: &combined,
-                correlation: None,
+        {
+            let mut both = existing.clone();
+            both.extend_from_slice(inserted);
+            let image = BeforeStatement::of(&*writer);
+            let correlation = subqueries.map(|found| found.correlation(image.reader(rows_read)));
+            if let Some(filter) = filter {
+                let passes = Evaluator {
+                    scope,
+                    row: &both,
+                    correlation: correlation.as_ref(),
+                }
+                .eval(filter, Some(SqlType::Boolean))?;
+                if passes != Value::Boolean(true) {
+                    return Ok(UpsertOutcome::Skipped);
+                }
             }
-            .eval(filter, Some(SqlType::Boolean))?;
-            if passes != Value::Boolean(true) {
-                return Ok(UpsertOutcome::Skipped);
+            let sees_earlier_assignments = constraints::current_dialect() == Dialect::MySql;
+            let mut assigned_row = AssignedRow::default();
+            for (index, value) in updates {
+                let evaluator = Evaluator {
+                    scope,
+                    row: &both,
+                    correlation: correlation.as_ref(),
+                };
+                let assigned = match assigned_field(value) {
+                    Some(field) => {
+                        let found = assigned_row.value(&field, |subquery| evaluator.eval(subquery, None))?;
+                        assign(found, &table.columns[*index])?
+                    }
+                    None => assigned_value(&evaluator, value, table, *index, assign)?,
+                };
+                if sees_earlier_assignments {
+                    both[*index] = assigned.clone();
+                }
+                combined[*index] = assigned;
             }
         }
-        for (index, expr) in updates {
-            if table.is_generated(*index) {
-                return Err(crate::generated_columns::written(table, *index, true));
-            }
-            let column = &table.columns[*index];
-            let value = Evaluator {
-                scope,
-                row: &combined,
-                correlation: None,
-            }
-            .eval(expr, Some(column.sql_type))?;
-            combined[*index] =
-                assign(value, column).map_err(|error| error.at_if_unplaced(expr.position))?;
-        }
-        combined.truncate(table.columns.len());
         let assigned: Vec<usize> = updates.iter().map(|(index, _)| *index).collect();
         crate::on_update_timestamps::stamp(table, &existing, &mut combined, &assigned)?;
         if let Some((firing, tables)) = firing.as_mut()
@@ -2598,7 +2826,11 @@ impl<'a> StoredRows<'a> {
                     Some(combined.as_slice()),
                 )?;
             }
-            return Ok(UpsertOutcome::Unchanged(combined));
+            return Ok(UpsertOutcome::Unchanged(UpsertedRow {
+                key: existing_key.to_vec(),
+                old: existing,
+                new: combined,
+            }));
         }
         check_not_null(table, &combined)?;
         if let Some(checks) = self.checks {
@@ -2648,7 +2880,11 @@ impl<'a> StoredRows<'a> {
                 Some(combined.as_slice()),
             )?;
         }
-        Ok(UpsertOutcome::Changed(combined))
+        Ok(UpsertOutcome::Changed(UpsertedRow {
+            key: new_key,
+            old: existing,
+            new: combined,
+        }))
     }
 
     pub(crate) fn insert(
@@ -3003,13 +3239,14 @@ pub(crate) fn returned_rows(
     items: &Option<Vec<SelectItem>>,
     scope: Scope<'_>,
     rows: &[Vec<Value>],
+    correlation: Option<&Correlation<'_>>,
 ) -> SqlResult<Option<ReturnedRows>> {
     let Some(projection) = returning(items, scope)? else {
         return Ok(None);
     };
     let mut projected = Vec::with_capacity(rows.len());
     for row in rows {
-        projected.push(projection.project(row)?);
+        projected.push(projection.project_reading(row, correlation)?);
     }
     Ok(Some((projection.columns, projected)))
 }
@@ -3177,10 +3414,18 @@ impl<'a> Projection<'a> {
     }
 
     fn project(&self, row: &[Value]) -> SqlResult<Vec<Value>> {
+        self.project_reading(row, self.correlation)
+    }
+
+    fn project_reading(
+        &self,
+        row: &[Value],
+        correlation: Option<&Correlation<'_>>,
+    ) -> SqlResult<Vec<Value>> {
         let evaluator = Evaluator {
             scope: self.scope,
             row,
-            correlation: self.correlation,
+            correlation,
         };
         let mut bytes = crate::memory::RowBytes::default();
         let mut output = Vec::with_capacity(self.items.len());
@@ -3876,9 +4121,9 @@ pub(crate) fn returning_columns(
         return crate::updatable_views::returning_columns(reader, tables, table, items);
     }
     let definition = tables.require(reader, &table.name)?;
-    let scope = scope_of(&definition, table);
     let items = crate::system_columns::inserted_returning(reader, &definition, items, false)?;
-    Ok(returning(&items, scope)?.map(|projection| projection.columns))
+    let sources = RowLayout::of(&definition, items.as_deref()).sources(&definition, label_of(&definition, table));
+    Ok(returning(&items, Scope::Many(&sources))?.map(|projection| projection.columns))
 }
 
 pub(crate) fn select(
@@ -5015,7 +5260,17 @@ pub(crate) fn update(
     tables: &mut TableCache,
     update: &Update,
 ) -> SqlResult<QueryResult> {
-    update_with_row_movement(writer, tables, update, None)
+    update_reading(writer, tables, update, RowsRead::AsStored)
+}
+
+/// [`update`] that looks for its rows and runs its subqueries on the rows `rows_read` tells.
+pub(crate) fn update_reading(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    update: &Update,
+    rows_read: RowsRead,
+) -> SqlResult<QueryResult> {
+    update_with_row_movement(writer, tables, update, None, rows_read)
 }
 
 pub(crate) fn update_with_row_movement(
@@ -5023,9 +5278,10 @@ pub(crate) fn update_with_row_movement(
     tables: &mut TableCache,
     update: &Update,
     moved: Option<&mut Vec<crate::partition_dml::MovedRow>>,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
     let check_appended = crate::row_security::has_new_row_check(update.returning.as_deref());
-    let result = update_rows(writer, tables, update, moved)?;
+    let result = update_rows(writer, tables, update, moved, rows_read)?;
     crate::row_security::checked_new_rows(result, &update.table.name.text, check_appended)
 }
 
@@ -5089,7 +5345,12 @@ pub(crate) fn update_rows(
     tables: &mut TableCache,
     update: &Update,
     moved: Option<&mut Vec<crate::partition_dml::MovedRow>>,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
+    if rows_read == RowsRead::AsStored && returning_mentions_subquery(&update.returning) {
+        let mut remembering = RememberingWrite::new(writer);
+        return update_rows(&mut remembering, tables, update, moved, RowsRead::BeforeStatement);
+    }
     let row_limit = crate::dml_row_limit::take();
     if row_limit.is_some()
         && (update.from.is_some()
@@ -5106,7 +5367,7 @@ pub(crate) fn update_rows(
         ));
     }
     if let Some(joined) = &update.from {
-        return crate::joined_dml::update(writer, tables, update, joined, moved);
+        return crate::joined_dml::update(writer, tables, update, joined, moved, rows_read);
     }
     if crate::updatable_views::is_view(writer, tables, &update.table)? {
         crate::partition_selection::refuse_on_unpartitioned(&update.table)?;
@@ -5118,12 +5379,19 @@ pub(crate) fn update_rows(
                 "UPDATE OR FAIL, OR IGNORE or OR REPLACE of a view without an INSTEAD OF trigger",
             ));
         }
-        return crate::updatable_views::update(writer, tables, update);
+        return crate::updatable_views::update(writer, tables, update, rows_read);
     }
     let written = update;
     let (prepared, subqueries) = if update_mentions_subquery(update) {
-        let (prepared, subqueries) =
-            with_subqueries_run(writer, tables, update, &update.table, false, update_exprs)?;
+        let image = BeforeStatement::of(&*writer);
+        let (prepared, subqueries) = with_subqueries_run(
+            image.reader(rows_read),
+            tables,
+            update,
+            &update.table,
+            update.returning.as_deref(),
+            update_exprs,
+        )?;
         (Some(prepared), Some(subqueries))
     } else {
         (None, None)
@@ -5146,7 +5414,7 @@ pub(crate) fn update_rows(
             Some(subqueries) if subqueries.is_correlated() => written,
             _ => update,
         };
-        return crate::partition_dml::update(writer, tables, update, &table, &members, moved);
+        return crate::partition_dml::update(writer, tables, update, &table, &members, moved, rows_read);
     }
     crate::partition_selection::refuse_on_unpartitioned(&update.table)?;
     if crate::sequences::mentions_nextval(&table) {
@@ -5160,30 +5428,9 @@ pub(crate) fn update_rows(
     let referenced = constraints::is_referenced(&table);
     let keep_old = !table.indexes.is_empty() || referenced || !table.foreign_keys.is_empty();
     let scope = scope_of(&table, &update.table);
-    let returns_old_values = crate::output_into::mentions_deleted(&update.returning);
-    let old_and_new = Sources {
-        list: vec![
-            Source {
-                table: &table,
-                label: update.table.alias.as_deref().unwrap_or(&table.name),
-                offset: 0,
-            },
-            Source {
-                table: &table,
-                label: crate::output_into::DELETED_LABEL,
-                offset: table.columns.len(),
-            },
-        ],
-        merged: Vec::new(),
-        out_of_reach: Vec::new(),
-        star: (0..table.columns.len()).collect(),
-        merged_names: Vec::new(),
-    };
-    let returning_scope = if returns_old_values {
-        Scope::Many(&old_and_new)
-    } else {
-        scope
-    };
+    let layout = RowLayout::of(&table, update.returning.as_deref());
+    let returning_sources = layout.sources(&table, label_of(&table, &update.table));
+    let returning = returning(&update.returning, Scope::Many(&returning_sources))?;
     let targets = updated_columns(&table, &update.assignments)?;
     for (_, value) in &update.assignments {
         if let InsertValue::Expr(expr) = value {
@@ -5194,26 +5441,29 @@ pub(crate) fn update_rows(
     check_updated_to_default(&table, &targets, &update.assignments)?;
     let mut firing =
         Firing::for_table(&mut *writer, tables, &table, TriggerEvent::Update, &targets)?;
-    let keep_old = keep_old || firing.is_some();
+    let keep_old = keep_old || firing.is_some() || layout.has_versions();
     if let Some(filter) = &update.filter {
         reject_aggregates(filter, "WHERE")?;
         check_columns(filter, scope)?;
     }
-    let (early, late) = split_row_filter(update.filter.as_ref());
-    let matched = matching_rows(writer, &table, scope, early.as_ref())?;
-    let mut changes: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::with_capacity(matched.len());
-    let mut old_rows = Vec::with_capacity(if keep_old { matched.len() } else { 0 });
-    let mut result_rows = Vec::new();
-    let columns = {
-        let reader: &dyn KeyValueRead = &*writer;
-        let correlation = subqueries
-            .as_ref()
-            .filter(|found| found.is_correlated())
-            .map(|found| found.correlation(reader));
-        let mut returning = returning(&update.returning, returning_scope)?;
-        if let Some(projection) = &mut returning {
-            projection.correlation = correlation.as_ref();
+    let (early, late) = split_row_filter(&table, update.filter.as_ref());
+    let reads_address = row_versions::mentions_address(
+        &table,
+        late.iter().chain(update.assignments.iter().filter_map(|(_, value)| match value {
+            InsertValue::Expr(expr) => Some(expr),
+            InsertValue::Default => None,
+        })),
+    );
+    let mut changes: Vec<(Vec<u8>, Vec<u8>, Vec<Value>)> = Vec::new();
+    let mut old_rows = Vec::new();
+    {
+        let image = BeforeStatement::of(&*writer);
+        let reader = image.reader(rows_read);
+        let mut matched = rows_to_change(reader, &table, scope, early.as_ref(), late.as_ref())?;
+        if rows_read == RowsRead::BeforeStatement {
+            matched.retain(|(key, _)| !image.has_changed(key));
         }
+        let correlation = repeated(subqueries.as_ref()).map(|found| found.correlation(reader));
         let mut taken = 0u64;
         let most = match row_limit {
             Some(crate::dml_row_limit::DmlRowLimit::Rows(rows)) => Some(rows),
@@ -5222,10 +5472,11 @@ pub(crate) fn update_rows(
                     None => matched.len(),
                     Some(late) => {
                         let mut passing = 0;
-                        for (_, row) in &matched {
+                        for (key, row) in &matched {
+                            let shown = row_versions::with_address(&table, key, row, reads_address);
                             let evaluator = Evaluator {
                                 scope,
-                                row,
+                                row: &shown,
                                 correlation: correlation.as_ref(),
                             };
                             if evaluator.boolean(late, "WHERE")? == Some(true) {
@@ -5240,9 +5491,10 @@ pub(crate) fn update_rows(
             None => None,
         };
         for (old_key, old_row) in matched {
+            let shown = row_versions::with_address(&table, &old_key, &old_row, reads_address);
             let evaluator = Evaluator {
                 scope,
-                row: &old_row,
+                row: &shown,
                 correlation: correlation.as_ref(),
             };
             if let Some(late) = &late
@@ -5276,41 +5528,24 @@ pub(crate) fn update_rows(
                 }
                 Err(error) => return Err(error),
             }
-            if let Some(projection) = &returning {
-                let projected = if returns_old_values {
-                    let mut both = new_row.clone();
-                    both.extend_from_slice(&old_row);
-                    projection.project(&both)?
-                } else {
-                    projection.project(&new_row)?
-                };
-                result_rows.push(projected);
-            }
             let new_key = if table.primary_key.is_empty() {
                 old_key.clone()
             } else {
                 row_key(&table, &new_row)
             };
+            drop(shown);
             if keep_old {
                 old_rows.push(old_row);
             }
             changes.push((old_key, new_key, new_row));
         }
-        returning.map(|projection| projection.columns)
-    };
+    }
     if let Some(firing) = firing.as_mut()
         && firing.has_before()
     {
         let mut kept_changes = Vec::with_capacity(changes.len());
         let mut kept_old = Vec::with_capacity(old_rows.len());
-        let mut kept_results = Vec::new();
-        let mut projected = std::mem::take(&mut result_rows).into_iter();
         for ((old_key, _, mut new_row), old_row) in changes.into_iter().zip(old_rows) {
-            let result_row = if columns.is_some() {
-                projected.next()
-            } else {
-                None
-            };
             if firing.before_row(writer, tables, Some(old_row.as_slice()), Some(&mut new_row))?
                 == RowOutcome::Skip
             {
@@ -5333,12 +5568,26 @@ pub(crate) fn update_rows(
             };
             kept_changes.push((old_key, new_key, new_row));
             kept_old.push(old_row);
-            kept_results.extend(result_row);
         }
         changes = kept_changes;
         old_rows = kept_old;
-        result_rows = kept_results;
     }
+    let mut result_rows = Vec::new();
+    if let Some(projection) = &returning {
+        let image = BeforeStatement::of(&*writer);
+        let correlation =
+            repeated(subqueries.as_ref()).map(|found| found.correlation(image.reader(rows_read)));
+        for (at, (_, new_key, new_row)) in changes.iter().enumerate() {
+            let shown = layout.row(
+                new_row,
+                || crate::system_columns::row_address(&table, new_key),
+                old_rows.get(at).map(Vec::as_slice),
+                Some(new_row),
+            );
+            result_rows.push(projection.project_reading(&shown, correlation.as_ref())?);
+        }
+    }
+    let columns = returning.map(|projection| projection.columns);
     let moved_count = match moved {
         Some(moved) => crate::partition_dml::move_out(
             writer,
@@ -5414,10 +5663,12 @@ pub(crate) type RowUpdate = (Vec<u8>, Vec<u8>, Vec<Value>);
 pub(crate) type ReturnedRows = (Vec<OutputColumn>, Vec<Vec<Value>>);
 
 struct Upsert<'u> {
-    updates: &'u [(usize, Expr)],
+    updates: &'u [(usize, InsertValue)],
     filter: Option<&'u Expr>,
     inserted: &'u [Value],
     existing_key: &'u [u8],
+    subqueries: Option<&'u crate::subquery::RowSubqueries>,
+    rows_read: RowsRead,
 }
 
 pub(crate) fn write_updated_rows(
@@ -5550,14 +5801,24 @@ pub(crate) fn delete(
     tables: &mut TableCache,
     delete: &Delete,
 ) -> SqlResult<QueryResult> {
+    delete_reading(writer, tables, delete, RowsRead::AsStored)
+}
+
+/// [`delete`] that looks for its rows and runs its subqueries on the rows `rows_read` tells.
+pub(crate) fn delete_reading(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    delete: &Delete,
+    rows_read: RowsRead,
+) -> SqlResult<QueryResult> {
     let row_limit = crate::dml_row_limit::take();
     if let Some(joined) = &delete.using {
         if row_limit.is_some() {
             return Err(SqlError::not_supported("TOP in a DELETE with FROM"));
         }
-        return crate::joined_dml::delete(writer, tables, delete, joined);
+        return crate::joined_dml::delete(writer, tables, delete, joined, rows_read);
     }
-    delete_matching(writer, tables, delete, true, row_limit)
+    delete_matching(writer, tables, delete, true, row_limit, rows_read)
 }
 
 pub(crate) fn delete_matching(
@@ -5566,7 +5827,19 @@ pub(crate) fn delete_matching(
     delete: &Delete,
     fires_triggers: bool,
     row_limit: Option<crate::dml_row_limit::DmlRowLimit>,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
+    if rows_read == RowsRead::AsStored && returning_mentions_subquery(&delete.returning) {
+        let mut remembering = RememberingWrite::new(writer);
+        return delete_matching(
+            &mut remembering,
+            tables,
+            delete,
+            fires_triggers,
+            row_limit,
+            RowsRead::BeforeStatement,
+        );
+    }
     if row_limit.is_some() && crate::updatable_views::is_view(writer, tables, &delete.table)? {
         return Err(SqlError::not_supported("TOP in a DELETE of a view"));
     }
@@ -5577,14 +5850,19 @@ pub(crate) fn delete_matching(
         {
             return Ok(result);
         }
-        return crate::updatable_views::delete(writer, tables, delete);
+        return crate::updatable_views::delete(writer, tables, delete, rows_read);
     }
     let written = delete;
-    let (prepared, subqueries) = if delete.filter.iter().any(crate::subquery::mentions_subquery)
-        || returning_mentions_subquery(&delete.returning)
-    {
-        let (prepared, subqueries) =
-            with_subqueries_run(writer, tables, delete, &delete.table, false, delete_exprs)?;
+    let (prepared, subqueries) = if delete_mentions_subquery(delete) {
+        let image = BeforeStatement::of(&*writer);
+        let (prepared, subqueries) = with_subqueries_run(
+            image.reader(rows_read),
+            tables,
+            delete,
+            &delete.table,
+            delete.returning.as_deref(),
+            delete_exprs,
+        )?;
         (Some(prepared), Some(subqueries))
     } else {
         (None, None)
@@ -5615,6 +5893,7 @@ pub(crate) fn delete_matching(
             &table,
             &members,
             fires_triggers,
+            rows_read,
         );
     }
     crate::partition_selection::refuse_on_unpartitioned(&delete.table)?;
@@ -5623,28 +5902,31 @@ pub(crate) fn delete_matching(
         reject_aggregates(filter, "WHERE")?;
         check_columns(filter, scope)?;
     }
-    let (early, late) = split_row_filter(delete.filter.as_ref());
-    let mut matched = matching_rows(writer, &table, scope, early.as_ref())?;
-    let mut result_rows = Vec::new();
-    let columns = {
-        let reader: &dyn KeyValueRead = &*writer;
-        let correlation = subqueries
-            .as_ref()
-            .filter(|found| found.is_correlated())
-            .map(|found| found.correlation(reader));
-        let mut returning = returning(&delete.returning, scope)?;
-        if let Some(projection) = &mut returning {
-            projection.correlation = correlation.as_ref();
+    let layout = RowLayout::of(&table, delete.returning.as_deref());
+    let returning_sources = layout.sources(&table, label_of(&table, &delete.table));
+    let returning = returning(&delete.returning, Scope::Many(&returning_sources))?;
+    let (early, late) = split_row_filter(&table, delete.filter.as_ref());
+    let reads_address = row_versions::mentions_address(&table, &late);
+    let mut matched = {
+        let image = BeforeStatement::of(&*writer);
+        let reader = image.reader(rows_read);
+        let mut matched = rows_to_change(reader, &table, scope, early.as_ref(), late.as_ref())?;
+        if rows_read == RowsRead::BeforeStatement {
+            matched.retain(|(key, _)| !image.has_changed(key));
         }
         if let Some(late) = &late {
+            let correlation = repeated(subqueries.as_ref()).map(|found| found.correlation(reader));
             let mut kept = Vec::with_capacity(matched.len());
             for (key, row) in matched {
+                let shown = row_versions::with_address(&table, &key, &row, reads_address);
                 let evaluator = Evaluator {
                     scope,
-                    row: &row,
+                    row: &shown,
                     correlation: correlation.as_ref(),
                 };
-                if evaluator.boolean(late, "WHERE")? == Some(true) {
+                let passes = evaluator.boolean(late, "WHERE")? == Some(true);
+                drop(shown);
+                if passes {
                     kept.push((key, row));
                 }
             }
@@ -5653,12 +5935,7 @@ pub(crate) fn delete_matching(
         if let Some(limit) = row_limit {
             matched.truncate(limit.of_usize(matched.len()));
         }
-        if let Some(projection) = &returning {
-            for (_, row) in &matched {
-                result_rows.push(projection.project(row)?);
-            }
-        }
-        returning.map(|projection| projection.columns)
+        matched
     };
     let mut firing = if fires_triggers {
         Firing::for_table(&mut *writer, tables, &table, TriggerEvent::Delete, &[])?
@@ -5669,23 +5946,30 @@ pub(crate) fn delete_matching(
         && firing.has_before()
     {
         let mut kept = Vec::with_capacity(matched.len());
-        let mut kept_results = Vec::new();
-        let mut projected = std::mem::take(&mut result_rows).into_iter();
         for (key, row) in matched {
-            let result_row = if columns.is_some() {
-                projected.next()
-            } else {
-                None
-            };
             if firing.before_row(writer, tables, Some(row.as_slice()), None)? == RowOutcome::Skip {
                 continue;
             }
             kept.push((key, row));
-            kept_results.extend(result_row);
         }
         matched = kept;
-        result_rows = kept_results;
     }
+    let mut result_rows = Vec::new();
+    if let Some(projection) = &returning {
+        let image = BeforeStatement::of(&*writer);
+        let correlation =
+            repeated(subqueries.as_ref()).map(|found| found.correlation(image.reader(rows_read)));
+        for (key, row) in &matched {
+            let shown = layout.row(
+                row,
+                || crate::system_columns::row_address(&table, key),
+                Some(row),
+                None,
+            );
+            result_rows.push(projection.project_reading(&shown, correlation.as_ref())?);
+        }
+    }
+    let columns = returning.map(|projection| projection.columns);
     let deleted: Vec<Vec<Value>> = match &firing {
         Some(_) => matched.iter().map(|(_, row)| row.clone()).collect(),
         None => Vec::new(),

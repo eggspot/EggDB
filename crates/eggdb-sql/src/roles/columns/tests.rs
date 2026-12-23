@@ -704,6 +704,14 @@ fn a_joined_update_needs_only_the_written_columns_and_select_on_what_it_reads() 
     );
     denied(
         &mut clerk,
+        "UPDATE staff SET name = 'x' FROM teams WHERE staff.id = teams.id RETURNING old.salary",
+    );
+    denied(
+        &mut clerk,
+        "UPDATE staff SET name = 'x' WHERE staff.id = 1 RETURNING new.salary",
+    );
+    denied(
+        &mut clerk,
         "DELETE FROM staff USING teams WHERE staff.id = teams.id",
     );
     let mut boss = as_role(&store, "boss");

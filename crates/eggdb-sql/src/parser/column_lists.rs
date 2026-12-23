@@ -151,23 +151,28 @@ impl Parser<'_> {
                 position,
             })
             .collect();
-        let label = Name {
-            text: SOURCE_LABEL.to_owned(),
-            position,
+        let source = self.derived_source(query.clone(), SOURCE_LABEL, column_names);
+        let mut select = merge::every_column_of(source, position);
+        select.items = vec![row_of(values, position)];
+        *query = Query::of_select(select, position);
+        Ok(())
+    }
+
+    /// `query` as a table named `label` whose columns are `column_names`.
+    pub(super) fn derived_source(&self, query: Query, label: &str, column_names: Vec<Name>) -> TableReference {
+        let name = Name {
+            text: label.to_owned(),
+            position: query.position,
         };
-        let inner = query.clone();
-        let mut source = TableReference::named(label, Some(SOURCE_LABEL.to_owned()));
+        let mut source = TableReference::named(name, Some(label.to_owned()));
         source.derived = Some(Box::new(DerivedTable {
-            query: inner,
+            query,
             column_names,
             dialect: self.dialect,
             lateral: false,
             hierarchy: None,
             barrier: false,
         }));
-        let mut select = merge::every_column_of(source, position);
-        select.items = vec![row_of(values, position)];
-        *query = Query::of_select(select, position);
-        Ok(())
+        source
     }
 }

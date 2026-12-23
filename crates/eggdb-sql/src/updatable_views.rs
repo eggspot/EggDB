@@ -1,6 +1,6 @@
 use crate::ast::{
-    Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, JoinCondition, Name, OnDuplicate,
-    Query, SelectItem, SetExpr, TableReference, Update,
+    ConflictTarget, Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, Name, OnDuplicate,
+    SelectItem, SetExpr, TableReference, Update,
 };
 use crate::encoding::{CheckOption, ViewDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -8,6 +8,8 @@ use crate::eval::children_mut;
 use crate::execute::{self, Relation, TableCache};
 use crate::schemas::{base_name, display};
 use crate::session::{OutputColumn, QueryResult};
+use crate::row_versions::{is_version, needs_qualifier, relabelled};
+use crate::statement_image::RowsRead;
 use crate::store::{KeyValueRead, KeyValueWrite};
 use crate::types::Value;
 
@@ -176,6 +178,22 @@ fn column_expr(label: &str, name: &str, position: usize) -> Expr {
     }
 }
 
+/// `expr` of a view with its columns named by `label`, the table the view selects from.
+fn qualified(mut expr: Expr, label: &str) -> Expr {
+    fn qualify(expr: &mut Expr, label: &str) {
+        if let ExprKind::Column { qualifier, .. } = &mut expr.kind
+            && qualifier.is_none()
+        {
+            *qualifier = Some(label.to_owned());
+        }
+        for child in children_mut(expr) {
+            qualify(child, label);
+        }
+    }
+    qualify(&mut expr, label);
+    expr
+}
+
 fn view_level(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -284,7 +302,7 @@ fn view_level(
                     .iter()
                     .map(|name| column_expr(&base_label, name, position)),
             ),
-            SelectItem::Expr { expr, .. } => outputs.push(expr.clone()),
+            SelectItem::Expr { expr, .. } => outputs.push(qualified(expr.clone(), &base_label)),
         }
     }
     let columns = view
@@ -293,6 +311,7 @@ fn view_level(
         .zip(outputs)
         .map(|(column, expr)| (column.name.clone(), expr))
         .collect();
+    let condition = select.filter.clone().map(|filter| qualified(filter, &base_label));
     Ok(Level {
         view: view.name.clone(),
         label,
@@ -302,7 +321,7 @@ fn view_level(
         },
         base_label,
         columns,
-        condition: select.filter.clone(),
+        condition,
         check: view.check_option,
         invoker: view.security_invoker,
     })
@@ -355,107 +374,177 @@ fn updatable_column(expr: &Expr, base_label: &str) -> Option<String> {
     }
 }
 
-fn names_level_column<'l>(expr: &Expr, level: &'l Level, qualified_only: bool) -> Option<&'l Expr> {
-    let ExprKind::Column { qualifier, name } = &expr.kind else {
-        return None;
-    };
-    let named = match qualifier.as_deref() {
-        Some(qualifier) => qualifier == level.label,
-        None => !qualified_only,
-    };
-    if !named {
-        return None;
-    }
-    level
-        .columns
-        .iter()
-        .find(|(column, _)| column == name)
-        .map(|(_, base)| base)
+/// `base` with every column of its table replaced by what `replacement` makes of its name.
+fn with_base_columns(base: &Expr, level: &Level, replacement: &dyn Fn(&str, usize) -> Expr) -> Expr {
+    let mut replaced = base.clone();
+    crate::expression_walk::replace(&mut replaced, &mut |part| match &part.kind {
+        ExprKind::Column {
+            qualifier: Some(qualifier),
+            name,
+        } if *qualifier == level.base_label => Some(replacement(name, part.position)),
+        _ => None,
+    });
+    replaced
 }
 
-fn map_qualified(expr: &mut Expr, level: &Level) -> SqlResult<()> {
-    if let Some(base) = names_level_column(expr, level, true) {
-        let position = expr.position;
-        *expr = base.clone();
-        expr.position = position;
-        return Ok(());
+/// The column of `ON DUPLICATE KEY UPDATE`'s `VALUES(column)`, which `excluded.column` also
+/// becomes: the value proposed for insertion.
+fn proposed_column(expr: &Expr) -> Option<&str> {
+    match &expr.kind {
+        ExprKind::Function { name, arguments } if name == "values" => match arguments.as_slice() {
+            [
+                Expr {
+                    kind: ExprKind::Column { name, .. },
+                    ..
+                },
+            ] => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn proposed(name: &str, position: usize) -> Expr {
+    let column = Expr {
+        kind: ExprKind::Column {
+            qualifier: None,
+            name: name.to_owned(),
+        },
+        position,
+    };
+    Expr {
+        kind: ExprKind::Function {
+            name: "values".to_owned(),
+            arguments: vec![column],
+        },
+        position,
+    }
+}
+
+/// What `expr` stands for in the relation `level` selects from, when it names a column of the
+/// view: of its row, or of the row before the change, after it or proposed for insertion.
+fn base_expression(expr: &Expr, level: &Level, qualified_only: bool) -> Option<Expr> {
+    let base_of = |name: &str| {
+        level
+            .columns
+            .iter()
+            .find(|(column, _)| column == name)
+            .map(|(_, base)| base)
+    };
+    let mut base = match (&expr.kind, proposed_column(expr)) {
+        (_, Some(name)) => with_base_columns(base_of(name)?, level, &proposed),
+        (ExprKind::Column { qualifier: None, name }, _) if !qualified_only => base_of(name)?.clone(),
+        (
+            ExprKind::Column {
+                qualifier: Some(qualifier),
+                name,
+            },
+            _,
+        ) if *qualifier == level.label => base_of(name)?.clone(),
+        (
+            ExprKind::Column {
+                qualifier: Some(qualifier),
+                name,
+            },
+            _,
+        ) if needs_qualifier(qualifier) => under_label(base_of(name)?, level, qualifier),
+        _ => return None,
+    };
+    base.position = expr.position;
+    Some(base)
+}
+
+/// `base` with the columns of its table read from the version of the row `label` names.
+fn under_label(base: &Expr, level: &Level, label: &str) -> Expr {
+    let mut replaced = base.clone();
+    crate::expression_walk::replace(&mut replaced, &mut |part| relabelled(part, &level.base_label, label));
+    replaced
+}
+
+fn map(expr: &mut Expr, level: &Level) {
+    if let Some(base) = base_expression(expr, level, false) {
+        *expr = base;
+        return;
     }
     if let ExprKind::Subquery(subquery) = &mut expr.kind {
-        map_in_query(&mut subquery.query, level)?;
+        crate::expression_walk::replace_in_query(&mut subquery.query, &mut |part| {
+            base_expression(part, level, true)
+        });
     }
     for child in children_mut(expr) {
-        map_qualified(child, level)?;
-    }
-    Ok(())
-}
-
-fn map_in_body(body: &mut SetExpr, level: &Level) -> SqlResult<()> {
-    match body {
-        SetExpr::Select(select) => {
-            if let Some(from) = &mut select.from {
-                for reference in std::iter::once(&mut from.first)
-                    .chain(from.joins.iter_mut().map(|join| &mut join.table))
-                {
-                    if let Some(derived) = &mut reference.derived {
-                        map_in_query(&mut derived.query, level)?;
-                    }
-                }
-                for join in &mut from.joins {
-                    if let JoinCondition::On(on) = &mut join.condition {
-                        map_qualified(on, level)?;
-                    }
-                }
-            }
-            for item in &mut select.items {
-                if let SelectItem::Expr { expr, .. } = item {
-                    map_qualified(expr, level)?;
-                }
-            }
-            let rest = select
-                .filter
-                .iter_mut()
-                .chain(select.group_by.iter_mut())
-                .chain(select.having.iter_mut())
-                .chain(select.distinct_on.iter_mut())
-                .chain(select.order_by.iter_mut().map(|item| &mut item.expr));
-            for expr in rest {
-                map_qualified(expr, level)?;
-            }
-            Ok(())
-        }
-        SetExpr::Operation(operation) => {
-            map_in_body(&mut operation.left, level)?;
-            map_in_body(&mut operation.right, level)
-        }
-        SetExpr::Query(query) => map_in_query(query, level),
+        map(child, level);
     }
 }
 
-fn map_in_query(query: &mut Query, level: &Level) -> SqlResult<()> {
-    for table in &mut query.with {
-        map_in_query(&mut table.query, level)?;
-    }
-    map_in_body(&mut query.body, level)
+fn mapped(mut expr: Expr, level: &Level) -> Expr {
+    map(&mut expr, level);
+    expr
 }
 
-fn mapped(expr: &Expr, level: &Level) -> SqlResult<Expr> {
-    if let Some(base) = names_level_column(expr, level, false) {
-        let mut replaced = base.clone();
-        replaced.position = expr.position;
-        return Ok(replaced);
-    }
-    let rebuilt = crate::aggregate::rebuild(expr, &mut |child| mapped(child, level))?;
-    let position = rebuilt.position;
-    match rebuilt.kind {
-        ExprKind::Subquery(mut subquery) => {
-            map_in_query(&mut subquery.query, level)?;
-            Ok(Expr {
-                kind: ExprKind::Subquery(subquery),
-                position,
-            })
+/// The assignments to columns of the view as assignments to columns of its base relation.
+fn mapped_assignments(
+    assignments: Vec<(Name, InsertValue)>,
+    level: &Level,
+) -> SqlResult<Vec<(Name, InsertValue)>> {
+    assignments
+        .into_iter()
+        .map(|(name, value)| {
+            let base = base_column(&name, level, "update")?;
+            let value = match value {
+                InsertValue::Expr(expr) => InsertValue::Expr(mapped(expr, level)),
+                InsertValue::Default => InsertValue::Default,
+            };
+            Ok((base, value))
+        })
+        .collect()
+}
+
+/// The column of the base relation that the view's column `name` shows.
+fn base_column(name: &Name, level: &Level, verb: &str) -> SqlResult<Name> {
+    let (_, column) = level
+        .columns
+        .iter()
+        .find(|(column, _)| *column == name.text)
+        .ok_or_else(|| missing_column(&name.text, &level.view, name.position))?;
+    let text = updatable_column(column, &level.base_label)
+        .ok_or_else(|| not_updatable_column(verb, &name.text, &level.view, name.position))?;
+    Ok(Name {
+        text,
+        position: name.position,
+    })
+}
+
+fn mapped_conflict_target(target: ConflictTarget, level: &Level) -> SqlResult<ConflictTarget> {
+    let ConflictTarget::Inferred {
+        columns,
+        expressions,
+        predicate,
+    } = target
+    else {
+        return Ok(target);
+    };
+    let mut inferred_columns = Vec::with_capacity(columns.len());
+    let mut inferred_expressions = Vec::with_capacity(expressions.len());
+    for column in columns {
+        let (_, base) = level
+            .columns
+            .iter()
+            .find(|(name, _)| *name == column.text)
+            .ok_or_else(|| missing_column(&column.text, &level.view, column.position))?;
+        match updatable_column(base, &level.base_label) {
+            Some(text) => inferred_columns.push(Name {
+                text,
+                position: column.position,
+            }),
+            None => inferred_expressions.push(base.clone()),
         }
-        kind => Ok(Expr { kind, position }),
     }
+    inferred_expressions.extend(expressions.into_iter().map(|expr| mapped(expr, level)));
+    Ok(ConflictTarget::Inferred {
+        columns: inferred_columns,
+        expressions: inferred_expressions,
+        predicate: predicate.map(|predicate| mapped(predicate, level)),
+    })
 }
 
 fn conjoined(left: Option<Expr>, right: Option<Expr>) -> Option<Expr> {
@@ -471,13 +560,8 @@ fn conjoined(left: Option<Expr>, right: Option<Expr>) -> Option<Expr> {
     }
 }
 
-fn mapped_returning(
-    returning: Option<Vec<SelectItem>>,
-    level: &Level,
-) -> SqlResult<Option<Vec<SelectItem>>> {
-    let Some(items) = returning else {
-        return Ok(None);
-    };
+fn mapped_returning(returning: Option<Vec<SelectItem>>, level: &Level) -> Option<Vec<SelectItem>> {
+    let items = returning?;
     let mut mapped_items = Vec::with_capacity(items.len());
     for item in items {
         match item {
@@ -486,10 +570,14 @@ fn mapped_returning(
                 position,
             } if qualifier
                 .as_deref()
-                .is_none_or(|qualifier| qualifier == level.label) =>
+                .is_none_or(|qualifier| qualifier == level.label || is_version(qualifier)) =>
             {
+                let version = qualifier.as_deref().filter(|qualifier| is_version(qualifier));
                 for (name, base) in &level.columns {
-                    let mut expr = base.clone();
+                    let mut expr = match version {
+                        Some(label) => under_label(base, level, label),
+                        None => base.clone(),
+                    };
                     expr.position = position;
                     mapped_items.push(SelectItem::Expr {
                         expr,
@@ -500,14 +588,14 @@ fn mapped_returning(
             SelectItem::Expr { expr, alias } => {
                 let alias = alias.or_else(|| Some(crate::eval::output_name(&expr)));
                 mapped_items.push(SelectItem::Expr {
-                    expr: mapped(&expr, level)?,
+                    expr: mapped(expr, level),
                     alias,
                 });
             }
             other => mapped_items.push(other),
         }
     }
-    Ok(Some(mapped_items))
+    Some(mapped_items)
 }
 
 struct Checks {
@@ -523,19 +611,16 @@ impl Checks {
         }
     }
 
-    fn descend(&mut self, level: &Level) -> SqlResult<()> {
-        self.conditions = self
-            .conditions
-            .iter()
-            .map(|condition| mapped(condition, level))
-            .collect::<SqlResult<_>>()?;
+    fn descend(&mut self, level: &Level) {
+        for condition in &mut self.conditions {
+            map(condition, level);
+        }
         if (level.check.is_some() || self.cascading)
             && let Some(condition) = &level.condition
         {
             self.conditions.push(condition.clone());
         }
         self.cascading |= level.check == Some(CheckOption::Cascaded);
-        Ok(())
     }
 
     fn condition(self) -> Option<Expr> {
@@ -592,52 +677,48 @@ fn first_view(levels: &[Level]) -> String {
         .map_or_else(String::new, |level| level.view.clone())
 }
 
+/// Tells assignments to a part of a column the types of `table`'s columns.
+fn type_parts(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    table: &TableReference,
+    assignments: &mut [(Name, InsertValue)],
+) -> SqlResult<()> {
+    let parts = crate::assigned_parts::parts_among(assignments.iter_mut().map(|(name, value)| (&*name, value)));
+    if parts.is_empty() {
+        return Ok(());
+    }
+    if let Some(definition) = tables.table(reader, &table.name.text)? {
+        crate::assigned_parts::give_types(parts, &|column| {
+            let index = definition.column_index(column)?;
+            definition.columns.get(index).map(|column| column.sql_type)
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn update(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     update: &Update,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
     let levels = chain(writer, tables, &update.table, "update")?;
     let mut statement = update.clone();
     let user_returning = statement.returning.is_some();
     let mut checks = Checks::new();
     for level in &levels {
-        let mut assignments = Vec::with_capacity(statement.assignments.len());
-        for (name, value) in std::mem::take(&mut statement.assignments) {
-            let (_, column) = level
-                .columns
-                .iter()
-                .find(|(column, _)| *column == name.text)
-                .ok_or_else(|| missing_column(&name.text, &level.view, name.position))?;
-            let base = updatable_column(column, &level.base_label).ok_or_else(|| {
-                not_updatable_column("update", &name.text, &level.view, name.position)
-            })?;
-            let value = match value {
-                InsertValue::Expr(expr) => InsertValue::Expr(mapped(&expr, level)?),
-                InsertValue::Default => InsertValue::Default,
-            };
-            assignments.push((
-                Name {
-                    text: base,
-                    position: name.position,
-                },
-                value,
-            ));
-        }
-        statement.assignments = assignments;
-        let filter = statement
-            .filter
-            .take()
-            .map(|filter| mapped(&filter, level))
-            .transpose()?;
+        statement.assignments = mapped_assignments(std::mem::take(&mut statement.assignments), level)?;
+        let filter = statement.filter.take().map(|filter| mapped(filter, level));
         statement.filter = conjoined(filter, level.condition.clone());
-        statement.returning = mapped_returning(statement.returning.take(), level)?;
-        checks.descend(level)?;
+        statement.returning = mapped_returning(statement.returning.take(), level);
+        checks.descend(level);
         statement.table = level.base.clone();
     }
+    type_parts(&*writer, tables, &statement.table, &mut statement.assignments)?;
     let check = checks.condition();
     with_check(&mut statement.returning, check.as_ref());
-    let result = execute::update(writer, tables, &statement)?;
+    let result = execute::update_reading(writer, tables, &statement, rows_read)?;
     checked(
         result,
         check.is_some(),
@@ -657,14 +738,9 @@ pub(crate) fn insert(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     insert: &Insert,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
     let levels = chain(writer, tables, &insert.table, "insert into")?;
-    if !matches!(insert.on_duplicate, OnDuplicate::Fail) {
-        return Err(SqlError::not_supported(
-            "an INSERT into a view that resolves conflicts is not supported yet",
-        )
-        .at(insert.table.name.position));
-    }
     let mut statement = insert.clone();
     let user_returning = statement.returning.is_some();
     let defaults_only = matches!(statement.source, InsertSource::DefaultValues);
@@ -687,30 +763,30 @@ pub(crate) fn insert(
                         .collect()
                 }
             };
-            let mut base_columns = Vec::with_capacity(listed.len());
-            for name in listed {
-                let (_, column) = level
-                    .columns
-                    .iter()
-                    .find(|(column, _)| *column == name.text)
-                    .ok_or_else(|| missing_column(&name.text, &level.view, name.position))?;
-                let base = updatable_column(column, &level.base_label).ok_or_else(|| {
-                    not_updatable_column("insert into", &name.text, &level.view, name.position)
-                })?;
-                base_columns.push(Name {
-                    text: base,
-                    position: name.position,
-                });
-            }
-            statement.columns = Some(base_columns);
+            let base_columns = listed.iter().map(|name| base_column(name, level, "insert into"));
+            statement.columns = Some(base_columns.collect::<SqlResult<_>>()?);
         }
-        statement.returning = mapped_returning(statement.returning.take(), level)?;
-        checks.descend(level)?;
+        if let OnDuplicate::Update(assignments, filter) = &mut statement.on_duplicate {
+            *assignments = mapped_assignments(std::mem::take(assignments), level)?;
+            if let Some(filter) = filter {
+                map(filter, level);
+            }
+        }
+        statement.conflict_target = statement
+            .conflict_target
+            .take()
+            .map(|target| mapped_conflict_target(target, level))
+            .transpose()?;
+        statement.returning = mapped_returning(statement.returning.take(), level);
+        checks.descend(level);
         statement.table = level.base.clone();
+    }
+    if let OnDuplicate::Update(assignments, _) = &mut statement.on_duplicate {
+        type_parts(&*writer, tables, &statement.table, assignments)?;
     }
     let check = checks.condition();
     with_check(&mut statement.returning, check.as_ref());
-    let result = execute::insert(writer, tables, &statement)?;
+    let result = execute::insert_reading(writer, tables, &statement, rows_read)?;
     checked(
         result,
         check.is_some(),
@@ -723,20 +799,17 @@ pub(crate) fn delete(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     delete: &Delete,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
     let levels = chain(writer, tables, &delete.table, "delete from")?;
     let mut statement = delete.clone();
     for level in &levels {
-        let filter = statement
-            .filter
-            .take()
-            .map(|filter| mapped(&filter, level))
-            .transpose()?;
+        let filter = statement.filter.take().map(|filter| mapped(filter, level));
         statement.filter = conjoined(filter, level.condition.clone());
-        statement.returning = mapped_returning(statement.returning.take(), level)?;
+        statement.returning = mapped_returning(statement.returning.take(), level);
         statement.table = level.base.clone();
     }
-    execute::delete(writer, tables, &statement)
+    execute::delete_reading(writer, tables, &statement, rows_read)
 }
 
 pub(crate) fn returning_columns(
@@ -749,7 +822,7 @@ pub(crate) fn returning_columns(
     let mut returning = items.clone();
     let mut table = target.clone();
     for level in &levels {
-        returning = mapped_returning(returning, level)?;
+        returning = mapped_returning(returning, level);
         table = level.base.clone();
     }
     execute::returning_columns(reader, tables, &table, &returning)

@@ -67,7 +67,7 @@ fn null_key() -> SqlError {
     )
 }
 
-fn leaf(value: Json) -> Node {
+pub(crate) fn leaf(value: Json) -> Node {
     Node {
         value,
         start: 0,
@@ -307,7 +307,7 @@ fn document(value: &Value, binary: bool) -> Option<SqlResult<Document>> {
     }))
 }
 
-fn jsonb_tree(value: &Value) -> Option<SqlResult<Json>> {
+pub(crate) fn jsonb_tree(value: &Value) -> Option<SqlResult<Json>> {
     Some(document(value, true)?.map(|document| document.root.value))
 }
 
@@ -546,7 +546,7 @@ fn pretty(value: &Json, depth: usize, out: &mut String) -> SqlResult<()> {
     crate::memory::check_value_bytes(out.len())
 }
 
-fn jsonb_value(tree: &Json) -> SqlResult<Value> {
+pub(crate) fn jsonb_value(tree: &Json) -> SqlResult<Value> {
     json::normalized_value(tree).map(Value::Jsonb)
 }
 
@@ -1336,6 +1336,16 @@ fn marked(expr: &mut Expr, labels: &[String]) {
     }
 }
 
+/// Marks each of `labels` that a function of `items` takes as an argument by itself as that
+/// table's whole row.
+pub(crate) fn mark_whole_rows(items: &mut [SelectItem], labels: &[String]) {
+    for item in items {
+        if let SelectItem::Expr { expr, .. } = item {
+            marked(expr, labels);
+        }
+    }
+}
+
 pub(crate) fn with_whole_rows(
     mut items: Vec<SelectItem>,
     from: Option<&FromClause>,
@@ -1344,11 +1354,7 @@ pub(crate) fn with_whole_rows(
         return items;
     };
     let labels = labels(from);
-    for item in &mut items {
-        if let SelectItem::Expr { expr, .. } = item {
-            marked(expr, &labels);
-        }
-    }
+    mark_whole_rows(&mut items, &labels);
     items
 }
 

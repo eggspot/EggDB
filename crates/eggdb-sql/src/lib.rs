@@ -42,6 +42,7 @@ pub mod multi_primary;
 pub mod placement;
 pub mod sync_tables;
 mod citext;
+mod assigned_parts;
 mod assigned_rows;
 mod column_privileges;
 mod comments;
@@ -70,6 +71,7 @@ mod enums;
 mod error;
 mod event_triggers;
 mod eval;
+mod expression_walk;
 mod execute;
 mod explain;
 mod foreign;
@@ -259,6 +261,7 @@ mod routines;
 mod row_security;
 mod row_stream;
 mod row_values;
+mod row_versions;
 mod schema;
 mod schemas;
 mod search_cycle;
@@ -302,6 +305,7 @@ mod xsd;
 mod standards;
 pub mod statement_statistics;
 mod standards_build;
+mod statement_image;
 mod statistical_aggregates;
 mod column_statistics;
 mod statistics;
@@ -401,6 +405,8 @@ mod index_tests;
 mod index_expression_tests;
 #[cfg(test)]
 mod view_option_tests;
+#[cfg(test)]
+mod changed_rows_tests;
 #[cfg(test)]
 mod column_list_tests;
 #[cfg(test)]
@@ -576,7 +582,7 @@ pub use session::switchover::set_switchover_hook;
 pub use session::shard_move::{set_database_move_hook, set_shard_move_hook, set_tenant_move_hook};
 pub use attached::{AttachReader, set_attach_reader};
 pub use store::{
-    ConcurrentIsolation, ConcurrentWrite, PreparedTransactionInfo, EntryVisitor, KeyValueRead, KeyValueStore, KeyValueWrite, PageLookups, CacheSummary, ScanDirection,
+    ChangedKeys, ConcurrentIsolation, ConcurrentWrite, PreparedTransactionInfo, EntryVisitor, KeyValueRead, KeyValueStore, KeyValueWrite, PageLookups, CacheSummary, ScanDirection,
     SnapshotHandle, StoreBackup, StoreCompaction, StoreFailure,
 };
 pub use time_zones::TimeZone;

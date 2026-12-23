@@ -152,7 +152,7 @@ fn bound_output_column(
                 *qualifier = target.map(str::to_owned);
             }
             Some("deleted") if statement == OutputStatement::Update => {
-                *qualifier = Some(crate::output_into::DELETED_LABEL.to_owned());
+                *qualifier = Some(crate::row_versions::OLD_LABEL.to_owned());
             }
             Some("deleted") => {
                 return Err(not_supported("OUTPUT deleted. here").at(expr.position));
@@ -186,7 +186,7 @@ pub(super) fn bound_output(
                     *qualifier = target.map(str::to_owned);
                 }
                 Some("deleted") if statement == OutputStatement::Update => {
-                    *qualifier = Some(crate::output_into::DELETED_LABEL.to_owned());
+                    *qualifier = Some(crate::row_versions::OLD_LABEL.to_owned());
                 }
                 Some("deleted") => {
                     return Err(not_supported("OUTPUT deleted. here").at(*position));

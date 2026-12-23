@@ -1,4 +1,6 @@
 mod asof;
+mod assigned_parts;
+mod returning;
 mod pg_objects;
 mod two_phase;
 mod vacuum;
@@ -391,10 +393,12 @@ fn time_ordered_pick(name: Name, arguments: Vec<Expr>) -> Expr {
     }
 }
 
-const INTERNAL_FUNCTIONS: [&str; 43] = [
+const INTERNAL_FUNCTIONS: [&str; 45] = [
     crate::merge::MERGE_ACTION,
     crate::assigned_rows::ASSIGNED_FIELD,
     crate::assigned_rows::ROW_OF_VALUES,
+    crate::assigned_parts::ASSIGNED_PART,
+    crate::assigned_parts::ASSIGNED_STEP,
     crate::grouping_sets::EVERY_PLAIN_ITEM,
     crate::row_values::ROW_ORDERING,
     crate::row_values::ROW_MEMBERSHIP,
@@ -3721,11 +3725,11 @@ impl<'t> Parser<'t> {
                 self.table_reference()?
             }
         };
-        let columns = if self.peek_kind() == &TokenKind::LeftParen
+        let listed = if self.peek_kind() == &TokenKind::LeftParen
             && !self.is_word_at(1, "select")
             && !self.is_word_at(1, "values")
         {
-            Some(self.name_list()?)
+            Some(self.listed_columns()?)
         } else {
             None
         };
@@ -3783,12 +3787,19 @@ impl<'t> Parser<'t> {
         } else {
             return Err(self.unexpected());
         };
+        let (columns, source) = match listed {
+            Some(listed) => {
+                let (columns, source) = self.inserted_columns(listed, source)?;
+                (Some(columns), source)
+            }
+            None => (None, source),
+        };
         if self.mysql() && self.is_word("on") {
             on_duplicate = self.on_duplicate_key_update(on_duplicate)?;
         }
         let mut conflict_target = None;
         if (self.sqlite() || self.postgresql()) && self.is_word("on") {
-            (on_duplicate, conflict_target) = self.sqlite_upsert()?;
+            (on_duplicate, conflict_target) = self.sqlite_upsert(&table)?;
         }
         if self.is_word("on") {
             return Err(self.not_supported("ON CONFLICT"));
@@ -3798,7 +3809,7 @@ impl<'t> Parser<'t> {
         } else if output.is_some() {
             output
         } else {
-            self.returning()?
+            self.returning(&table, Vec::new())?
         };
         let statement = Statement::Insert(Insert {
             table,
@@ -3825,14 +3836,6 @@ impl<'t> Parser<'t> {
         }
     }
 
-    fn returning(&mut self) -> SqlResult<Option<Vec<SelectItem>>> {
-        if !self.sqlserver() && self.take_word("returning") {
-            Ok(Some(self.select_items()?))
-        } else {
-            Ok(None)
-        }
-    }
-
     fn update(&mut self) -> SqlResult<Statement> {
         self.at += 1;
         let conflict_resolution = if self.sqlite() && self.take_word("or") {
@@ -3856,14 +3859,11 @@ impl<'t> Parser<'t> {
                 break;
             }
             let column = self.written_column()?;
-            if self.peek_kind() == &TokenKind::Dot || self.peek_kind() == &TokenKind::LeftBracket {
-                return Err(self.not_supported("assigning to a field or element"));
+            let assigned = assignments.len();
+            self.assignment_to(column.column.clone(), &table, &mut assignments)?;
+            if assignments.len() > assigned {
+                written.push(column);
             }
-            if !self.take_operator("=") {
-                return Err(self.unexpected());
-            }
-            assignments.push((column.column.clone(), self.insert_value()?));
-            written.push(column);
             if !self.take(&TokenKind::Comma) {
                 break;
             }
@@ -3896,7 +3896,10 @@ impl<'t> Parser<'t> {
                 )?),
                 clause.into,
             ),
-            None => (self.returning()?, None),
+            None => {
+                let others = from.as_ref().map(|joined| returning::labels_in(&joined.tables));
+                (self.returning(&table, others.unwrap_or_default())?, None)
+            }
         };
         let statement = Statement::Update(Update {
             table,
@@ -3956,7 +3959,10 @@ impl<'t> Parser<'t> {
                 )?),
                 clause.into,
             ),
-            None => (self.returning()?, None),
+            None => {
+                let others = using.as_ref().map(|joined| returning::labels_in(&joined.tables));
+                (self.returning(&table, others.unwrap_or_default())?, None)
+            }
         };
         let statement = Statement::Delete(Delete {
             table,

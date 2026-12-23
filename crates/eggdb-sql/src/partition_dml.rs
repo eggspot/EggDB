@@ -14,6 +14,7 @@ use crate::execute::{self, RowUpdate, TableCache};
 use crate::partition_selection::SelectedPartitions;
 use crate::partitions::{PartitionCatalog, Partitioned};
 use crate::session::QueryResult;
+use crate::statement_image::{RememberingWrite, RowsRead};
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::triggers::{RoutedStatement, TriggerEvent};
 use crate::types::{Conversion, Value, convert};
@@ -124,10 +125,14 @@ fn own_columns(
             items.push(item.clone());
             continue;
         };
-        if qualifier.as_ref().is_some_and(|name| *name != label) {
+        let version = qualifier
+            .as_ref()
+            .filter(|name| crate::row_versions::is_version(name));
+        if version.is_none() && qualifier.as_ref().is_some_and(|name| *name != label) {
             items.push(item.clone());
             continue;
         }
+        let read_from = version.unwrap_or(&label);
         items.extend(
             table
                 .columns
@@ -136,7 +141,7 @@ fn own_columns(
                 .map(|column| SelectItem::Expr {
                     expr: Expr {
                         kind: ExprKind::Column {
-                            qualifier: Some(label.clone()),
+                            qualifier: Some(read_from.clone()),
                             name: column.name.clone(),
                         },
                         position: *position,
@@ -646,6 +651,7 @@ pub(crate) fn insert(
     insert: &Insert,
     table: &TableDefinition,
     partitioned: &Partitioned,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
     let mut refreshed: Option<Partitioned> = None;
     let every = crate::partitions::catalog(writer, tables)?.descendants_of(&table.name);
@@ -668,7 +674,7 @@ pub(crate) fn insert(
     };
     loop {
         let routing = refreshed.as_ref().unwrap_or(partitioned);
-        let key = match insert_routed(writer, tables, insert, table, routing)? {
+        let key = match insert_routed(writer, tables, insert, table, routing, rows_read)? {
             Routed::Done(result) => {
                 if let Some(updating) = updating {
                     updating.finish();
@@ -716,6 +722,7 @@ fn insert_routed(
     insert: &Insert,
     table: &TableDefinition,
     partitioned: &Partitioned,
+    rows_read: RowsRead,
 ) -> SqlResult<Routed> {
     let targets = match &insert.columns {
         Some(names) => execute::target_columns(table, names)?,
@@ -860,7 +867,7 @@ fn insert_routed(
             keeps_changes_on_conflict: insert.keeps_changes_on_conflict,
             overriding: insert.overriding,
         };
-        merged.add(execute::insert_rows(writer, tables, &routed)?);
+        merged.add(execute::insert_rows(writer, tables, &routed, rows_read)?);
     }
     let mut result = merged.finish("INSERT 0 0", || {
         let target = reference_to(&table.name, &insert.table);
@@ -915,7 +922,13 @@ pub(crate) fn update(
     table: &TableDefinition,
     members: &Members,
     moved: Option<&mut Vec<MovedRow>>,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
+    if rows_read == RowsRead::AsStored && (update.from.is_some() || execute::update_mentions_subquery(update)) {
+        let mut remembering = RememberingWrite::new(writer);
+        let rows_read = RowsRead::BeforeStatement;
+        return self::update(&mut remembering, tables, update, table, members, moved, rows_read);
+    }
     let updated = execute::updated_columns(table, &update.assignments)?;
     let routed = RoutedStatement::open(
         writer,
@@ -950,7 +963,7 @@ pub(crate) fn update(
         } else {
             None
         };
-        merged.add(execute::update_rows(writer, tables, &part, moving)?);
+        merged.add(execute::update_rows(writer, tables, &part, moving, rows_read)?);
     }
     if routes_moves {
         store_moved_rows(writer, tables, members, &update.table, own_moves)?;
@@ -1214,7 +1227,13 @@ pub(crate) fn delete(
     table: &TableDefinition,
     members: &Members,
     fires_triggers: bool,
+    rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
+    if rows_read == RowsRead::AsStored && (delete.using.is_some() || execute::delete_mentions_subquery(delete)) {
+        let mut remembering = RememberingWrite::new(writer);
+        let rows_read = RowsRead::BeforeStatement;
+        return self::delete(&mut remembering, tables, delete, table, members, fires_triggers, rows_read);
+    }
     let routed = if fires_triggers {
         Some(RoutedStatement::open(
             writer,
@@ -1244,8 +1263,8 @@ pub(crate) fn delete(
             crate::system_columns::rewrite_delete(&*writer, tables, &mut part)?;
         }
         merged.add(match &part.using {
-            Some(joined) => crate::joined_dml::delete(writer, tables, &part, joined)?,
-            None => execute::delete_matching(writer, tables, &part, fires_triggers, None)?,
+            Some(joined) => crate::joined_dml::delete(writer, tables, &part, joined, rows_read)?,
+            None => execute::delete_matching(writer, tables, &part, fires_triggers, None, rows_read)?,
         });
     }
     if let Some(routed) = routed {

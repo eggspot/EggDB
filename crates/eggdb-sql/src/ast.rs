@@ -2230,7 +2230,7 @@ pub(crate) enum OnDuplicate {
     Fail,
     Ignore,
     Replace,
-    Update(Vec<(Name, Expr)>, Option<Expr>),
+    Update(Vec<(Name, InsertValue)>, Option<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

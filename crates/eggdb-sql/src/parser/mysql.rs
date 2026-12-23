@@ -992,7 +992,14 @@ impl<'t> Parser<'t> {
             if !self.take_operator("=") {
                 return Err(self.unexpected());
             }
-            assignments.push((name, self.expression()?));
+            let is_default = self.is_word("default") && self.peek_kind_at(1) != &TokenKind::LeftParen;
+            let value = if is_default {
+                self.at += 1;
+                crate::ast::InsertValue::Default
+            } else {
+                crate::ast::InsertValue::Expr(self.expression()?)
+            };
+            assignments.push((name, value));
             if !self.take(&TokenKind::Comma) {
                 return Ok(OnDuplicate::Update(assignments, None));
             }

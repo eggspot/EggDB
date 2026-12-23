@@ -57,6 +57,9 @@ fn no_key_value_writes() -> SqlError {
 /// go on.
 pub type EntryVisitor<'v> = dyn FnMut(&[u8], &[u8]) -> SqlResult<bool> + 'v;
 
+/// What each key a statement changed held before its first change; `None` for an absent key.
+pub type ChangedKeys = std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
 /// Reads of an ordered byte-string key-value store: a snapshot, or the writer's own view.
 pub trait KeyValueRead {
     /// The value under `key`, or `None`.
@@ -90,6 +93,12 @@ pub trait KeyValueRead {
     /// default, when it may also see changes not yet committed, as the writer does, or when
     /// the store does not tell; SQL then checks what it cached against the store.
     fn committed_version(&self) -> Option<u64> {
+        None
+    }
+
+    /// The keys the running statement changed so far, when this is a writer that remembers
+    /// them for a statement that writes in several steps; `None`, the default, otherwise.
+    fn changed_by_statement(&self) -> Option<&ChangedKeys> {
         None
     }
 
