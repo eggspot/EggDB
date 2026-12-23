@@ -1364,7 +1364,8 @@ fn every_pg_catalog_relation_name_starts_with_the_prefix_lookups_test_first() {
     let names = super::CatalogRelation::IN_PG_CATALOG
         .into_iter()
         .map(super::CatalogRelation::name)
-        .chain(super::monitoring::MonitoringRelation::ALL.map(|relation| relation.name()));
+        .chain(super::monitoring::MonitoringRelation::ALL.map(|relation| relation.name()))
+        .chain(super::server_relations::ServerRelation::every().map(|relation| relation.name()));
     for name in names {
         assert!(name.starts_with(super::CATALOG_NAME_PREFIX), "{name}");
         assert!(

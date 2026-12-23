@@ -532,6 +532,8 @@ impl KeyValueWrite for SqlWriter<'_> {
 
 fn cache_summary_of(database: &Database) -> Option<eggdb_sql::CacheSummary> {
     let stats = database.store().cache_stats().ok()?;
+    let checkpoints = database.store().log_stats().ok()?.checkpoints;
+    let page_bytes = database.store().page_size().ok()?.bytes() as u64;
     Some(eggdb_sql::CacheSummary {
         frames: stats.frames,
         cached_pages: stats.cached_pages,
@@ -539,6 +541,9 @@ fn cache_summary_of(database: &Database) -> Option<eggdb_sql::CacheSummary> {
         hits: stats.hits,
         misses: stats.misses,
         evictions: stats.evictions,
+        pages_written: stats.pages_written,
+        checkpoints,
+        page_bytes,
     })
 }
 

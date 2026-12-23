@@ -8,9 +8,9 @@
 
 use crate::encoding::{index_prefix, prefix_end, rows_prefix};
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::store::{CacheSummary, KeyValueRead, ScanDirection};
+use crate::store::{CacheSummary, KeyValueRead, PreparedTransactionInfo, ScanDirection};
 use crate::types::{SqlType, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 pub(crate) const FUNCTIONS: [&str; 5] = [
     "bt_index_check",
@@ -22,10 +22,26 @@ pub(crate) const FUNCTIONS: [&str; 5] = [
 
 thread_local! {
     static CACHE: Cell<Option<CacheSummary>> = const { Cell::new(None) };
+    static PREPARED: RefCell<Vec<PreparedTransactionInfo>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps the prepared transactions for the statement about to run, when it reads
+/// `pg_prepared_xacts`.
+pub(crate) fn note_prepared(prepared: Vec<PreparedTransactionInfo>) {
+    PREPARED.with(|held| {
+        let mut held = held.borrow_mut();
+        if !(held.is_empty() && prepared.is_empty()) {
+            *held = prepared;
+        }
+    });
+}
+
+pub(crate) fn prepared_transactions() -> Vec<PreparedTransactionInfo> {
+    PREPARED.with(|held| held.borrow().clone())
 }
 
 /// Keeps the page cache's figures for the statement about to run, when it reads
-/// `pg_buffercache`.
+/// `pg_buffercache` or a statistics view.
 pub(crate) fn note_cache(summary: Option<CacheSummary>) {
     CACHE.with(|held| held.set(summary));
 }

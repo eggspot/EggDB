@@ -21,6 +21,9 @@ pub(crate) struct Portal {
     pub(crate) holdable: bool,
     pub(crate) held: bool,
     pub(crate) identities: Option<RowIdentities>,
+    /// The text of the statement that opened it, and when.
+    pub(crate) statement: String,
+    pub(crate) opened_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +93,11 @@ pub(crate) fn next_unnamed_name() -> String {
 
 pub(crate) fn is_open(name: &str) -> bool {
     OPEN.with(|open| open.borrow().open.iter().any(|portal| portal.name == name))
+}
+
+/// What `show` says of each open cursor, in the order they were opened.
+pub(crate) fn listed(show: impl Fn(&Portal) -> Vec<Value>) -> Vec<Vec<Value>> {
+    OPEN.with(|open| open.borrow().open.iter().map(show).collect())
 }
 
 pub(crate) fn open_count() -> usize {

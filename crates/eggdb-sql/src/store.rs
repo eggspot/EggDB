@@ -527,6 +527,12 @@ pub struct CacheSummary {
     pub misses: u64,
     /// Pages dropped from memory to make room for others.
     pub evictions: u64,
+    /// Pages commits wrote.
+    pub pages_written: u64,
+    /// Checkpoints written since the store was opened.
+    pub checkpoints: u64,
+    /// The size of a page.
+    pub page_bytes: u64,
 }
 
 /// Page lookups a store's page cache answered from memory and from its file.

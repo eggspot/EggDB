@@ -941,6 +941,13 @@ impl<'s> Session<'s> {
         settings.sqlserver.connection_id = id;
     }
 
+    /// The process id the session's server gave its client, which `pg_backend_pid()`,
+    /// `pg_locks` and the replication views show.
+    pub fn set_backend_pid(&mut self, pid: i32) {
+        self.settings.transaction.set_backend_pid(pid);
+        self.advisory_locks.set_pid(pid);
+    }
+
     /// Names the protocol this session's statements arrive on, which the slow-statement log
     /// reports (D286); by default it is the connection's dialect, such as `postgresql`,
     /// `mysql` or `sqlserver`.
@@ -2523,19 +2530,7 @@ impl<'s> Session<'s> {
             };
             let _catalog = crate::pg_catalog::enter_statement(flags.wants_catalog, &settings);
             let _text_search = crate::text_search_catalog::enter_statement(flags.wants_text_search);
-            let names_word = |wanted: &str| {
-                statement_tokens.is_some_and(|tokens| {
-                    tokens
-                        .iter()
-                        .any(|token| matches!(&token.kind, TokenKind::Word(word) if word.as_ref() == wanted))
-                })
-            };
-            crate::large_objects::want_pages(names_word("pg_largeobject"));
-            crate::diagnostics::note_cache(
-                (names_word("pg_buffercache") || names_word("pg_buffercache_summary"))
-                    .then(|| self.store.erased_cache_summary())
-                    .flatten(),
-            );
+            self.note_catalog_words(statement_tokens);
             crate::mysql_errors::clear_evaluation_warnings();
             crate::table_sample::reset();
             crate::mysql_errors::set_strict_write(
@@ -2545,6 +2540,10 @@ impl<'s> Session<'s> {
             if matches!(self.block, Block::None) {
                 self.settings.transaction.takes_snapshot(self.store.erased_store_id());
             }
+            crate::usage_counters::enter(
+                self.store.erased_store_id(),
+                !self.settings.is_switched_off("track_counts"),
+            );
             crate::server_actions::clear();
             self.extra_results.clear();
             drop(take_notices_before_error());
@@ -3007,47 +3006,42 @@ impl<'s> Session<'s> {
         self.write(command.tag(), |writer, _| crate::pg_objects::run(writer, command))
     }
 
+    /// Reads what the store or the session holds for the server views the statement names,
+    /// which the rows of those views are made from.
+    fn note_catalog_words(&self, tokens: Option<&[Token<'_>]>) {
+        let mut wants_pages = false;
+        let mut wants_cache = false;
+        let mut lists_statements = false;
+        let mut lists_transactions = false;
+        for token in tokens.unwrap_or_default() {
+            let TokenKind::Word(word) = &token.kind else {
+                continue;
+            };
+            let word = word.as_ref();
+            let starts_with =
+                |start: &str| word.get(..start.len()).is_some_and(|found| found.eq_ignore_ascii_case(start));
+            if !starts_with("pg_") {
+                continue;
+            }
+            wants_pages |= word.eq_ignore_ascii_case("pg_largeobject");
+            wants_cache |= ["pg_buffercache", "pg_stat", "pg_shmem", "pg_get_shmem"].into_iter().any(starts_with);
+            lists_statements |= crate::session_views::lists_prepared(word);
+            lists_transactions |= starts_with("pg_prepared_xact");
+        }
+        crate::large_objects::want_pages(wants_pages);
+        crate::diagnostics::note_cache(wants_cache.then(|| self.store.erased_cache_summary()).flatten());
+        crate::session_views::publish(if lists_statements { self.prepared_listing() } else { Vec::new() });
+        crate::diagnostics::note_prepared(if lists_transactions {
+            self.store.erased_prepared_transactions().unwrap_or_default()
+        } else {
+            Vec::new()
+        });
+    }
+
     fn install_extension(&mut self, name: &str, if_not_exists: bool) -> SqlResult<QueryResult> {
-        let (schema, script) = match name {
-            "pg_cron" => ("cron", crate::jobs::PG_CRON_SCRIPT),
-            "eggdb_tenancy" => ("eggdb_tenancy", crate::tenancy::TENANCY_SCRIPT),
-            "eggdb_ledger" => ("eggdb_ledger", crate::ledger::LEDGER_SCRIPT),
-            "eggdb_console" => ("eggdb_console", crate::console::CONSOLE_SCRIPT),
-            "eggdb_bi" => ("eggdb_bi", crate::reports::BI_SCRIPT),
-            "eggdb_catalog" => ("eggdb_catalog", crate::catalog::CATALOG_SCRIPT),
-            "eggdb_privacy" => ("eggdb_privacy", crate::privacy::PRIVACY_SCRIPT),
-            "eggdb_retention" => ("eggdb_retention", crate::retention::RETENTION_SCRIPT),
-            "eggdb_coordination" => (
-                "eggdb_coordination",
-                crate::coordination::COORDINATION_SCRIPT,
-            ),
-            "eggdb_migration" => ("eggdb_migration", crate::migration::MIGRATION_SCRIPT),
-            "timescaledb" => ("_timescaledb_catalog", crate::timescale::TIMESCALE_SCRIPT),
-            "eggdb_ai" => ("eggdb_ai", crate::ai_memory::AI_SCRIPT),
-            "eggdb_features" => ("eggdb_features", crate::features::FEATURES_SCRIPT),
-            "eggdb_pipelines" => ("eggdb_pipelines", crate::pipelines::PIPELINES_SCRIPT),
-            "eggdb_secrets" => ("eggdb_secrets", crate::secrets::SECRETS_SCRIPT),
-            "eggdb_temporal" => ("eggdb_temporal", crate::temporal_tables::TEMPORAL_SCRIPT),
-            "eggdb_finance" => ("eggdb_finance", crate::finance::FINANCE_SCRIPT),
-            "eggdb_cleanroom" => ("eggdb_cleanroom", crate::cleanroom::CLEANROOM_SCRIPT),
-            "eggdb_metering" => ("eggdb_metering", crate::metering::METERING_SCRIPT),
-            "eggdb_compliance" => ("eggdb_compliance", crate::compliance::COMPLIANCE_SCRIPT),
-            "eggdb_marketplace" => ("eggdb_marketplace", crate::marketplace::MARKETPLACE_SCRIPT),
-            "eggdb_sheets" => ("eggdb_sheets", crate::sheets::SHEETS_SCRIPT),
-            "eggdb_streams" => ("eggdb_streams", crate::streams::STREAMS_SCRIPT),
-            "eggdb_dictionaries" => ("eggdb_dictionaries", crate::dictionaries::DICTIONARIES_SCRIPT),
-            "eggdb_etl" => ("eggdb_etl", crate::etl::ETL_SCRIPT),
-            "eggdb_app_auth" => ("eggdb_app_auth", crate::app_auth::APP_AUTH_SCRIPT),
-            "eggdb_api_keys" => ("eggdb_api_keys", crate::api_keys::API_KEYS_SCRIPT),
-            "eggdb_mfa" => ("eggdb_mfa", crate::mfa::MFA_SCRIPT),
-            "eggdb_shredding" => ("eggdb_shredding", crate::shredding::SHREDDING_SCRIPT),
-            "eggdb_iot" => ("eggdb_iot", crate::iot::IOT_SCRIPT),
-            "eggdb_advisor" => ("eggdb_advisor", crate::advisor::ADVISOR_SCRIPT),
-            "eggdb_multi_primary" => ("eggdb_mp", crate::multi_primary::MULTI_PRIMARY_SCRIPT),
-            "eggdb_placement" => ("eggdb_placement", crate::placement::PLACEMENT_SCRIPT),
-            "eggdb_sync" => ("eggdb_sync", crate::sync_tables::SYNC_TABLES_SCRIPT),
-            "pgrouting" => ("pgrouting", crate::pgrouting::PGROUTING_SCRIPT),
-            _ => ("eggdb_cdc", crate::cdc::CDC_SCRIPT),
+        let Some(crate::extensions::ScriptExtension { schema, script, .. }) = crate::extensions::script_named(name)
+        else {
+            return Err(crate::extensions::unknown(name));
         };
         let mut installed = false;
         self.execute(

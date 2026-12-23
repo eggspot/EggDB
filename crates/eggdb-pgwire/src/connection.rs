@@ -1230,6 +1230,8 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
         cancel: Some(&cancel),
     });
     wire.terminate = activity.termination();
+    activity.secured(wire.tls());
+    session.set_backend_pid(process_id);
     let mut connection = Connection {
         activity,
         wire,
@@ -1589,6 +1591,7 @@ impl<'a, 's> Connection<'a, 's> {
     fn remove_statement(&mut self, name: &str) {
         if let Some(entry) = self.statements.remove(name) {
             self.release_held(entry.held_bytes);
+            self.session.protocol_statement_closed(name);
         }
     }
 
@@ -1986,7 +1989,7 @@ impl<'a, 's> Connection<'a, 's> {
     }
 
     fn stream_changes(&mut self, slot: &str, start: u64, filter: &eggdb_sql::PublicationFilter, output: &crate::walsender::OutputOptions) -> bool {
-        use crate::walsender::{flushed_lsn, keepalive, sequence_of, transaction_messages, xlog_data};
+        use crate::walsender::{keepalive, sequence_of, status_positions, transaction_messages, xlog_data};
         let held = self
             .session
             .use_logical_slot(slot)
@@ -2006,12 +2009,15 @@ impl<'a, 's> Connection<'a, 's> {
         }
         let mut described = std::collections::HashSet::new();
         let mut last_keepalive = Instant::now();
+        let mut was_caught_up = false;
         loop {
             match self.session.logical_changes_after(sent, REPLICATION_BATCH) {
                 Ok(transactions) => {
+                    let mut bytes = 0u64;
                     for transaction in &transactions {
                         let published = crate::walsender::published(transaction, filter, output);
                         for (lsn, message) in published.iter().flat_map(|kept| transaction_messages(kept, &mut described, output)) {
+                            bytes = bytes.saturating_add(message.len() as u64);
                             if self.wire.outbox.copy_data(&xlog_data(lsn, &message)).is_err() {
                                 return false;
                             }
@@ -2020,6 +2026,12 @@ impl<'a, 's> Connection<'a, 's> {
                     }
                     if !transactions.is_empty() && self.wire.flush().is_err() {
                         return false;
+                    }
+                    let caught_up = transactions.len() < REPLICATION_BATCH;
+                    if !transactions.is_empty() || caught_up != was_caught_up {
+                        was_caught_up = caught_up;
+                        self.activity.sent(sent.saturating_mul(16), caught_up);
+                        self.session.count_decoded(slot, transactions.len() as u64, bytes);
                     }
                 }
                 Err(error) => {
@@ -2039,8 +2051,9 @@ impl<'a, 's> Connection<'a, 's> {
             self.wire.deadline = None;
             match read {
                 Ok((b'd', body)) => {
-                    if let Some(flushed) = flushed_lsn(&body) {
-                        let _ = self.session.confirm_logical_slot(slot, sequence_of(flushed));
+                    if let Some(status) = status_positions(&body) {
+                        self.activity.replied(status.written, status.flushed, status.applied);
+                        let _ = self.session.confirm_logical_slot(slot, sequence_of(status.flushed));
                     }
                 }
                 Ok((b'c', _)) => {
@@ -2090,13 +2103,17 @@ impl<'a, 's> Connection<'a, 's> {
                 None,
             ));
         }
-        let held_bytes = statement_held_bytes(&name, &query, parameter_oids.len());
+        let kept_bytes = statement_held_bytes(&name, &query, parameter_oids.len());
+        let held_bytes = if name.is_empty() { kept_bytes } else { kept_bytes.saturating_mul(2) };
         let prepared = self
             .session
             .prepare(&query, &declared_types)
             .map_err(|error| (error, Some(query.clone())))?;
         self.hold(replaced.unwrap_or(0), held_bytes)
             .map_err(|error| (error, None))?;
+        if !name.is_empty() {
+            self.session.protocol_statement_prepared(&name, &query, &declared_types);
+        }
         self.statements.insert(
             name,
             PreparedEntry {
@@ -2202,6 +2219,7 @@ impl<'a, 's> Connection<'a, 's> {
         };
         self.hold(replaced.unwrap_or(0), held_bytes)
             .map_err(|error| (error, None))?;
+        self.session.protocol_statement_ran(statement_name);
         self.portals.insert(portal_name, portal);
         self.wire.outbox.bind_complete();
         Ok(())

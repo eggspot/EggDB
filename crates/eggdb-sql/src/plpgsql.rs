@@ -25,7 +25,7 @@ pub(crate) use run::{
     TransactionEnd, TriggerCall, invoke, invoke_nonatomic, local_program, local_routines,
     routine_depth, run_anonymous_block, run_inline, run_inline_nonatomic, run_mysql_inline,
     run_plsql_trigger,
-    take_transaction_end,
+    take_transaction_end, usage_name,
 };
 pub(crate) use writes::ReadOnlyWrite;
 

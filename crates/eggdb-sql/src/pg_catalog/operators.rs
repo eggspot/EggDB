@@ -233,7 +233,15 @@ fn compared_as(sql_type: SqlType) -> u32 {
     }
 }
 
-fn plain(oid: u32) -> u32 {
+/// The operator `name` between two values of the type `type_oid` itself.
+pub(super) fn between(name: &str, type_oid: u32) -> Option<u32> {
+    builtin()
+        .find(|operator| operator.name == name && operator.left == type_oid && operator.right == type_oid)
+        .map(|operator| operator.oid)
+}
+
+/// The type whose operators values of the type `oid` use.
+pub(super) fn plain(oid: u32) -> u32 {
     match oid {
         VARCHAR => TEXT,
         CIDR => INET,

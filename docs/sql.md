@@ -5374,6 +5374,50 @@ pg_class`, and `DROP`, `ALTER`, `COMMENT ON` and `CREATE INDEX` are `42501 permi
 "pg_class" is a system catalog`; `COPY pg_class TO` reads them. Other dialects do not see them,
 and `public.pg_class` still names a table of your own.
 
+**Statistics and the server's state.** Every statistics view of PostgreSQL 18 answers, with the
+`pg_stat_get_*` functions under them: `pg_stat_all_tables`, `pg_statio_all_tables`,
+`pg_stat_all_indexes`, `pg_statio_all_indexes`, `pg_statio_all_sequences` and their `user` and
+`sys` forms, `pg_stat_xact_*`, `pg_stat_user_functions` (with `track_functions = all`),
+`pg_stat_database`, `pg_stat_database_conflicts`, `pg_stat_activity`, `pg_stat_ssl`,
+`pg_stat_gssapi`, `pg_stat_replication`, `pg_stat_replication_slots`, `pg_stat_subscription`,
+`pg_stat_subscription_stats`, `pg_stat_wal`, `pg_stat_wal_receiver`, `pg_stat_archiver`,
+`pg_stat_bgwriter`, `pg_stat_checkpointer`, `pg_stat_io`, `pg_stat_slru`,
+`pg_stat_recovery_prefetch` and the `pg_stat_progress_*` views, where `COPY`, `ANALYZE` and
+index builds report every 1,024 rows. `track_counts = off` stops a session from counting.
+
+- Counters live in the server's memory, so they start again when it starts. A statement that is
+  rolled back still counts, as in PostgreSQL.
+- All tables share one store and one page cache, so the block columns of a single table or index
+  are NULL; `pg_stat_database`, `pg_stat_io` and `pg_buffercache` have the store's figures. EggDB
+  needs no autovacuum, so its counts are 0.
+- `pg_stat_reset()`, `pg_stat_reset_single_table_counters`, `pg_stat_reset_single_function_counters`
+  and `pg_stat_reset_replication_slot` need a superuser. Figures the whole store shares (its page
+  cache, log and checkpoints) are not reset.
+- `pg_stat_activity` shows another user's sessions to everyone, and what they run only to
+  superusers and members of `pg_read_all_stats`. `pg_backend_pid()` is the number the client got
+  when it connected, and it is the one `pg_locks`, `pg_cancel_backend` and
+  `pg_replication_slots` use.
+
+The session's and the server's own state is in `pg_locks` (advisory locks, application locks and
+locked rows, held and waited for), `pg_cursors`, `pg_prepared_statements` (from `PREPARE` and from
+named protocol statements), `pg_prepared_xacts`, `pg_settings`, `pg_file_settings` (the
+`ALTER SYSTEM` settings), `pg_hba_file_rules` (the sign-in rules `eggdb serve --auth-rules`
+read, without passwords), `pg_ident_file_mappings`, `pg_config`, `pg_shmem_allocations`,
+`pg_backend_memory_contexts`, `pg_wait_events` and `pg_aios`. Roles are in `pg_authid` (superusers
+only), `pg_shadow`, `pg_user` and `pg_group`, publications in `pg_publication_tables`, extended
+statistics in `pg_stats_ext` and `pg_stats_ext_exprs`, and the rest of PostgreSQL's catalog is
+there too: `pg_amop`, `pg_amproc`, `pg_opfamily`, `pg_statistic`, `pg_statistic_ext_data`,
+`pg_default_acl`, `pg_init_privs`, `pg_parameter_acl`, `pg_shdepend`, `pg_shseclabel`,
+`pg_replication_origin`, `pg_subscription_rel` and `pg_transform`.
+
+**Extensions.** `CREATE EXTENSION` records a built-in extension, whose types and functions every
+database has already, or runs the script of one that EggDB brings; `pg_available_extensions` lists
+them all and `pg_extension` the installed ones (`plpgsql`, `citext`, `hstore` and `vector` always).
+A second `CREATE EXTENSION` is `42710` without `IF NOT EXISTS`, and one EggDB does not have is
+`0A000` with the names it has. `ALTER EXTENSION ... UPDATE [TO version]` accepts the one version
+there is. `DROP EXTENSION` takes a built-in one off the list, and its functions keep working; one
+that a script made goes with `DROP SCHEMA ... CASCADE`. A dump writes the recorded ones.
+
 **What the rows say.** An index shows its access method (`btree`, or `hash` for `USING hash`,
 whose column is an `integer` hash code as in PostgreSQL) and each column's order (`DESC`,
 `NULLS FIRST`, `NULLS LAST`) in `pg_index.indoption` and `pg_get_indexdef`, and psql's `\d`
@@ -5618,7 +5662,7 @@ they are read-only (`42501`). What the rows say:
   `<schema oid>_<table oid>_<column number>_not_null` whose clause is `<column> IS NOT NULL`.
 - `views` gives the stored text of each view and `check_option` `NONE`; `sequences` each
   sequence's type, bounds, increment and cycle; `schemata` each schema with its owner.
-- `routines` and `parameters` are empty: EggDB has no stored functions yet.
+- `routines` and `parameters` list your functions and procedures and what they take.
 
 ## How SQL is stored
 
@@ -5855,8 +5899,8 @@ ui app.db` has a query screen (`s`, run with `F5`). Both print results and error
 ## Known differences from PostgreSQL
 ORMs and migration tools (D138): Flyway's default two-connection lock needs two writers at once
 and fails with `55P03` (use `flyway.postgresql.transactional.lock=false`); a deadlock between
-advisory locks waits until one statement is cancelled instead of failing with `40P01`, there is
-no `pg_locks` view, and unlocking a lock the session does not hold returns false without a
+advisory locks waits until one statement is cancelled instead of failing with `40P01`,
+and unlocking a lock the session does not hold returns false without a
 warning; in `INSERT ... SELECT` a text value goes into a non-text column only with a cast (where
 PostgreSQL types an untyped literal of the select list by the target column); `SET ROLE` to a
 role other than the session's user is `0A000`.
@@ -5871,13 +5915,12 @@ renaming a table
 or view that a view uses is `0A000` (PostgreSQL follows the rename), a view resolves its names
 with the search path it was created with when it is used, where PostgreSQL binds them once, a
 column `DEFAULT nextval('s')` finds an unqualified `s` through the search path when it runs, and
-messages name objects outside `public` as `schema.name`. There are no roles, so `GRANT`,
-`REVOKE` and owners are accepted and ignored; `current_schemas` returns text, not `name[]`.
+messages name objects outside `public` as `schema.name`. `current_schemas` returns text, not `name[]`.
 
 `information_schema` (D131): its columns have the base types of PostgreSQL's domains (`name` for
 `sql_identifier`, `integer` for `cardinal_number`, `character varying` for `character_data`,
 `character varying(3)` for `yes_or_no`, `timestamptz(2)` for `time_stamp`), so a client that
-asks for a column's type name sees the base type; `routines` and `parameters` are empty; a check
+asks for a column's type name sees the base type; a check
 constraint's columns in `constraint_column_usage` are the column names its text uses (PostgreSQL
 records them as dependencies).
 

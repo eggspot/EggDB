@@ -199,7 +199,110 @@ impl Hold {
 struct Registry {
     held: Mutex<HashMap<LockName, Vec<Hold>>>,
     application_waits: Mutex<HashMap<u64, (LockName, Mode, u64)>>,
+    waiting_since: Mutex<HashMap<u64, i64>>,
+    pids: Mutex<HashMap<u64, i32>>,
+    deadlocks: AtomicU64,
     released: Condvar,
+}
+
+/// What a lock is on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Locked {
+    Single(i64),
+    Pair(i32, i32),
+    Application,
+    /// The row stored under this key.
+    Row(Vec<u8>),
+    /// The rows from this key on that a serializable transaction read.
+    Range(Vec<u8>),
+}
+
+/// One lock a session holds or waits for, as `pg_locks` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ListedLock {
+    pub(crate) locked: Locked,
+    pub(crate) owner: u64,
+    pub(crate) pid: i32,
+    pub(crate) mode: &'static str,
+    pub(crate) granted: bool,
+    pub(crate) waits_since: Option<i64>,
+}
+
+fn own_process() -> i32 {
+    i32::try_from(std::process::id()).unwrap_or(i32::MAX)
+}
+
+fn pids() -> MutexGuard<'static, HashMap<u64, i32>> {
+    registry().pids.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn waiting_since() -> MutexGuard<'static, HashMap<u64, i64>> {
+    registry().waiting_since.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Every lock held or waited for over the store `database`, in the order of their owners.
+pub(crate) fn listed(database: usize) -> Vec<ListedLock> {
+    let shown = |name: &LockName, owner: u64, mode: Mode, waits: bool| ListedLock {
+        locked: match &name.key {
+            Key::Single(key) => Locked::Single(*key),
+            Key::Pair(first, second) => Locked::Pair(*first, *second),
+            Key::Application(_) => Locked::Application,
+            Key::Row(key) => Locked::Row(key.clone()),
+            Key::Range(start, _) => Locked::Range(start.clone()),
+        },
+        owner,
+        pid: own_process(),
+        mode: match (&name.key, mode) {
+            (Key::Range(..), _) => "SIReadLock",
+            (_, Mode::Exclusive) => "ExclusiveLock",
+            (_, Mode::Shared) => "ShareLock",
+            (_, Mode::Update) => "ShareUpdateExclusiveLock",
+            (_, Mode::IntentShared) => "RowShareLock",
+            (_, Mode::IntentExclusive) => "RowExclusiveLock",
+        },
+        granted: !waits,
+        waits_since: None,
+    };
+    let mut found: Vec<ListedLock> = held()
+        .iter()
+        .filter(|(name, _)| name.database == database)
+        .flat_map(|(name, holds)| holds.iter().map(move |hold| shown(name, hold.owner, hold.mode, false)))
+        .collect();
+    found.extend(
+        application_waits()
+            .iter()
+            .filter(|(_, (name, ..))| name.database == database)
+            .map(|(owner, (name, mode, _))| shown(name, *owner, *mode, true)),
+    );
+    let pids = pids().clone();
+    let since = waiting_since().clone();
+    for lock in &mut found {
+        if let Some(pid) = pids.get(&lock.owner) {
+            lock.pid = *pid;
+        }
+        if !lock.granted {
+            lock.waits_since = since.get(&lock.owner).copied();
+        }
+    }
+    found.sort_by_key(|lock| (lock.owner, !lock.granted));
+    found
+}
+
+/// What the session known as `pid` waits for, as `pg_stat_activity.wait_event` names it;
+/// `None` when it waits for no lock.
+pub(crate) fn wait_of(pid: i32) -> Option<&'static str> {
+    let owners: Vec<u64> = pids().iter().filter(|(_, own)| **own == pid).map(|(owner, _)| *owner).collect();
+    let waits = application_waits();
+    owners.iter().find_map(|owner| waits.get(owner)).map(|(name, ..)| match &name.key {
+        Key::Single(_) | Key::Pair(..) => "advisory",
+        Key::Application(_) => "userlock",
+        Key::Row(_) | Key::Range(..) => "tuple",
+    })
+}
+
+/// How many waits ended because they could never have been granted.
+pub(crate) fn deadlocks() -> u64 {
+    registry().deadlocks.load(Ordering::Relaxed)
 }
 
 fn application_waits() -> MutexGuard<'static, HashMap<u64, (LockName, Mode, u64)>> {
@@ -302,17 +405,23 @@ impl ApplicationWait {
         static TICKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let ticket = TICKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         application_waits().insert(owner, (name, mode, ticket));
+        waiting_since().insert(owner, crate::datetime::system_now());
         Self { owner }
     }
 
     fn is_deadlocked(&self, held: &HashMap<LockName, Vec<Hold>>) -> bool {
-        is_the_victim(held, &application_waits(), self.owner)
+        let deadlocked = is_the_victim(held, &application_waits(), self.owner);
+        if deadlocked {
+            registry().deadlocks.fetch_add(1, Ordering::Relaxed);
+        }
+        deadlocked
     }
 }
 
 impl Drop for ApplicationWait {
     fn drop(&mut self) {
         application_waits().remove(&self.owner);
+        waiting_since().remove(&self.owner);
     }
 }
 
@@ -351,6 +460,11 @@ impl AdvisoryLocks {
         self.database
     }
 
+    /// The process id clients know the session by, which `pg_locks` shows.
+    pub(crate) fn set_pid(&self, pid: i32) {
+        pids().insert(self.owner, pid);
+    }
+
     pub(crate) fn holds_session_locks(&self) -> bool {
         !self.session_lock_names().is_empty()
     }
@@ -385,6 +499,7 @@ impl AdvisoryLocks {
 impl Drop for AdvisoryLocks {
     fn drop(&mut self) {
         self.release_everything();
+        pids().remove(&self.owner);
     }
 }
 

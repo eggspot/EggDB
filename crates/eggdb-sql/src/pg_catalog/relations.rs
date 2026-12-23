@@ -75,7 +75,7 @@ pub(crate) fn generated_rows(
 
 fn has_table_oid(relation: CatalogRelation) -> bool {
     !relation.is_view()
-        && (matches!(relation, CatalogRelation::Monitoring(_))
+        && (matches!(relation, CatalogRelation::Monitoring(_) | CatalogRelation::Server(_))
             || CatalogRelation::IN_PG_CATALOG.contains(&relation))
 }
 
@@ -106,27 +106,27 @@ impl Row {
     }
 }
 
-fn oid(value: u32) -> Value {
+pub(super) fn oid(value: u32) -> Value {
     Value::Oid(value)
 }
 
-fn text(value: &str) -> Value {
+pub(super) fn text(value: &str) -> Value {
     Value::Text(value.to_owned())
 }
 
-fn flag(value: bool) -> Value {
+pub(super) fn flag(value: bool) -> Value {
     Value::Boolean(value)
 }
 
-fn small(value: i64) -> Value {
+pub(super) fn small(value: i64) -> Value {
     Value::SmallInt(i16::try_from(value).unwrap_or(i16::MAX))
 }
 
-fn int(value: i64) -> Value {
+pub(super) fn int(value: i64) -> Value {
     Value::Integer(i32::try_from(value).unwrap_or(i32::MAX))
 }
 
-fn vector(element: ArrayElement, items: Vec<Value>) -> Value {
+pub(super) fn vector(element: ArrayElement, items: Vec<Value>) -> Value {
     Value::Array(Box::new(ArrayValue {
         element,
         lower_bound: 0,
@@ -141,11 +141,11 @@ fn smallints(items: &[usize]) -> Value {
     )))
 }
 
-fn regproc_none() -> Value {
+pub(super) fn regproc_none() -> Value {
     regproc(0, "-")
 }
 
-fn regproc(function: u32, name: &str) -> Value {
+pub(super) fn regproc(function: u32, name: &str) -> Value {
     Value::Reg(Box::new(super::RegValue {
         kind: super::RegKind::Proc,
         oid: function,
@@ -212,8 +212,13 @@ pub(crate) fn build(
         CatalogRelation::LargeObjectMetadata => large_object_metadata_rows(snapshot),
         CatalogRelation::PublicationRel => publication_rel_rows(snapshot),
         CatalogRelation::StatisticExt => statistic_ext_rows(snapshot),
-        CatalogRelation::PublicationNamespace | CatalogRelation::Rewrite | CatalogRelation::AuthMembers => Vec::new(),
-        CatalogRelation::Opclass => operator_class_rows(snapshot),
+        CatalogRelation::PublicationNamespace | CatalogRelation::Rewrite => Vec::new(),
+        CatalogRelation::AuthMembers => super::server_relations::membership_rows(snapshot),
+        CatalogRelation::Opclass => {
+            let mut rows = super::operator_families::class_rows();
+            rows.extend(operator_class_rows(snapshot));
+            rows
+        }
         CatalogRelation::Rules => rule_rows(snapshot),
         CatalogRelation::BufferCache => buffer_cache_rows(),
         CatalogRelation::Enum => enum_rows(snapshot),
@@ -234,6 +239,7 @@ pub(crate) fn build(
         }
         CatalogRelation::Monitoring(relation) => super::monitoring::rows(snapshot, relation),
         CatalogRelation::MySql(relation) => crate::mysql_catalog::rows(snapshot, relation),
+        CatalogRelation::Server(relation) => super::server_relations::rows(snapshot, relation)?,
     })
 }
 
@@ -601,7 +607,7 @@ pub(crate) fn partitioned_table_rows(snapshot: &CatalogSnapshot) -> Vec<(u32, &'
         .collect()
 }
 
-fn relation_owner(snapshot: &CatalogSnapshot, internal: &str) -> u32 {
+pub(super) fn relation_owner(snapshot: &CatalogSnapshot, internal: &str) -> u32 {
     match crate::roles::owner_of(&snapshot.access, internal) {
         Ok(Some(owner)) => crate::roles::role_oid(&owner),
         _ => oids::SESSION_USER,
@@ -670,8 +676,12 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             RelationSource::View(view) => {
                 natts = view.columns.len();
                 options = view_options(view);
-                has_rules = true;
                 file_node = 0;
+                if snapshot.foreign_server_of(&entry.internal).is_some() {
+                    kind = "f";
+                } else {
+                    has_rules = true;
+                }
             }
             RelationSource::Sequence(_) => {
                 natts = 3;
@@ -1452,7 +1462,7 @@ fn routine_proc_row(snapshot: &CatalogSnapshot, routine: &RoutineEntry) -> Vec<V
     row.done()
 }
 
-fn list(element: ArrayElement, items: Vec<Value>) -> Value {
+pub(super) fn list(element: ArrayElement, items: Vec<Value>) -> Value {
     Value::Array(Box::new(ArrayValue::new(element, items)))
 }
 
@@ -1808,7 +1818,14 @@ fn index_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     "indclass",
                     vector(
                         ArrayElement::OidVector,
-                        columns.iter().map(|_| oid(0)).collect(),
+                        index_parts(owner, *index)
+                            .into_iter()
+                            .take(columns.len())
+                            .map(|part| {
+                                let method = access_method_oid(index_method(owner, *index));
+                                oid(super::operator_families::default_class(method, facts(part.sql_type).oid))
+                            })
+                            .collect(),
                     ),
                 )
                 .set(
@@ -2195,13 +2212,15 @@ fn description_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     }
     let extension_class =
         CatalogRelation::Monitoring(super::monitoring::MonitoringRelation::Extension).oid();
-    for (extension, comment) in super::monitoring::extension_descriptions() {
-        rows.push(description(extension, extension_class, 0, comment));
+    for extension in crate::extensions::every() {
+        if snapshot.has_extension(&extension) {
+            rows.push(description(extension.oid, extension_class, 0, extension.comment));
+        }
     }
     rows
 }
 
-pub(super) fn other_database_oid(name: &str) -> u32 {
+pub(crate) fn other_database_oid(name: &str) -> u32 {
     let hash = name.bytes().fold(0x811c_9dc5u32, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
     });
@@ -2257,24 +2276,15 @@ fn statistic_ext_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .filter_map(|column| definition.column_index(column))
                 .map(|at| small(at as i64 + 1))
                 .collect();
-            let kinds = [
-                (crate::extended_statistics::KIND_NDISTINCT, "d"),
-                (crate::extended_statistics::KIND_DEPENDENCIES, "f"),
-                (crate::extended_statistics::KIND_MCV, "m"),
-            ]
-            .iter()
-            .filter(|(kind, _)| object.kinds & kind != 0)
-            .map(|(_, letter)| text(letter))
-            .collect();
             rows.push(
                 Row::new(CatalogRelation::StatisticExt)
-                    .set("oid", oid(hashed_oid(STATISTIC_EXT_OIDS, &object.name)))
+                    .set("oid", oid(statistics_object_oid(&object.name)))
                     .set("stxrelid", oid(entry.oid))
                     .set("stxname", text(crate::schemas::base_name(&object.name)))
                     .set("stxnamespace", oid(entry.namespace))
                     .set("stxowner", oid(relation_owner(snapshot, &entry.internal)))
                     .set("stxkeys", vector(ArrayElement::Int2Vector, keys))
-                    .set("stxkind", list(ArrayElement::InternalChar, kinds))
+                    .set("stxkind", statistics_kinds(object.kinds))
                     .done(),
             );
         }
@@ -2291,6 +2301,34 @@ pub(super) fn statistics_object_columns(snapshot: &CatalogSnapshot, object: u32)
         .flatten()
         .find(|found| hashed_oid(STATISTIC_EXT_OIDS, &found.name) == object)
         .map(|found| found.columns.join(", "))
+}
+
+/// The OID of the statistics object `name`.
+pub(super) fn statistics_object_oid(name: &str) -> u32 {
+    hashed_oid(STATISTIC_EXT_OIDS, name)
+}
+
+/// What a statistics object gathers, as the letters `stxkind` holds.
+pub(super) fn statistics_kinds(kinds: u8) -> Value {
+    let letters = [
+        (crate::extended_statistics::KIND_NDISTINCT, "d"),
+        (crate::extended_statistics::KIND_DEPENDENCIES, "f"),
+        (crate::extended_statistics::KIND_MCV, "m"),
+    ];
+    list(
+        ArrayElement::InternalChar,
+        letters.iter().filter(|(kind, _)| kinds & kind != 0).map(|(_, letter)| text(letter)).collect(),
+    )
+}
+
+/// The OID of the publication `name`.
+pub(super) fn publication_oid(name: &str) -> u32 {
+    hashed_oid(PUBLICATION_OIDS, name)
+}
+
+/// The OID of the operator family `family` a user made for the access method `method`.
+pub(super) fn user_family_oid(method: &str, family: &str) -> u32 {
+    hashed_oid(OPERATOR_CLASS_OIDS, &format!("family\0{method}\0{family}"))
 }
 
 const PUBLICATION_OIDS: u32 = 0x5300_0000;
@@ -2347,7 +2385,7 @@ fn publication_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .iter()
         .map(|publication| {
             Row::new(CatalogRelation::Publication)
-                .set("oid", oid(hashed_oid(PUBLICATION_OIDS, &publication.name)))
+                .set("oid", oid(publication_oid(&publication.name)))
                 .set("pubname", text(&publication.name))
                 .set("pubowner", oid(oids::SESSION_USER))
                 .set("puballtables", flag(publication.all_tables))
@@ -2507,7 +2545,7 @@ fn unquoted_parts(written: &str) -> Vec<String> {
         .collect()
 }
 
-fn labeled_object(snapshot: &CatalogSnapshot, kind: &str, written: &str) -> (u32, u32, i32, u32, String) {
+pub(super) fn labeled_object(snapshot: &CatalogSnapshot, kind: &str, written: &str) -> (u32, u32, i32, u32, String) {
     let parts = unquoted_parts(written);
     let relation = |schema: Option<&str>, name: &str| {
         snapshot
@@ -2661,7 +2699,7 @@ fn operator_class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("opcname", text(&class.name))
                 .set("opcnamespace", oid(oids::PUBLIC))
                 .set("opcowner", oid(oids::SESSION_USER))
-                .set("opcfamily", oid(hashed_oid(OPERATOR_CLASS_OIDS, &format!("family\0{}\0{}", class.method, class.family))))
+                .set("opcfamily", oid(user_family_oid(&class.method, &class.family)))
                 .set("opcintype", oid(crate::pg_objects::type_oid_named(&class.type_name)))
                 .set("opcdefault", flag(class.default))
                 .set("opckeytype", oid(0))

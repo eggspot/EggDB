@@ -1111,6 +1111,7 @@ pub(crate) fn move_out(
             crate::indexes::delete_entries(writer, table, old_row, &old_key)?;
         }
         writer.delete(&old_key)?;
+        crate::usage_counters::rows_deleted(table.id, 1);
         if let Some(old_row) = &old_row {
             crate::online_rebuild::mirror_erase(writer, table, old_row, &old_key)?;
             crate::triggers::record_moved_row(table, old_row, &new_row);

@@ -208,7 +208,7 @@ impl SlotChange {
 #[derive(Debug, Clone, Copy)]
 struct Holder {
     session: u64,
-    process: u32,
+    pid: i32,
 }
 
 #[derive(Debug, Default)]
@@ -229,19 +229,16 @@ pub struct SlotUse(Option<(usize, String)>);
 impl SlotUse {
     /// Takes the slot `name` of the store `store` for the session `session`, which may already
     /// have it.
-    pub(crate) fn take(store: usize, name: &str, session: u64) -> SqlResult<Self> {
+    pub(crate) fn take(store: usize, name: &str, session: u64, pid: i32) -> SqlResult<Self> {
         let key = (store, name.to_owned());
         let mut uses = uses();
         match uses.held.get(&key) {
             Some(holder) if holder.session == session => Ok(Self(None)),
-            Some(holder) => Err(in_use(name, holder.process)),
+            Some(holder) => Err(in_use(name, holder.pid)),
             None => {
                 uses.held.insert(
                     key.clone(),
-                    Holder {
-                        session,
-                        process: std::process::id(),
-                    },
+                    Holder { session, pid },
                 );
                 Ok(Self(Some(key)))
             }
@@ -259,11 +256,74 @@ impl Drop for SlotUse {
     }
 }
 
-fn in_use(name: &str, process: u32) -> SqlError {
+fn in_use(name: &str, pid: i32) -> SqlError {
     SqlError::new(
         SqlState::OBJECT_IN_USE,
-        format!("replication slot \"{name}\" is active for PID {process}"),
+        format!("replication slot \"{name}\" is active for PID {pid}"),
     )
+}
+
+/// How much a slot's readers have been sent since the process started or its figures were
+/// reset.
+#[derive(Debug, Clone, Copy, Default)]
+struct Decoded {
+    transactions: u64,
+    bytes: u64,
+    reset_at: Option<i64>,
+}
+
+fn decoded() -> std::sync::MutexGuard<'static, HashMap<(usize, String), Decoded>> {
+    static DECODED: OnceLock<Mutex<HashMap<(usize, String), Decoded>>> = OnceLock::new();
+    DECODED.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Counts `transactions` of `bytes` decoded for the slot `name`, for
+/// `pg_stat_replication_slots`.
+pub(crate) fn note_decoded(store: usize, name: &str, transactions: u64, bytes: u64) {
+    if transactions == 0 {
+        return;
+    }
+    let mut decoded = decoded();
+    let kept = decoded.entry((store, name.to_owned())).or_default();
+    kept.transactions = kept.transactions.saturating_add(transactions);
+    kept.bytes = kept.bytes.saturating_add(bytes);
+}
+
+/// Starts the figures of the slot `name`, or of every slot, again.
+pub(crate) fn reset_decoded(name: Option<&str>) -> SqlResult<()> {
+    let store = identity().store_key();
+    let snapshot = crate::pg_catalog::require_snapshot()?;
+    if let Some(name) = name
+        && !snapshot.replication_slots.iter().any(|slot| slot.name == name)
+    {
+        return Err(missing(name));
+    }
+    let again = Decoded {
+        reset_at: Some(crate::datetime::system_now()),
+        ..Decoded::default()
+    };
+    let mut decoded = decoded();
+    for slot in &snapshot.replication_slots {
+        if name.is_none_or(|name| name == slot.name) {
+            decoded.insert((store, slot.name.clone()), again);
+        }
+    }
+    Ok(())
+}
+
+/// The row of `pg_stat_replication_slots` for the slot `name`. Changes are decoded one
+/// transaction at a time and sent when it is whole, so nothing spills to disk or streams.
+pub(crate) fn decoded_row(name: &str) -> SqlResult<Vec<Value>> {
+    let kept = decoded().get(&(identity().store_key(), name.to_owned())).copied().unwrap_or_default();
+    let count = |count: u64| Value::BigInt(i64::try_from(count).unwrap_or(i64::MAX));
+    let mut row = vec![Value::Text(name.to_owned())];
+    row.extend(std::iter::repeat_n(Value::BigInt(0), 6));
+    row.extend([
+        count(kept.transactions),
+        count(kept.bytes),
+        kept.reset_at.map_or(Value::Null, Value::TimestampTz),
+    ]);
+    Ok(row)
 }
 
 fn identity() -> std::sync::Arc<crate::transaction_ids::TransactionIdentity> {
@@ -386,7 +446,7 @@ fn advance(name: &str, target: &Value) -> SqlResult<Vec<Value>> {
     })?;
     let slot = stored(name)?.ok_or_else(|| missing(name))?;
     if let Some(holder) = holder_of(name).filter(|holder| holder.session != identity().session_number()) {
-        return Err(in_use(name, holder.process));
+        return Err(in_use(name, holder.pid));
     }
     if !slot.reserved {
         return Err(SqlError::new(
@@ -437,7 +497,7 @@ fn drop_slot(name: &str) -> SqlResult<()> {
         return Err(missing(name));
     }
     if let Some(holder) = holder_of(name) {
-        return Err(in_use(name, holder.process));
+        return Err(in_use(name, holder.pid));
     }
     queue(action)
 }
@@ -455,7 +515,7 @@ fn row_of(slot: &Slot, store: usize) -> Vec<Value> {
         if logical { Value::Oid(crate::pg_catalog::DATABASE_OID) } else { Value::Null },
         Value::Boolean(slot.owner.is_some()),
         Value::Boolean(holder.is_some()),
-        holder.map_or(Value::Null, |holder| Value::Integer(i32::try_from(holder.process).unwrap_or(i32::MAX))),
+        holder.map_or(Value::Null, |holder| Value::Integer(holder.pid)),
         Value::Null,
         Value::Null,
         slot.position(),
@@ -627,7 +687,7 @@ pub(crate) fn load_changes(reader: &dyn KeyValueRead, name: &str, values: &[Valu
     let most = most.as_integer().map(|most| usize::try_from(most).unwrap_or(0)).filter(|most| *most > 0);
     let options = options_of(options)?;
     let identity = identity();
-    let held = SlotUse::take(identity.store_key(), &slot_name, identity.session_number())?;
+    let held = SlotUse::take(identity.store_key(), &slot_name, identity.session_number(), identity.backend_pid())?;
     let slot = reader
         .get(&slot_key(&slot_name))?
         .map(|record| Slot::decode(&slot_name, &record))
@@ -643,6 +703,7 @@ pub(crate) fn load_changes(reader: &dyn KeyValueRead, name: &str, values: &[Valu
     let mut output = Output::new(reader, plugin, name, binary, slot.two_phase, &options)?;
     let mut sequence = slot.sequence;
     let mut rows = Vec::new();
+    let mut transactions = 0;
     'read: loop {
         let batch = decode_after(reader, sequence, TRANSACTIONS_READ_AT_ONCE)?;
         if batch.is_empty() {
@@ -655,11 +716,21 @@ pub(crate) fn load_changes(reader: &dyn KeyValueRead, name: &str, values: &[Valu
             crate::cancel::check()?;
             output.append(transaction, &mut rows)?;
             sequence = transaction.lsn;
+            transactions += 1;
             if most.is_some_and(|most| rows.len() >= most) {
                 break 'read;
             }
         }
     }
+    let bytes = rows
+        .iter()
+        .filter_map(|row: &Vec<Value>| match row.last()? {
+            Value::Text(text) => Some(text.len() as u64),
+            Value::Bytea(bytes) => Some(bytes.len() as u64),
+            _ => None,
+        })
+        .sum();
+    note_decoded(identity.store_key(), &slot_name, transactions, bytes);
     LOADED.with(|loaded| {
         loaded.borrow_mut().push(Loaded {
             name: name.to_owned(),

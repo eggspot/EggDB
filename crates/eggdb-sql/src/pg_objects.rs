@@ -35,6 +35,7 @@ const CONVERSION: u8 = 9;
 const COLLATION: u8 = 10;
 const RULE: u8 = 11;
 const ENDPOINT: u8 = 12;
+const EXTENSION: u8 = 13;
 /// The internal call a binary operator nobody built in becomes.
 pub(crate) const USER_OPERATOR: &str = "*user_operator*";
 /// The internal call a prefix operator nobody built in becomes.
@@ -235,6 +236,18 @@ pub(crate) enum ObjectCommand {
         port: Option<u16>,
         address: Option<String>,
     },
+    CreateExtension {
+        name: Name,
+        if_not_exists: bool,
+    },
+    DropExtension {
+        names: Vec<Name>,
+        if_exists: bool,
+    },
+    AlterExtension {
+        name: Name,
+        version: Option<String>,
+    },
     DropEndpoint {
         name: Name,
     },
@@ -330,6 +343,9 @@ impl ObjectCommand {
             Self::CreateEndpoint { .. } => "CREATE ENDPOINT",
             Self::AlterEndpoint { .. } => "ALTER ENDPOINT",
             Self::DropEndpoint { .. } => "DROP ENDPOINT",
+            Self::CreateExtension { .. } => "CREATE EXTENSION",
+            Self::DropExtension { .. } => "DROP EXTENSION",
+            Self::AlterExtension { .. } => "ALTER EXTENSION",
         }
     }
 }
@@ -953,6 +969,41 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             let borrowed: Vec<&str> = parts.iter().map(String::as_str).collect();
             writer.put(&stored_key, &joined(&borrowed))?;
         }
+        ObjectCommand::CreateExtension { name, if_not_exists } => {
+            let stored_key = key(EXTENSION, &name.text);
+            if writer.get(&stored_key)?.is_some() {
+                if *if_not_exists {
+                    return Ok(done.with_notice(format!(
+                        "NOTICE:  extension \"{}\" already exists, skipping",
+                        name.text
+                    )));
+                }
+                return Err(duplicate("extension", &name.text).at(name.position));
+            }
+            writer.put(&stored_key, &joined(&[]))?;
+        }
+        ObjectCommand::DropExtension { names, if_exists } => {
+            let mut done = done;
+            for name in names {
+                if let Some(script) = crate::extensions::script_named(&name.text) {
+                    return Err(crate::extensions::cannot_drop_script(script).at(name.position));
+                }
+                if writer.delete(&key(EXTENSION, &name.text))? || crate::extensions::is_always_listed(&name.text) {
+                    continue;
+                }
+                if !*if_exists {
+                    return Err(undefined("extension", &name.text).at(name.position));
+                }
+                done = done.with_notice(format!(
+                    "NOTICE:  extension \"{}\" does not exist, skipping",
+                    name.text
+                ));
+            }
+            return Ok(done);
+        }
+        ObjectCommand::AlterExtension { name, version } => {
+            crate::extensions::check_update(&name.text, version.as_deref()).map_err(|error| error.at(name.position))?;
+        }
         ObjectCommand::DropEndpoint { name } => {
             if !writer.delete(&key(ENDPOINT, &name.text.to_lowercase()))? {
                 return Err(SqlError::new(
@@ -1033,6 +1084,11 @@ pub(crate) fn every_conversion(reader: &dyn KeyValueRead) -> SqlResult<Vec<Store
             default: parts.get(3).map(String::as_str) == Some("t"),
         })
         .collect())
+}
+
+/// The names of the extensions `CREATE EXTENSION` recorded.
+pub(crate) fn every_extension(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
+    Ok(entries(reader, EXTENSION)?.into_iter().map(|(name, _)| name).collect())
 }
 
 /// A user transform; its functions are kept as `CREATE TRANSFORM` named them, with their

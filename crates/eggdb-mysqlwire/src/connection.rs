@@ -323,6 +323,7 @@ fn new_session<'s, S: KeyValueStore + 's>(
         session.identify(user, database);
     }
     session.set_connection_id(connection_id);
+    session.set_backend_pid(i32::try_from(connection_id).unwrap_or(i32::MAX));
     Some(session)
 }
 
@@ -720,6 +721,7 @@ fn serve_database<'a, 'd, D: DatabaseDirectory>(
         application: "",
         cancel: Some(&cancel),
     });
+    activity.secured(carried.wire.tls());
     let mut connection = Connection {
         activity,
         wire: carried.wire,

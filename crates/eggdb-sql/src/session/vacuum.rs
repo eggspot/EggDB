@@ -58,8 +58,14 @@ impl Session<'_> {
         self.read(|reader, cache| {
             binding.names(reader, cache, &mut tables)?;
             for table in &tables {
-                if cache.table(reader, &table.text)?.is_none() {
-                    return Err(crate::execute::undefined_table(table));
+                match cache.table(reader, &table.text)? {
+                    Some(found) => crate::usage_counters::vacuumed(found.id),
+                    None => return Err(crate::execute::undefined_table(table)),
+                }
+            }
+            if tables.is_empty() {
+                for table in crate::indexes::every_table(reader)? {
+                    crate::usage_counters::vacuumed(table.id);
                 }
             }
             Ok(())

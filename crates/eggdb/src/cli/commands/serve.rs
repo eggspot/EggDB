@@ -2423,7 +2423,11 @@ impl Session<'_> {
             return Ok(None);
         };
         eggdb_auth::AuthRules::load(path)
-            .map(|rules| Some(Arc::new(rules)))
+            .map(|rules| {
+                let rules = Arc::new(rules);
+                eggdb_sql::sign_in_rules::publish(path, Arc::clone(&rules));
+                Some(rules)
+            })
             .map_err(|error| {
                 Failure::usage(
                     format!("--auth-rules {}: {error}", path.display()),

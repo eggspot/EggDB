@@ -542,6 +542,7 @@ fn psql_dx_lists_extensions_with_their_descriptions() {
             "citext|1.6|public|data type for case-insensitive character strings",
             "hstore|1.8|public|data type for storing sets of (key, value) pairs",
             "plpgsql|1.0|pg_catalog|PL/pgSQL procedural language",
+            "vector|0.8.0|public|vector data type and ivfflat and hnsw access methods",
         ]
     );
 }
@@ -608,7 +609,7 @@ fn catalog_tables_answer_tableoid_without_showing_it_in_star() {
             &mut session,
             "SELECT count(*) FROM pg_catalog.pg_extension WHERE tableoid = 'pg_catalog.pg_extension'::regclass"
         ),
-        ["3"]
+        ["4"]
     );
     let star = last(
         &mut session,

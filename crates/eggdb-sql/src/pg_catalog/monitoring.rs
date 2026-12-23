@@ -1,9 +1,8 @@
-//! The statistics views, extension catalogs and administration functions that PostgreSQL
-//! administration tools such as pgAdmin read on every connection and dashboard refresh. EggDB
-//! answers them truthfully: one database, one user with every privilege, this session as the
-//! only activity, no foreign data, no replication, and as extensions `plpgsql` and the built-in
-//! types of `citext` and `hstore`. `pg_stat_statements` and `pg_stat_statements_info` read the
-//! process's statement statistics (D286) for this database.
+//! The catalogs of extensions, locks, foreign data, casts and text search and the administration
+//! functions that PostgreSQL administration tools such as pgAdmin read on every connection and
+//! dashboard refresh. `pg_stat_statements` and `pg_stat_statements_info` read the process's
+//! statement statistics (D286) for this database; the other statistics views are in
+//! `server_relations`.
 
 use super::snapshot::{self, CatalogSnapshot};
 use super::types::{RegKind, RegValue};
@@ -21,10 +20,6 @@ const TEXTS: SqlType = SqlType::Array(ArrayElement::Text);
 const OIDS: SqlType = SqlType::Array(ArrayElement::Oid);
 const ACL_ITEMS: SqlType = SqlType::Array(ArrayElement::AclItem);
 const STAMP: SqlType = SqlType::TimestampTz(None);
-const PLPGSQL_EXTENSION: u32 = 13_581;
-const CITEXT_EXTENSION: u32 = 9_100;
-const HSTORE_EXTENSION: u32 = 9_101;
-const VECTOR_EXTENSION: u32 = 9_102;
 const FIRST_OID: u32 = 12_500;
 
 const fn column(name: &'static str, sql_type: SqlType) -> CatalogColumn {
@@ -34,8 +29,6 @@ const fn column(name: &'static str, sql_type: SqlType) -> CatalogColumn {
 /// A monitoring or extension relation in `pg_catalog`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum MonitoringRelation {
-    StatActivity,
-    StatDatabase,
     Locks,
     PreparedXacts,
     Extension,
@@ -47,14 +40,9 @@ pub(crate) enum MonitoringRelation {
     Cast,
     Aggregate,
     Operator,
-    User,
     ShDescription,
-    ReplicationSlots,
-    StatReplication,
     PartitionedTable,
     Subscription,
-    StatUserTables,
-    StatUserIndexes,
     TsConfig,
     TsConfigMap,
     TsDict,
@@ -163,53 +151,6 @@ const MATVIEWS: [CatalogColumn; 7] = [
     column("hasindexes", SqlType::Boolean),
     column("ispopulated", SqlType::Boolean),
     column("definition", SqlType::Text),
-];
-
-const STAT_ACTIVITY: [CatalogColumn; 22] = [
-    column("datid", OID),
-    column("datname", NAME),
-    column("pid", SqlType::Integer),
-    column("leader_pid", SqlType::Integer),
-    column("usesysid", OID),
-    column("usename", NAME),
-    column("application_name", SqlType::Text),
-    column("client_addr", SqlType::Text),
-    column("client_hostname", SqlType::Text),
-    column("client_port", SqlType::Integer),
-    column("backend_start", STAMP),
-    column("xact_start", STAMP),
-    column("query_start", STAMP),
-    column("state_change", STAMP),
-    column("wait_event_type", SqlType::Text),
-    column("wait_event", SqlType::Text),
-    column("state", SqlType::Text),
-    column("backend_xid", XID),
-    column("backend_xmin", XID),
-    column("query_id", SqlType::BigInt),
-    column("query", SqlType::Text),
-    column("backend_type", SqlType::Text),
-];
-
-const STAT_DATABASE: [CatalogColumn; 19] = [
-    column("datid", OID),
-    column("datname", NAME),
-    column("numbackends", SqlType::Integer),
-    column("xact_commit", SqlType::BigInt),
-    column("xact_rollback", SqlType::BigInt),
-    column("blks_read", SqlType::BigInt),
-    column("blks_hit", SqlType::BigInt),
-    column("tup_returned", SqlType::BigInt),
-    column("tup_fetched", SqlType::BigInt),
-    column("tup_inserted", SqlType::BigInt),
-    column("tup_updated", SqlType::BigInt),
-    column("tup_deleted", SqlType::BigInt),
-    column("conflicts", SqlType::BigInt),
-    column("temp_files", SqlType::BigInt),
-    column("temp_bytes", SqlType::BigInt),
-    column("deadlocks", SqlType::BigInt),
-    column("blk_read_time", SqlType::Double),
-    column("blk_write_time", SqlType::Double),
-    column("stats_reset", STAMP),
 ];
 
 const LOCKS: [CatalogColumn; 16] = [
@@ -324,42 +265,10 @@ const OPERATOR: [CatalogColumn; 9] = [
     column("oprcode", OID),
 ];
 
-const USER: [CatalogColumn; 9] = [
-    column("usename", NAME),
-    column("usesysid", OID),
-    column("usecreatedb", SqlType::Boolean),
-    column("usesuper", SqlType::Boolean),
-    column("userepl", SqlType::Boolean),
-    column("usebypassrls", SqlType::Boolean),
-    column("passwd", SqlType::Text),
-    column("valuntil", STAMP),
-    column("useconfig", TEXTS),
-];
-
 const SH_DESCRIPTION: [CatalogColumn; 3] = [
     column("objoid", OID),
     column("classoid", OID),
     column("description", SqlType::Text),
-];
-
-const REPLICATION_SLOTS: [CatalogColumn; 8] = [
-    column("slot_name", NAME),
-    column("plugin", NAME),
-    column("slot_type", SqlType::Text),
-    column("datoid", OID),
-    column("database", NAME),
-    column("temporary", SqlType::Boolean),
-    column("active", SqlType::Boolean),
-    column("active_pid", SqlType::Integer),
-];
-
-const STAT_REPLICATION: [CatalogColumn; 6] = [
-    column("pid", SqlType::Integer),
-    column("usesysid", OID),
-    column("usename", NAME),
-    column("application_name", SqlType::Text),
-    column("client_addr", SqlType::Text),
-    column("state", SqlType::Text),
 ];
 
 const PARTITIONED_TABLE: [CatalogColumn; 3] = [
@@ -385,36 +294,6 @@ const SUBSCRIPTION: [CatalogColumn; 16] = [
     column("subsynccommit", SqlType::Text),
     column("subpublications", TEXTS),
     column("suborigin", SqlType::Text),
-];
-
-const STAT_USER_TABLES: [CatalogColumn; 16] = [
-    column("relid", OID),
-    column("schemaname", NAME),
-    column("relname", NAME),
-    column("seq_scan", SqlType::BigInt),
-    column("seq_tup_read", SqlType::BigInt),
-    column("idx_scan", SqlType::BigInt),
-    column("idx_tup_fetch", SqlType::BigInt),
-    column("n_tup_ins", SqlType::BigInt),
-    column("n_tup_upd", SqlType::BigInt),
-    column("n_tup_del", SqlType::BigInt),
-    column("n_live_tup", SqlType::BigInt),
-    column("n_dead_tup", SqlType::BigInt),
-    column("last_vacuum", STAMP),
-    column("last_autovacuum", STAMP),
-    column("last_analyze", STAMP),
-    column("last_autoanalyze", STAMP),
-];
-
-const STAT_USER_INDEXES: [CatalogColumn; 8] = [
-    column("relid", OID),
-    column("indexrelid", OID),
-    column("schemaname", NAME),
-    column("relname", NAME),
-    column("indexrelname", NAME),
-    column("idx_scan", SqlType::BigInt),
-    column("idx_tup_read", SqlType::BigInt),
-    column("idx_tup_fetch", SqlType::BigInt),
 ];
 
 const CONVERSION: [CatalogColumn; 8] = [
@@ -509,9 +388,7 @@ const OPFAMILY: [CatalogColumn; 5] = [
 ];
 
 impl MonitoringRelation {
-    pub(crate) const ALL: [Self; 36] = [
-        Self::StatActivity,
-        Self::StatDatabase,
+    pub(crate) const ALL: [Self; 29] = [
         Self::Locks,
         Self::PreparedXacts,
         Self::Extension,
@@ -523,14 +400,9 @@ impl MonitoringRelation {
         Self::Cast,
         Self::Aggregate,
         Self::Operator,
-        Self::User,
         Self::ShDescription,
-        Self::ReplicationSlots,
-        Self::StatReplication,
         Self::PartitionedTable,
         Self::Subscription,
-        Self::StatUserTables,
-        Self::StatUserIndexes,
         Self::TsConfig,
         Self::TsDict,
         Self::TsParser,
@@ -550,8 +422,6 @@ impl MonitoringRelation {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::StatActivity => "pg_stat_activity",
-            Self::StatDatabase => "pg_stat_database",
             Self::Locks => "pg_locks",
             Self::PreparedXacts => "pg_prepared_xacts",
             Self::Extension => "pg_extension",
@@ -563,14 +433,9 @@ impl MonitoringRelation {
             Self::Cast => "pg_cast",
             Self::Aggregate => "pg_aggregate",
             Self::Operator => "pg_operator",
-            Self::User => "pg_user",
             Self::ShDescription => "pg_shdescription",
-            Self::ReplicationSlots => "pg_replication_slots",
-            Self::StatReplication => "pg_stat_replication",
             Self::PartitionedTable => "pg_partitioned_table",
             Self::Subscription => "pg_subscription",
-            Self::StatUserTables => "pg_stat_user_tables",
-            Self::StatUserIndexes => "pg_stat_user_indexes",
             Self::TsConfig => "pg_ts_config",
             Self::TsConfigMap => "pg_ts_config_map",
             Self::TsDict => "pg_ts_dict",
@@ -605,8 +470,6 @@ impl MonitoringRelation {
 
     pub(crate) fn columns(self) -> &'static [CatalogColumn] {
         match self {
-            Self::StatActivity => &STAT_ACTIVITY,
-            Self::StatDatabase => &STAT_DATABASE,
             Self::Locks => &LOCKS,
             Self::PreparedXacts => &PREPARED_XACTS,
             Self::Extension => &EXTENSION,
@@ -618,14 +481,9 @@ impl MonitoringRelation {
             Self::Cast => &CAST,
             Self::Aggregate => &AGGREGATE,
             Self::Operator => &OPERATOR,
-            Self::User => &USER,
             Self::ShDescription => &SH_DESCRIPTION,
-            Self::ReplicationSlots => &REPLICATION_SLOTS,
-            Self::StatReplication => &STAT_REPLICATION,
             Self::PartitionedTable => &PARTITIONED_TABLE,
             Self::Subscription => &SUBSCRIPTION,
-            Self::StatUserTables => &STAT_USER_TABLES,
-            Self::StatUserIndexes => &STAT_USER_INDEXES,
             Self::TsConfig => &TS_CONFIG,
             Self::TsConfigMap => &TS_CONFIG_MAP,
             Self::TsDict => &TS_DICT,
@@ -647,19 +505,12 @@ impl MonitoringRelation {
     pub(crate) fn is_view(self) -> bool {
         matches!(
             self,
-            Self::StatActivity
-                | Self::StatDatabase
-                | Self::Locks
+            Self::Locks
                 | Self::PreparedXacts
-                | Self::User
-                | Self::ReplicationSlots
-                | Self::StatReplication
-                | Self::StatUserTables
                 | Self::Tables
                 | Self::Views
                 | Self::Matviews
                 | Self::Sequences
-                | Self::StatUserIndexes
                 | Self::StatStatements
                 | Self::StatStatementsInfo
                 | Self::Policies
@@ -681,153 +532,152 @@ fn session_user_name() -> String {
     snapshot::session_user().unwrap_or_else(|| "eggdb".to_owned())
 }
 
-/// Each installed extension's OID and the description `pg_description` holds for it.
-pub(crate) fn extension_descriptions() -> [(u32, &'static str); 4] {
-    [
-        (PLPGSQL_EXTENSION, "PL/pgSQL procedural language"),
-        (
-            CITEXT_EXTENSION,
-            "data type for case-insensitive character strings",
-        ),
-        (
-            HSTORE_EXTENSION,
-            "data type for storing sets of (key, value) pairs",
-        ),
-        (
-            VECTOR_EXTENSION,
-            "vector data type and ivfflat and hnsw access methods",
-        ),
-    ]
+fn field(row: &[(String, Value)], name: &str) -> String {
+    row.iter()
+        .find(|(column, _)| column == name)
+        .and_then(|(_, value)| value.to_text())
+        .unwrap_or_default()
+}
+
+fn owner_of(snapshot: &CatalogSnapshot, entry: &super::snapshot::RelationEntry) -> Value {
+    let owner = crate::roles::owner_of(&snapshot.access, &entry.internal).ok().flatten();
+    Value::Text(owner.unwrap_or_else(|| snapshot.user.clone()))
+}
+
+fn extension_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    crate::extensions::every()
+        .iter()
+        .filter(|extension| snapshot.has_extension(extension))
+        .map(|extension| {
+            let namespace = match extension.schema {
+                Some(schema) => snapshot.schema_named(schema).map_or(oids::PUBLIC, |schema| schema.oid),
+                None if extension.name == "plpgsql" => oids::PG_CATALOG,
+                None => oids::PUBLIC,
+            };
+            CatalogRow::new(&EXTENSION)
+                .set("oid", Value::Oid(extension.oid))
+                .set("extname", Value::Text(extension.name.to_owned()))
+                .set("extowner", Value::Oid(oids::SESSION_USER))
+                .set("extnamespace", Value::Oid(namespace))
+                .set("extrelocatable", Value::Boolean(namespace == oids::PUBLIC))
+                .set("extversion", Value::Text(extension.version.to_owned()))
+                .done()
+        })
+        .collect()
+}
+
+fn lock_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    use crate::advisory_locks::Locked;
+    let holding_row = |key: &[u8]| {
+        snapshot
+            .relations
+            .iter()
+            .find(|entry| {
+                entry.table().is_some_and(|table| key.starts_with(&crate::encoding::rows_prefix(table.id)))
+            })
+            .map_or(Value::Null, |entry| Value::Oid(entry.oid))
+    };
+    crate::advisory_locks::listed(snapshot::statement_settings().transaction.store())
+        .into_iter()
+        .map(|lock| {
+            let row = CatalogRow::new(&LOCKS)
+                .set("database", Value::Oid(oids::DATABASE))
+                .set("virtualtransaction", Value::Text(format!("{}/0", lock.owner)))
+                .set("pid", Value::Integer(lock.pid))
+                .set("mode", Value::Text(lock.mode.to_owned()))
+                .set("granted", Value::Boolean(lock.granted))
+                .set("fastpath", Value::Boolean(false))
+                .set("waitstart", lock.waits_since.map_or(Value::Null, Value::TimestampTz));
+            let advisory = |row: CatalogRow, class: u32, object: u32, part: i16| {
+                row.set("locktype", Value::Text("advisory".to_owned()))
+                    .set("classid", Value::Oid(class))
+                    .set("objid", Value::Oid(object))
+                    .set("objsubid", Value::SmallInt(part))
+            };
+            match lock.locked {
+                Locked::Single(key) => {
+                    let key = key.cast_unsigned();
+                    advisory(row, (key >> 32) as u32, (key & 0xFFFF_FFFF) as u32, 1)
+                }
+                Locked::Pair(first, second) => advisory(row, first.cast_unsigned(), second.cast_unsigned(), 2),
+                Locked::Application => row.set("locktype", Value::Text("userlock".to_owned())),
+                Locked::Row(key) => {
+                    row.set("locktype", Value::Text("tuple".to_owned())).set("relation", holding_row(&key))
+                }
+                Locked::Range(start) => {
+                    row.set("locktype", Value::Text("relation".to_owned())).set("relation", holding_row(&start))
+                }
+            }
+            .done()
+        })
+        .collect()
+}
+
+fn prepared_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    const EPOCH_MICROS: i64 = 946_684_800_000_000;
+    crate::diagnostics::prepared_transactions()
+        .iter()
+        .map(|prepared| {
+            CatalogRow::new(&PREPARED_XACTS)
+                .set("gid", Value::Text(prepared.gid.clone()))
+                .set("prepared", Value::TimestampTz(prepared.prepared_at_micros.saturating_sub(EPOCH_MICROS)))
+                .set("owner", Value::Text(snapshot.user.clone()))
+                .set("database", Value::Text(snapshot.database.clone()))
+                .done()
+        })
+        .collect()
 }
 
 pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> Vec<Vec<Value>> {
     let row = || CatalogRow::new(relation.columns());
     match relation {
-        MonitoringRelation::StatActivity if !crate::session_activity::sessions().is_empty() => {
-            crate::session_activity::sessions()
-                .into_iter()
-                .map(|session| {
-                    let (address, port) = match session.client.rsplit_once(':') {
-                        Some((address, port)) => (
-                            address.trim_matches(['[', ']']).to_owned(),
-                            port.parse::<i32>().ok(),
-                        ),
-                        None => (session.client.clone(), None),
-                    };
-                    let mut built = row()
-                        .set(
-                            "datid",
-                            Value::Oid(if session.database == snapshot.database {
-                                oids::DATABASE
-                            } else {
-                                0
-                            }),
-                        )
-                        .set("datname", Value::Text(session.database))
-                        .set("pid", Value::Integer(session.pid))
-                        .set("usename", Value::Text(session.user))
-                        .set("application_name", Value::Text(session.application))
-                        .set("client_addr", Value::Text(address))
-                        .set("backend_start", Value::TimestampTz(session.backend_start))
-                        .set("state_change", Value::TimestampTz(session.state_change))
-                        .set("state", Value::Text(session.state.to_owned()))
-                        .set("query", Value::Text(session.query))
-                        .set("backend_type", Value::Text("client backend".to_owned()));
-                    if let Some(port) = port {
-                        built = built.set("client_port", Value::Integer(port));
-                    }
-                    if let Some(start) = session.query_start {
-                        built = built.set("query_start", Value::TimestampTz(start));
-                    }
-                    built.done()
+        MonitoringRelation::Extension => extension_rows(snapshot),
+        MonitoringRelation::Locks => lock_rows(snapshot),
+        MonitoringRelation::PreparedXacts => prepared_rows(snapshot),
+        MonitoringRelation::ForeignDataWrapper => {
+            let mut wrappers: Vec<String> =
+                snapshot.foreign_servers.iter().map(|server| field(server, "wrapper")).collect();
+            wrappers.sort_unstable();
+            wrappers.dedup();
+            wrappers
+                .iter()
+                .map(|name| {
+                    row()
+                        .set("oid", Value::Oid(user_object_oid(FOREIGN_WRAPPER_OIDS, name)))
+                        .set("fdwname", Value::Text(name.clone()))
+                        .set("fdwowner", Value::Oid(oids::SESSION_USER))
+                        .set("fdwhandler", Value::Oid(0))
+                        .set("fdwvalidator", Value::Oid(0))
+                        .done()
                 })
                 .collect()
         }
-        MonitoringRelation::StatActivity => vec![
-            row()
-                .set("datid", Value::Oid(oids::DATABASE))
-                .set("datname", Value::Text(snapshot.database.clone()))
-                .set(
-                    "pid",
-                    Value::Integer(i32::try_from(std::process::id()).unwrap_or(i32::MAX)),
+        MonitoringRelation::ForeignServer => snapshot
+            .foreign_servers
+            .iter()
+            .map(|server| {
+                row()
+                    .set("oid", Value::Oid(user_object_oid(FOREIGN_SERVER_OIDS, &field(server, "name"))))
+                    .set("srvname", Value::Text(field(server, "name")))
+                    .set("srvowner", Value::Oid(oids::SESSION_USER))
+                    .set("srvfdw", Value::Oid(user_object_oid(FOREIGN_WRAPPER_OIDS, &field(server, "wrapper"))))
+                    .done()
+            })
+            .collect(),
+        MonitoringRelation::ForeignTable => snapshot
+            .foreign_tables
+            .iter()
+            .filter_map(|table| {
+                let entry = snapshot.relations.get(snapshot.find_internal(&field(table, "name"))?)?;
+                Some(
+                    row()
+                        .set("ftrelid", Value::Oid(entry.oid))
+                        .set("ftserver", Value::Oid(user_object_oid(FOREIGN_SERVER_OIDS, &field(table, "server"))))
+                        .done(),
                 )
-                .set("usesysid", Value::Oid(oids::SESSION_USER))
-                .set("usename", Value::Text(session_user_name()))
-                .set("application_name", Value::Text(String::new()))
-                .set("backend_start", started_at().clone())
-                .set("query_start", now())
-                .set("state_change", now())
-                .set("state", Value::Text("active".to_owned()))
-                .set("backend_type", Value::Text("client backend".to_owned()))
-                .done(),
-        ],
-        MonitoringRelation::StatDatabase => {
-            let mut built = row()
-                .set("datid", Value::Oid(oids::DATABASE))
-                .set("datname", Value::Text(snapshot.database.clone()))
-                .set(
-                    "numbackends",
-                    Value::Integer(
-                        i32::try_from(
-                            crate::session_activity::sessions()
-                                .iter()
-                                .filter(|session| session.database == snapshot.database)
-                                .count()
-                                .max(1),
-                        )
-                        .unwrap_or(i32::MAX),
-                    ),
-                )
-                .set("blk_read_time", Value::Double(0.0))
-                .set("blk_write_time", Value::Double(0.0));
-            for counter in [
-                "xact_commit",
-                "xact_rollback",
-                "blks_read",
-                "blks_hit",
-                "tup_returned",
-                "tup_fetched",
-                "tup_inserted",
-                "tup_updated",
-                "tup_deleted",
-                "conflicts",
-                "temp_files",
-                "temp_bytes",
-                "deadlocks",
-            ] {
-                built = built.set(counter, Value::BigInt(0));
-            }
-            vec![built.done()]
-        }
-        MonitoringRelation::Extension => [
-            (PLPGSQL_EXTENSION, "plpgsql", oids::PG_CATALOG, false, "1.0"),
-            (CITEXT_EXTENSION, "citext", oids::PUBLIC, true, "1.6"),
-            (HSTORE_EXTENSION, "hstore", oids::PUBLIC, true, "1.8"),
-            (VECTOR_EXTENSION, "vector", oids::PUBLIC, true, "0.8.0"),
-        ]
-        .into_iter()
-        .map(|(oid, name, namespace, relocatable, version)| {
-            row()
-                .set("oid", Value::Oid(oid))
-                .set("extname", Value::Text(name.to_owned()))
-                .set("extowner", Value::Oid(oids::SESSION_USER))
-                .set("extnamespace", Value::Oid(namespace))
-                .set("extrelocatable", Value::Boolean(relocatable))
-                .set("extversion", Value::Text(version.to_owned()))
-                .done()
-        })
-        .collect(),
-        MonitoringRelation::User => vec![
-            row()
-                .set("usename", Value::Text(session_user_name()))
-                .set("usesysid", Value::Oid(oids::SESSION_USER))
-                .set("usecreatedb", Value::Boolean(true))
-                .set("usesuper", Value::Boolean(true))
-                .set("userepl", Value::Boolean(false))
-                .set("usebypassrls", Value::Boolean(true))
-                .set("passwd", Value::Text("********".to_owned()))
-                .done(),
-        ],
+            })
+            .collect(),
+        MonitoringRelation::Opfamily => super::operator_families::family_rows(&snapshot.operator_classes),
         MonitoringRelation::PartitionedTable => super::relations::partitioned_table_rows(snapshot)
             .into_iter()
             .map(|(relation, strategy, columns)| {
@@ -1128,6 +978,8 @@ const MORE_BUILT_IN_CASTS: [(u32, u32, CastContext, CastMethod); 6] = {
 
 const USER_CAST_OIDS: u32 = 0x3F00_0000;
 const USER_OPERATOR_OIDS: u32 = 0x4000_0000;
+const FOREIGN_WRAPPER_OIDS: u32 = 0x5A00_0000;
+const FOREIGN_SERVER_OIDS: u32 = 0x5B00_0000;
 
 fn user_object_oid(base: u32, text: &str) -> u32 {
     let hash = text
@@ -1186,7 +1038,8 @@ fn belongs_to_any(roles: &[crate::roles::StoredRole], user: &str, wanted: &[&str
     false
 }
 
-fn sees_every_statement(snapshot: &CatalogSnapshot) -> bool {
+/// Whether the session's role reads what every session does.
+pub(crate) fn sees_every_statement(snapshot: &CatalogSnapshot) -> bool {
     snapshot
         .settings
         .checked_role
@@ -1263,7 +1116,7 @@ fn table_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 CatalogRow::new(&TABLES)
                     .set("schemaname", Value::Text(entry.schema.clone()))
                     .set("tablename", Value::Text(entry.name.clone()))
-                    .set("tableowner", Value::Text(session_user_name()))
+                    .set("tableowner", owner_of(snapshot, entry))
                     .set("hasindexes", Value::Boolean(has_indexes))
                     .set("hasrules", Value::Boolean(false))
                     .set("hastriggers", Value::Boolean(has_triggers))
@@ -1282,12 +1135,6 @@ fn table_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
 
 fn event_trigger_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     const FIRST_EVENT_TRIGGER_OID: u32 = 17_000;
-    let field = |row: &[(String, Value)], name: &str| {
-        row.iter()
-            .find(|(column, _)| column == name)
-            .and_then(|(_, value)| value.to_text())
-            .unwrap_or_default()
-    };
     let mut rows: Vec<&Vec<(String, Value)>> = snapshot.event_triggers.iter().collect();
     rows.sort_by_key(|row| field(row, "name"));
     rows.into_iter()
@@ -1419,7 +1266,7 @@ fn view_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 CatalogRow::new(&VIEWS)
                     .set("schemaname", Value::Text(entry.schema.clone()))
                     .set("viewname", Value::Text(entry.name.clone()))
-                    .set("viewowner", Value::Text(session_user_name()))
+                    .set("viewowner", owner_of(snapshot, entry))
                     .set(
                         "definition",
                         view.shown_query()
@@ -1443,7 +1290,7 @@ fn materialized_view_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 CatalogRow::new(&MATVIEWS)
                     .set("schemaname", Value::Text(entry.schema.clone()))
                     .set("matviewname", Value::Text(entry.name.clone()))
-                    .set("matviewowner", Value::Text(session_user_name()))
+                    .set("matviewowner", owner_of(snapshot, entry))
                     .set("hasindexes", Value::Boolean(!table.indexes.is_empty()))
                     .set("ispopulated", Value::Boolean(snapshot.is_populated(entry)))
                     .set("definition", Value::Text(query.to_owned()))
@@ -1464,7 +1311,7 @@ fn sequence_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     CatalogRow::new(&SEQUENCES)
                         .set("schemaname", Value::Text(entry.schema.clone()))
                         .set("sequencename", Value::Text(entry.name.clone()))
-                        .set("sequenceowner", Value::Text(session_user_name()))
+                        .set("sequenceowner", owner_of(snapshot, entry))
                         .set(
                             "data_type",
                             Value::Reg(Box::new(RegValue {
@@ -1582,9 +1429,7 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         crate::event_triggers::TABLE_REWRITE_OID | crate::event_triggers::TABLE_REWRITE_REASON => {
             crate::event_triggers::table_rewrite_value(name)
         }
-        "pg_backend_pid" => Ok(Value::Integer(
-            i32::try_from(std::process::id()).unwrap_or(i32::MAX),
-        )),
+        "pg_backend_pid" => Ok(Value::Integer(snapshot::statement_settings().transaction.backend_pid())),
         "pg_postmaster_start_time" | "pg_conf_load_time" => Ok(started_at().clone()),
         "pg_tablespace_location" => Ok(Value::Text(String::new())),
         "current_query" => Ok(crate::current_query::current().map_or(Value::Null, Value::Text)),

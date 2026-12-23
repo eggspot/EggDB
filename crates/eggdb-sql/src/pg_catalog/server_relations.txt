@@ -1,0 +1,65 @@
+view pg_stat_all_tables pg_stat_user_tables pg_stat_sys_tables(relid oid, schemaname name, relname name, seq_scan int8, last_seq_scan timestamptz, seq_tup_read int8, idx_scan int8, last_idx_scan timestamptz, idx_tup_fetch int8, n_tup_ins int8, n_tup_upd int8, n_tup_del int8, n_tup_hot_upd int8, n_tup_newpage_upd int8, n_live_tup int8, n_dead_tup int8, n_mod_since_analyze int8, n_ins_since_vacuum int8, last_vacuum timestamptz, last_autovacuum timestamptz, last_analyze timestamptz, last_autoanalyze timestamptz, vacuum_count int8, autovacuum_count int8, analyze_count int8, autoanalyze_count int8, total_vacuum_time float8, total_autovacuum_time float8, total_analyze_time float8, total_autoanalyze_time float8)
+view pg_stat_xact_all_tables pg_stat_xact_user_tables pg_stat_xact_sys_tables(relid oid, schemaname name, relname name, seq_scan int8, seq_tup_read int8, idx_scan int8, idx_tup_fetch int8, n_tup_ins int8, n_tup_upd int8, n_tup_del int8, n_tup_hot_upd int8, n_tup_newpage_upd int8)
+view pg_statio_all_tables pg_statio_user_tables pg_statio_sys_tables(relid oid, schemaname name, relname name, heap_blks_read int8, heap_blks_hit int8, idx_blks_read int8, idx_blks_hit int8, toast_blks_read int8, toast_blks_hit int8, tidx_blks_read int8, tidx_blks_hit int8)
+view pg_stat_all_indexes pg_stat_user_indexes pg_stat_sys_indexes(relid oid, indexrelid oid, schemaname name, relname name, indexrelname name, idx_scan int8, last_idx_scan timestamptz, idx_tup_read int8, idx_tup_fetch int8)
+view pg_statio_all_indexes pg_statio_user_indexes pg_statio_sys_indexes(relid oid, indexrelid oid, schemaname name, relname name, indexrelname name, idx_blks_read int8, idx_blks_hit int8)
+view pg_statio_all_sequences pg_statio_user_sequences pg_statio_sys_sequences(relid oid, schemaname name, relname name, blks_read int8, blks_hit int8)
+view pg_stat_user_functions pg_stat_xact_user_functions(funcid oid, schemaname name, funcname name, calls int8, total_time float8, self_time float8)
+view pg_stat_database(datid oid, datname name, numbackends int4, xact_commit int8, xact_rollback int8, blks_read int8, blks_hit int8, tup_returned int8, tup_fetched int8, tup_inserted int8, tup_updated int8, tup_deleted int8, conflicts int8, temp_files int8, temp_bytes int8, deadlocks int8, checksum_failures int8, checksum_last_failure timestamptz, blk_read_time float8, blk_write_time float8, session_time float8, active_time float8, idle_in_transaction_time float8, sessions int8, sessions_abandoned int8, sessions_fatal int8, sessions_killed int8, parallel_workers_to_launch int8, parallel_workers_launched int8, stats_reset timestamptz)
+view pg_stat_database_conflicts(datid oid, datname name, confl_tablespace int8, confl_lock int8, confl_snapshot int8, confl_bufferpin int8, confl_deadlock int8, confl_active_logicalslot int8)
+view pg_stat_activity(datid oid, datname name, pid int4, leader_pid int4, usesysid oid, usename name, application_name text, client_addr inet, client_hostname text, client_port int4, backend_start timestamptz, xact_start timestamptz, query_start timestamptz, state_change timestamptz, wait_event_type text, wait_event text, state text, backend_xid xid, backend_xmin xid, query_id int8, query text, backend_type text)
+view pg_stat_ssl(pid int4, ssl bool, version text, cipher text, bits int4, client_dn text, client_serial numeric, issuer_dn text)
+view pg_stat_gssapi(pid int4, gss_authenticated bool, principal text, encrypted bool, credentials_delegated bool)
+view pg_stat_replication(pid int4, usesysid oid, usename name, application_name text, client_addr inet, client_hostname text, client_port int4, backend_start timestamptz, backend_xmin xid, state text, sent_lsn pg_lsn, write_lsn pg_lsn, flush_lsn pg_lsn, replay_lsn pg_lsn, write_lag interval, flush_lag interval, replay_lag interval, sync_priority int4, sync_state text, reply_time timestamptz)
+view pg_replication_slots(slot_name name, plugin name, slot_type text, datoid oid, database name, temporary bool, active bool, active_pid int4, xmin xid, catalog_xmin xid, restart_lsn pg_lsn, confirmed_flush_lsn pg_lsn, wal_status text, safe_wal_size int8, two_phase bool, two_phase_at pg_lsn, inactive_since timestamptz, conflicting bool, invalidation_reason text, failover bool, synced bool)
+view pg_stat_replication_slots(slot_name text, spill_txns int8, spill_count int8, spill_bytes int8, stream_txns int8, stream_count int8, stream_bytes int8, total_txns int8, total_bytes int8, stats_reset timestamptz)
+view pg_replication_origin_status = pg_show_replication_origin_status
+view pg_stat_wal_receiver(pid int4, status text, receive_start_lsn pg_lsn, receive_start_tli int4, written_lsn pg_lsn, flushed_lsn pg_lsn, received_tli int4, last_msg_send_time timestamptz, last_msg_receipt_time timestamptz, latest_end_lsn pg_lsn, latest_end_time timestamptz, slot_name text, sender_host text, sender_port int4, conninfo text)
+view pg_stat_recovery_prefetch = pg_stat_get_recovery_prefetch
+view pg_stat_subscription(subid oid, subname name, worker_type text, pid int4, leader_pid int4, relid oid, received_lsn pg_lsn, last_msg_send_time timestamptz, last_msg_receipt_time timestamptz, latest_end_lsn pg_lsn, latest_end_time timestamptz)
+view pg_stat_subscription_stats(subid oid, subname name, apply_error_count int8, sync_error_count int8, confl_insert_exists int8, confl_update_origin_differs int8, confl_update_exists int8, confl_update_missing int8, confl_delete_origin_differs int8, confl_delete_missing int8, confl_multiple_unique_conflicts int8, stats_reset timestamptz)
+view pg_stat_slru = pg_stat_get_slru
+view pg_stat_archiver = pg_stat_get_archiver
+view pg_stat_bgwriter(buffers_clean int8, maxwritten_clean int8, buffers_alloc int8, stats_reset timestamptz)
+view pg_stat_checkpointer(num_timed int8, num_requested int8, num_done int8, restartpoints_timed int8, restartpoints_req int8, restartpoints_done int8, write_time float8, sync_time float8, buffers_written int8, slru_written int8, stats_reset timestamptz)
+view pg_stat_io = pg_stat_get_io
+view pg_stat_wal = pg_stat_get_wal
+view pg_stat_progress_analyze(pid int4, datid oid, datname name, relid oid, phase text, sample_blks_total int8, sample_blks_scanned int8, ext_stats_total int8, ext_stats_computed int8, child_tables_total int8, child_tables_done int8, current_child_table_relid oid, delay_time float8)
+view pg_stat_progress_vacuum(pid int4, datid oid, datname name, relid oid, phase text, heap_blks_total int8, heap_blks_scanned int8, heap_blks_vacuumed int8, index_vacuum_count int8, max_dead_tuple_bytes int8, dead_tuple_bytes int8, num_dead_item_ids int8, indexes_total int8, indexes_processed int8, delay_time float8)
+view pg_stat_progress_cluster(pid int4, datid oid, datname name, relid oid, command text, phase text, cluster_index_relid oid, heap_tuples_scanned int8, heap_tuples_written int8, heap_blks_total int8, heap_blks_scanned int8, index_rebuild_count int8)
+view pg_stat_progress_create_index(pid int4, datid oid, datname name, relid oid, index_relid oid, command text, phase text, lockers_total int8, lockers_done int8, current_locker_pid int8, blocks_total int8, blocks_done int8, tuples_total int8, tuples_done int8, partitions_total int8, partitions_done int8)
+view pg_stat_progress_basebackup(pid int4, phase text, backup_total int8, backup_streamed int8, tablespaces_total int8, tablespaces_streamed int8)
+view pg_stat_progress_copy(pid int4, datid oid, datname name, relid oid, command text, type text, bytes_processed int8, bytes_total int8, tuples_processed int8, tuples_excluded int8, tuples_skipped int8)
+view pg_shadow pg_user(usename name, usesysid oid, usecreatedb bool, usesuper bool, userepl bool, usebypassrls bool, passwd text, valuntil timestamptz, useconfig _text)
+view pg_group(groname name, grosysid oid, grolist _oid)
+view pg_indexes(schemaname name, tablename name, indexname name, tablespace name, indexdef text)
+view pg_stats_ext(schemaname name, tablename name, statistics_schemaname name, statistics_name name, statistics_owner name, attnames _name, exprs _text, kinds _char, inherited bool, n_distinct text, dependencies text, most_common_vals _text, most_common_val_nulls _bool, most_common_freqs _float8, most_common_base_freqs _float8)
+view pg_stats_ext_exprs(schemaname name, tablename name, statistics_schemaname name, statistics_name name, statistics_owner name, expr text, inherited bool, null_frac float4, avg_width int4, n_distinct float4, most_common_vals _text, most_common_freqs _float4, histogram_bounds _text, correlation float4, most_common_elems _text, most_common_elem_freqs _float4, elem_count_histogram _float4)
+view pg_publication_tables(pubname name, schemaname name, tablename name, attnames _name, rowfilter text)
+view pg_cursors = pg_cursor
+view pg_prepared_statements = pg_prepared_statement
+view pg_available_extensions(name name, default_version text, installed_version text, comment text)
+view pg_available_extension_versions(name name, version text, installed bool, superuser bool, trusted bool, relocatable bool, schema name, requires _name, comment text)
+view pg_file_settings = pg_show_all_file_settings
+view pg_hba_file_rules = pg_hba_file_rules
+view pg_ident_file_mappings = pg_ident_file_mappings
+view pg_config = pg_config
+view pg_shmem_allocations = pg_get_shmem_allocations
+view pg_shmem_allocations_numa = pg_get_shmem_allocations_numa
+view pg_backend_memory_contexts = pg_get_backend_memory_contexts
+view pg_wait_events = pg_get_wait_events
+view pg_aios = pg_get_aios
+view pg_user_mappings(umid oid, srvid oid, srvname name, umuser oid, usename name, umoptions _text)
+2602 pg_amop(oid oid, amopfamily oid, amoplefttype oid, amoprighttype oid, amopstrategy int2, amoppurpose char, amopopr oid, amopmethod oid, amopsortfamily oid)
+2603 pg_amproc(oid oid, amprocfamily oid, amproclefttype oid, amprocrighttype oid, amprocnum int2, amproc regproc)
+1260 pg_authid(oid oid, rolname name, rolsuper bool, rolinherit bool, rolcreaterole bool, rolcreatedb bool, rolcanlogin bool, rolreplication bool, rolbypassrls bool, rolconnlimit int4, rolpassword text, rolvaliduntil timestamptz)
+826 pg_default_acl(oid oid, defaclrole oid, defaclnamespace oid, defaclobjtype char, defaclacl _aclitem)
+3394 pg_init_privs(objoid oid, classoid oid, objsubid int4, privtype char, initprivs _aclitem)
+6243 pg_parameter_acl(oid oid, parname text, paracl _aclitem)
+6000 pg_replication_origin(roident oid, roname text)
+1214 pg_shdepend(dbid oid, classid oid, objid oid, objsubid int4, refclassid oid, refobjid oid, deptype char)
+3592 pg_shseclabel(objoid oid, classoid oid, provider text, label text)
+2619 pg_statistic(starelid oid, staattnum int2, stainherit bool, stanullfrac float4, stawidth int4, stadistinct float4, stakind1 int2, stakind2 int2, stakind3 int2, stakind4 int2, stakind5 int2, staop1 oid, staop2 oid, staop3 oid, staop4 oid, staop5 oid, stacoll1 oid, stacoll2 oid, stacoll3 oid, stacoll4 oid, stacoll5 oid, stanumbers1 _float4, stanumbers2 _float4, stanumbers3 _float4, stanumbers4 _float4, stanumbers5 _float4, stavalues1 anyarray, stavalues2 anyarray, stavalues3 anyarray, stavalues4 anyarray, stavalues5 anyarray)
+3429 pg_statistic_ext_data(stxoid oid, stxdinherit bool, stxdndistinct text, stxddependencies text, stxdmcv text, stxdexpr text)
+6102 pg_subscription_rel(srsubid oid, srrelid oid, srsubstate char, srsublsn pg_lsn)
+3576 pg_transform(oid oid, trftype oid, trflang oid, trffromsql regproc, trftosql regproc)

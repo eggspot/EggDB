@@ -502,6 +502,10 @@ impl Catalog<'_> {
                 script.line(&format!("ALTER ROLE {who}{within} SET {name} TO {};", setting_value(&name, &value)));
             }
         }
+        for extension in pg_objects::every_extension(self.reader)? {
+            script.line(&format!("CREATE EXTENSION IF NOT EXISTS {};", quote_ident(&extension)));
+            script.report.objects += 1;
+        }
         for tablespace in pg_objects::every_tablespace(self.reader)? {
             let name = quote_ident(&tablespace.name);
             script.line(&format!("CREATE TABLESPACE {name} LOCATION {};", sql_string(&tablespace.location)));

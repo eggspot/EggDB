@@ -1,0 +1,146 @@
+btree 397 array_ops anyarray:array_ops:0:d::1=btarraycmp/382
+hash 627 array_ops anyarray:array_ops:0:d::1=hash_array/626,2=hash_array_extended/782
+btree 423 bit_ops bit:bit_ops:0:d::1=bitcmp/1596,4=btequalimage/5051
+btree 424 bool_ops bool:bool_ops:0:d::1=btboolcmp/1693,4=btequalimage/5051,6=btboolskipsupport/6408
+btree 426 bpchar_ops bpchar:bpchar_ops:0:d::1=bpcharcmp/1078,2=bpchar_sortsupport/3328,4=btvarstrequalimage/5050
+hash 427 bpchar_ops bpchar:bpchar_ops:0:d::1=hashbpchar/1080,2=hashbpcharextended/972
+btree 428 bytea_ops bytea:bytea_ops:0:d::1=byteacmp/1954,2=bytea_sortsupport/3331,4=btequalimage/5051
+btree 429 char_ops char:char_ops:0:d::1=btcharcmp/358,4=btequalimage/5051,6=btcharskipsupport/6406
+hash 431 char_ops char:char_ops:0:d::1=hashchar/454,2=hashcharextended/446
+btree 434 datetime_ops date:date_ops:3122:d::1=date_cmp/1092,2=date_sortsupport/3136,4=btequalimage/5051,6=date_skipsupport/6407 timestamptz:timestamptz_ops:3127:d::1=timestamptz_cmp/1314,2=timestamp_sortsupport/3137,4=btequalimage/5051,6=timestamp_skipsupport/6409 timestamp:timestamp_ops:3128:d::1=timestamp_cmp/2045,2=timestamp_sortsupport/3137,4=btequalimage/5051,6=timestamp_skipsupport/6409
+hash 435 date_ops date:date_ops:0:d::1=hashdate/6415,2=hashdateextended/6416
+btree 1970 float_ops float4:float4_ops:0:d::1=btfloat4cmp/354,2=btfloat4sortsupport/3132 float8:float8_ops:3123:d::1=btfloat8cmp/355,2=btfloat8sortsupport/3133,3=in_range/4138
+hash 1971 float_ops float4:float4_ops:0:d::1=hashfloat4/451,2=hashfloat4extended/443 float8:float8_ops:0:d::1=hashfloat8/452,2=hashfloat8extended/444
+btree 1974 network_ops inet:cidr_ops:0:::1=network_cmp/926,2=network_sortsupport/5033,4=btequalimage/5051 inet:inet_ops:0:d::1=network_cmp/926,2=network_sortsupport/5033,4=btequalimage/5051
+hash 1975 network_ops inet:cidr_ops:0:::1=hashinet/422,2=hashinetextended/779 inet:inet_ops:0:d::1=hashinet/422,2=hashinetextended/779
+gist 3550 network_ops inet:inet_ops:0:::
+spgist 3794 network_ops inet:inet_ops:0:d::
+btree 1976 integer_ops int2:int2_ops:1979:d::1=btint2cmp/350,2=btint2sortsupport/3129,3=in_range/4138,4=btequalimage/5051,6=btint2skipsupport/6402 int4:int4_ops:1978:d::1=btint4cmp/351,2=btint4sortsupport/3130,3=in_range/4138,4=btequalimage/5051,6=btint4skipsupport/6403 int8:int8_ops:3124:d::1=btint8cmp/842,2=btint8sortsupport/3131,3=in_range/4138,4=btequalimage/5051,6=btint8skipsupport/6404
+hash 1977 integer_ops int2:int2_ops:0:d::1=hashint2/449,2=hashint2extended/441 int4:int4_ops:0:d::1=hashint4/450,2=hashint4extended/425 int8:int8_ops:0:d::1=hashint8/949,2=hashint8extended/442
+btree 1982 interval_ops interval:interval_ops:0:d::1=interval_cmp/1315,3=in_range/4138
+hash 1983 interval_ops interval:interval_ops:0:d::1=interval_hash/1697,2=interval_hash_extended/3418
+btree 1984 macaddr_ops macaddr:macaddr_ops:0:d::1=macaddr_cmp/836,2=macaddr_sortsupport/3359,4=btequalimage/5051
+hash 1985 macaddr_ops macaddr:macaddr_ops:0:d::1=hashmacaddr/399,2=hashmacaddrextended/778
+btree 3371 macaddr8_ops macaddr8:macaddr8_ops:0:d::1=macaddr8_cmp/4119,4=btequalimage/5051
+hash 3372 macaddr8_ops macaddr8:macaddr8_ops:0:d::1=hashmacaddr8/328,2=hashmacaddr8extended/781
+btree 1988 numeric_ops numeric:numeric_ops:3125:d::1=numeric_cmp/1769,2=numeric_sortsupport/3283,3=in_range/4138
+hash 1998 numeric_ops numeric:numeric_ops:0:d::1=hash_numeric/432,2=hash_numeric_extended/780
+btree 1989 oid_ops oid:oid_ops:1981:d::1=btoidcmp/356,2=btoidsortsupport/3134,4=btequalimage/5051,6=btoidskipsupport/6405
+hash 1990 oid_ops oid:oid_ops:0:d::1=hashoid/453,2=hashoidextended/445
+btree 1991 oidvector_ops oidvector:oidvector_ops:0:d::1=btoidvectorcmp/404,4=btequalimage/5051
+hash 1992 oidvector_ops oidvector:oidvector_ops:0:d::1=hashoidvector/457,2=hashoidvectorextended/776
+btree 2994 record_ops record:record_ops:0:d::1=btrecordcmp/2987
+hash 6194 record_ops record:record_ops:0:d::1=hash_record/6192,2=hash_record_extended/6193
+btree 3194 record_image_ops record:record_image_ops:0:::1=btrecordimagecmp/3187
+btree 1994 text_ops name:name_ops:0:d:cstring:1=btnamecmp/359,2=btnamesortsupport/3135,4=btvarstrequalimage/5050 text:text_ops:3126:d::1=bttextcmp/360,2=bttextsortsupport/3255,4=btvarstrequalimage/5050 text:varchar_ops:0:::1=bttextcmp/360,2=bttextsortsupport/3255,4=btvarstrequalimage/5050
+hash 1995 text_ops name:name_ops:0:d::1=hashname/455,2=hashnameextended/447 text:text_ops:0:d::1=hashtext/400,2=hashtextextended/448 text:varchar_ops:0:::1=hashtext/400,2=hashtextextended/448
+btree 1996 time_ops time:time_ops:0:d::1=time_cmp/1107,4=btequalimage/5051
+hash 1997 time_ops time:time_ops:0:d::1=time_hash/1688,2=time_hash_extended/3409
+hash 1999 timestamptz_ops timestamptz:timestamptz_ops:0:d::1=timestamptz_hash/6425,2=timestamptz_hash_extended/6426
+btree 2000 timetz_ops timetz:timetz_ops:0:d::1=timetz_cmp/1358,4=btequalimage/5051
+hash 2001 timetz_ops timetz:timetz_ops:0:d::1=timetz_hash/1696,2=timetz_hash_extended/3410
+btree 2002 varbit_ops varbit:varbit_ops:0:d::1=varbitcmp/1672,4=btequalimage/5051
+hash 2040 timestamp_ops timestamp:timestamp_ops:0:d::1=timestamp_hash/2039,2=timestamp_hash_extended/3411
+btree 2095 text_pattern_ops text:text_pattern_ops:4217:::1=bttext_pattern_cmp/2166,2=bttext_pattern_sortsupport/3332,4=btequalimage/5051 text:varchar_pattern_ops:4218:::1=bttext_pattern_cmp/2166,2=bttext_pattern_sortsupport/3332,4=btequalimage/5051
+btree 2097 bpchar_pattern_ops bpchar:bpchar_pattern_ops:4219:::1=btbpchar_pattern_cmp/2180,2=btbpchar_pattern_sortsupport/3333,4=btequalimage/5051
+btree 2099 money_ops money:money_ops:0:d::1=cash_cmp/377,4=btequalimage/5051
+hash 2222 bool_ops bool:bool_ops:0:d::1=hashbool/6417,2=hashboolextended/6418
+hash 2223 bytea_ops bytea:bytea_ops:0:d::1=hashbytea/6413,2=hashbyteaextended/6414
+btree 2789 tid_ops tid:tid_ops:0:d::1=bttidcmp/2794,4=btequalimage/5051
+hash 2225 xid_ops xid:xid_ops:0:d::1=hashxid/6419,2=hashxidextended/6420
+hash 5032 xid8_ops xid8:xid8_ops:0:d::1=hashxid8/6421,2=hashxid8extended/6422
+btree 5067 xid8_ops xid8:xid8_ops:0:d::1=xid8cmp/5096,4=btequalimage/5051
+hash 2226 cid_ops cid:cid_ops:0:d::1=hashcid/6423,2=hashcidextended/6424
+hash 2227 tid_ops tid:tid_ops:0:d::1=hashtid/2233,2=hashtidextended/2234
+hash 2229 text_pattern_ops text:text_pattern_ops:0:::1=hashtext/400,2=hashtextextended/448 text:varchar_pattern_ops:0:::1=hashtext/400,2=hashtextextended/448
+hash 2231 bpchar_pattern_ops bpchar:bpchar_pattern_ops:0:::1=hashbpchar/1080,2=hashbpcharextended/972
+hash 2235 aclitem_ops aclitem:aclitem_ops:0:d::1=hash_aclitem/329,2=hash_aclitem_extended/777
+gist 2593 box_ops box:box_ops:0:d::
+gist 2594 poly_ops polygon:poly_ops:0:d:box:
+gist 2595 circle_ops circle:circle_ops:0:d:box:
+gist 1029 point_ops point:point_ops:0:d:box:
+gin 2745 array_ops anyarray:array_ops:0:d:anyelement:
+btree 2968 uuid_ops uuid:uuid_ops:0:d::1=uuid_cmp/2960,2=uuid_sortsupport/3300,4=btequalimage/5051,6=uuid_skipsupport/6410
+hash 2969 uuid_ops uuid:uuid_ops:0:d::1=uuid_hash/2963,2=uuid_hash_extended/3412
+btree 3253 pg_lsn_ops pg_lsn:pg_lsn_ops:0:d::1=pg_lsn_cmp/3251,4=btequalimage/5051
+hash 3254 pg_lsn_ops pg_lsn:pg_lsn_ops:0:d::1=pg_lsn_hash/3252,2=pg_lsn_hash_extended/3413
+btree 3522 enum_ops anyenum:enum_ops:0:d::1=enum_cmp/3514,4=btequalimage/5051
+hash 3523 enum_ops anyenum:enum_ops:0:d::1=hashenum/3515,2=hashenumextended/3414
+btree 3626 tsvector_ops tsvector:tsvector_ops:0:d::1=tsvector_cmp/3622
+gist 3655 tsvector_ops tsvector:tsvector_ops:0:d:gtsvector:
+gin 3659 tsvector_ops tsvector:tsvector_ops:0:d:text:
+btree 3683 tsquery_ops tsquery:tsquery_ops:0:d::1=tsquery_cmp/3668
+gist 3702 tsquery_ops tsquery:tsquery_ops:0:d:int8:
+btree 3901 range_ops anyrange:range_ops:0:d::1=range_cmp/3870,2=range_sortsupport/6391
+hash 3903 range_ops anyrange:range_ops:0:d::1=hash_range/3902,2=hash_range_extended/3417
+gist 3919 range_ops anyrange:range_ops:0:d::
+spgist 3474 range_ops anyrange:range_ops:0:d::
+spgist 4015 quad_point_ops point:quad_point_ops:0:d::
+spgist 4016 kd_point_ops point:kd_point_ops:0:::
+spgist 4017 text_ops text:text_ops:0:d::
+btree 4033 jsonb_ops jsonb:jsonb_ops:0:d::1=jsonb_cmp/4044
+hash 4034 jsonb_ops jsonb:jsonb_ops:0:d::1=jsonb_hash/4045,2=jsonb_hash_extended/3416
+gin 4036 jsonb_ops jsonb:jsonb_ops:0:d:text:
+gin 4037 jsonb_path_ops jsonb:jsonb_path_ops:0::int4:
+brin 4054 integer_minmax_ops int8:int8_minmax_ops:0:d:int8: int2:int2_minmax_ops:0:d:int2: int4:int4_minmax_ops:0:d:int4:
+brin 4602 integer_minmax_multi_ops int8:int8_minmax_multi_ops:0::int8: int2:int2_minmax_multi_ops:0::int2: int4:int4_minmax_multi_ops:0::int4:
+brin 4572 integer_bloom_ops int8:int8_bloom_ops:0::int8: int2:int2_bloom_ops:0::int2: int4:int4_bloom_ops:0::int4:
+brin 4055 numeric_minmax_ops numeric:numeric_minmax_ops:0:d:numeric:
+brin 4603 numeric_minmax_multi_ops numeric:numeric_minmax_multi_ops:0::numeric:
+brin 4056 text_minmax_ops text:text_minmax_ops:0:d:text:
+brin 4573 text_bloom_ops text:text_bloom_ops:0::text:
+brin 4574 numeric_bloom_ops numeric:numeric_bloom_ops:0::numeric:
+brin 4058 timetz_minmax_ops timetz:timetz_minmax_ops:0:d:timetz:
+brin 4604 timetz_minmax_multi_ops timetz:timetz_minmax_multi_ops:0::timetz:
+brin 4575 timetz_bloom_ops timetz:timetz_bloom_ops:0::timetz:
+brin 4059 datetime_minmax_ops date:date_minmax_ops:0:d:date: timestamp:timestamp_minmax_ops:0:d:timestamp: timestamptz:timestamptz_minmax_ops:0:d:timestamptz:
+brin 4605 datetime_minmax_multi_ops date:date_minmax_multi_ops:0::date: timestamp:timestamp_minmax_multi_ops:0::timestamp: timestamptz:timestamptz_minmax_multi_ops:0::timestamptz:
+brin 4576 datetime_bloom_ops date:date_bloom_ops:0::date: timestamp:timestamp_bloom_ops:0::timestamp: timestamptz:timestamptz_bloom_ops:0::timestamptz:
+brin 4062 char_minmax_ops char:char_minmax_ops:0:d:char:
+brin 4577 char_bloom_ops char:char_bloom_ops:0::char:
+brin 4064 bytea_minmax_ops bytea:bytea_minmax_ops:0:d:bytea:
+brin 4578 bytea_bloom_ops bytea:bytea_bloom_ops:0::bytea:
+brin 4065 name_minmax_ops name:name_minmax_ops:0:d:name:
+brin 4579 name_bloom_ops name:name_bloom_ops:0::name:
+brin 4068 oid_minmax_ops oid:oid_minmax_ops:0:d:oid:
+brin 4606 oid_minmax_multi_ops oid:oid_minmax_multi_ops:0::oid:
+brin 4580 oid_bloom_ops oid:oid_bloom_ops:0::oid:
+brin 4069 tid_minmax_ops tid:tid_minmax_ops:0:d:tid:
+brin 4581 tid_bloom_ops tid:tid_bloom_ops:0::tid:
+brin 4607 tid_minmax_multi_ops tid:tid_minmax_multi_ops:0::tid:
+brin 4070 float_minmax_ops float4:float4_minmax_ops:0:d:float4: float8:float8_minmax_ops:0:d:float8:
+brin 4608 float_minmax_multi_ops float4:float4_minmax_multi_ops:0::float4: float8:float8_minmax_multi_ops:0::float8:
+brin 4582 float_bloom_ops float4:float4_bloom_ops:0::float4: float8:float8_bloom_ops:0::float8:
+brin 4074 macaddr_minmax_ops macaddr:macaddr_minmax_ops:0:d:macaddr:
+brin 4609 macaddr_minmax_multi_ops macaddr:macaddr_minmax_multi_ops:0::macaddr:
+brin 4583 macaddr_bloom_ops macaddr:macaddr_bloom_ops:0::macaddr:
+brin 4109 macaddr8_minmax_ops macaddr8:macaddr8_minmax_ops:0:d:macaddr8:
+brin 4610 macaddr8_minmax_multi_ops macaddr8:macaddr8_minmax_multi_ops:0::macaddr8:
+brin 4584 macaddr8_bloom_ops macaddr8:macaddr8_bloom_ops:0::macaddr8:
+brin 4075 network_minmax_ops inet:inet_minmax_ops:0::inet:
+brin 4611 network_minmax_multi_ops inet:inet_minmax_multi_ops:0::inet:
+brin 4102 network_inclusion_ops inet:inet_inclusion_ops:0:d:inet:
+brin 4585 network_bloom_ops inet:inet_bloom_ops:0::inet:
+brin 4076 bpchar_minmax_ops bpchar:bpchar_minmax_ops:0:d:bpchar:
+brin 4586 bpchar_bloom_ops bpchar:bpchar_bloom_ops:0::bpchar:
+brin 4077 time_minmax_ops time:time_minmax_ops:0:d:time:
+brin 4612 time_minmax_multi_ops time:time_minmax_multi_ops:0::time:
+brin 4587 time_bloom_ops time:time_bloom_ops:0::time:
+brin 4078 interval_minmax_ops interval:interval_minmax_ops:0:d:interval:
+brin 4613 interval_minmax_multi_ops interval:interval_minmax_multi_ops:0::interval:
+brin 4588 interval_bloom_ops interval:interval_bloom_ops:0::interval:
+brin 4079 bit_minmax_ops bit:bit_minmax_ops:0:d:bit:
+brin 4080 varbit_minmax_ops varbit:varbit_minmax_ops:0:d:varbit:
+brin 4081 uuid_minmax_ops uuid:uuid_minmax_ops:0:d:uuid:
+brin 4614 uuid_minmax_multi_ops uuid:uuid_minmax_multi_ops:0::uuid:
+brin 4589 uuid_bloom_ops uuid:uuid_bloom_ops:0::uuid:
+brin 4103 range_inclusion_ops anyrange:range_inclusion_ops:0:d:anyrange:
+brin 4082 pg_lsn_minmax_ops pg_lsn:pg_lsn_minmax_ops:0:d:pg_lsn:
+brin 4615 pg_lsn_minmax_multi_ops pg_lsn:pg_lsn_minmax_multi_ops:0::pg_lsn:
+brin 4590 pg_lsn_bloom_ops pg_lsn:pg_lsn_bloom_ops:0::pg_lsn:
+brin 4104 box_inclusion_ops box:box_inclusion_ops:0:d:box:
+spgist 5000 box_ops box:box_ops:0:d::
+spgist 5008 poly_ops polygon:poly_ops:0:d:box:
+btree 4199 multirange_ops anymultirange:multirange_ops:0:d::1=multirange_cmp/4273
+hash 4225 multirange_ops anymultirange:multirange_ops:0:d::1=hash_multirange/4278,2=hash_multirange_extended/4279
+gist 6158 multirange_ops anymultirange:multirange_ops:0:d:anyrange:

@@ -60,7 +60,11 @@ fn decode_columns(bytes: &[u8]) -> SqlResult<Vec<ColumnStatistics>> {
     crate::column_statistics::decode(columns)
 }
 
-fn sampled_rows(reader: &dyn KeyValueRead, table: &TableDefinition) -> SqlResult<RowSample> {
+fn sampled_rows(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    progress: &crate::progress::Reporter,
+) -> SqlResult<RowSample> {
     let prefix = rows_prefix(table.id);
     let mut sample = RowSample::new(u64::from(table.id).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut failure = None;
@@ -71,6 +75,7 @@ fn sampled_rows(reader: &dyn KeyValueRead, table: &TableDefinition) -> SqlResult
         &mut |_, value| match decode_row(value, &table.columns) {
             Ok(row) => {
                 sample.offer(row);
+                progress.row("sample_blks_scanned");
                 Ok(true)
             }
             Err(error) => {
@@ -111,13 +116,18 @@ pub(crate) fn analyze(
         if crate::temp_tables::is_temp_table(&table.name) {
             continue;
         }
-        let sample = sampled_rows(writer, &table)?;
+        let started = eggdb_platform_core::time::Instant::now();
+        let progress =
+            crate::progress::Reporter::start("ANALYZE", &table.name, &[("phase", "acquiring sample rows")]);
+        let sample = sampled_rows(writer, &table, &progress)?;
+        progress.phase("computing statistics");
         let columns = sample.statistics(&table.columns);
         writer.put(
             &statistics_key(&table.name),
             &encode(sample.total_rows(), &columns),
         )?;
         crate::extended_statistics::analyze_table(writer, &table, &sample.row_values())?;
+        crate::usage_counters::analyzed(table.id, started.elapsed().as_secs_f64() * 1000.0);
         analyzed.push(table.name);
     }
     if crate::constraints::current_dialect() == crate::Dialect::MySql {

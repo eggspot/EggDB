@@ -141,6 +141,27 @@ struct Rule {
     database: Option<String>,
     address: Option<AddressRange>,
     method: AuthMethod,
+    line: usize,
+    options: Vec<String>,
+}
+
+/// A rule as an administrator reads it back, without the secrets it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribedRule {
+    /// The line of the rule file it was read from, from 1.
+    pub line: usize,
+    /// The database it is for; `None` for every one.
+    pub database: Option<String>,
+    /// The user it is for; `None` for every one.
+    pub user: Option<String>,
+    /// The first address of the clients it is for; `None` for every one.
+    pub address: Option<String>,
+    /// Which bits of a client's address must match, written as an address.
+    pub netmask: Option<String>,
+    /// The method's name, as [`AuthMethod::name`] gives it.
+    pub method: &'static str,
+    /// The method's other settings as `name=value`.
+    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +180,14 @@ impl AddressRange {
         let most = if network.is_ipv4() { 32 } else { 128 };
         let prefix = prefix.unwrap_or(most);
         (prefix <= most).then_some(Self { network, prefix })
+    }
+
+    fn netmask(self) -> IpAddr {
+        let prefix = u32::from(self.prefix);
+        match self.network {
+            IpAddr::V4(_) => IpAddr::V4(u32::MAX.checked_shl(32 - prefix).unwrap_or(0).into()),
+            IpAddr::V6(_) => IpAddr::V6(u128::MAX.checked_shl(128 - prefix).unwrap_or(0).into()),
+        }
     }
 
     fn contains(self, address: IpAddr) -> bool {
@@ -435,14 +464,37 @@ impl AuthRules {
                     message: format!("address={written} is not an IP address or address/prefix"),
                 })?),
             };
+            let options = found
+                .iter()
+                .filter(|(name, _)| !matches!(**name, "bind_password" | "database" | "address"))
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
             rules.push(Rule {
                 user: (user != "all").then(|| user.to_owned()),
                 database,
                 address,
                 method,
+                line,
+                options,
             });
         }
         Ok(Self { rules })
+    }
+
+    /// Every rule in the order they are tried, without passwords.
+    pub fn described(&self) -> Vec<DescribedRule> {
+        self.rules
+            .iter()
+            .map(|rule| DescribedRule {
+                line: rule.line,
+                database: rule.database.clone(),
+                user: rule.user.clone(),
+                address: rule.address.map(|range| range.network.to_string()),
+                netmask: rule.address.map(|range| range.netmask().to_string()),
+                method: rule.method.name(),
+                options: rule.options.clone(),
+            })
+            .collect()
     }
 
     /// Reads the rule file at `path`, with `jwks=` files relative to its folder.

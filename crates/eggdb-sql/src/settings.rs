@@ -751,6 +751,15 @@ impl Settings {
     }
 
     /// Whether the Boolean parameter `name`, on by default, was turned off.
+    /// Whether `track_functions` has the calls of a function counted, one in PL/pgSQL or not.
+    pub(crate) fn tracks_calls_of(&self, procedural: bool) -> bool {
+        match self.replaced_value("track_functions") {
+            Some("all") => true,
+            Some("pl") => procedural,
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_switched_off(&self, name: &str) -> bool {
         self.replaced_value(name) == Some("off")
     }

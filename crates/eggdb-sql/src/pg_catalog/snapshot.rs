@@ -248,7 +248,7 @@ pub(crate) fn load_for_stored_text(reader: &dyn KeyValueRead, text: &str) -> Sql
 
 pub(crate) fn load_for_tokens(reader: &dyn KeyValueRead, tokens: &[Token<'_>]) -> SqlResult<()> {
     crate::large_objects::want_pages(
-        tokens.iter().any(|token| matches!(&token.kind, TokenKind::Word(word) if word.as_ref() == "pg_largeobject")),
+        tokens.iter().any(|token| matches!(&token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("pg_largeobject"))),
     );
     if snapshot_missing() && mentions_catalog(tokens) {
         snapshot_for(reader)?;
@@ -579,6 +579,10 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) row_types: HashMap<usize, u32>,
     pub(crate) replication_slots: Vec<crate::replication_slots::Slot>,
     pub(crate) replication_origins: Vec<crate::replication_origins::Origin>,
+    pub(crate) extensions: Vec<String>,
+    pub(crate) transforms: Vec<crate::pg_objects::StoredTransform>,
+    pub(crate) foreign_servers: Vec<Vec<(String, Value)>>,
+    pub(crate) foreign_tables: Vec<Vec<(String, Value)>>,
     /// The newest capture sequence, which log positions count from.
     pub(crate) log_sequence: u64,
 }
@@ -918,6 +922,8 @@ impl CatalogSnapshot {
         let unpopulated_views = unpopulated_view_keys(reader, &relations)?;
         let mysql_events = internal_rows(reader, &relations, "mysql_events")?;
         let event_triggers = internal_rows(reader, &relations, "pg_event_triggers")?;
+        let foreign_servers = internal_rows(reader, &relations, "foreign_servers")?;
+        let foreign_tables = internal_rows(reader, &relations, "foreign_tables")?;
         let oracle_scheduler_jobs = internal_rows(reader, &relations, "oracle_scheduler_jobs")?;
         let mut snapshot = Self {
             user,
@@ -989,6 +995,10 @@ impl CatalogSnapshot {
             row_types,
             replication_slots: crate::replication_slots::every(reader)?,
             replication_origins: crate::replication_origins::every(reader)?,
+            extensions: crate::pg_objects::every_extension(reader)?,
+            transforms: crate::pg_objects::every_transform(reader)?,
+            foreign_servers,
+            foreign_tables,
             log_sequence: crate::logical_decoding::log_sequence(reader)?,
         };
         snapshot.index_relations();
@@ -1326,6 +1336,22 @@ impl CatalogSnapshot {
 
     pub(crate) fn schema(&self, oid: u32) -> Option<&SchemaEntry> {
         self.schemas.iter().find(|schema| schema.oid == oid)
+    }
+
+    /// Whether `CREATE EXTENSION` made `extension` part of this database, or it always is.
+    pub(crate) fn has_extension(&self, extension: &crate::extensions::Described) -> bool {
+        crate::extensions::is_installed(extension, &self.extensions, &|schema| self.schema_named(schema).is_some())
+    }
+
+    /// The server the foreign table `internal` reads from; `None` for every other relation.
+    pub(crate) fn foreign_server_of(&self, internal: &str) -> Option<String> {
+        let text = |row: &[(String, Value)], name: &str| {
+            row.iter().find(|(column, _)| column == name).and_then(|(_, value)| value.to_text())
+        };
+        self.foreign_tables
+            .iter()
+            .find(|table| text(table, "name").as_deref() == Some(internal))
+            .and_then(|table| text(table, "server"))
     }
 
     pub(crate) fn schema_named(&self, name: &str) -> Option<&SchemaEntry> {

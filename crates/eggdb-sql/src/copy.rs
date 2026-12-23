@@ -916,10 +916,16 @@ fn load(
         _ => Firing::for_table(&mut *writer, tables, table, TriggerEvent::Insert, &[])?,
     };
     let mut routed = Vec::new();
+    let progress = crate::progress::Reporter::start(
+        "COPY",
+        &table.name,
+        &[("command", "COPY FROM"), ("type", "PIPE")],
+    );
     while let Some((line, read)) = rows.next_row(loader, &mut row)? {
         if read == RowRead::Skipped {
             continue;
         }
+        progress.row("tuples_processed");
         let context = || format!("COPY {}, line {line}", shown_name(table));
         if let Some(condition) = condition
             && !kept_by(condition, table, &row).map_err(|error| with_context(error, context))?

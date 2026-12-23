@@ -593,12 +593,26 @@ pub(crate) fn keepalive(lsn: u64, reply: bool) -> Vec<u8> {
     out
 }
 
-/// The flushed LSN of a standby status update (`r`), if the copy data is one.
-pub(crate) fn flushed_lsn(data: &[u8]) -> Option<u64> {
+/// How far a subscriber says it is, in log positions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatusPositions {
+    pub(crate) written: u64,
+    pub(crate) flushed: u64,
+    pub(crate) applied: u64,
+}
+
+/// The positions of a standby status update (`r`), if the copy data is one.
+pub(crate) fn status_positions(data: &[u8]) -> Option<StatusPositions> {
     if data.first() != Some(&b'r') {
         return None;
     }
-    Some(u64::from_be_bytes(data.get(9..17)?.try_into().ok()?))
+    let position = |at: usize| Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?));
+    let flushed = position(9)?;
+    Some(StatusPositions {
+        written: position(1)?,
+        flushed,
+        applied: position(17).unwrap_or(flushed),
+    })
 }
 
 /// The row `IDENTIFY_SYSTEM` answers with: system id, timeline, current position, database.
@@ -633,7 +647,12 @@ mod tests {
             })
         );
         assert_eq!(replication_command("SELECT 1"), None);
-        assert_eq!(flushed_lsn(&[b'r', 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0x30]), Some(0x30));
+        assert_eq!(
+            status_positions(&[b'r', 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x30, 0, 0, 0, 0, 0, 0, 0, 0x20]),
+            Some(StatusPositions { written: 0x40, flushed: 0x30, applied: 0x20 })
+        );
+        assert_eq!(status_positions(&[b'r', 0, 0]), None);
+        assert_eq!(status_positions(b"h"), None);
     }
 
     #[test]

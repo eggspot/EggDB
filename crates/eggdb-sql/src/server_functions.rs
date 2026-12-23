@@ -260,6 +260,7 @@ impl ServerFunction {
             .or_else(|| crate::log_functions::function(self.name, &values))
             .or_else(|| crate::replication_slots::function(self.name, &values))
             .or_else(|| crate::replication_origins::function(self.name, &values))
+            .or_else(|| crate::usage_functions::function(self.name, &values))
             .unwrap_or_else(|| Err(self.missing()))
     }
 
@@ -273,8 +274,22 @@ impl ServerFunction {
         crate::log_functions::rows(self.name, &values)
             .or_else(|| crate::replication_slots::rows(self.name, &values))
             .or_else(|| crate::replication_origins::rows(self.name, &values))
+            .or_else(|| crate::usage_functions::rows(self.name, &values))
+            .or_else(|| crate::session_views::rows(self.name).map(Ok))
+            .or_else(|| crate::sign_in_rules::rows(self.name))
+            .or_else(|| crate::pg_catalog::server_relation_rows(self.name, &values))
             .unwrap_or_else(|| Err(self.missing()))
     }
+}
+
+/// The names and types of the fields the declared function `name` returns, in every dialect.
+pub(crate) fn declared_columns(name: &str) -> Vec<(&'static str, SqlType)> {
+    declared().get(name).map_or_else(Vec::new, |function| function.columns().to_vec())
+}
+
+/// The rows of the declared function `name` called without arguments, for the view over it.
+pub(crate) fn rows_without_arguments(name: &str) -> SqlResult<Vec<Vec<Value>>> {
+    declared().get(name).map_or_else(|| Ok(Vec::new()), |function| function.records(&[]))
 }
 
 /// The value of the declared function `name` that returns one.

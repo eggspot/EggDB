@@ -48,6 +48,8 @@ impl Session<'_> {
                     holdable: *hold,
                     held: false,
                     identities,
+                    statement: crate::current_query::current().unwrap_or_default(),
+                    opened_at: crate::datetime::statement_now(),
                 })?;
                 Ok(QueryResult::command("DECLARE CURSOR"))
             }

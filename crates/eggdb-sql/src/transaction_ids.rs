@@ -178,10 +178,12 @@ struct Mark {
 #[derive(Debug, Default)]
 struct Current {
     registry: Option<Arc<Registry>>,
+    store: Option<usize>,
     id: Option<u64>,
     mark: Option<Mark>,
     origin: Option<SessionOrigin>,
     number: Option<u64>,
+    backend_pid: Option<i32>,
 }
 
 /// The replication origin a session replays under, and the position of the transaction it is
@@ -204,14 +206,24 @@ impl TransactionIdentity {
     /// Notes that what the next statement reads is fixed from here on.
     pub(crate) fn takes_snapshot(&self, store: usize) {
         let mut current = self.current();
+        current.store = Some(store);
         let registry = current.registry.get_or_insert_with(|| registry_of(store));
         let ends = registry.ends.load(Ordering::Acquire);
         let last = registry.last.load(Ordering::Acquire);
         current.mark = Some(Mark { ends, last });
     }
 
-    /// The transaction ended; without an id of its own there is nothing to remember.
+    /// The transaction ended: its id, if it has one, and what it used are settled.
     pub(crate) fn ended(&self, committed: bool) {
+        let store = self.current().store;
+        if let Some(store) = store {
+            crate::usage_counters::transaction_ended(store, committed);
+        }
+        crate::usage_counters::forget_transaction_calls();
+        self.end(committed);
+    }
+
+    fn end(&self, committed: bool) {
         let mut current = self.current();
         if let Some(id) = current.id.take()
             && let Some(registry) = &current.registry
@@ -238,6 +250,22 @@ impl TransactionIdentity {
     /// A number that is the same for every session of one store and differs between stores.
     pub(crate) fn store_key(&self) -> usize {
         self.current().registry.as_ref().map_or(0, |registry| Arc::as_ptr(registry) as usize)
+    }
+
+    /// The store the session's statements run over, as the usage counters know it.
+    pub(crate) fn store(&self) -> usize {
+        self.current().store.unwrap_or(0)
+    }
+
+    /// The process id clients know the session by: the one its server gave it, or the
+    /// process's own.
+    pub(crate) fn backend_pid(&self) -> i32 {
+        let given = self.current().backend_pid;
+        given.unwrap_or_else(|| i32::try_from(std::process::id()).unwrap_or(i32::MAX))
+    }
+
+    pub(crate) fn set_backend_pid(&self, pid: i32) {
+        self.current().backend_pid = Some(pid);
     }
 
     fn assigned(&self) -> Option<u64> {
@@ -309,7 +337,7 @@ impl TransactionIdentity {
 
 impl Drop for TransactionIdentity {
     fn drop(&mut self) {
-        self.ended(false);
+        self.end(false);
         if let Some(number) = self.current().number {
             live_sessions().lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
         }

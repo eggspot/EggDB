@@ -772,6 +772,11 @@ fn backfill(
     let prefix = rows_prefix(table.id);
     let end = prefix_end(&prefix);
     let mut start = prefix;
+    let progress = crate::progress::Reporter::start(
+        "CREATE INDEX",
+        &table.name,
+        &[("command", "CREATE INDEX"), ("phase", "building index")],
+    );
     loop {
         let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
         let mut charged = 0;
@@ -794,6 +799,7 @@ fn backfill(
                 return Err(duplicate_in_backfill(&*writer, table, index, row, &other));
             }
             put_index_entries(writer, table, index, row, key)?;
+            progress.row("tuples_done");
         }
         memory.release(charged);
         if !full {
@@ -820,6 +826,7 @@ pub(crate) struct OnlineBuild {
     pub(crate) table: Name,
     pub(crate) index_id: u32,
     pub(crate) next_row: Vec<u8>,
+    pub(crate) rows_done: u64,
 }
 
 /// The first commit of `CREATE INDEX CONCURRENTLY` (D1122): defines the index as building, so
@@ -857,6 +864,7 @@ pub(crate) fn begin_online_index(
         table: create.table.clone(),
         index_id: definition.indexes[position].id,
         next_row: rows_prefix(definition.id),
+        rows_done: 0,
     };
     Ok((QueryResult::command("CREATE INDEX"), Some(build)))
 }
@@ -882,6 +890,12 @@ pub(crate) fn backfill_online_step(
             "the index being built concurrently was dropped or changed by another session",
         ));
     };
+    let progress = crate::progress::Reporter::start(
+        "CREATE INDEX",
+        &table.name,
+        &[("command", "CREATE INDEX CONCURRENTLY"), ("phase", "building index")],
+    );
+    progress.set("tuples_done", build.rows_done);
     let end = prefix_end(&rows_prefix(table.id));
     let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
     writer.scan(&build.next_row, &end, ScanDirection::Forward, &mut |key, bytes| {
@@ -895,6 +909,7 @@ pub(crate) fn backfill_online_step(
         }
         put_index_entries(writer, &table, &index, row, key)?;
     }
+    build.rows_done = build.rows_done.saturating_add(batch.len() as u64);
     if let Some((last, _)) = batch.last() {
         build.next_row = last.clone();
         build.next_row.push(0);

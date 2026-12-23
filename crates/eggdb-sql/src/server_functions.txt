@@ -74,3 +74,150 @@ pg_replication_origin_xact_reset() void
 pg_config() set record(name text, setting text)
 pg_settings_get_flags(guc text) _text
 @pg_show_all_file_settings() set record(sourcefile text, sourceline int4, seqno int4, name text, setting text, applied bool, error text)
+@pg_stat_get_numscans(relid oid) int8
+@pg_stat_get_lastscan(relid oid) timestamptz
+@pg_stat_get_tuples_returned(relid oid) int8
+@pg_stat_get_tuples_fetched(relid oid) int8
+@pg_stat_get_tuples_inserted(relid oid) int8
+@pg_stat_get_tuples_updated(relid oid) int8
+@pg_stat_get_tuples_deleted(relid oid) int8
+@pg_stat_get_tuples_hot_updated(relid oid) int8
+@pg_stat_get_tuples_newpage_updated(relid oid) int8
+@pg_stat_get_live_tuples(relid oid) int8
+@pg_stat_get_dead_tuples(relid oid) int8
+@pg_stat_get_mod_since_analyze(relid oid) int8
+@pg_stat_get_ins_since_vacuum(relid oid) int8
+@pg_stat_get_blocks_fetched(relid oid) int8
+@pg_stat_get_blocks_hit(relid oid) int8
+@pg_stat_get_last_vacuum_time(relid oid) timestamptz
+@pg_stat_get_last_autovacuum_time(relid oid) timestamptz
+@pg_stat_get_last_analyze_time(relid oid) timestamptz
+@pg_stat_get_last_autoanalyze_time(relid oid) timestamptz
+@pg_stat_get_vacuum_count(relid oid) int8
+@pg_stat_get_autovacuum_count(relid oid) int8
+@pg_stat_get_analyze_count(relid oid) int8
+@pg_stat_get_autoanalyze_count(relid oid) int8
+@pg_stat_get_total_vacuum_time(relid oid) float8
+@pg_stat_get_total_autovacuum_time(relid oid) float8
+@pg_stat_get_total_analyze_time(relid oid) float8
+@pg_stat_get_total_autoanalyze_time(relid oid) float8
+@pg_stat_get_xact_numscans(relid oid) int8
+@pg_stat_get_xact_tuples_returned(relid oid) int8
+@pg_stat_get_xact_tuples_fetched(relid oid) int8
+@pg_stat_get_xact_tuples_inserted(relid oid) int8
+@pg_stat_get_xact_tuples_updated(relid oid) int8
+@pg_stat_get_xact_tuples_deleted(relid oid) int8
+@pg_stat_get_xact_tuples_hot_updated(relid oid) int8
+@pg_stat_get_xact_tuples_newpage_updated(relid oid) int8
+@pg_stat_get_xact_blocks_fetched(relid oid) int8
+@pg_stat_get_xact_blocks_hit(relid oid) int8
+@pg_stat_get_function_calls(funcid oid) int8
+@pg_stat_get_function_total_time(funcid oid) float8
+@pg_stat_get_function_self_time(funcid oid) float8
+@pg_stat_get_xact_function_calls(funcid oid) int8
+@pg_stat_get_xact_function_total_time(funcid oid) float8
+@pg_stat_get_xact_function_self_time(funcid oid) float8
+@pg_stat_get_db_numbackends(dbid oid) int4
+@pg_stat_get_db_xact_commit(dbid oid) int8
+@pg_stat_get_db_xact_rollback(dbid oid) int8
+@pg_stat_get_db_blocks_fetched(dbid oid) int8
+@pg_stat_get_db_blocks_hit(dbid oid) int8
+@pg_stat_get_db_tuples_returned(dbid oid) int8
+@pg_stat_get_db_tuples_fetched(dbid oid) int8
+@pg_stat_get_db_tuples_inserted(dbid oid) int8
+@pg_stat_get_db_tuples_updated(dbid oid) int8
+@pg_stat_get_db_tuples_deleted(dbid oid) int8
+@pg_stat_get_db_conflict_tablespace(dbid oid) int8
+@pg_stat_get_db_conflict_lock(dbid oid) int8
+@pg_stat_get_db_conflict_snapshot(dbid oid) int8
+@pg_stat_get_db_conflict_bufferpin(dbid oid) int8
+@pg_stat_get_db_conflict_startup_deadlock(dbid oid) int8
+@pg_stat_get_db_conflict_logicalslot(dbid oid) int8
+@pg_stat_get_db_conflict_all(dbid oid) int8
+@pg_stat_get_db_deadlocks(dbid oid) int8
+@pg_stat_get_db_checksum_failures(dbid oid) int8
+@pg_stat_get_db_checksum_last_failure(dbid oid) timestamptz
+@pg_stat_get_db_temp_files(dbid oid) int8
+@pg_stat_get_db_temp_bytes(dbid oid) int8
+@pg_stat_get_db_blk_read_time(dbid oid) float8
+@pg_stat_get_db_blk_write_time(dbid oid) float8
+@pg_stat_get_db_session_time(dbid oid) float8
+@pg_stat_get_db_active_time(dbid oid) float8
+@pg_stat_get_db_idle_in_transaction_time(dbid oid) float8
+@pg_stat_get_db_sessions(dbid oid) int8
+@pg_stat_get_db_sessions_abandoned(dbid oid) int8
+@pg_stat_get_db_sessions_fatal(dbid oid) int8
+@pg_stat_get_db_sessions_killed(dbid oid) int8
+@pg_stat_get_db_parallel_workers_to_launch(dbid oid) int8
+@pg_stat_get_db_parallel_workers_launched(dbid oid) int8
+@pg_stat_get_db_stat_reset_time(dbid oid) timestamptz
+@pg_stat_get_backend_idset() set int4
+@pg_stat_get_backend_pid(backendid int4) int4
+@pg_stat_get_backend_dbid(backendid int4) oid
+@pg_stat_get_backend_userid(backendid int4) oid
+@pg_stat_get_backend_activity(backendid int4) text
+@pg_stat_get_backend_wait_event_type(backendid int4) text
+@pg_stat_get_backend_wait_event(backendid int4) text
+@pg_stat_get_backend_activity_start(backendid int4) timestamptz
+@pg_stat_get_backend_xact_start(backendid int4) timestamptz
+@pg_stat_get_backend_start(backendid int4) timestamptz
+@pg_stat_get_backend_client_addr(backendid int4) inet
+@pg_stat_get_backend_client_port(backendid int4) int4
+@pg_stat_get_backend_subxact(bid int4) record(subxact_count int4, subxact_overflowed bool)
+~@pg_stat_get_activity(pid int4) set record(datid oid, pid int4, usesysid oid, application_name text, state text, query text, wait_event_type text, wait_event text, xact_start timestamptz, query_start timestamptz, backend_start timestamptz, state_change timestamptz, client_addr inet, client_hostname text, client_port int4, backend_xid xid, backend_xmin xid, backend_type text, ssl bool, sslversion text, sslcipher text, sslbits int4, ssl_client_dn text, ssl_client_serial numeric, ssl_issuer_dn text, gss_auth bool, gss_princ text, gss_enc bool, gss_delegation bool, leader_pid int4, query_id int8)
+@pg_stat_get_wal_senders() set record(pid int4, state text, sent_lsn pg_lsn, write_lsn pg_lsn, flush_lsn pg_lsn, replay_lsn pg_lsn, write_lag interval, flush_lag interval, replay_lag interval, sync_priority int4, sync_state text, reply_time timestamptz)
+@pg_stat_get_progress_info(cmdtype text) set record(pid int4, datid oid, relid oid, param1 int8, param2 int8, param3 int8, param4 int8, param5 int8, param6 int8, param7 int8, param8 int8, param9 int8, param10 int8, param11 int8, param12 int8, param13 int8, param14 int8, param15 int8, param16 int8, param17 int8, param18 int8, param19 int8, param20 int8)
+pg_stat_get_io() set record(backend_type text, object text, context text, reads int8, read_bytes numeric, read_time float8, writes int8, write_bytes numeric, write_time float8, writebacks int8, writeback_time float8, extends int8, extend_bytes numeric, extend_time float8, hits int8, evictions int8, reuses int8, fsyncs int8, fsync_time float8, stats_reset timestamptz)
+pg_stat_get_backend_io(backend_pid int4) set record(backend_type text, object text, context text, reads int8, read_bytes numeric, read_time float8, writes int8, write_bytes numeric, write_time float8, writebacks int8, writeback_time float8, extends int8, extend_bytes numeric, extend_time float8, hits int8, evictions int8, reuses int8, fsyncs int8, fsync_time float8, stats_reset timestamptz)
+pg_stat_get_wal() record(wal_records int8, wal_fpi int8, wal_bytes numeric, wal_buffers_full int8, stats_reset timestamptz)
+pg_stat_get_backend_wal(backend_pid int4) record(wal_records int8, wal_fpi int8, wal_bytes numeric, wal_buffers_full int8, stats_reset timestamptz)
+pg_stat_get_recovery_prefetch() set record(stats_reset timestamptz, prefetch int8, hit int8, skip_init int8, skip_new int8, skip_fpw int8, skip_rep int8, wal_distance int4, block_distance int4, io_depth int4)
+pg_stat_get_slru() set record(name text, blks_zeroed int8, blks_hit int8, blks_read int8, blks_written int8, blks_exists int8, flushes int8, truncates int8, stats_reset timestamptz)
+pg_stat_get_wal_receiver() record(pid int4, status text, receive_start_lsn pg_lsn, receive_start_tli int4, written_lsn pg_lsn, flushed_lsn pg_lsn, received_tli int4, last_msg_send_time timestamptz, last_msg_receipt_time timestamptz, latest_end_lsn pg_lsn, latest_end_time timestamptz, slot_name text, sender_host text, sender_port int4, conninfo text)
+pg_stat_get_archiver() record(archived_count int8, last_archived_wal text, last_archived_time timestamptz, failed_count int8, last_failed_wal text, last_failed_time timestamptz, stats_reset timestamptz)
+@pg_stat_get_replication_slot(slot_name text) record(slot_name text, spill_txns int8, spill_count int8, spill_bytes int8, stream_txns int8, stream_count int8, stream_bytes int8, total_txns int8, total_bytes int8, stats_reset timestamptz)
+~@pg_stat_get_subscription(subid oid) set record(subid oid, relid oid, pid int4, leader_pid int4, received_lsn pg_lsn, last_msg_send_time timestamptz, last_msg_receipt_time timestamptz, latest_end_lsn pg_lsn, latest_end_time timestamptz, worker_type text)
+@pg_stat_get_subscription_stats(subid oid) record(subid oid, apply_error_count int8, sync_error_count int8, confl_insert_exists int8, confl_update_origin_differs int8, confl_update_exists int8, confl_update_missing int8, confl_delete_origin_differs int8, confl_delete_missing int8, confl_multiple_unique_conflicts int8, stats_reset timestamptz)
+pg_stat_get_checkpointer_num_timed() int8
+pg_stat_get_checkpointer_num_requested() int8
+pg_stat_get_checkpointer_num_performed() int8
+pg_stat_get_checkpointer_restartpoints_timed() int8
+pg_stat_get_checkpointer_restartpoints_requested() int8
+pg_stat_get_checkpointer_restartpoints_performed() int8
+pg_stat_get_checkpointer_buffers_written() int8
+pg_stat_get_checkpointer_slru_written() int8
+pg_stat_get_checkpointer_write_time() float8
+pg_stat_get_checkpointer_sync_time() float8
+pg_stat_get_checkpointer_stat_reset_time() timestamptz
+pg_stat_get_bgwriter_buf_written_clean() int8
+pg_stat_get_bgwriter_maxwritten_clean() int8
+pg_stat_get_bgwriter_stat_reset_time() timestamptz
+pg_stat_get_buf_alloc() int8
+pg_stat_get_snapshot_timestamp() timestamptz
+pg_stat_clear_snapshot() void
+pg_stat_force_next_flush() void
+@pg_stat_have_stats(kind text, dboid oid, objid int8) bool
+@pg_stat_reset() void
+~@pg_stat_reset_shared(target text?) void
+@pg_stat_reset_single_table_counters(relid oid) void
+@pg_stat_reset_single_function_counters(funcid oid) void
+~pg_stat_reset_slru(target text?) void
+pg_stat_reset_backend_stats(backend_pid int4) void
+~@pg_stat_reset_replication_slot(slot_name text) void
+~@pg_stat_reset_subscription_stats(subid oid) void
+pg_cursor() set record(name text, statement text, is_holdable bool, is_binary bool, is_scrollable bool, creation_time timestamptz)
+pg_prepared_statement() set record(name text, statement text, prepare_time timestamptz, parameter_types _text, result_types _text, from_sql bool, generic_plans int8, custom_plans int8)
+@pg_available_extensions() set record(name name, default_version text, comment text)
+@pg_available_extension_versions() set record(name name, version text, superuser bool, trusted bool, relocatable bool, schema name, requires _name, comment text)
+@pg_extension_update_paths(name name) set record(source text, target text, path text)
+@pg_hba_file_rules() set record(rule_number int4, file_name text, line_number int4, type text, database _text, user_name _text, address text, netmask text, auth_method text, options _text, error text)
+@pg_ident_file_mappings() set record(map_number int4, file_name text, line_number int4, map_name text, sys_name text, pg_username text, error text)
+@pg_show_all_settings() set record(name text, setting text, unit text, category text, short_desc text, extra_desc text, context text, vartype text, source text, min_val text, max_val text, enumvals _text, boot_val text, reset_val text, sourcefile text, sourceline int4, pending_restart bool)
+pg_get_shmem_allocations() set record(name text, off int8, size int8, allocated_size int8)
+pg_get_shmem_allocations_numa() set record(name text, numa_node int4, size int8)
+pg_get_backend_memory_contexts() set record(name text, ident text, type text, level int4, path _int4, total_bytes int8, total_nblocks int8, free_bytes int8, free_chunks int8, used_bytes int8)
+pg_get_wait_events() set record(type text, name text, description text)
+pg_get_aios() set record(pid int4, io_id int4, io_generation int8, state text, operation text, off int8, length int8, target text, handle_data_len int2, raw_result int4, result text, target_desc text, f_sync bool, f_localmem bool, f_buffered bool)
+@pg_lock_status() set record(locktype text, database oid, relation oid, page int4, tuple int2, virtualxid text, transactionid xid, classid oid, objid oid, objsubid int2, virtualtransaction text, pid int4, mode text, granted bool, fastpath bool, waitstart timestamptz)
+@pg_prepared_xact() set record(transaction xid, gid text, prepared timestamptz, ownerid oid, dbid oid)
+@pg_get_publication_tables(pubname _text*) set record(pubid oid, relid oid, attrs int2vector, qual text)

@@ -1129,6 +1129,8 @@ impl<'t> Parser<'t> {
             "drop" if self.at_event_trigger() => self.drop_event_trigger(),
             "alter" if self.at_event_trigger() => self.alter_event_trigger(),
             "create" if self.at_pg_object() => self.create_pg_object(),
+            "drop" if self.postgresql() && self.is_word_at(1, "extension") => self.drop_extension(),
+            "alter" if self.postgresql() && self.is_word_at(1, "extension") => self.alter_extension(),
             "drop" if self.at_pg_object() => self.drop_pg_object(),
             "security" if self.postgresql() && self.is_word_at(1, "label") => self.security_label(),
             "alter" if self.postgresql() && self.is_word_at(1, "tablespace") => self.alter_tablespace(),

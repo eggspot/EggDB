@@ -1109,12 +1109,14 @@ pub(crate) fn read_ranges(
         ScanDirection::Forward
     };
     let mut going = true;
+    let mut read = 0u64;
     for (start, end) in ranges {
         if !going {
             break;
         }
         match key {
             KeyChoice::Primary => reader.scan(start, end, direction, &mut |row_key, bytes| {
+                read += 1;
                 going = visit(row_key, decode_row(bytes, &table.columns)?)?;
                 Ok(going)
             })?,
@@ -1129,11 +1131,17 @@ pub(crate) fn read_ranges(
                     if !found || !is_entry_of(reader, table, index, &row, &row_key, entry)? {
                         return Err(crate::encoding::corrupt("index entry"));
                     }
+                    read += 1;
                     going = visit(&row_key, row)?;
                     Ok(going)
                 })?
             }
         }
     }
+    let index = match key {
+        KeyChoice::Primary => crate::usage_counters::PRIMARY_KEY,
+        KeyChoice::Index(position) => table.indexes[position].id,
+    };
+    crate::usage_counters::index_scanned(table.id, index, read);
     Ok(())
 }

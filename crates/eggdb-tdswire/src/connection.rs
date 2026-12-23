@@ -734,6 +734,7 @@ fn serve_databases<'a, 'd, D: DatabaseDirectory>(
                     return;
                 }
                 session.set_connection_id(connection_id);
+                session.set_backend_pid(i32::try_from(connection_id).unwrap_or(i32::MAX));
                 if let Err(error) = session.fire_login_event_triggers() {
                     if let Some(mut wire) = wire.take() {
                         refuse(&mut wire, &[(LOGON_TRIGGER_FAILED, 14, &logon_trigger_failed(&user, error.message()))]);
@@ -762,6 +763,7 @@ fn serve_databases<'a, 'd, D: DatabaseDirectory>(
                     application: "",
                     cancel: Some(&cancel),
                 });
+            activity.secured(wire.tls());
             connection = Some(Connection {
                 activity,
                 wire,

@@ -279,6 +279,9 @@ mod server_functions;
 mod served_databases;
 mod session;
 pub mod session_activity;
+mod progress;
+pub mod session_views;
+pub mod sign_in_rules;
 mod set_operations;
 mod set_returning;
 mod renamed_objects;
@@ -323,6 +326,7 @@ mod step_times;
 mod store;
 mod stored_expressions;
 mod exported_snapshots;
+mod extensions;
 mod synonyms;
 mod undo_marks;
 mod sqlite_math;
@@ -357,6 +361,8 @@ mod type_affinity;
 mod types;
 mod typing;
 mod updatable_views;
+mod usage_counters;
+mod usage_functions;
 mod user_types;
 mod vector;
 mod vector_functions;
@@ -421,6 +427,8 @@ mod deferrable_key_tests;
 mod postgresql_settings_tests;
 #[cfg(test)]
 mod stored_expression_tests;
+#[cfg(test)]
+mod server_view_tests;
 #[cfg(test)]
 mod view_option_tests;
 #[cfg(test)]

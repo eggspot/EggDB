@@ -166,6 +166,11 @@ impl<F: File> Store<F> {
         Ok(self.lock()?.cache.log_stats())
     }
 
+    /// The size of the file's pages.
+    pub fn page_size(&self) -> Result<PageSize, StorageError> {
+        Ok(self.lock()?.cache.page_size())
+    }
+
     /// Sets how much memory the before-images of read transactions' snapshots may take; the
     /// default is as many pages as the page cache holds. Lowering it below what is kept now
     /// expires the oldest snapshots at once. While the open write transaction has changed more

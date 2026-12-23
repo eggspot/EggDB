@@ -1014,16 +1014,20 @@ fn scan_table(
     visit: &mut dyn FnMut(Vec<Value>) -> SqlResult<bool>,
 ) -> SqlResult<()> {
     let prefix = rows_prefix(table.id);
+    let mut read = 0u64;
     reader.scan(
         &prefix,
         &prefix_end(&prefix),
         ScanDirection::Forward,
         &mut |_, bytes| {
+            read += 1;
             let mut row = Vec::with_capacity(table.columns.len());
             decode_row_into(bytes, &table.columns, Some(needed), &mut row)?;
             visit(row)
         },
-    )
+    )?;
+    crate::usage_counters::table_scanned(table.id, read);
+    Ok(())
 }
 
 fn mark_part(source: &Source<'_>, columns: &mut [bool], label: &str, name: &str) -> bool {
@@ -1300,11 +1304,13 @@ fn build_hash(
     let table = shape.source.table;
     let prefix = rows_prefix(table.id);
     let mut row = Vec::with_capacity(table.columns.len());
+    let mut read = 0u64;
     let outcome = reader.scan(
         &prefix,
         &prefix_end(&prefix),
         ScanDirection::Forward,
         &mut |_, bytes| {
+            read += 1;
             row.clear();
             decode_row_into(bytes, &table.columns, Some(needed), &mut row)?;
             let evaluator = Evaluator {
@@ -1330,6 +1336,7 @@ fn build_hash(
         },
     );
     outcome?;
+    crate::usage_counters::table_scanned(table_id, read);
     if over {
         return Ok(None);
     }
@@ -1607,6 +1614,7 @@ impl<'a> JoinedRows<'a> {
                 found = true;
                 Ok(())
             })?;
+            crate::usage_counters::index_scanned(self.first.id, crate::usage_counters::PRIMARY_KEY, u64::from(found));
             if found {
                 self.extend(0, &mut row, visit)?;
             }
@@ -1614,17 +1622,20 @@ impl<'a> JoinedRows<'a> {
         }
         let prefix = rows_prefix(self.first.id);
         let mut going = true;
+        let mut read = 0u64;
         self.reader.scan(
             &prefix,
             &prefix_end(&prefix),
             ScanDirection::Forward,
             &mut |_, bytes| {
+                read += 1;
                 row.clear();
                 decode_row_into(bytes, columns, Some(&self.first_needed), &mut row)?;
                 going = self.extend(0, &mut row, visit)?;
                 Ok(going)
             },
         )?;
+        crate::usage_counters::table_scanned(self.first.id, read);
         if going {
             self.unmatched_right_rows(visit)?;
         }
@@ -1875,8 +1886,10 @@ impl<'a> JoinedRows<'a> {
             ..
         } = &mut *probe;
         let mut going = true;
+        let mut read = 0u64;
         self.reader
             .scan(start, end, ScanDirection::Forward, &mut |entry, _| {
+                read += 1;
                 write_row_key_of_entry(row_key, table, index, entry)?;
                 let base = row.len();
                 let mut found = false;
@@ -1896,6 +1909,7 @@ impl<'a> JoinedRows<'a> {
                 going = attempt(row)?;
                 Ok(going)
             })?;
+        crate::usage_counters::index_scanned(table.id, index.id, read);
         Ok(going)
     }
 

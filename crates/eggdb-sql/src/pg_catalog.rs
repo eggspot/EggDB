@@ -3,11 +3,13 @@ mod deparse;
 mod functions;
 mod monitoring;
 mod oids;
+mod operator_families;
 mod operators;
 mod policies;
 mod privilege_inquiry;
 mod relations;
 mod routines;
+mod server_relations;
 mod snapshot;
 mod types;
 
@@ -35,15 +37,16 @@ pub(crate) use functions::{
     result_type,
 };
 pub(crate) use monitoring::{
-    function as monitoring_function, result_type as monitoring_result_type, started_at,
+    function as monitoring_function, result_type as monitoring_result_type, sees_every_statement, started_at,
 };
-pub(crate) use oids::DATABASE as DATABASE_OID;
+pub(crate) use oids::{DATABASE as DATABASE_OID, SESSION_USER as SESSION_USER_OID};
 pub(crate) use oids::{OidRequest, Space as OidSpace, assign as assign_oids};
 pub(crate) use oids::{
     PREDEFINED_ROLES, builtin_type, builtin_type_named, format_type, type_modifier, type_oid,
 };
 pub(crate) use privilege_inquiry::is_inquiry as is_privilege_inquiry;
-pub(crate) use relations::{generated_rows, hashed_oid};
+pub(crate) use relations::{generated_rows, hashed_oid, other_database_oid};
+pub(crate) use server_relations::function_rows as server_relation_rows;
 pub(crate) use routines::{definition_text as routine_definition_text, dollar_quote_tag, setting_value};
 pub(crate) use relations::{index_columns, index_is_unique, index_sort_options};
 pub(crate) use snapshot::{
@@ -55,6 +58,14 @@ pub(crate) use snapshot::{
     snapshot_for, statement_settings, text_needs_catalog,
 };
 pub use types::{CatalogType, PseudoType, RegKind, RegValue};
+
+/// A `text[]` of `items`.
+pub(crate) fn text_array<'t>(items: impl IntoIterator<Item = &'t str>) -> crate::types::Value {
+    crate::types::Value::Array(Box::new(crate::arrays::ArrayValue::new(
+        ArrayElement::Text,
+        items.into_iter().map(|item| crate::types::Value::Text(item.to_owned())).collect(),
+    )))
+}
 
 /// The name `format_type` shows for the built-in type `oid`.
 pub(crate) fn builtin_type_name(oid: u32) -> Option<&'static str> {
@@ -256,6 +267,7 @@ pub(crate) enum CatalogRelation {
     Oracle(OracleRelation),
     Monitoring(monitoring::MonitoringRelation),
     MySql(crate::mysql_catalog::MySqlRelation),
+    Server(server_relations::ServerRelation),
 }
 
 pub(crate) struct CatalogColumn {
@@ -397,6 +409,7 @@ impl CatalogRelation {
             Self::Information(relation) => relation.name(),
             Self::Monitoring(relation) => relation.name(),
             Self::MySql(relation) => relation.name(),
+            Self::Server(relation) => relation.name(),
             Self::SqlServer(relation) => relation.name(),
             Self::Oracle(relation) => relation.name(),
         }
@@ -421,6 +434,7 @@ impl CatalogRelation {
                     .into_iter()
                     .map(Self::Monitoring),
             )
+            .chain(server_relations::ServerRelation::every().map(Self::Server))
     }
 
     pub(crate) fn oid(self) -> u32 {
@@ -467,12 +481,16 @@ impl CatalogRelation {
             Self::Information(relation) => relation.oid(),
             Self::Monitoring(relation) => relation.oid(),
             Self::MySql(relation) => relation.oid(),
+            Self::Server(relation) => relation.oid(),
             Self::SqlServer(_) | Self::Oracle(_) => 0,
         }
     }
 
     pub(crate) fn is_view(self) -> bool {
         if let Self::Monitoring(relation) = self {
+            return relation.is_view();
+        }
+        if let Self::Server(relation) = self {
             return relation.is_view();
         }
         matches!(
@@ -499,6 +517,7 @@ impl CatalogRelation {
             .into_iter()
             .find(|relation| relation.name() == name)
             .or_else(|| monitoring::MonitoringRelation::named(name).map(Self::Monitoring))
+            .or_else(|| server_relations::ServerRelation::named(name).map(Self::Server))
     }
 
     pub(crate) fn column_named(self, name: &str) -> Option<usize> {
@@ -548,6 +567,7 @@ impl CatalogRelation {
             Self::Range => &RANGE_COLUMNS,
             Self::Information(relation) => relation.columns(),
             Self::Monitoring(relation) => relation.columns(),
+            Self::Server(relation) => relation.columns(),
             Self::MySql(relation) => relation.columns(),
             Self::SqlServer(relation) => relation.columns(),
             Self::Oracle(relation) => relation.columns(),
@@ -1089,3 +1109,8 @@ const RANGE_COLUMNS: [CatalogColumn; 7] = [
     column("rngcanonical", REGPROC),
     column("rngsubdiff", REGPROC),
 ];
+
+#[cfg(test)]
+pub(crate) fn server_relation_names() -> impl Iterator<Item = &'static str> {
+    server_relations::ServerRelation::every().map(server_relations::ServerRelation::name)
+}

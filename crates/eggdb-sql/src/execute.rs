@@ -838,6 +838,7 @@ pub(crate) fn erase_tables(
                 writer.delete(key)?;
             }
         }
+        usage_counters::forget_table(table.id);
         indexes::delete_every_index_entry(writer, &table)?;
         if let Some(shadow) = &table.rebuild {
             let mut leftover = crate::online_rebuild::LeftoverData {
@@ -2627,6 +2628,7 @@ pub(crate) fn delete_row(
         indexes::delete_entries(writer, table, &row, row_key)?;
     }
     writer.delete(row_key)?;
+    usage_counters::rows_deleted(table.id, 1);
     crate::online_rebuild::mirror_erase(writer, table, &row, row_key)?;
     Ok(row)
 }
@@ -2937,6 +2939,7 @@ impl<'a> StoredRows<'a> {
             }
             crate::online_rebuild::mirror_write(writer, table, &combined, &new_key)?;
         }
+        usage_counters::rows_updated(table.id, 1);
         if new_key != existing_key {
             crate::online_rebuild::mirror_erase(writer, table, &existing, existing_key)?;
         }
@@ -3001,6 +3004,7 @@ impl<'a> StoredRows<'a> {
             writer.put(&self.key, &self.encoded)?;
             indexes::put_entries(writer, table, row, &self.key)?;
             crate::online_rebuild::mirror_write(writer, table, row, &self.key)?;
+            usage_counters::rows_inserted(table.id, 1);
             self.last_rowid = i64::try_from(id).ok();
             return Ok(None);
         }
@@ -3019,6 +3023,7 @@ impl<'a> StoredRows<'a> {
             true
         };
         if inserted {
+            usage_counters::rows_inserted(table.id, 1);
             crate::online_rebuild::mirror_write(writer, table, row, &self.key)?;
         }
         if !inserted {
@@ -3663,6 +3668,7 @@ pub(crate) fn replace_stored_row(
     if new_key != old_key {
         crate::online_rebuild::mirror_erase(writer, table, old_row, old_key)?;
     }
+    usage_counters::rows_updated(table.id, 1);
     if table.indexes.is_empty() {
         writer.put(&new_key, &encode_row(new_row))?;
         crate::online_rebuild::mirror_write(writer, table, new_row, &new_key)
@@ -3697,6 +3703,7 @@ fn for_each_matching_row(
             found = Some(decode_row(bytes, &table.columns)?);
             Ok(())
         })?;
+        usage_counters::index_scanned(table.id, usage_counters::PRIMARY_KEY, u64::from(found.is_some()));
         if let Some(row) = found {
             let filter_is_the_key = table.primary_key.len() == 1
                 && filter.is_some_and(|filter| {
@@ -3737,19 +3744,23 @@ fn for_each_matching_row(
         }
     }
     let prefix = rows_prefix(table.id);
-    reader.scan(
+    let mut read = 0u64;
+    let scanned = reader.scan(
         &prefix,
         &prefix_end(&prefix),
         ScanDirection::Forward,
         &mut |key, bytes| {
             crate::cancel::check()?;
+            read += 1;
             let row = decode_row(bytes, &table.columns)?;
             if filter_matches(scope, filter, &row)? {
                 return visit(key, row);
             }
             Ok(true)
         },
-    )
+    );
+    usage_counters::table_scanned(table.id, read);
+    scanned
 }
 
 fn planned_access(
@@ -5022,11 +5033,13 @@ impl SourceRows<'_> {
             RowSource::Table(table, access) if access.path == Path::Scan => {
                 let prefix = rows_prefix(table.id);
                 let mut row = Vec::with_capacity(table.columns.len());
-                reader.scan(
+                let mut read = 0u64;
+                let scanned = reader.scan(
                     &prefix,
                     &prefix_end(&prefix),
                     ScanDirection::Forward,
                     &mut |_, bytes| {
+                        read += 1;
                         row.clear();
                         decode_row_into(bytes, &table.columns, None, &mut row)?;
                         if passes(&row)? {
@@ -5035,7 +5048,9 @@ impl SourceRows<'_> {
                             Ok(true)
                         }
                     },
-                )
+                );
+                usage_counters::table_scanned(table.id, read);
+                scanned
             }
             _ => self.for_each(&mut |row| visit(&row)),
         }
@@ -5777,6 +5792,7 @@ pub(crate) fn write_updated_rows(
         }
         on_written(new_row)?;
     }
+    usage_counters::rows_updated(table.id, changes.len() as u64);
     if constraints::is_referenced(table) {
         let propagated: Vec<RowChange> = changes
             .iter()
@@ -5813,6 +5829,7 @@ pub(crate) fn delete_rows(
         on_deleted(row)?;
     }
     let count = rows.len();
+    usage_counters::rows_deleted(table.id, count as u64);
     if constraints::is_referenced(table) {
         let changes: Vec<RowChange> = rows
             .into_iter()
@@ -5866,6 +5883,7 @@ pub(crate) fn erase_every_row(
             writer.delete_whole_row(key)?;
             crate::online_rebuild::mirror_erase(writer, table, row, key)?;
         }
+        usage_counters::rows_deleted(table.id, rows.len() as u64);
     }
 }
 

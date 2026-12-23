@@ -6,6 +6,7 @@ use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::tokenize_in;
 use crate::name_resolution::Binding;
 use crate::parser::{Parameters, Parser};
+use crate::session_views::PreparedListing;
 use crate::types::{SqlType, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,12 +20,16 @@ struct SqlPrepared {
     parameter_types: Vec<SqlType>,
     parameter_count: usize,
     dialect: Dialect,
+    prepared_at: i64,
+    runs: u64,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct SqlPreparedStatements {
     statements: HashMap<String, SqlPrepared>,
     text_bytes: usize,
+    /// The named statements the session's protocol server prepared.
+    of_protocol: HashMap<String, PreparedListing>,
 }
 
 impl SqlPreparedStatements {
@@ -34,13 +39,25 @@ impl SqlPreparedStatements {
                 if let Some(removed) = self.statements.remove(name) {
                     self.text_bytes = self.text_bytes.saturating_sub(removed.text.len());
                 }
+                self.of_protocol.remove(name);
             }
             None => {
                 self.statements.clear();
+                self.of_protocol.clear();
                 self.text_bytes = 0;
             }
         }
     }
+}
+
+fn written_type(sql_type: SqlType) -> String {
+    crate::pg_catalog::format_type(crate::pg_catalog::type_oid(sql_type), None)
+}
+
+fn written_prepare(name: &str, prepared: &SqlPrepared) -> String {
+    let types: Vec<String> = prepared.parameter_types.iter().map(|sql_type| written_type(*sql_type)).collect();
+    let declared = if types.is_empty() { String::new() } else { format!(" ({})", types.join(", ")) };
+    format!("PREPARE {}{declared} AS {}", crate::pg_keywords::quote_ident(name), prepared.text)
 }
 
 fn too_many_prepared(position: usize) -> SqlError {
@@ -70,6 +87,11 @@ impl Session<'_> {
 
     pub(super) fn executed_statement(&mut self, execute: &ExecutePrepared) -> SqlResult<Statement> {
         let statement = self.prepared_statement(execute);
+        if statement.is_ok()
+            && let Some(kept) = self.sql_prepared.statements.get_mut(&execute.name.text)
+        {
+            kept.runs = kept.runs.saturating_add(1);
+        }
         self.failing_block_on_error(statement)
     }
 
@@ -151,6 +173,8 @@ impl Session<'_> {
                 parameter_types: prepare.parameter_types.clone(),
                 parameter_count,
                 dialect: self.dialect,
+                prepared_at: crate::datetime::system_now(),
+                runs: 0,
             },
         );
         Ok(QueryResult::command("PREPARE"))
@@ -194,6 +218,57 @@ impl Session<'_> {
         parser
             .statement()
             .map_err(|error| error.at(execute.name.position))
+    }
+
+    /// The prepared statement `name` of the session's protocol server, with the types its
+    /// client declared, for `pg_prepared_statements`.
+    pub fn protocol_statement_prepared(&mut self, name: &str, text: &str, parameter_types: &[Option<SqlType>]) {
+        let shown = |sql_type: &Option<SqlType>| {
+            sql_type.map_or_else(|| "unknown".to_owned(), |sql_type| written_type(sql_type))
+        };
+        self.sql_prepared.of_protocol.insert(
+            name.to_owned(),
+            PreparedListing {
+                name: name.to_owned(),
+                text: text.to_owned(),
+                prepared_at: crate::datetime::system_now(),
+                parameter_types: parameter_types.iter().map(shown).collect(),
+                from_sql: false,
+                runs: 0,
+            },
+        );
+    }
+
+    /// The protocol server ran its prepared statement `name` once more.
+    pub fn protocol_statement_ran(&mut self, name: &str) {
+        if let Some(prepared) = self.sql_prepared.of_protocol.get_mut(name) {
+            prepared.runs = prepared.runs.saturating_add(1);
+        }
+    }
+
+    /// The protocol server closed its prepared statement `name`.
+    pub fn protocol_statement_closed(&mut self, name: &str) {
+        self.sql_prepared.of_protocol.remove(name);
+    }
+
+    /// Every named prepared statement of the session, in the order of their names.
+    pub(super) fn prepared_listing(&self) -> Vec<PreparedListing> {
+        let mut listed: Vec<PreparedListing> = self
+            .sql_prepared
+            .statements
+            .iter()
+            .map(|(name, prepared)| PreparedListing {
+                name: name.clone(),
+                text: written_prepare(name, prepared),
+                prepared_at: prepared.prepared_at,
+                parameter_types: prepared.parameter_types.iter().map(|sql_type| written_type(*sql_type)).collect(),
+                from_sql: true,
+                runs: prepared.runs,
+            })
+            .chain(self.sql_prepared.of_protocol.values().cloned())
+            .collect();
+        listed.sort_by(|left, right| left.name.cmp(&right.name));
+        listed
     }
 
     fn argument_values(&mut self, arguments: &[Expr]) -> SqlResult<Vec<Value>> {

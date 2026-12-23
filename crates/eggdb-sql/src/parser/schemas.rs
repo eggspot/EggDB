@@ -714,88 +714,44 @@ impl<'t> Parser<'t> {
         self.expect_word("extension")?;
         let if_not_exists = self.if_not_exists()?;
         let name = self.name()?;
-        if let Some(bundled) = [
-            "pg_cron",
-            "eggdb_cdc",
-            "eggdb_tenancy",
-            "eggdb_ledger",
-            "eggdb_console",
-            "eggdb_bi",
-            "eggdb_catalog",
-            "eggdb_privacy",
-            "eggdb_retention",
-            "eggdb_coordination",
-            "eggdb_migration",
-            "timescaledb",
-            "eggdb_ai",
-            "eggdb_features",
-            "eggdb_pipelines",
-            "eggdb_secrets",
-            "eggdb_temporal",
-            "eggdb_finance",
-            "eggdb_cleanroom",
-            "eggdb_metering",
-            "eggdb_compliance",
-            "eggdb_marketplace",
-            "eggdb_sheets",
-            "eggdb_streams",
-            "eggdb_dictionaries",
-            "eggdb_etl",
-            "eggdb_app_auth",
-            "eggdb_api_keys",
-            "eggdb_shredding",
-            "eggdb_iot",
-            "eggdb_advisor",
-            "eggdb_multi_primary",
-            "eggdb_placement",
-            "eggdb_sync",
-            "pgrouting",
-        ]
-        .into_iter()
-        .find(|bundled| *bundled == name.text)
-        {
+        if let Some(script) = crate::extensions::script_named(&name.text) {
             self.skip_statement();
             return Ok(Statement::InstallExtension {
-                name: bundled,
+                name: script.name,
                 if_not_exists,
             });
         }
-        if ![
-            "plpgsql",
-            "vector",
-            "postgis",
-            "citext",
-            "hstore",
-            "pgcrypto",
-            "uuid-ossp",
-            "unaccent",
-            "fuzzystrmatch",
-            "pg_trgm",
-            "tsm_system_rows",
-            "tsm_system_time",
-            "ltree",
-            "intarray",
-            "isn",
-            "cube",
-            "earthdistance",
-            "amcheck",
-            "pg_prewarm",
-            "pg_buffercache",
-            "pageinspect",
-        ]
-        .contains(&name.text.as_str())
-        {
-            return Err(SqlError::not_supported(format!(
-                "extension \"{}\" is not supported",
-                name.text
-            ))
-            .with_hint("EggDB accepts CREATE EXTENSION plpgsql, pg_cron, eggdb_cdc, eggdb_tenancy, eggdb_ledger, eggdb_console, eggdb_bi, eggdb_catalog, eggdb_privacy, eggdb_retention, eggdb_coordination, eggdb_migration, timescaledb, eggdb_ai, eggdb_features, eggdb_pipelines, eggdb_secrets, eggdb_temporal, eggdb_finance, eggdb_cleanroom, eggdb_metering, eggdb_compliance, eggdb_marketplace, eggdb_sheets, eggdb_streams, eggdb_etl, eggdb_app_auth, eggdb_shredding, eggdb_iot, eggdb_advisor, pgrouting, vector, postgis, citext, hstore, pgcrypto, uuid-ossp, unaccent, fuzzystrmatch, pg_trgm, tsm_system_rows, tsm_system_time, ltree, intarray, isn, cube, earthdistance, amcheck, pg_prewarm, pg_buffercache and pageinspect only; other extensions are not available yet.")
-            .at(name.position));
+        if crate::extensions::built_in_named(&name.text).is_none() {
+            return Err(crate::extensions::unknown(&name.text).at(name.position));
         }
         self.skip_statement();
-        Ok(Statement::Ignored {
-            tag: "CREATE EXTENSION",
-            notice: None,
-        })
+        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::CreateExtension {
+            name,
+            if_not_exists,
+        }))
+    }
+
+    /// `DROP EXTENSION [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
+    pub(super) fn drop_extension(&mut self) -> SqlResult<Statement> {
+        self.at += 2;
+        let if_exists = self.if_exists()?;
+        let mut names = vec![self.name()?];
+        while self.take(&TokenKind::Comma) {
+            names.push(self.name()?);
+        }
+        let _ = self.take_word("cascade") || self.take_word("restrict");
+        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::DropExtension { names, if_exists }))
+    }
+
+    /// `ALTER EXTENSION name UPDATE [TO version]`; its functions belong to the engine, so its
+    /// schema and members do not change.
+    pub(super) fn alter_extension(&mut self) -> SqlResult<Statement> {
+        self.at += 2;
+        let name = self.name()?;
+        if !self.take_word("update") {
+            return Err(self.not_supported("ALTER EXTENSION other than UPDATE"));
+        }
+        let version = if self.take_word("to") { Some(self.label()?) } else { None };
+        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::AlterExtension { name, version }))
     }
 }

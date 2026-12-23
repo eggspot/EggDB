@@ -59,7 +59,12 @@ impl Session<'_> {
             self.settings.transaction.takes_snapshot(self.store.erased_store_id());
         }
         let transaction = &self.settings.transaction;
-        SlotUse::take(transaction.store_key(), name, transaction.session_number())
+        SlotUse::take(transaction.store_key(), name, transaction.session_number(), transaction.backend_pid())
+    }
+
+    /// Counts what was sent from the slot `name`, for `pg_stat_replication_slots`.
+    pub fn count_decoded(&self, name: &str, transactions: u64, bytes: u64) {
+        crate::replication_slots::note_decoded(self.settings.transaction.store_key(), name, transactions, bytes);
     }
 
     /// Drops the slot `name`, letting the capture records it held go.

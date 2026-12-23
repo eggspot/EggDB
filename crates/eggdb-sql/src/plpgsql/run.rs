@@ -172,6 +172,11 @@ pub(crate) fn invoke_nonatomic(
     invoke_in(writer, tables, settings, call)
 }
 
+/// What the usage counters call a function.
+pub(crate) fn usage_name(definition: &RoutineDefinition) -> String {
+    format!("{}\0{}", definition.name, definition.signature())
+}
+
 fn invoke_in(
     mut writer: RoutineWriter<'_>,
     tables: &mut TableCache,
@@ -190,6 +195,9 @@ fn invoke_in(
             "trigger functions can only be called as triggers",
         ));
     }
+    let _timed = settings
+        .tracks_calls_of(definition.language == RoutineLanguage::PlPgSql)
+        .then(|| crate::usage_counters::function_called(usage_name(&definition)));
     let label = match definition.language {
         RoutineLanguage::PlPgSql => format!("PL/pgSQL function {}", definition.signature()),
         RoutineLanguage::Sql => format!("SQL function \"{}\"", base_name(&definition.name)),
@@ -426,6 +434,8 @@ pub(crate) struct OpenCursor {
     held: bool,
     identities: Option<RowIdentities>,
     opened_in: u64,
+    statement: String,
+    opened_at: i64,
 }
 
 struct LoopedCursor {
@@ -445,6 +455,8 @@ impl OpenCursor {
             holdable: self.holdable,
             held: self.held,
             identities: self.identities,
+            statement: self.statement,
+            opened_at: self.opened_at,
         }
     }
 
@@ -466,6 +478,8 @@ impl OpenCursor {
             held: portal.held,
             identities: portal.identities,
             opened_in: crate::portals::transactions_ended(),
+            statement: portal.statement,
+            opened_at: portal.opened_at,
         }
     }
 }
@@ -2691,6 +2705,8 @@ impl<'r> Run<'r> {
             held: false,
             identities,
             opened_in: crate::portals::transactions_ended(),
+            statement: crate::current_query::current().unwrap_or_default(),
+            opened_at: crate::datetime::statement_now(),
         });
         self.frame.variables[index].value = Value::Text(portal);
         Ok(Flow::Next)

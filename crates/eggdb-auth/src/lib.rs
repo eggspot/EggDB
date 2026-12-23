@@ -24,4 +24,5 @@ pub mod totp;
 
 pub use jwt::{JwtError, JwtKeys, JwtPolicy};
 pub use ldap::{LdapConfig, LdapError, LdapSearch, LdapSecurity};
-pub use rules::{AuthMethod, AuthRules, RulesError};
+pub use eggdb_tls::SessionInfo as TlsSession;
+pub use rules::{AuthMethod, AuthRules, DescribedRule, RulesError};
