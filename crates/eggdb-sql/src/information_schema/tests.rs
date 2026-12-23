@@ -126,7 +126,7 @@ fn columns_describe_each_column_as_postgresql_does() {
             "SELECT column_name, is_nullable, is_updatable FROM information_schema.columns \
              WHERE table_schema = 'public' AND table_name = 'named' ORDER BY ordinal_position"
         ),
-        ["id|YES|NO", "name|YES|NO"]
+        ["id|YES|YES", "name|YES|YES"]
     );
     assert_eq!(
         rows(
@@ -251,7 +251,7 @@ fn views_sequences_and_schemata_answer() {
             "SELECT table_name, view_definition IS NOT NULL, check_option, is_updatable, is_insertable_into, \
              is_trigger_updatable FROM information_schema.views WHERE table_schema = 'public'"
         ),
-        ["named|t|NONE|NO|NO|NO"]
+        ["named|t|NONE|YES|YES|NO"]
     );
     assert_eq!(
         rows(

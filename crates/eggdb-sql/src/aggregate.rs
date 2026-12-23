@@ -99,6 +99,13 @@ pub(crate) fn ordered_arguments(argument: Expr, order: Vec<OrderItem>) -> Expr {
     }
 }
 
+/// The value an aggregate takes from each row: what a JSON object's member holds, or the
+/// aggregate's only argument.
+pub(crate) fn member_value(argument: &Expr) -> &Expr {
+    let (argument, _) = ordered_parts(argument);
+    joined_parts(argument).map_or(argument, |(_, value)| value)
+}
+
 fn ordered_parts(argument: &Expr) -> (&Expr, Option<(&str, &[Expr])>) {
     if let ExprKind::Function { name, arguments } = &argument.kind
         && name == ORDERED_ARGUMENTS

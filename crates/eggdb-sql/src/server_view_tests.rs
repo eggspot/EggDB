@@ -1,7 +1,7 @@
 use crate::Session;
 use crate::memory_store::MemoryStore;
 
-fn rows(session: &mut Session<'_>, sql: &str) -> Vec<String> {
+pub(crate) fn rows(session: &mut Session<'_>, sql: &str) -> Vec<String> {
     let mut shown = Vec::new();
     session
         .execute(sql, &mut |result| {
@@ -19,23 +19,23 @@ fn rows(session: &mut Session<'_>, sql: &str) -> Vec<String> {
     shown
 }
 
-fn one(session: &mut Session<'_>, sql: &str) -> String {
+pub(crate) fn one(session: &mut Session<'_>, sql: &str) -> String {
     let rows = rows(session, sql);
     assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
     rows.into_iter().next().unwrap_or_default()
 }
 
-fn run(session: &mut Session<'_>, statements: &[&str]) {
+pub(crate) fn run(session: &mut Session<'_>, statements: &[&str]) {
     for sql in statements {
         session.execute(sql, &mut |_| {}).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
 }
 
-fn state(session: &mut Session<'_>, sql: &str) -> String {
+pub(crate) fn state(session: &mut Session<'_>, sql: &str) -> String {
     session.execute(sql, &mut |_| {}).expect_err(sql).state().code().to_owned()
 }
 
-fn farm(store: &MemoryStore) -> Session<'_> {
+pub(crate) fn farm(store: &MemoryStore) -> Session<'_> {
     let mut session = Session::new(store);
     run(
         &mut session,
@@ -257,4 +257,31 @@ fn operator_families_name_their_operators_and_functions() {
         ),
         ["<", "<=", "=", ">=", ">"]
     );
+}
+
+#[test]
+fn postgresqls_smaller_functions_answer() {
+    let store = MemoryStore::default();
+    let mut session = farm(&store);
+    for (call, answer) in [
+        ("array_sort(ARRAY[3, NULL, 1])", "{1,3,NULL}"),
+        ("array_sort(ARRAY[3, NULL, 1], true)", "{NULL,3,1}"),
+        ("array_sort(ARRAY[3, NULL, 1], true, false)", "{3,1,NULL}"),
+        ("jsonb_populate_record_valid(NULL::hens, '{\"id\": \"egg\"}')", "f"),
+        ("jsonb_populate_record_valid(NULL::hens, '{\"id\": 4}')", "t"),
+        ("pg_input_is_valid('42', 'integer')", "t"),
+        ("pg_input_is_valid('42000000000', 'integer')", "f"),
+        ("(pg_input_error_info('egg', 'integer')).sql_error_code", "22P02"),
+        ("COLLATION FOR ('egg' COLLATE \"C\")", "\"C\""),
+        ("xmltext('a < b')", "a &lt; b"),
+        ("length(pg_sleep_for('0 seconds')::text)", "0"),
+    ] {
+        assert_eq!(one(&mut session, &format!("SELECT {call}")), answer, "{call}");
+    }
+    assert_eq!(
+        one(&mut session, "SELECT message, sql_error_code FROM pg_input_error_info('300', 'char(2)')"),
+        "value too long for type character(2)|22001"
+    );
+    run(&mut session, &["LISTEN flock"]);
+    assert_eq!(rows(&mut session, "SELECT * FROM pg_listening_channels()"), ["flock"]);
 }

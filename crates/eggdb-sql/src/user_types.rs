@@ -537,6 +537,11 @@ pub(crate) fn base_type_name(oid: u32) -> Option<String> {
         .map(|found| crate::schemas::base_name(&found.name).to_owned())
 }
 
+/// The user's type `name`, in `schema` or on the search path.
+pub(crate) fn oid_named(schema: Option<&str>, name: &str) -> Option<u32> {
+    current()?.resolve(schema, name).map(|found| found.oid)
+}
+
 pub(crate) fn is_visible(oid: u32) -> Option<bool> {
     if crate::ranges::builtin(oid).is_some()
         || oid == crate::records::RECORD_OID
@@ -928,7 +933,8 @@ impl DomainStep {
         }))
     }
 
-    fn check(&self, value: &Value) -> SqlResult<()> {
+    /// Checks `value`. Without a reader the functions a user made are not found.
+    fn check(&self, reader: Option<&dyn KeyValueRead>, value: &Value) -> SqlResult<()> {
         if value.is_null() && self.not_null {
             return Err(SqlError::new(
                 SqlState::NOT_NULL_VIOLATION,
@@ -936,17 +942,24 @@ impl DomainStep {
             ));
         }
         let row = std::slice::from_ref(value);
+        let scope = Scope::One(Source {
+            table: &self.scope,
+            label: &self.scope.name,
+            offset: 0,
+        });
         for (name, expr) in &self.checks {
-            let evaluator = Evaluator {
-                scope: Scope::One(Source {
-                    table: &self.scope,
-                    label: &self.scope.name,
-                    offset: 0,
+            let answer = match reader {
+                Some(reader) => crate::stored_expressions::evaluate(reader, scope, row, |evaluator| {
+                    evaluator.boolean(expr, "CHECK")
                 }),
-                row,
-                correlation: None,
+                None => Evaluator {
+                    scope,
+                    row,
+                    correlation: None,
+                }
+                .boolean(expr, "CHECK"),
             };
-            if evaluator.boolean(expr, "CHECK")? == Some(false) {
+            if answer? == Some(false) {
                 return Err(SqlError::new(
                     SqlState::CHECK_VIOLATION,
                     format!(
@@ -970,12 +983,58 @@ fn domain_steps(registry: &Registry, oid: u32) -> SqlResult<Vec<DomainStep>> {
     Ok(steps)
 }
 
+const MOST_LEFT_VALUES: usize = 1_000_000;
+
+thread_local! {
+    static LEFT_TO_CHECK: RefCell<Vec<(u32, Value)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Checks a value turned into the domain `oid`. A check that calls a function a user made needs
+/// the store, so it is left for the end of the statement, before its changes are kept.
 pub(crate) fn check_domain_value(oid: u32, value: &Value) -> SqlResult<()> {
     let registry = registry()?;
     for step in domain_steps(&registry, oid)?.iter().rev() {
-        step.check(value)?;
+        match step.check(None, value) {
+            Err(error) if error.state() == SqlState::UNDEFINED_FUNCTION => return leave_to_check(oid, value),
+            outcome => outcome?,
+        }
     }
     Ok(())
+}
+
+fn leave_to_check(oid: u32, value: &Value) -> SqlResult<()> {
+    LEFT_TO_CHECK.with(|left| {
+        let mut left = left.borrow_mut();
+        if left.len() >= MOST_LEFT_VALUES {
+            return Err(SqlError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                format!("one statement turns at most {MOST_LEFT_VALUES} values into domains whose checks call your functions"),
+            ));
+        }
+        left.push((oid, value.clone()));
+        Ok(())
+    })
+}
+
+/// Forgets the values a statement that failed left to check.
+pub(crate) fn forget_left_domain_values() {
+    LEFT_TO_CHECK.with(|left| left.borrow_mut().clear());
+}
+
+/// Checks the values that casts left for this moment.
+pub(crate) fn check_left_domain_values(reader: &dyn KeyValueRead) -> SqlResult<()> {
+    loop {
+        let left = LEFT_TO_CHECK.with(|left| std::mem::take(&mut *left.borrow_mut()));
+        if left.is_empty() {
+            return Ok(());
+        }
+        let registry = registry()?;
+        for (oid, value) in &left {
+            for step in domain_steps(&registry, *oid)?.iter().rev() {
+                step.check(Some(reader), value)?;
+            }
+        }
+    }
 }
 
 pub(crate) struct DomainChecks {
@@ -997,11 +1056,12 @@ impl DomainChecks {
         Ok(Some(Self { columns }))
     }
 
-    pub(crate) fn check(&self, row: &[Value]) -> SqlResult<()> {
+    pub(crate) fn check(&self, reader: &dyn KeyValueRead, row: &[Value]) -> SqlResult<()> {
+        check_left_domain_values(reader)?;
         for (column, steps) in &self.columns {
             let value = row.get(*column).unwrap_or(&Value::Null);
             for step in steps {
-                step.check(value)?;
+                step.check(Some(reader), value)?;
             }
         }
         Ok(())
@@ -1204,6 +1264,7 @@ fn generated_check_name(domain: &DomainDefinition, base: &str) -> String {
 }
 
 fn add_domain_check(
+    reader: &dyn KeyValueRead,
     domain: &mut DomainDefinition,
     internal: &str,
     spec: &DomainConstraintSpec,
@@ -1222,14 +1283,36 @@ fn add_domain_check(
         );
     }
     let scope_table = domain_scope_table(internal, storable_base(domain.base));
-    crate::eval::check_columns(
+    let scope = Scope::One(Source {
+        table: &scope_table,
+        label: &scope_table.name,
+        offset: 0,
+    });
+    let settled = crate::stored_expressions::settled(
+        reader,
+        &scope_table,
         &spec.expr,
-        Scope::One(Source {
-            table: &scope_table,
-            label: &scope_table.name,
-            offset: 0,
-        }),
-    )?;
+        spec.text.trim(),
+        crate::stored_expressions::KeptBy::Check,
+    )
+    .map_err(|error| error.at_if_unplaced(spec.position))?;
+    let (shape, text) = match &settled {
+        Some(settled) => (&settled.shape, settled.text.as_str()),
+        None => (&spec.expr, spec.text.trim()),
+    };
+    crate::eval::check_columns(shape, scope)?;
+    let on_null = Evaluator {
+        scope,
+        row: &[Value::Null],
+        correlation: None,
+    }
+    .boolean(shape, "CHECK");
+    if let Err(error) = on_null
+        && error.state() == SqlState::UNDEFINED_FUNCTION
+    {
+        return Err(error);
+    }
+    let text = text.to_owned();
     let name = match &spec.name {
         Some(name) => {
             crate::constraints::check_identifier(name)?;
@@ -1250,7 +1333,7 @@ fn add_domain_check(
     };
     domain.checks.push(DomainCheck {
         name: name.clone(),
-        expression: spec.text.trim().to_owned(),
+        expression: text,
         validated,
     });
     Ok(name)
@@ -1305,7 +1388,7 @@ pub(crate) fn create_domain(
     let added = create
         .checks
         .iter()
-        .try_for_each(|spec| add_domain_check(&mut domain, &internal, spec, true).map(|_| ()));
+        .try_for_each(|spec| add_domain_check(&*writer, &mut domain, &internal, spec, true).map(|_| ()));
     match previous {
         Some(previous) => install(previous),
         None => forget(),
@@ -2107,9 +2190,9 @@ fn validate_domain_users(
                             .cloned()
                             .collect(),
                     };
-                    single.check(value)
+                    single.check(Some(writer), value)
                 }
-                None => step.check(value),
+                None => step.check(Some(writer), value),
             };
             outcome.map_err(|error| {
                 let what = if error.state() == SqlState::NOT_NULL_VIOLATION {
@@ -2128,6 +2211,38 @@ fn validate_domain_users(
             })
         })?;
     }
+    Ok(())
+}
+
+/// The first check of a domain whose text `calls` a function that is about to go, as the
+/// domain's and the check's names.
+pub(crate) fn domain_check_calling(
+    reader: &dyn KeyValueRead,
+    calls: &dyn Fn(&str, &str) -> bool,
+) -> SqlResult<Option<(String, String)>> {
+    let registry = Registry::load(reader)?;
+    Ok(registry.types().iter().find_map(|found| {
+        let check = found
+            .domain()?
+            .checks
+            .iter()
+            .find(|check| calls(&check.expression, crate::schemas::schema_of(&found.name)))?;
+        Some((found.name.clone(), check.name.clone()))
+    }))
+}
+
+/// Drops the check `name` of the domain `internal`.
+pub(crate) fn drop_domain_check(writer: &mut dyn KeyValueWrite, internal: &str, name: &str) -> SqlResult<()> {
+    let registry = Registry::load(&*writer)?;
+    let Some(found) = registry.named(internal) else {
+        return Ok(());
+    };
+    let mut changed = found.clone();
+    if let TypeBody::Domain(domain) = &mut changed.body {
+        domain.checks.retain(|check| check.name != name);
+    }
+    save(writer, &changed)?;
+    forget();
     Ok(())
 }
 
@@ -2178,7 +2293,7 @@ pub(crate) fn alter_domain(
                 domain.not_null = *not_null;
             }
             AlterDomainAction::AddCheck { spec, not_valid } => {
-                let name = add_domain_check(&mut domain, &found.name, spec, !*not_valid)?;
+                let name = add_domain_check(&*writer, &mut domain, &found.name, spec, !*not_valid)?;
                 if !*not_valid {
                     let checked = UserType {
                         body: TypeBody::Domain(domain.clone()),

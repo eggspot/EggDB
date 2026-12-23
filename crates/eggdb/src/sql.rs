@@ -29,7 +29,7 @@
 use crate::{Database, Error, ErrorKind, ReadTransaction, WriteTransaction};
 use eggdb_sql::StoreFailure;
 pub use eggdb_sql::{
-    CancelSignal, FileReader, NativeAggregate, NativeAggregateState, NativeFunction, NativeFunctions, NewFileWriter, ColumnSchema, CopyChannel, CopyFormat, CopyStart, Dialect, IndexCheck,
+    CancelSignal, FileFacts, FileReader, NativeAggregate, NativeAggregateState, NativeFunction, NativeFunctions, NewFileWriter, ColumnSchema, CopyChannel, CopyFormat, CopyStart, Dialect, IndexCheck,
     IndexColumnOrder, IndexSchema, Interval, IntervalFields, Numeric, NumericModifier,
     OneStatementError, OneStatementRefusal, OutputColumn, Parameter, QueryResult,
     RESERVED_KEY_PREFIX, Session, SqlError, SqlResult, SqlState, SqlType, TableSchema,
@@ -69,6 +69,62 @@ impl FileReader for LocalFiles {
             return Err(format!("{} is larger than {most_bytes} bytes", target.display()));
         }
         std::fs::read(target).map_err(|error| format!("cannot read {}: {error}", target.display()))
+    }
+
+    fn file_facts(&self, path: &str) -> Result<Option<FileFacts>, String> {
+        let Some(metadata) = found(std::fs::metadata(path), "look at", path)? else {
+            return Ok(None);
+        };
+        Ok(Some(FileFacts {
+            bytes: metadata.len(),
+            read_at: metadata.accessed().ok().and_then(micros_since_2000),
+            changed_at: metadata.modified().ok().and_then(micros_since_2000),
+            status_changed_at: status_changed_at(&metadata),
+            created_at: metadata.created().ok().and_then(micros_since_2000),
+            is_directory: metadata.is_dir(),
+        }))
+    }
+
+    fn list_directory(&self, path: &str) -> Result<Option<Vec<String>>, String> {
+        let Some(entries) = found(std::fs::read_dir(path), "list", path)? else {
+            return Ok(None);
+        };
+        entries
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<String>, std::io::Error>>()
+            .map(Some)
+            .map_err(|error| format!("cannot list {path}: {error}"))
+    }
+}
+
+const SECONDS_FROM_1970_TO_2000: u64 = 946_684_800;
+
+fn micros_since_2000(at: std::time::SystemTime) -> Option<i64> {
+    let start = std::time::UNIX_EPOCH + Duration::from_secs(SECONDS_FROM_1970_TO_2000);
+    match at.duration_since(start) {
+        Ok(after) => i64::try_from(after.as_micros()).ok(),
+        Err(before) => i64::try_from(before.duration().as_micros()).ok().map(|micros| -micros),
+    }
+}
+
+#[cfg(unix)]
+fn status_changed_at(metadata: &std::fs::Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt;
+    let seconds = metadata.ctime().checked_sub(i64::try_from(SECONDS_FROM_1970_TO_2000).ok()?)?;
+    seconds.checked_mul(1_000_000)?.checked_add(metadata.ctime_nsec() / 1000)
+}
+
+#[cfg(not(unix))]
+fn status_changed_at(_: &std::fs::Metadata) -> Option<i64> {
+    None
+}
+
+/// What the system answered, with `None` for a file that is not there.
+fn found<T>(answer: std::io::Result<T>, action: &str, path: &str) -> Result<Option<T>, String> {
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot {action} {path}: {error}")),
     }
 }
 

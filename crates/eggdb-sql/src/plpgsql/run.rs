@@ -502,6 +502,45 @@ fn parsed(
     parsed_tokens(text, &tokens, settings, frame, dialect).map(|(statement, _)| statement)
 }
 
+/// Runs the one query `text` for a function that a statement calls, which may only read.
+pub(crate) fn read_query(reader: &dyn KeyValueRead, text: &str) -> SqlResult<crate::xml_mapping::MappedRows> {
+    let settings = crate::pg_catalog::statement_settings();
+    let dialect = crate::constraints::current_dialect();
+    let mut writer = super::writes::ReadOnlyWrite { inner: reader };
+    let mut tables = TableCache::default();
+    let frame = RoutineFrame::default();
+    let (statement, _) = parsed_changing_settings(reader, text, &settings, &frame, dialect)?;
+    let xml = columns_of_xml(&statement);
+    let result = run_sql(&mut writer, &mut tables, &settings, statement, dialect)?;
+    match result.columns {
+        Some(columns) => Ok(crate::xml_mapping::MappedRows::new(columns, &xml, result.rows)),
+        None => Err(SqlError::new(SqlState::DATA_EXCEPTION, "invalid query").with_detail(format!("Query was: {text}"))),
+    }
+}
+
+/// Which columns of a statement's result an XML function makes; none when a wildcard hides them.
+fn columns_of_xml(statement: &Statement) -> Vec<bool> {
+    let items = match statement {
+        Statement::Select(select) => &select.items,
+        Statement::Query(query) => match &query.body {
+            crate::ast::SetExpr::Select(select) => &select.items,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            crate::ast::SelectItem::Expr { expr, .. } => Some(matches!(
+                &expr.kind,
+                crate::ast::ExprKind::Function { name, .. } if crate::xml_functions::produces_xml(name)
+            )),
+            crate::ast::SelectItem::Wildcard { .. } => None,
+        })
+        .collect::<Option<Vec<bool>>>()
+        .unwrap_or_default()
+}
+
 fn parsed_changing_settings(
     reader: &dyn KeyValueRead,
     text: &str,

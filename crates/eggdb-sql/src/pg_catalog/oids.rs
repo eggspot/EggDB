@@ -43,164 +43,8 @@ pub(crate) const ARRAY_OUT: u32 = 751;
 pub(crate) const ARRAY_RECV: u32 = 2400;
 pub(crate) const ARRAY_SEND: u32 = 2401;
 
-const BYTEA_TYPE: u32 = 17;
-const OID_TYPE: u32 = 26;
-const INT4_TYPE: u32 = 23;
-const INT8_TYPE: u32 = 20;
-const TEXT_TYPE: u32 = 25;
-const ANY_ARRAY_TYPE: u32 = 2277;
 const VOID_TYPE: u32 = 2278;
 const RECORD_ARRAY_TYPE: u32 = 2287;
-const CSTRING_TYPE: u32 = 2275;
-const INTERNAL_TYPE: u32 = 2281;
-
-pub(crate) struct BuiltinFunction {
-    pub(crate) oid: u32,
-    pub(crate) name: &'static str,
-    pub(crate) result_type: u32,
-    pub(crate) argument_types: &'static [u32],
-}
-
-pub(crate) const BUILTIN_FUNCTIONS: [BuiltinFunction; 23] = [
-    BuiltinFunction {
-        oid: ARRAY_IN,
-        name: "array_in",
-        result_type: ANY_ARRAY_TYPE,
-        argument_types: &[CSTRING_TYPE, OID_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: ARRAY_OUT,
-        name: "array_out",
-        result_type: CSTRING_TYPE,
-        argument_types: &[ANY_ARRAY_TYPE],
-    },
-    BuiltinFunction {
-        oid: ARRAY_RECV,
-        name: "array_recv",
-        result_type: ANY_ARRAY_TYPE,
-        argument_types: &[INTERNAL_TYPE, OID_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: ARRAY_SEND,
-        name: "array_send",
-        result_type: BYTEA_TYPE,
-        argument_types: &[ANY_ARRAY_TYPE],
-    },
-    BuiltinFunction {
-        oid: 715,
-        name: "lo_create",
-        result_type: OID_TYPE,
-        argument_types: &[OID_TYPE],
-    },
-    BuiltinFunction {
-        oid: 957,
-        name: "lo_creat",
-        result_type: OID_TYPE,
-        argument_types: &[INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 964,
-        name: "lo_unlink",
-        result_type: INT4_TYPE,
-        argument_types: &[OID_TYPE],
-    },
-    BuiltinFunction {
-        oid: 952,
-        name: "lo_open",
-        result_type: INT4_TYPE,
-        argument_types: &[OID_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 953,
-        name: "lo_close",
-        result_type: INT4_TYPE,
-        argument_types: &[INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 954,
-        name: "loread",
-        result_type: BYTEA_TYPE,
-        argument_types: &[INT4_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 955,
-        name: "lowrite",
-        result_type: INT4_TYPE,
-        argument_types: &[INT4_TYPE, BYTEA_TYPE],
-    },
-    BuiltinFunction {
-        oid: 956,
-        name: "lo_lseek",
-        result_type: INT4_TYPE,
-        argument_types: &[INT4_TYPE, INT4_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 3170,
-        name: "lo_lseek64",
-        result_type: INT8_TYPE,
-        argument_types: &[INT4_TYPE, INT8_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 958,
-        name: "lo_tell",
-        result_type: INT4_TYPE,
-        argument_types: &[INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 3171,
-        name: "lo_tell64",
-        result_type: INT8_TYPE,
-        argument_types: &[INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 1004,
-        name: "lo_truncate",
-        result_type: INT4_TYPE,
-        argument_types: &[INT4_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 3172,
-        name: "lo_truncate64",
-        result_type: INT4_TYPE,
-        argument_types: &[INT4_TYPE, INT8_TYPE],
-    },
-    BuiltinFunction {
-        oid: 3457,
-        name: "lo_from_bytea",
-        result_type: OID_TYPE,
-        argument_types: &[OID_TYPE, BYTEA_TYPE],
-    },
-    BuiltinFunction {
-        oid: 3458,
-        name: "lo_get",
-        result_type: BYTEA_TYPE,
-        argument_types: &[OID_TYPE],
-    },
-    BuiltinFunction {
-        oid: 3459,
-        name: "lo_get",
-        result_type: BYTEA_TYPE,
-        argument_types: &[OID_TYPE, INT8_TYPE, INT4_TYPE],
-    },
-    BuiltinFunction {
-        oid: 3460,
-        name: "lo_put",
-        result_type: VOID_TYPE,
-        argument_types: &[OID_TYPE, INT8_TYPE, BYTEA_TYPE],
-    },
-    BuiltinFunction {
-        oid: 764,
-        name: "lo_import",
-        result_type: OID_TYPE,
-        argument_types: &[TEXT_TYPE],
-    },
-    BuiltinFunction {
-        oid: 765,
-        name: "lo_export",
-        result_type: INT4_TYPE,
-        argument_types: &[OID_TYPE, TEXT_TYPE],
-    },
-];
 
 pub(crate) const SYSTEM_SCHEMAS: [(u32, &str, u32); 4] = [
     (PG_CATALOG, "pg_catalog", SESSION_USER),
@@ -229,7 +73,7 @@ pub(crate) const REFCURSOR_TYPE: u32 = 1790;
 
 const REFCURSOR_ARRAY_TYPE: u32 = 2201;
 
-pub(crate) const BUILTIN_TYPES: [BuiltinType; 156] = [
+pub(crate) const BUILTIN_TYPES: [BuiltinType; 166] = [
     BuiltinType {
         oid: 16,
         typname: "bool",
@@ -1506,6 +1350,36 @@ pub(crate) const BUILTIN_TYPES: [BuiltinType; 156] = [
         collation: 0,
     },
     BuiltinType {
+        oid: 2203,
+        typname: "regoper",
+        shown: "regoper",
+        length: 4,
+        by_value: true,
+        kind: 'b',
+        category: 'N',
+        preferred: false,
+        element: 0,
+        array: 2208,
+        align: 'i',
+        storage: 'p',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 2204,
+        typname: "regoperator",
+        shown: "regoperator",
+        length: 4,
+        by_value: true,
+        kind: 'b',
+        category: 'N',
+        preferred: false,
+        element: 0,
+        array: 2209,
+        align: 'i',
+        storage: 'p',
+        collation: 0,
+    },
+    BuiltinType {
         oid: 2205,
         typname: "regclass",
         shown: "regclass",
@@ -1533,6 +1407,36 @@ pub(crate) const BUILTIN_TYPES: [BuiltinType; 156] = [
         array: 2211,
         align: 'i',
         storage: 'p',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 2208,
+        typname: "_regoper",
+        shown: "regoper[]",
+        length: -1,
+        by_value: false,
+        kind: 'b',
+        category: 'A',
+        preferred: false,
+        element: 2203,
+        array: 0,
+        align: 'i',
+        storage: 'x',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 2209,
+        typname: "_regoperator",
+        shown: "regoperator[]",
+        length: -1,
+        by_value: false,
+        kind: 'b',
+        category: 'A',
+        preferred: false,
+        element: 2204,
+        array: 0,
+        align: 'i',
+        storage: 'x',
         collation: 0,
     },
     BuiltinType {
@@ -1731,6 +1635,66 @@ pub(crate) const BUILTIN_TYPES: [BuiltinType; 156] = [
         collation: 0,
     },
     BuiltinType {
+        oid: 3734,
+        typname: "regconfig",
+        shown: "regconfig",
+        length: 4,
+        by_value: true,
+        kind: 'b',
+        category: 'N',
+        preferred: false,
+        element: 0,
+        array: 3735,
+        align: 'i',
+        storage: 'p',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 3735,
+        typname: "_regconfig",
+        shown: "regconfig[]",
+        length: -1,
+        by_value: false,
+        kind: 'b',
+        category: 'A',
+        preferred: false,
+        element: 3734,
+        array: 0,
+        align: 'i',
+        storage: 'x',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 3769,
+        typname: "regdictionary",
+        shown: "regdictionary",
+        length: 4,
+        by_value: true,
+        kind: 'b',
+        category: 'N',
+        preferred: false,
+        element: 0,
+        array: 3770,
+        align: 'i',
+        storage: 'p',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 3770,
+        typname: "_regdictionary",
+        shown: "regdictionary[]",
+        length: -1,
+        by_value: false,
+        kind: 'b',
+        category: 'A',
+        preferred: false,
+        element: 3769,
+        array: 0,
+        align: 'i',
+        storage: 'x',
+        collation: 0,
+    },
+    BuiltinType {
         oid: 3802,
         typname: "jsonb",
         shown: "jsonb",
@@ -1815,6 +1779,36 @@ pub(crate) const BUILTIN_TYPES: [BuiltinType; 156] = [
         category: 'A',
         preferred: false,
         element: 4096,
+        array: 0,
+        align: 'i',
+        storage: 'x',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 4191,
+        typname: "regcollation",
+        shown: "regcollation",
+        length: 4,
+        by_value: true,
+        kind: 'b',
+        category: 'N',
+        preferred: false,
+        element: 0,
+        array: 4192,
+        align: 'i',
+        storage: 'p',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 4192,
+        typname: "_regcollation",
+        shown: "regcollation[]",
+        length: -1,
+        by_value: false,
+        kind: 'b',
+        category: 'A',
+        preferred: false,
+        element: 4191,
         array: 0,
         align: 'i',
         storage: 'x',
@@ -2572,6 +2566,165 @@ pub(crate) const BUILTIN_TYPES: [BuiltinType; 156] = [
     },
 ];
 
+/// A type `pg_type` lists beside `BUILTIN_TYPES`: one the engine reads through its type
+/// registry, or one only declarations of functions name.
+pub(crate) struct ListedType {
+    pub(crate) oid: u32,
+    pub(crate) typname: &'static str,
+    pub(crate) length: i16,
+    pub(crate) by_value: bool,
+    pub(crate) kind: char,
+    pub(crate) category: char,
+    pub(crate) array: u32,
+    pub(crate) align: char,
+    pub(crate) storage: char,
+}
+
+const fn varying(oid: u32, typname: &'static str, category: char, array: u32, align: char, storage: char) -> ListedType {
+    let kind = match category {
+        'R' => 'r',
+        'P' => 'p',
+        _ => 'b',
+    };
+    ListedType {
+        oid,
+        typname,
+        length: -1,
+        by_value: false,
+        kind,
+        category,
+        array,
+        align,
+        storage,
+    }
+}
+
+const fn placeholder(oid: u32, typname: &'static str, length: i16) -> ListedType {
+    ListedType {
+        oid,
+        typname,
+        length,
+        by_value: true,
+        kind: 'p',
+        category: 'P',
+        array: 0,
+        align: if length == 8 { 'd' } else { 'i' },
+        storage: 'p',
+    }
+}
+
+pub(crate) const LISTED_TYPES: [ListedType; 37] = [
+    ListedType {
+        oid: 27,
+        typname: "tid",
+        length: 6,
+        by_value: false,
+        kind: 'b',
+        category: 'U',
+        array: 1010,
+        align: 's',
+        storage: 'p',
+    },
+    ListedType {
+        oid: 29,
+        typname: "cid",
+        length: 4,
+        by_value: true,
+        kind: 'b',
+        category: 'U',
+        array: 1012,
+        align: 'i',
+        storage: 'p',
+    },
+    ListedType {
+        oid: 705,
+        typname: "unknown",
+        length: -2,
+        by_value: false,
+        kind: 'p',
+        category: 'X',
+        array: 0,
+        align: 'c',
+        storage: 'p',
+    },
+    ListedType {
+        oid: 2275,
+        typname: "cstring",
+        length: -2,
+        by_value: false,
+        kind: 'p',
+        category: 'P',
+        array: 1263,
+        align: 'c',
+        storage: 'p',
+    },
+    placeholder(32, "pg_ddl_command", 8),
+    placeholder(269, "table_am_handler", 4),
+    placeholder(325, "index_am_handler", 4),
+    placeholder(2276, "any", 4),
+    placeholder(2279, "trigger", 4),
+    placeholder(2280, "language_handler", 4),
+    placeholder(2281, "internal", 8),
+    placeholder(3115, "fdw_handler", 4),
+    placeholder(3310, "tsm_handler", 4),
+    placeholder(3838, "event_trigger", 4),
+    varying(142, "xml", 'U', 143, 'i', 'x'),
+    varying(2249, "record", 'P', 2287, 'd', 'x'),
+    varying(3361, "pg_ndistinct", 'Z', 0, 'i', 'x'),
+    varying(3402, "pg_dependencies", 'Z', 0, 'i', 'x'),
+    varying(3614, "tsvector", 'U', 3643, 'i', 'x'),
+    varying(3615, "tsquery", 'U', 3645, 'i', 'p'),
+    varying(3642, "gtsvector", 'U', 3644, 'i', 'p'),
+    varying(3831, "anyrange", 'P', 0, 'd', 'x'),
+    varying(3904, "int4range", 'R', 3905, 'i', 'x'),
+    varying(3906, "numrange", 'R', 3907, 'i', 'x'),
+    varying(3908, "tsrange", 'R', 3909, 'd', 'x'),
+    varying(3910, "tstzrange", 'R', 3911, 'd', 'x'),
+    varying(3912, "daterange", 'R', 3913, 'i', 'x'),
+    varying(3926, "int8range", 'R', 3927, 'd', 'x'),
+    varying(4072, "jsonpath", 'U', 4073, 'i', 'x'),
+    varying(4537, "anymultirange", 'P', 0, 'd', 'x'),
+    varying(4538, "anycompatiblemultirange", 'P', 0, 'd', 'x'),
+    varying(4600, "pg_brin_bloom_summary", 'Z', 0, 'i', 'x'),
+    varying(4601, "pg_brin_minmax_multi_summary", 'Z', 0, 'i', 'x'),
+    varying(5017, "pg_mcv_list", 'Z', 0, 'i', 'x'),
+    varying(5080, "anycompatiblerange", 'P', 0, 'd', 'x'),
+];
+
+/// The listed type `oid` is, or is an array of.
+fn listed_type(oid: u32) -> Option<(&'static ListedType, bool)> {
+    LISTED_TYPES
+        .iter()
+        .find(|listed| listed.oid == oid || (oid != 0 && listed.array == oid))
+        .map(|listed| (listed, listed.array == oid))
+}
+
+pub(crate) fn listed_type_named(name: &str) -> Option<u32> {
+    match name.strip_prefix('_') {
+        Some(element) => LISTED_TYPES
+            .iter()
+            .find(|listed| listed.typname == element && listed.array != 0)
+            .map(|listed| listed.array),
+        None => LISTED_TYPES.iter().find(|listed| listed.typname == name).map(|listed| listed.oid),
+    }
+}
+
+/// The type of an array of values of the built-in type `oid`; 0 when it has none.
+pub(crate) fn array_of(oid: u32) -> u32 {
+    builtin_type(oid).map(|found| found.array).unwrap_or_else(|| {
+        listed_type(oid).filter(|(_, is_array)| !is_array).map_or(0, |(listed, _)| listed.array)
+    })
+}
+
+/// The type of the elements of the built-in array type `oid`; 0 when it is not one.
+pub(crate) fn element_of(oid: u32) -> u32 {
+    match builtin_type(oid) {
+        Some(found) if found.category == 'A' => found.element,
+        Some(_) => 0,
+        None => listed_type(oid).filter(|(_, is_array)| *is_array).map_or(0, |(listed, _)| listed.oid),
+    }
+}
+
 pub(crate) const EXTENSION_TYPES: std::ops::RangeInclusive<u32> = 9000..=9035;
 
 pub(crate) fn builtin_type(oid: u32) -> Option<&'static BuiltinType> {
@@ -2642,6 +2795,11 @@ fn catalog_type_oid(kind: CatalogType) -> u32 {
         CatalogType::Reg(RegKind::Role) => 4096,
         CatalogType::Reg(RegKind::Proc) => 24,
         CatalogType::Reg(RegKind::Procedure) => 2202,
+        CatalogType::Reg(RegKind::Oper) => 2203,
+        CatalogType::Reg(RegKind::Operator) => 2204,
+        CatalogType::Reg(RegKind::Collation) => 4191,
+        CatalogType::Reg(RegKind::Config) => 3734,
+        CatalogType::Reg(RegKind::Dictionary) => 3769,
         CatalogType::RefCursor => REFCURSOR_TYPE,
     }
 }
@@ -2753,7 +2911,15 @@ fn modified_type(oid: u32, modifier: i32) -> Option<SqlType> {
 
 pub(crate) fn format_type(oid: u32, modifier: Option<i32>) -> String {
     let Some(found) = builtin_type(oid) else {
-        return crate::user_types::formatted_type(oid).unwrap_or_else(|| "???".to_owned());
+        return crate::user_types::formatted_type(oid)
+            .or_else(|| {
+                listed_type(oid).map(|(listed, is_array)| match is_array {
+                    true => format!("{}[]", listed.typname),
+                    false if listed.typname == "any" => "\"any\"".to_owned(),
+                    false => listed.typname.to_owned(),
+                })
+            })
+            .unwrap_or_else(|| "???".to_owned());
     };
     if oid == 1042 && modifier == Some(-1) {
         return "bpchar".to_owned();

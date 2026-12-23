@@ -6,7 +6,7 @@ pub(crate) enum KeywordCategory {
     Reserved,
 }
 
-const KEYWORDS: [(&str, KeywordCategory); 471] = [
+pub(crate) const KEYWORDS: [(&str, KeywordCategory); 471] = [
     ("abort", KeywordCategory::Unreserved),
     ("absent", KeywordCategory::Unreserved),
     ("absolute", KeywordCategory::Unreserved),

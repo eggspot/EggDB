@@ -451,7 +451,11 @@ impl Session<'_> {
         let store = DatabaseStore(&db);
         let mut session = eggdb_sql::Session::new(&store);
         let mut written = Vec::new();
-        let outcome = eggdb_sql::dump_sql(&mut session, dialect, &mut written);
+        let outcome = if self.request.csv.with_statistics {
+            eggdb_sql::dump_sql_with_statistics(&mut session, &mut written)
+        } else {
+            eggdb_sql::dump_sql(&mut session, dialect, &mut written)
+        };
         let _ = session.close();
         self.close(db)?;
         let report = match outcome {

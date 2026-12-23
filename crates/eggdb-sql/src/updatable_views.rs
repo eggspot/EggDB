@@ -194,6 +194,81 @@ fn qualified(mut expr: Expr, label: &str) -> Expr {
     expr
 }
 
+const NOT_SINGLE: &str =
+    "Views that do not select from a single table or view are not automatically updatable.";
+
+/// The `SELECT` of a view whose rows are rows of one table or view, or why they are not.
+fn single_table_select(query: &crate::ast::Query) -> Result<&crate::ast::Select, &'static str> {
+    if !query.with.is_empty() {
+        return Err("Views containing WITH are not automatically updatable.");
+    }
+    if query.limit.is_some() || query.offset.is_some() {
+        return Err("Views containing LIMIT or OFFSET are not automatically updatable.");
+    }
+    let SetExpr::Select(select) = &query.body else {
+        return Err("Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.");
+    };
+    if select.removes_duplicates() {
+        return Err("Views containing DISTINCT are not automatically updatable.");
+    }
+    if !select.group_by.is_empty() {
+        return Err("Views containing GROUP BY are not automatically updatable.");
+    }
+    if select.having.is_some() {
+        return Err("Views containing HAVING are not automatically updatable.");
+    }
+    if select.limit.is_some() || select.offset.is_some() || select.source_row_limit.is_some() {
+        return Err("Views containing LIMIT or OFFSET are not automatically updatable.");
+    }
+    if crate::aggregate::is_aggregate_query(select) {
+        return Err("Views that return aggregate functions are not automatically updatable.");
+    }
+    if crate::set_returning::select_needs_expansion(select) {
+        return Err(
+            "Views that return window functions or set-returning functions are not automatically updatable.",
+        );
+    }
+    match &select.from {
+        Some(from) if from.joins.is_empty() && from.first.generated.is_none() => Ok(select),
+        _ => Err(NOT_SINGLE),
+    }
+}
+
+/// The table or view an automatically updatable view selects from, as the view names it, and
+/// each column of the view with the column of that table it is, if it is one.
+pub(crate) struct UpdatableShape {
+    pub(crate) base: String,
+    pub(crate) columns: Vec<(String, Option<String>)>,
+}
+
+/// What a statement that changes `view` would change, without reading the store; `None` when
+/// the view is not automatically updatable. `columns_of` lists the columns of a table or view.
+pub(crate) fn updatable_shape(
+    view: &ViewDefinition,
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Option<UpdatableShape> {
+    let (query, _) = crate::name_resolution::parse_view(view, None, crate::parser::Nesting::default()).ok()?;
+    let select = single_table_select(&query).ok()?;
+    let first = &select.from.as_ref()?.first;
+    if first.derived.is_some() {
+        return None;
+    }
+    let base = first.name.text.clone();
+    let base_columns = columns_of(&base)?;
+    let label = first.alias.clone().unwrap_or_else(|| base_name(&base).to_owned());
+    let mut origins = Vec::with_capacity(view.columns.len());
+    for item in &select.items {
+        match item {
+            SelectItem::Wildcard { .. } => origins.extend(base_columns.iter().cloned().map(Some)),
+            SelectItem::Expr { expr, .. } => {
+                origins.push(updatable_column(expr, &label).filter(|column| base_columns.contains(column)));
+            }
+        }
+    }
+    let columns = view.columns.iter().map(|column| column.name.clone()).zip(origins).collect();
+    Some(UpdatableShape { base, columns })
+}
+
 fn view_level(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -219,59 +294,10 @@ fn view_level(
         None,
     )?;
     let refused = |detail: &str| not_automatically_updatable(&view.name, verb, detail);
-    if !query.with.is_empty() {
-        return Err(refused(
-            "Views containing WITH are not automatically updatable.",
-        ));
-    }
-    if query.limit.is_some() || query.offset.is_some() {
-        return Err(refused(
-            "Views containing LIMIT or OFFSET are not automatically updatable.",
-        ));
-    }
-    let SetExpr::Select(select) = &query.body else {
-        return Err(refused(
-            "Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.",
-        ));
-    };
-    if select.removes_duplicates() {
-        return Err(refused(
-            "Views containing DISTINCT are not automatically updatable.",
-        ));
-    }
-    if !select.group_by.is_empty() {
-        return Err(refused(
-            "Views containing GROUP BY are not automatically updatable.",
-        ));
-    }
-    if select.having.is_some() {
-        return Err(refused(
-            "Views containing HAVING are not automatically updatable.",
-        ));
-    }
-    if select.limit.is_some() || select.offset.is_some() || select.source_row_limit.is_some() {
-        return Err(refused(
-            "Views containing LIMIT or OFFSET are not automatically updatable.",
-        ));
-    }
-    if crate::aggregate::is_aggregate_query(select) {
-        return Err(refused(
-            "Views that return aggregate functions are not automatically updatable.",
-        ));
-    }
-    if crate::set_returning::select_needs_expansion(select) {
-        return Err(refused(
-            "Views that return window functions or set-returning functions are not automatically updatable.",
-        ));
-    }
-    let single =
-        "Views that do not select from a single table or view are not automatically updatable.";
+    let select = single_table_select(&query).map_err(refused)?;
     let Some(from) = &select.from else {
-        return Err(refused(single));
+        return Err(refused(NOT_SINGLE));
     };
-    if !from.joins.is_empty() || from.first.generated.is_some() {
-        return Err(refused(single));
-    }
     let first = &from.first;
     let base_name_text = first.name.text.clone();
     let relation = tables.relation(reader, &base_name_text)?;
@@ -287,7 +313,7 @@ fn view_level(
             .iter()
             .map(|column| column.name.clone())
             .collect(),
-        _ => return Err(refused(single)),
+        _ => return Err(refused(NOT_SINGLE)),
     };
     let base_label = first
         .alias

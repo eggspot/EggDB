@@ -2545,6 +2545,7 @@ impl<'s> Session<'s> {
                 !self.settings.is_switched_off("track_counts"),
             );
             crate::server_actions::clear();
+            crate::user_types::forget_left_domain_values();
             self.extra_results.clear();
             drop(take_notices_before_error());
             crate::deferred_checks::enter(&self.deferred.modes);
@@ -3013,6 +3014,7 @@ impl<'s> Session<'s> {
         let mut wants_cache = false;
         let mut lists_statements = false;
         let mut lists_transactions = false;
+        let mut lists_channels = false;
         for token in tokens.unwrap_or_default() {
             let TokenKind::Word(word) = &token.kind else {
                 continue;
@@ -3027,7 +3029,9 @@ impl<'s> Session<'s> {
             wants_cache |= ["pg_buffercache", "pg_stat", "pg_shmem", "pg_get_shmem"].into_iter().any(starts_with);
             lists_statements |= crate::session_views::lists_prepared(word);
             lists_transactions |= starts_with("pg_prepared_xact");
+            lists_channels |= word.eq_ignore_ascii_case("pg_listening_channels");
         }
+        crate::session_views::publish_channels(if lists_channels { self.listening_channels() } else { Vec::new() });
         crate::large_objects::want_pages(wants_pages);
         crate::diagnostics::note_cache(wants_cache.then(|| self.store.erased_cache_summary()).flatten());
         crate::session_views::publish(if lists_statements { self.prepared_listing() } else { Vec::new() });
@@ -4605,6 +4609,11 @@ impl<'s> Session<'s> {
         body: impl FnOnce(&dyn crate::store::KeyValueRead, &mut TableCache) -> SqlResult<T>,
     ) -> SqlResult<T> {
         let _types = crate::user_types::enter_if_absent();
+        let body = |reader: &dyn crate::store::KeyValueRead, tables: &mut TableCache| {
+            let answer = body(reader, tables)?;
+            crate::user_types::check_left_domain_values(reader)?;
+            Ok(answer)
+        };
         let store_id = self.store.erased_store_id();
         let tables = &mut self.tables;
         let objects = &self.temporary;
@@ -4893,6 +4902,7 @@ impl<'s> Session<'s> {
             sequences::load_for_sequence_calls(writer)?;
             let result =
                 body(writer, tables).map_err(|error| sequences::explain_missing(writer, error))?;
+            crate::user_types::check_left_domain_values(&*writer)?;
             sequences::save_changed(writer).map_err(|error| {
                 if error.state() == SqlState::READ_ONLY_SQL_TRANSACTION {
                     let refused = read_only::refused_in_read_only_transaction(

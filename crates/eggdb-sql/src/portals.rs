@@ -120,6 +120,11 @@ pub(crate) fn adopt(name: &str) -> Option<Portal> {
     })
 }
 
+/// The columns of the open cursor `name`.
+pub(crate) fn columns_of(name: &str) -> Option<Vec<OutputColumn>> {
+    OPEN.with(|open| open.borrow().columns_of(name))
+}
+
 /// Where the cursor `name` stands, for `WHERE CURRENT OF`.
 pub(crate) fn current_row(name: &str) -> Option<CurrentRow> {
     OPEN.with(|open| {

@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 const OID: SqlType = SqlType::Catalog(CatalogType::Oid);
 const NAME: SqlType = SqlType::Catalog(CatalogType::Name);
 const CHAR: SqlType = SqlType::Catalog(CatalogType::InternalChar);
+const REGPROC: SqlType = SqlType::Catalog(CatalogType::Reg(super::RegKind::Proc));
 const XID: SqlType = SqlType::Catalog(CatalogType::Xid);
 const TEXTS: SqlType = SqlType::Array(ArrayElement::Text);
 const OIDS: SqlType = SqlType::Array(ArrayElement::Oid);
@@ -253,16 +254,22 @@ const AGGREGATE: [CatalogColumn; 6] = [
     column("aggtranstype", OID),
 ];
 
-const OPERATOR: [CatalogColumn; 9] = [
+const OPERATOR: [CatalogColumn; 15] = [
     column("oid", OID),
     column("oprname", NAME),
     column("oprnamespace", OID),
     column("oprowner", OID),
     column("oprkind", CHAR),
+    column("oprcanmerge", SqlType::Boolean),
+    column("oprcanhash", SqlType::Boolean),
     column("oprleft", OID),
     column("oprright", OID),
     column("oprresult", OID),
-    column("oprcode", OID),
+    column("oprcom", OID),
+    column("oprnegate", OID),
+    column("oprcode", REGPROC),
+    column("oprrest", REGPROC),
+    column("oprjoin", REGPROC),
 ];
 
 const SH_DESCRIPTION: [CatalogColumn; 3] = [
@@ -318,6 +325,16 @@ const TS_TEMPLATES: [(u32, &str); 5] = [
 const TS_CONFIG_OIDS: (u32, u32) = (13_100, 0x5100_0000);
 const TS_DICT_OIDS: (u32, u32) = (13_200, 0x5200_0000);
 const TS_DEFINED_OID_SPAN: u32 = 0x00ff_ffff;
+
+/// The object identifier of a text search configuration.
+pub(super) fn text_search_configuration_oid(object: &crate::text_search_catalog::CatalogObject) -> u32 {
+    ts_object_oid(TS_CONFIG_OIDS, object)
+}
+
+/// The object identifier of a text search dictionary.
+pub(super) fn text_search_dictionary_oid(object: &crate::text_search_catalog::CatalogObject) -> u32 {
+    ts_object_oid(TS_DICT_OIDS, object)
+}
 
 fn ts_object_oid(
     (built_in, defined): (u32, u32),
@@ -460,12 +477,36 @@ impl MonitoringRelation {
             .find(|relation| relation.name() == name)
     }
 
+    /// The number PostgreSQL gives the catalog, or one of EggDB's own for a view.
     pub(crate) fn oid(self) -> u32 {
-        FIRST_OID
-            + Self::ALL
-                .iter()
-                .position(|relation| *relation == self)
-                .unwrap_or(0) as u32
+        match self {
+            Self::Extension => 3079,
+            Self::EventTrigger => 3466,
+            Self::ForeignDataWrapper => 2328,
+            Self::ForeignServer => 1417,
+            Self::ForeignTable => 3118,
+            Self::UserMapping => 1418,
+            Self::Cast => 2605,
+            Self::Aggregate => 2600,
+            Self::Operator => 2617,
+            Self::ShDescription => 2396,
+            Self::PartitionedTable => 3350,
+            Self::Subscription => 6100,
+            Self::TsConfig => 3602,
+            Self::TsConfigMap => 3603,
+            Self::TsDict => 3600,
+            Self::TsParser => 3601,
+            Self::TsTemplate => 3764,
+            Self::Conversion => 2607,
+            Self::Opfamily => 2753,
+            view => {
+                FIRST_OID
+                    + Self::ALL
+                        .iter()
+                        .position(|relation| *relation == view)
+                        .unwrap_or(0) as u32
+            }
+        }
     }
 
     pub(crate) fn columns(self) -> &'static [CatalogColumn] {
@@ -741,37 +782,44 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     .done()
             })
             .collect(),
-        MonitoringRelation::Operator => super::operators::builtin()
+        MonitoringRelation::Operator => super::operators::every()
+            .iter()
             .map(|operator| {
                 row()
                     .set("oid", Value::Oid(operator.oid))
                     .set("oprname", Value::Text(operator.name.to_owned()))
                     .set("oprnamespace", Value::Oid(oids::PG_CATALOG))
                     .set("oprowner", Value::Oid(oids::SESSION_USER))
-                    .set("oprkind", Value::Text("b".to_owned()))
+                    .set("oprkind", Value::Text(if operator.left == 0 { "l" } else { "b" }.to_owned()))
+                    .set("oprcanmerge", Value::Boolean(operator.merges))
+                    .set("oprcanhash", Value::Boolean(operator.hashes))
                     .set("oprleft", Value::Oid(operator.left))
                     .set("oprright", Value::Oid(operator.right))
                     .set("oprresult", Value::Oid(operator.result))
-                    .set("oprcode", Value::Oid(0))
+                    .set("oprcom", Value::Oid(operator.commutator))
+                    .set("oprnegate", Value::Oid(operator.negator))
+                    .set("oprcode", procedure(operator.function))
+                    .set("oprrest", procedure(0))
+                    .set("oprjoin", procedure(0))
                     .done()
             })
             .chain(snapshot.user_operators.iter().map(|operator| {
                 row()
-                    .set(
-                        "oid",
-                        Value::Oid(user_object_oid(
-                            USER_OPERATOR_OIDS,
-                            &format!("{}\0{:?}\0{:?}", operator.symbol, operator.left, operator.right),
-                        )),
-                    )
+                    .set("oid", Value::Oid(user_operator_oid(operator)))
                     .set("oprname", Value::Text(operator.symbol.clone()))
                     .set("oprnamespace", Value::Oid(oids::PUBLIC))
                     .set("oprowner", Value::Oid(oids::SESSION_USER))
                     .set("oprkind", Value::Text(if operator.left.is_some() { "b" } else { "l" }.to_owned()))
                     .set("oprleft", Value::Oid(operator.left.as_deref().map_or(0, crate::pg_objects::type_oid_named)))
                     .set("oprright", Value::Oid(operator.right.as_deref().map_or(0, crate::pg_objects::type_oid_named)))
-                    .set("oprresult", Value::Oid(0))
-                    .set("oprcode", Value::Oid(0))
+                    .set("oprcanmerge", Value::Boolean(false))
+                    .set("oprcanhash", Value::Boolean(false))
+                    .set("oprresult", Value::Oid(user_operator_function(snapshot, operator).map_or(0, |(_, result)| result)))
+                    .set("oprcom", Value::Oid(related_operator(snapshot, operator, operator.commutator.as_deref(), true)))
+                    .set("oprnegate", Value::Oid(related_operator(snapshot, operator, operator.negator.as_deref(), false)))
+                    .set("oprcode", procedure(user_operator_function(snapshot, operator).map_or(0, |(function, _)| function)))
+                    .set("oprrest", procedure(0))
+                    .set("oprjoin", procedure(0))
                     .done()
             }))
             .collect(),
@@ -981,6 +1029,63 @@ const USER_OPERATOR_OIDS: u32 = 0x4000_0000;
 const FOREIGN_WRAPPER_OIDS: u32 = 0x5A00_0000;
 const FOREIGN_SERVER_OIDS: u32 = 0x5B00_0000;
 
+/// The object identifier of an operator a user made.
+pub(super) fn user_operator_oid(operator: &crate::pg_objects::StoredOperator) -> u32 {
+    user_object_oid(
+        USER_OPERATOR_OIDS,
+        &format!("{}\0{:?}\0{:?}", operator.symbol, operator.left, operator.right),
+    )
+}
+
+fn procedure(oid: u32) -> Value {
+    Value::Reg(Box::new(super::snapshot::reg_from_oid(super::RegKind::Proc, oid)))
+}
+
+/// The function behind a user's operator, with the type it answers with.
+fn user_operator_function(
+    snapshot: &CatalogSnapshot,
+    operator: &crate::pg_objects::StoredOperator,
+) -> Option<(u32, u32)> {
+    let operands: Vec<u32> = [&operator.left, &operator.right]
+        .into_iter()
+        .flatten()
+        .map(|written| crate::pg_objects::type_oid_named(written))
+        .collect();
+    let name = crate::schemas::base_name(&operator.function);
+    let named = snapshot.routines_named(Some(crate::schemas::schema_of(&operator.function)), name);
+    let found = named
+        .iter()
+        .find(|routine| super::snapshot::input_argument_oids(&routine.definition) == operands)
+        .or(named.first());
+    if let Some(routine) = found {
+        return Some((routine.oid, super::routines::result_type_oid(snapshot, &routine.definition)));
+    }
+    super::builtin_functions::named(name)
+        .find(|function| function.argument_types == operands)
+        .map(|function| (function.oid, function.result_type))
+}
+
+/// The commutator or negator a user's operator names: the user's own, or PostgreSQL's.
+fn related_operator(
+    snapshot: &CatalogSnapshot,
+    operator: &crate::pg_objects::StoredOperator,
+    symbol: Option<&str>,
+    swapped: bool,
+) -> u32 {
+    let Some(symbol) = symbol else {
+        return 0;
+    };
+    let (left, right) = match swapped {
+        true => (&operator.right, &operator.left),
+        false => (&operator.left, &operator.right),
+    };
+    snapshot
+        .user_operators
+        .iter()
+        .find(|other| other.symbol == symbol && other.left == *left && other.right == *right)
+        .map_or(0, user_operator_oid)
+}
+
 fn user_object_oid(base: u32, text: &str) -> u32 {
     let hash = text
         .bytes()
@@ -1036,6 +1141,14 @@ fn belongs_to_any(roles: &[crate::roles::StoredRole], user: &str, wanted: &[&str
         at += 1;
     }
     false
+}
+
+/// Whether the session's role is one of `wanted` or a member of one.
+pub(crate) fn session_belongs_to_any(wanted: &[&str]) -> bool {
+    let Some(role) = super::statement_settings().checked_role.clone() else {
+        return true;
+    };
+    super::current_snapshot().is_some_and(|snapshot| belongs_to_any(&snapshot.stored_roles, &role, wanted))
 }
 
 /// Whether the session's role reads what every session does.
@@ -1355,6 +1468,8 @@ pub(crate) fn result_type(name: &str) -> Option<SqlType> {
         | "has_type_privilege"
         | "has_foreign_data_wrapper_privilege"
         | "has_server_privilege"
+        | "has_language_privilege"
+        | "has_largeobject_privilege"
         | "has_parameter_privilege"
         | "has_any_column_privilege"
         | "pg_has_role"

@@ -83,11 +83,15 @@ enum DumpFailure {
     Write(std::io::Error),
 }
 
-fn sql_part(db: &Database) -> Result<(Vec<u8>, eggdb_sql::DumpReport), eggdb_sql::SqlError> {
+fn sql_part(db: &Database, with_statistics: bool) -> Result<(Vec<u8>, eggdb_sql::DumpReport), eggdb_sql::SqlError> {
     let store = DatabaseStore(db);
     let mut session = eggdb_sql::Session::new(&store);
     let mut written = Vec::new();
-    let outcome = eggdb_sql::dump_sql(&mut session, eggdb_sql::Dialect::PostgreSql, &mut written);
+    let outcome = if with_statistics {
+        eggdb_sql::dump_sql_with_statistics(&mut session, &mut written)
+    } else {
+        eggdb_sql::dump_sql(&mut session, eggdb_sql::Dialect::PostgreSql, &mut written)
+    };
     let _ = session.close();
     outcome.map(|report| (written, report))
 }
@@ -158,7 +162,7 @@ impl Session<'_> {
             ));
         }
         let db = self.open(Access::ReadOnly, None)?;
-        let sql = match sql_part(&db) {
+        let sql = match sql_part(&db, self.request.csv.with_statistics) {
             Ok(sql) => sql,
             Err(error) => {
                 self.close(db)?;

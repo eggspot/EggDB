@@ -1,3 +1,4 @@
+use super::builtin_functions;
 use super::RegKind;
 use super::oids;
 use super::snapshot::{self, CatalogSnapshot, RelationEntry, RelationSource};
@@ -6,7 +7,9 @@ use crate::error::{SqlError, SqlResult, SqlState};
 use crate::roles::{ObjectKind, ObjectPrivilege, PUBLIC, Privilege};
 use crate::types::Value;
 
-const INQUIRIES: [&str; 13] = [
+const INQUIRIES: [&str; 15] = [
+    "has_language_privilege",
+    "has_largeobject_privilege",
     "has_table_privilege",
     "has_column_privilege",
     "has_any_column_privilege",
@@ -31,6 +34,8 @@ const EVERY_ROLE_USES_EVERY_SEQUENCE: bool = true;
 const EVERY_ROLE_EXECUTES_EVERY_ROUTINE: bool = true;
 const EVERY_ROLE_USES_EVERY_SCHEMA: bool = true;
 const EVERY_ROLE_USES_EVERY_TYPE: bool = true;
+const EVERY_ROLE_USES_EVERY_LANGUAGE: bool = true;
+const CHECKED_ROLES_USE_FOREIGN_SERVERS: bool = false;
 const CHECKED_ROLES_HOLD_PARAMETER_PRIVILEGES: bool = false;
 const GLOBAL_TABLESPACE: u32 = 1664;
 const TABLESPACES: [(u32, &str); 2] = [
@@ -105,6 +110,13 @@ const TYPE_PRIVILEGES: [(&str, Asked); 1] = [("USAGE", Asked::Usage)];
 const TABLESPACE_PRIVILEGES: [(&str, Asked); 1] = [("CREATE", Asked::Create)];
 
 const FOREIGN_PRIVILEGES: [(&str, Asked); 1] = [("USAGE", Asked::Usage)];
+
+const LANGUAGE_PRIVILEGES: [(&str, Asked); 1] = [("USAGE", Asked::Usage)];
+
+const LARGE_OBJECT_PRIVILEGES: [(&str, Asked); 2] = [
+    ("SELECT", Asked::Table(Privilege::Select)),
+    ("UPDATE", Asked::Table(Privilege::Update)),
+];
 
 const PARAMETER_PRIVILEGES: [(&str, Asked); 2] =
     [("SET", Asked::Set), ("ALTER SYSTEM", Asked::AlterSystem)];
@@ -625,9 +637,8 @@ impl Inquiry<'_> {
         let in_catalog = schema
             .as_deref()
             .is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA);
-        let builtin = oids::BUILTIN_FUNCTIONS.iter().any(|function| {
-            in_catalog && function.name == name && function.argument_types.len() == count
-        });
+        let builtin = in_catalog
+            && builtin_functions::named(&name).any(|function| function.argument_types.len() == count);
         let routine = self
             .snapshot
             .routines_named(schema.as_deref(), &name)
@@ -658,9 +669,7 @@ impl Inquiry<'_> {
             Some(oid) => match self.snapshot.routine(oid) {
                 Some(routine) => (true, Some(format!("{}.{}", routine.schema, routine.name))),
                 None => (
-                    oids::BUILTIN_FUNCTIONS
-                        .iter()
-                        .any(|function| function.oid == oid),
+                    builtin_functions::with_oid(oid).is_some(),
                     None,
                 ),
             },
@@ -807,15 +816,70 @@ impl Inquiry<'_> {
         })
     }
 
-    fn has_foreign_privilege(&self, kind: &str, object: &Value, list: &Value) -> SqlResult<Value> {
-        if object_oid(object).is_none() {
+    /// Whether the object of the catalog `relation` that `object` names or numbers is there.
+    fn exists_in(
+        &self,
+        relation: super::CatalogRelation,
+        name_column: &str,
+        kind: &str,
+        object: &Value,
+    ) -> SqlResult<bool> {
+        let oid = object_oid(object);
+        let name = written_name(object);
+        let column = relation.column_named(if oid.is_some() { "oid" } else { name_column });
+        let found = self.snapshot.rows(relation)?.iter().any(|row| {
+            let value = column.and_then(|at| row.get(at));
+            match oid {
+                Some(oid) => value.and_then(object_oid) == Some(oid),
+                None => value.and_then(Value::to_text).as_deref() == Some(name.as_str()),
+            }
+        });
+        if !found && oid.is_none() {
             return Err(SqlError::new(
                 SqlState::UNDEFINED_OBJECT,
-                format!("{kind} \"{}\" does not exist", written_name(object)),
+                format!("{kind} \"{name}\" does not exist"),
             ));
         }
-        parse_privileges(&written_name(list), &FOREIGN_PRIVILEGES, &[GRANT_OPTION])?;
-        Ok(Value::Null)
+        Ok(found)
+    }
+
+    fn has_foreign_privilege(
+        &self,
+        holder: &Holder,
+        kind: &str,
+        object: &Value,
+        list: &Value,
+    ) -> SqlResult<Value> {
+        use super::monitoring::MonitoringRelation;
+        let (relation, name_column) = match kind {
+            SERVER => (MonitoringRelation::ForeignServer, "srvname"),
+            _ => (MonitoringRelation::ForeignDataWrapper, "fdwname"),
+        };
+        let exists = self.exists_in(super::CatalogRelation::Monitoring(relation), name_column, kind, object)?;
+        let wanted = parse_privileges(&written_name(list), &FOREIGN_PRIVILEGES, &[GRANT_OPTION])?;
+        answer(exists.then_some(()), |()| {
+            Ok(held_without_option(holder, &wanted, |_| CHECKED_ROLES_USE_FOREIGN_SERVERS))
+        })
+    }
+
+    fn has_language_privilege(&self, holder: &Holder, object: &Value, list: &Value) -> SqlResult<Value> {
+        let exists = self.exists_in(super::CatalogRelation::Language, "lanname", "language", object)?;
+        let wanted = parse_privileges(&written_name(list), &LANGUAGE_PRIVILEGES, &[GRANT_OPTION])?;
+        answer(exists.then_some(()), |()| {
+            Ok(held_without_option(holder, &wanted, |_| EVERY_ROLE_USES_EVERY_LANGUAGE))
+        })
+    }
+
+    fn has_large_object_privilege(&self, holder: &Holder, object: &Value, list: &Value) -> SqlResult<Value> {
+        let found = object_oid(object)
+            .and_then(|oid| self.snapshot.large_objects.iter().find(|large_object| large_object.oid == oid));
+        let wanted = parse_privileges(&written_name(list), &LARGE_OBJECT_PRIVILEGES, &[GRANT_OPTION])?;
+        answer(found, |found| {
+            Ok(match holder {
+                Holder::Superuser => true,
+                Holder::Role(role) => *role == found.owner,
+            } && !wanted.is_empty())
+        })
     }
 
     fn has_parameter_privilege(
@@ -1042,18 +1106,32 @@ pub(crate) fn function(name: &str, values: &[Value]) -> SqlResult<Value> {
             inquiry.has_tablespace_privilege(&holder, object, list)
         }
         ("has_foreign_data_wrapper_privilege", [object, list]) => {
-            inquiry.has_foreign_privilege(FOREIGN_DATA_WRAPPER, object, list)
+            inquiry.has_foreign_privilege(&session, FOREIGN_DATA_WRAPPER, object, list)
         }
         ("has_foreign_data_wrapper_privilege", [role, object, list]) => {
-            inquiry.holder(role, true)?;
-            inquiry.has_foreign_privilege(FOREIGN_DATA_WRAPPER, object, list)
+            let holder = inquiry.holder(role, true)?;
+            inquiry.has_foreign_privilege(&holder, FOREIGN_DATA_WRAPPER, object, list)
         }
         ("has_server_privilege", [object, list]) => {
-            inquiry.has_foreign_privilege(SERVER, object, list)
+            inquiry.has_foreign_privilege(&session, SERVER, object, list)
         }
         ("has_server_privilege", [role, object, list]) => {
-            inquiry.holder(role, true)?;
-            inquiry.has_foreign_privilege(SERVER, object, list)
+            let holder = inquiry.holder(role, true)?;
+            inquiry.has_foreign_privilege(&holder, SERVER, object, list)
+        }
+        ("has_language_privilege", [object, list]) => {
+            inquiry.has_language_privilege(&session, object, list)
+        }
+        ("has_language_privilege", [role, object, list]) => {
+            let holder = inquiry.holder(role, true)?;
+            inquiry.has_language_privilege(&holder, object, list)
+        }
+        ("has_largeobject_privilege", [object, list]) => {
+            inquiry.has_large_object_privilege(&session, object, list)
+        }
+        ("has_largeobject_privilege", [role, object, list]) => {
+            let holder = inquiry.holder(role, true)?;
+            inquiry.has_large_object_privilege(&holder, object, list)
         }
         ("has_parameter_privilege", [parameter, list]) => {
             inquiry.has_parameter_privilege(&session, parameter, list)

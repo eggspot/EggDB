@@ -439,7 +439,7 @@ impl PreparedChecks {
             partition.check(&table.name, row)?;
         }
         if let Some(domains) = &self.domains {
-            domains.check(row)?;
+            domains.check(reader, row)?;
         }
         for (position, expr) in &self.checks {
             let answer = crate::stored_expressions::evaluate(reader, table_scope(table), row, |evaluator| {

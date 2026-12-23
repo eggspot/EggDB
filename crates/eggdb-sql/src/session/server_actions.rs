@@ -15,6 +15,8 @@ const MOST_QUEUED: usize = 1_000_000;
 pub(crate) enum ServerAction {
     Slot(SlotChange),
     Origin(OriginChange),
+    /// `pg_restore_attribute_stats` and its like.
+    Statistics(crate::statistics::StatisticsChange),
     /// `pg_create_restore_point`: a name for the state the statement's commit leaves.
     RestorePoint(String),
     /// `pg_logical_emit_message`: a message for the consumers of logical decoding.
@@ -31,6 +33,7 @@ impl ServerAction {
         match self {
             Self::Slot(_) | Self::RestorePoint(_) => false,
             Self::Origin(change) => change.is_transactional(),
+            Self::Statistics(_) => true,
             Self::Message { transactional, .. } => *transactional,
         }
     }
@@ -39,6 +42,7 @@ impl ServerAction {
         match self {
             Self::Slot(change) => change.apply(writer),
             Self::Origin(change) => change.apply(writer),
+            Self::Statistics(change) => change.apply(writer),
             Self::RestorePoint(name) => {
                 crate::restore_points::write(writer, name, crate::datetime::system_now())
             }
@@ -112,7 +116,7 @@ impl Session<'_> {
         if matches!(self.block, Block::Reading(_)) && actions.iter().any(ServerAction::is_transactional) {
             return Err(SqlError::new(
                 SqlState::READ_ONLY_SQL_TRANSACTION,
-                "cannot change replication origins or emit a transactional message in a read-only transaction",
+                "cannot change statistics or replication origins, or emit a transactional message, in a read-only transaction",
             ));
         }
         let mut writer = self.store.begin_boxed_write()?;

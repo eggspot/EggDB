@@ -15,11 +15,11 @@ pub(crate) const POLYGON_OID: u32 = 604;
 pub(crate) const LINE_OID: u32 = 628;
 pub(crate) const CIRCLE_OID: u32 = 718;
 
-const EPSILON: f64 = 1.0e-6;
+pub(crate) const EPSILON: f64 = 1.0e-6;
 
 /// PostgreSQL's operator `~=`, with the function it calls.
 pub(crate) const OPERATORS: [(&str, &str); 1] = [("~=", SAME_FUNCTION)];
-const SAME_FUNCTION: &str = "eggdb_geometric_same";
+pub(crate) const SAME_FUNCTION: &str = "eggdb_geometric_same";
 
 /// Which geometric type a value is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,7 +121,7 @@ fn numbers_in(text: &str, kind: GeometricKind) -> SqlResult<Vec<f64>> {
     Ok(numbers)
 }
 
-fn line_through(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<f64> {
+pub(crate) fn line_through(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<f64> {
     if (x1 - x2).abs() < EPSILON {
         vec![-1.0, 0.0, x1]
     } else if (y1 - y2).abs() < EPSILON {
@@ -132,7 +132,7 @@ fn line_through(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<f64> {
     }
 }
 
-fn boxed(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<f64> {
+pub(crate) fn boxed(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<f64> {
     vec![x1.max(x2), y1.max(y2), x1.min(x2), y1.min(y2)]
 }
 
@@ -227,11 +227,11 @@ pub(crate) fn geometric_of(value: &Value) -> Option<&GeometricValue> {
     }
 }
 
-fn point(x: f64, y: f64) -> GeometricValue {
+pub(crate) fn point(x: f64, y: f64) -> GeometricValue {
     GeometricValue { kind: GeometricKind::Point, closed: true, numbers: vec![x, y] }
 }
 
-fn points(value: &GeometricValue) -> Vec<(f64, f64)> {
+pub(crate) fn points(value: &GeometricValue) -> Vec<(f64, f64)> {
     value.numbers.chunks(2).map(|pair| (pair[0], pair.get(1).copied().unwrap_or(0.0))).collect()
 }
 
@@ -255,11 +255,11 @@ fn area(value: &GeometricValue) -> Option<f64> {
     }
 }
 
-fn distance((x1, y1): (f64, f64), (x2, y2): (f64, f64)) -> f64 {
+pub(crate) fn distance((x1, y1): (f64, f64), (x2, y2): (f64, f64)) -> f64 {
     (x1 - x2).hypot(y1 - y2)
 }
 
-fn length(value: &GeometricValue) -> Option<f64> {
+pub(crate) fn length(value: &GeometricValue) -> Option<f64> {
     let corners = points(value);
     match value.kind {
         GeometricKind::Lseg => Some(distance(corners[0], corners[1])),
@@ -274,7 +274,7 @@ fn length(value: &GeometricValue) -> Option<f64> {
     }
 }
 
-fn center(value: &GeometricValue) -> Option<(f64, f64)> {
+pub(crate) fn center(value: &GeometricValue) -> Option<(f64, f64)> {
     let numbers = &value.numbers;
     match value.kind {
         GeometricKind::Point | GeometricKind::Circle => Some((numbers[0], numbers[1])),
@@ -292,7 +292,7 @@ fn center(value: &GeometricValue) -> Option<(f64, f64)> {
     }
 }
 
-fn bounding(value: &GeometricValue) -> (f64, f64, f64, f64) {
+pub(crate) fn bounding(value: &GeometricValue) -> (f64, f64, f64, f64) {
     let numbers = &value.numbers;
     match value.kind {
         GeometricKind::Box => (numbers[0], numbers[1], numbers[2], numbers[3]),
@@ -313,7 +313,7 @@ fn bounding(value: &GeometricValue) -> (f64, f64, f64, f64) {
     }
 }
 
-fn to_segment((x, y): (f64, f64), (x1, y1): (f64, f64), (x2, y2): (f64, f64)) -> f64 {
+pub(crate) fn to_segment((x, y): (f64, f64), (x1, y1): (f64, f64), (x2, y2): (f64, f64)) -> f64 {
     let (dx, dy) = (x2 - x1, y2 - y1);
     let squared = dx * dx + dy * dy;
     if squared == 0.0 {
@@ -323,7 +323,7 @@ fn to_segment((x, y): (f64, f64), (x1, y1): (f64, f64), (x2, y2): (f64, f64)) ->
     distance((x, y), (x1 + along * dx, y1 + along * dy))
 }
 
-fn inside_polygon((x, y): (f64, f64), corners: &[(f64, f64)]) -> bool {
+pub(crate) fn inside_polygon((x, y): (f64, f64), corners: &[(f64, f64)]) -> bool {
     let mut inside = false;
     for (index, &(x1, y1)) in corners.iter().enumerate() {
         let (x2, y2) = corners[(index + 1) % corners.len()];
@@ -337,7 +337,7 @@ fn inside_polygon((x, y): (f64, f64), corners: &[(f64, f64)]) -> bool {
     inside
 }
 
-fn edges(corners: &[(f64, f64)], closed: bool) -> Vec<((f64, f64), (f64, f64))> {
+pub(crate) fn edges(corners: &[(f64, f64)], closed: bool) -> Vec<((f64, f64), (f64, f64))> {
     let mut found: Vec<_> = corners.windows(2).map(|pair| (pair[0], pair[1])).collect();
     if closed && corners.len() > 2 {
         found.push((corners[corners.len() - 1], corners[0]));
@@ -345,7 +345,7 @@ fn edges(corners: &[(f64, f64)], closed: bool) -> Vec<((f64, f64), (f64, f64))> 
     found
 }
 
-fn point_distance(at: (f64, f64), other: &GeometricValue) -> Option<f64> {
+pub(crate) fn point_distance(at: (f64, f64), other: &GeometricValue) -> Option<f64> {
     let numbers = &other.numbers;
     Some(match other.kind {
         GeometricKind::Point => distance(at, (numbers[0], numbers[1])),
@@ -392,12 +392,12 @@ pub(crate) fn distance_between(left: &Value, right: &Value) -> Option<SqlResult<
                 Some(from_a.min(from_b))
             }
         }
-        _ => None,
+        _ => crate::geometric_operators::distance_apart(a, b),
     };
     Some(found.map(Value::Double).ok_or_else(|| no_operator("<->", a, b)))
 }
 
-fn no_operator(symbol: &str, a: &GeometricValue, b: &GeometricValue) -> SqlError {
+pub(crate) fn no_operator(symbol: &str, a: &GeometricValue, b: &GeometricValue) -> SqlError {
     SqlError::new(
         SqlState::UNDEFINED_FUNCTION,
         format!("operator does not exist: {} {symbol} {}", a.kind.name(), b.kind.name()),
@@ -428,12 +428,29 @@ fn contains(outer: &GeometricValue, inner: &GeometricValue) -> Option<bool> {
             };
             inner_points.into_iter().all(|at| inside_polygon(at, &corners))
         }
-        (GeometricKind::Path, GeometricKind::Point) => points(outer).into_iter().any(|at| distance(at, (i[0], i[1])) < EPSILON),
+        (GeometricKind::Path, GeometricKind::Point) => {
+            let corners = points(outer);
+            let at = (i[0], i[1]);
+            if outer.closed {
+                inside_polygon(at, &corners)
+            } else {
+                edges(&corners, false).into_iter().any(|(from, to)| to_segment(at, from, to) < EPSILON)
+            }
+        }
+        (GeometricKind::Box, GeometricKind::Lseg) => {
+            points(inner).into_iter().all(|(x, y)| contains(outer, &point(x, y)) == Some(true))
+        }
+        (GeometricKind::Line | GeometricKind::Lseg, GeometricKind::Point) => {
+            point_distance((i[0], i[1]), outer).is_some_and(|away| away < EPSILON)
+        }
+        (GeometricKind::Line, GeometricKind::Lseg) => {
+            points(inner).into_iter().all(|at| point_distance(at, outer).is_some_and(|away| away < EPSILON))
+        }
         _ => return None,
     })
 }
 
-fn segments_cross((p1, p2): ((f64, f64), (f64, f64)), (q1, q2): ((f64, f64), (f64, f64))) -> bool {
+pub(crate) fn segments_cross((p1, p2): ((f64, f64), (f64, f64)), (q1, q2): ((f64, f64), (f64, f64))) -> bool {
     let side = |a: (f64, f64), b: (f64, f64), c: (f64, f64)| (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
     let (d1, d2) = (side(q1, q2, p1), side(q1, q2, p2));
     let (d3, d4) = (side(p1, p2, q1), side(p1, p2, q2));
@@ -444,7 +461,7 @@ fn segments_cross((p1, p2): ((f64, f64), (f64, f64)), (q1, q2): ((f64, f64), (f6
         || to_segment(q2, p1, p2) < EPSILON
 }
 
-fn overlaps(a: &GeometricValue, b: &GeometricValue) -> bool {
+pub(crate) fn overlaps(a: &GeometricValue, b: &GeometricValue) -> bool {
     let (ahx, ahy, alx, aly) = bounding(a);
     let (bhx, bhy, blx, bly) = bounding(b);
     let boxes_meet = ahx >= blx - EPSILON && bhx >= alx - EPSILON && ahy >= bly - EPSILON && bhy >= aly - EPSILON;
@@ -463,11 +480,24 @@ fn overlaps(a: &GeometricValue, b: &GeometricValue) -> bool {
     }
 }
 
-fn same(a: &GeometricValue, b: &GeometricValue) -> bool {
-    a.kind == b.kind
-        && a.closed == b.closed
-        && a.numbers.len() == b.numbers.len()
-        && a.numbers.iter().zip(&b.numbers).all(|(x, y)| (x - y).abs() <= EPSILON)
+pub(crate) fn same(a: &GeometricValue, b: &GeometricValue) -> bool {
+    if a.kind != b.kind || a.closed != b.closed || a.numbers.len() != b.numbers.len() {
+        return false;
+    }
+    if a.kind != GeometricKind::Polygon {
+        return a.numbers.iter().zip(&b.numbers).all(|(x, y)| (x - y).abs() <= EPSILON);
+    }
+    let (own, mut other) = (points(a), points(b));
+    let matches_from = |other: &[(f64, f64)], start: usize| {
+        own.iter()
+            .zip(other.iter().cycle().skip(start))
+            .all(|(p, q)| (p.0 - q.0).abs() <= EPSILON && (p.1 - q.1).abs() <= EPSILON)
+    };
+    let in_order = (0..other.len()).any(|start| matches_from(&other, start));
+    in_order || {
+        other.reverse();
+        (0..other.len()).any(|start| matches_from(&other, start))
+    }
 }
 
 /// `@>` (`contains` true) and `<@` between geometric values.
@@ -481,25 +511,7 @@ pub(crate) fn containment(contains_operator: bool, left: &Value, right: &Value) 
     )
 }
 
-/// The operators `&&`, `<<`, `>>` and `~=` on geometric values, by the internal names the
-/// parser gives them.
-pub(crate) fn operator(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
-    let [left, right] = values else {
-        return None;
-    };
-    let (a, b) = (geometric_of(left)?, geometric_of(right)?);
-    let (ahx, _, alx, _) = bounding(a);
-    let (bhx, _, blx, _) = bounding(b);
-    Some(Ok(Value::Boolean(match name {
-        crate::ranges::OVERLAPS => overlaps(a, b),
-        crate::ranges::LEFT_OF => ahx < blx,
-        crate::ranges::RIGHT_OF => alx > bhx,
-        SAME_FUNCTION => same(a, b),
-        _ => return None,
-    })))
-}
-
-fn translated(value: &GeometricValue, (dx, dy): (f64, f64)) -> GeometricValue {
+pub(crate) fn translated(value: &GeometricValue, (dx, dy): (f64, f64)) -> GeometricValue {
     let mut moved = value.clone();
     match value.kind {
         GeometricKind::Circle => {
@@ -519,9 +531,18 @@ fn translated(value: &GeometricValue, (dx, dy): (f64, f64)) -> GeometricValue {
     moved
 }
 
-/// `+` and `-` with a point: moves a point, box, path or circle.
+/// `+` and `-` with a point move a point, box, path or circle, `*` and `/` turn and scale it,
+/// and `+` joins two open paths.
 pub(crate) fn arithmetic(operator: BinaryOperator, left: &Value, right: &Value) -> Option<SqlResult<Value>> {
     let (a, b) = (geometric_of(left)?, geometric_of(right)?);
+    if (a.kind, b.kind, operator) == (GeometricKind::Path, GeometricKind::Path, BinaryOperator::Add) {
+        return Some(Ok(if a.closed || b.closed {
+            Value::Null
+        } else {
+            let numbers = a.numbers.iter().chain(&b.numbers).copied().collect();
+            value(GeometricValue { kind: GeometricKind::Path, closed: false, numbers })
+        }));
+    }
     if b.kind != GeometricKind::Point
         || !matches!(a.kind, GeometricKind::Point | GeometricKind::Box | GeometricKind::Path | GeometricKind::Circle)
     {
@@ -531,15 +552,21 @@ pub(crate) fn arithmetic(operator: BinaryOperator, left: &Value, right: &Value) 
     Some(match operator {
         BinaryOperator::Add => Ok(value(translated(a, offset))),
         BinaryOperator::Subtract => Ok(value(translated(a, (-offset.0, -offset.1)))),
+        BinaryOperator::Multiply => Ok(value(crate::geometric_operators::turned(a, offset))),
+        BinaryOperator::Divide => crate::geometric_operators::turned_back(a, offset).map(value),
         _ => Err(no_operator(operator.symbol(), a, b)),
     })
 }
 
 /// The type of `left operator right` when the left side is a geometric type.
 pub(crate) fn arithmetic_type(operator: BinaryOperator, left: SqlType, right: SqlType) -> Option<SqlType> {
-    let kind = kind_of(left)?;
-    (matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract) && kind_of(right) == Some(GeometricKind::Point))
-        .then_some(left)
+    let (kind, other) = (kind_of(left)?, kind_of(right)?);
+    let moves = matches!(
+        operator,
+        BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply | BinaryOperator::Divide
+    ) && other == GeometricKind::Point;
+    let joins = operator == BinaryOperator::Add && (kind, other) == (GeometricKind::Path, GeometricKind::Path);
+    (moves || joins).then_some(left)
 }
 
 /// The order used to sort geometric values: boxes and circles by area, segments by length,
@@ -650,7 +677,8 @@ pub(crate) fn text_from_binary(kind: GeometricKind, bytes: &[u8]) -> Option<Stri
 }
 
 /// The functions on geometric values, by name.
-pub(crate) const FUNCTIONS: [&str; 22] = [
+pub(crate) const FUNCTIONS: [&str; 26] = [
+    "ishorizontal", "isvertical", "isparallel", "isperp",
     "area", "center", "diameter", "radius", "height", "width", "length", "npoints", "isclosed", "isopen", "popen",
     "pclose", "point", "box", "circle", "lseg", "line", "path", "polygon", "slope", "bound_box", "diagonal",
 ];
@@ -673,6 +701,16 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
     let second = values.get(1).and_then(geometric_of);
     let made = |kind: GeometricKind, numbers: Vec<f64>| Some(Ok(value(GeometricValue { kind, closed: true, numbers })));
     let double = |found: Option<f64>| Some(Ok(found.map_or(Value::Null, Value::Double)));
+    let named_operator = match name {
+        "ishorizontal" => Some("?-"),
+        "isvertical" => Some("?|"),
+        "isparallel" => Some("?||"),
+        "isperp" => Some("?-|"),
+        _ => None,
+    };
+    if let Some(symbol) = named_operator {
+        return crate::geometric_operators::by_symbol(symbol, values);
+    }
     match (name, values.len(), first, second) {
         ("area", 1, Some(found), _) => double(area(found)),
         ("center", 1, Some(found), _) => center(found).map(|(x, y)| Ok(value(point(x, y)))),
@@ -787,7 +825,7 @@ pub(crate) fn result_type(name: &str, first: Option<SqlType>) -> Option<SqlType>
         "length" if first_kind.is_none() => None,
         "area" | "diameter" | "radius" | "height" | "width" | "length" | "slope" => Some(SqlType::Double),
         "npoints" => Some(SqlType::Integer),
-        "isclosed" | "isopen" => Some(SqlType::Boolean),
+        "isclosed" | "isopen" | "ishorizontal" | "isvertical" | "isparallel" | "isperp" => Some(SqlType::Boolean),
         "popen" | "pclose" | "path" => geometric(GeometricKind::Path),
         "center" | "point" => geometric(GeometricKind::Point),
         "box" | "bound_box" => geometric(GeometricKind::Box),

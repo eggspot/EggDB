@@ -2078,6 +2078,151 @@ pub(crate) fn bound_definition(bound: &PartitionBound, numeric: &[bool]) -> Stri
     }
 }
 
+/// The SQL that is true for the keys `bound` holds, for key columns written as `parts` with
+/// the casts `casts` after a text value.
+fn bound_condition(bound: &PartitionBound, parts: &[String], numeric: &[bool], casts: &[String]) -> Option<String> {
+    let literal = |at: usize, text: &BoundText| {
+        let plain = numeric.get(at).copied().unwrap_or(false);
+        let cast = if plain { "" } else { casts.get(at).map_or("", String::as_str) };
+        format!("{}{cast}", bound_literal(text, plain))
+    };
+    match bound {
+        PartitionBound::List(values) => {
+            let part = parts.first()?;
+            let present: Vec<String> = values
+                .iter()
+                .filter(|value| **value != BoundText::Null)
+                .map(|value| literal(0, value))
+                .collect();
+            let holds_null = present.len() != values.len();
+            let listed = match present.as_slice() {
+                [] => None,
+                [only] => Some(format!("({part} = {only})")),
+                several => Some(format!("({part} = ANY (ARRAY[{}]))", several.join(", "))),
+            };
+            Some(match (listed, holds_null) {
+                (Some(listed), true) => format!("(({part} IS NULL) OR {listed})"),
+                (Some(listed), false) => format!("(({part} IS NOT NULL) AND {listed})"),
+                (None, _) => format!("({part} IS NULL)"),
+            })
+        }
+        PartitionBound::Range { from, to } => {
+            let mut conditions: Vec<String> = parts.iter().map(|part| format!("({part} IS NOT NULL)")).collect();
+            conditions.extend(edge_condition(from, 0, parts, '>', &literal).text());
+            conditions.extend(edge_condition(to, 0, parts, '<', &literal).text());
+            Some(format!("({})", conditions.join(" AND ")))
+        }
+        PartitionBound::Hash { .. } | PartitionBound::Default => None,
+    }
+}
+
+/// What one side of a range says about the key columns from some place on.
+enum EdgeCondition {
+    Always,
+    Never,
+    When(String),
+}
+
+impl EdgeCondition {
+    fn text(self) -> Option<String> {
+        match self {
+            Self::Always => None,
+            Self::Never => Some("false".to_owned()),
+            Self::When(condition) => Some(condition),
+        }
+    }
+}
+
+/// The condition of the lower edge (`side` is `>`) or the upper one (`<`) of a range, whose
+/// lower values belong to it and whose upper values don't.
+fn edge_condition(
+    edge: &[BoundText],
+    at: usize,
+    parts: &[String],
+    side: char,
+    literal: &dyn Fn(usize, &BoundText) -> String,
+) -> EdgeCondition {
+    let (Some(value), Some(part)) = (edge.get(at), parts.get(at)) else {
+        return if side == '>' { EdgeCondition::Always } else { EdgeCondition::Never };
+    };
+    match (value, side) {
+        (BoundText::MinValue, '>') | (BoundText::MaxValue, '<') => return EdgeCondition::Always,
+        (BoundText::MinValue, _) | (BoundText::MaxValue, _) => return EdgeCondition::Never,
+        _ => {}
+    }
+    let value = literal(at, value);
+    EdgeCondition::When(match edge_condition(edge, at + 1, parts, side, literal) {
+        EdgeCondition::Always => format!("({part} {side}= {value})"),
+        EdgeCondition::Never => format!("({part} {side} {value})"),
+        EdgeCondition::When(rest) => format!("(({part} {side} {value}) OR (({part} = {value}) AND {rest}))"),
+    })
+}
+
+/// The condition the rows of the partition `child` of `parent` meet, as
+/// `pg_get_partition_constraintdef` shows it; `None` when every row may be there.
+pub(crate) fn constraint_text(
+    catalog: &PartitionCatalog,
+    child: &str,
+    parent: &TableDefinition,
+    parent_oid: u32,
+) -> Option<String> {
+    let (_, bound) = catalog.parent_of(child)?;
+    let key = catalog.key_of(&parent.name)?;
+    let parts: Vec<String> = key.parts.iter().map(part_definition).collect();
+    let numeric = numeric_key_columns(parent, key);
+    let casts: Vec<String> = key_types(parent, key)
+        .map(|types| types.iter().map(|sql_type| format!("::{}", sql_type.name())).collect())
+        .unwrap_or_default();
+    match bound {
+        PartitionBound::Hash { modulus, remainder } => Some(format!(
+            "satisfies_hash_partition('{parent_oid}'::oid, {modulus}, {remainder}, {})",
+            parts.join(", ")
+        )),
+        PartitionBound::Default => {
+            let others: Vec<String> = catalog
+                .children_of(&parent.name)
+                .into_iter()
+                .filter_map(|(_, sibling)| bound_condition(sibling, &parts, &numeric, &casts))
+                .collect();
+            match others.as_slice() {
+                [] => None,
+                [only] => Some(format!("(NOT {only})")),
+                several => Some(format!("(NOT ({}))", several.join(" OR "))),
+            }
+        }
+        bound => bound_condition(bound, &parts, &numeric, &casts),
+    }
+}
+
+/// Whether the hash partition of `table` with this modulus and remainder holds `key`.
+pub(crate) fn hash_accepts(
+    catalog: &PartitionCatalog,
+    table: &TableDefinition,
+    (modulus, remainder): (u32, u32),
+    key: &[Value],
+) -> SqlResult<bool> {
+    let Some(described) = catalog.key_of(&table.name) else {
+        return Err(crate::encoding::corrupt("partition tree"));
+    };
+    let types = key_types(table, described)?;
+    if types.len() != key.len() {
+        return Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!(
+                "number of partitioning columns ({}) does not match number of partition keys provided ({})",
+                types.len(),
+                key.len()
+            ),
+        ));
+    }
+    let typed = key
+        .iter()
+        .zip(&types)
+        .map(|(value, sql_type)| crate::types::convert(value.clone(), *sql_type, crate::types::Conversion::Assignment))
+        .collect::<SqlResult<Vec<Value>>>()?;
+    Ok(TypedBound::Hash { modulus, remainder }.holds(&typed))
+}
+
 pub(crate) fn numeric_key_columns(table: &TableDefinition, key: &PartitionKey) -> Vec<bool> {
     match key_types(table, key) {
         Ok(types) => types.iter().map(|sql_type| sql_type.is_numeric()).collect(),

@@ -29,6 +29,7 @@ mod hierarchy;
 mod indexes;
 mod join_groups;
 mod joined_dml;
+mod json_constructors;
 mod column_lists;
 mod merge;
 mod multitable_insert;
@@ -393,7 +394,9 @@ fn time_ordered_pick(name: Name, arguments: Vec<Expr>) -> Expr {
     }
 }
 
-const INTERNAL_FUNCTIONS: [&str; 45] = [
+const INTERNAL_FUNCTIONS: [&str; 47] = [
+    crate::type_functions::JSON_PRESENT_ARRAY,
+    crate::type_functions::JSON_PRESENT_OBJECT,
     crate::merge::MERGE_ACTION,
     crate::assigned_rows::ASSIGNED_FIELD,
     crate::assigned_rows::ROW_OF_VALUES,
@@ -4768,28 +4771,27 @@ impl<'t> Parser<'t> {
             let symbol = (*symbol).to_owned();
             self.at += 1;
             let operand = self.expression_above(Level::Additive)?;
-            let built_in = match symbol.as_str() {
-                "@" => Some("abs"),
-                "|/" => Some("sqrt"),
-                "||/" => Some("cbrt"),
-                _ => None,
-            };
-            let (name, arguments) = match built_in {
-                Some(name) => (name.to_owned(), vec![operand]),
-                None => (
-                    crate::pg_objects::USER_PREFIX_OPERATOR.to_owned(),
-                    vec![
-                        Expr {
-                            kind: ExprKind::Literal(Literal::String(symbol)),
-                            position,
-                        },
-                        operand,
-                    ],
-                ),
-            };
-            return Ok(Expr {
-                kind: ExprKind::Function { name, arguments },
-                position,
+            return Ok(crate::operator_functions::prefix(&symbol, operand, position));
+        }
+        if self.postgresql()
+            && let Some((schema, symbol)) = self.explicit_prefix_operator()
+        {
+            let operand = self.expression_above(Level::Additive)?;
+            return Ok(match schema.is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA) {
+                true => crate::operator_functions::prefix(&symbol, operand, position),
+                false => Expr {
+                    kind: ExprKind::Function {
+                        name: crate::pg_objects::USER_PREFIX_OPERATOR.to_owned(),
+                        arguments: vec![
+                            Expr {
+                                kind: ExprKind::Literal(Literal::String(symbol)),
+                                position,
+                            },
+                            operand,
+                        ],
+                    },
+                    position,
+                },
             });
         }
         let operator = if self.take_operator("-") {
@@ -4989,46 +4991,12 @@ impl<'t> Parser<'t> {
                 }
                 if self.postgresql()
                     && let TokenKind::Operator(symbol) = self.peek_kind()
-                    && let Some((_, function)) = crate::ranges::OPERATORS
-                        .iter()
-                        .chain(crate::network_types::OPERATORS.iter())
-                        .chain(crate::geometric_types::OPERATORS.iter())
-                        .chain(crate::contrib_types::OPERATORS.iter())
-                        .find(|(written, _)| written == symbol)
-                {
-                    self.at += 1;
-                    let right = self.expression_above(Level::Additive)?;
-                    let position = left.position;
-                    return Ok(Expr {
-                        kind: ExprKind::Function {
-                            name: (*function).to_owned(),
-                            arguments: vec![left, right],
-                        },
-                        position,
-                    });
-                }
-                if self.postgresql()
-                    && let TokenKind::Operator(symbol) = self.peek_kind()
                     && *symbol != "||"
                 {
                     let symbol = (*symbol).to_owned();
-                    let position = left.position;
                     self.at += 1;
                     let right = self.expression_above(Level::Additive)?;
-                    return Ok(Expr {
-                        kind: ExprKind::Function {
-                            name: crate::pg_objects::USER_OPERATOR.to_owned(),
-                            arguments: vec![
-                                Expr {
-                                    kind: ExprKind::Literal(Literal::String(symbol)),
-                                    position,
-                                },
-                                left,
-                                right,
-                            ],
-                        },
-                        position,
-                    });
+                    return Ok(crate::operator_functions::infix(&symbol, left, right));
                 }
                 if !self.take_operator("||") {
                     let TokenKind::Operator(symbol) = self.peek_kind() else {
@@ -5472,6 +5440,9 @@ impl<'t> Parser<'t> {
         {
             self.at += 1;
             return sqlserver_functions::binary_literal(digits, position);
+        }
+        if self.postgresql() && self.is_word("collation") && self.is_word_at(1, "for") {
+            return self.collation_for();
         }
         if self.postgresql()
             && let TokenKind::Binary(bits) = &token.kind

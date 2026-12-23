@@ -48,6 +48,7 @@ pub(crate) fn run_sql(
 ) -> SqlResult<QueryResult> {
     let scope = crate::triggers::enter_nested_statement();
     let result = run_statement(writer, tables, settings, statement, dialect)?;
+    crate::user_types::check_left_domain_values(&*writer)?;
     crate::triggers::finish_nested_statement(writer, tables, settings, scope)?;
     Ok(result)
 }

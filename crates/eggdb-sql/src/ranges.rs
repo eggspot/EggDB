@@ -670,6 +670,22 @@ fn side_test(name: &str, left: &RangeValue, right: &RangeValue) -> Option<bool> 
     })
 }
 
+/// The symbol an internal operator function stands for.
+pub(crate) fn symbol_of(name: &str) -> Option<&'static str> {
+    if name == INTEGER_NOT {
+        return Some("~");
+    }
+    if name == crate::intarray::COUNT_OPERATOR {
+        return Some("#");
+    }
+    OPERATORS
+        .iter()
+        .chain(crate::network_types::OPERATORS.iter())
+        .chain(crate::geometric_types::OPERATORS.iter())
+        .find(|(_, internal)| *internal == name)
+        .map(|(symbol, _)| *symbol)
+}
+
 pub(crate) fn operator(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
     if name == INTEGER_NOT {
         return Some(integer_not(values));

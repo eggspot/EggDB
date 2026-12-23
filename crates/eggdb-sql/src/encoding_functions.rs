@@ -61,7 +61,7 @@ pub(crate) fn name_of(number: i64) -> &'static str {
         .map_or("", |(name, _)| name)
 }
 
-fn number_of(name: &str) -> i32 {
+pub(crate) fn number_of(name: &str) -> i32 {
     let normalized: String = name.chars().filter(char::is_ascii_alphanumeric).collect();
     let known = if normalized.eq_ignore_ascii_case("sqlascii") {
         "SQL_ASCII"

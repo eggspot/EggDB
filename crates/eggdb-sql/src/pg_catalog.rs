@@ -1,7 +1,11 @@
 pub(crate) mod acl;
+mod builtin_functions;
 mod deparse;
 mod functions;
 mod monitoring;
+mod object_functions;
+mod object_identity;
+mod object_names;
 mod oids;
 mod operator_families;
 mod operators;
@@ -37,7 +41,15 @@ pub(crate) use functions::{
     result_type,
 };
 pub(crate) use monitoring::{
-    function as monitoring_function, result_type as monitoring_result_type, sees_every_statement, started_at,
+    function as monitoring_function, result_type as monitoring_result_type, sees_every_statement,
+    session_belongs_to_any, started_at,
+};
+pub(crate) use builtin_functions::{BuiltinFunction, named as builtin_functions_named, with_oid as builtin_function};
+pub(crate) use object_functions::{
+    changed_by_triggers, function as object_function, updatable_and_insertable, updatable_columns,
+};
+pub(crate) use operators::{
+    BuiltinOperator, every as builtin_operators, plain as operand_type_oid, with_symbol as builtin_operators_written,
 };
 pub(crate) use oids::{DATABASE as DATABASE_OID, SESSION_USER as SESSION_USER_OID};
 pub(crate) use oids::{OidRequest, Space as OidSpace, assign as assign_oids};

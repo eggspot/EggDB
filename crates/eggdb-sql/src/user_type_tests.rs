@@ -858,3 +858,27 @@ fn hostile_type_statements_are_errors_never_panics() {
         ],
     );
 }
+
+#[test]
+fn a_domain_check_may_call_a_users_function() {
+    use crate::server_view_tests::{one, run, state};
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        &[
+            "CREATE FUNCTION is_even(n integer) RETURNS boolean LANGUAGE plpgsql IMMUTABLE AS \
+             'BEGIN RETURN n % 2 = 0; END'",
+            "CREATE DOMAIN even AS integer CHECK (is_even(VALUE))",
+            "CREATE TABLE pairs (n even)",
+            "INSERT INTO pairs VALUES (2), (NULL)",
+        ],
+    );
+    assert_eq!(state(&mut session, "INSERT INTO pairs VALUES (3)"), "23514");
+    assert_eq!(state(&mut session, "SELECT 5::even"), "23514");
+    assert_eq!(one(&mut session, "SELECT 4::even"), "4");
+    assert_eq!(one(&mut session, "SELECT count(*) FROM pairs"), "2");
+    assert_eq!(state(&mut session, "CREATE DOMAIN odd AS integer CHECK (is_odd(VALUE))"), "42883");
+    assert_eq!(state(&mut session, "DROP FUNCTION is_even(integer)"), "2BP01");
+    run(&mut session, &["DROP FUNCTION is_even(integer) CASCADE", "INSERT INTO pairs VALUES (3)"]);
+}

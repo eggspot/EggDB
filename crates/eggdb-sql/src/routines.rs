@@ -186,6 +186,43 @@ pub(crate) struct RoutineDefinition {
     pub(crate) plsql: Option<Box<crate::plsql::PlsqlRoutine>>,
 }
 
+impl RoutineDefinition {
+    /// The body when it was written as SQL and not as a string: `RETURN …`, or
+    /// `BEGIN ATOMIC … END`.
+    pub(crate) fn sql_body(&self) -> Option<String> {
+        if self.dialect != Dialect::PostgreSql || self.language != RoutineLanguage::Sql {
+            return None;
+        }
+        let tokens = crate::lexer::tokenize(&self.text).ok()?;
+        let word = |at: usize| match tokens.get(at).map(|token| &token.kind) {
+            Some(crate::lexer::TokenKind::Word(word)) => word.to_ascii_lowercase(),
+            _ => String::new(),
+        };
+        let mut depth = 0usize;
+        for (at, token) in tokens.iter().enumerate() {
+            match token.kind {
+                crate::lexer::TokenKind::LeftParen => depth += 1,
+                crate::lexer::TokenKind::RightParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth > 0 {
+                continue;
+            }
+            match word(at).as_str() {
+                "as" => return None,
+                "return" => {
+                    return Some(format!("RETURN {}", self.body.strip_prefix("SELECT ").unwrap_or(&self.body)));
+                }
+                "begin" if word(at + 1) == "atomic" => {
+                    return Some(format!("BEGIN ATOMIC\n {}\nEND", self.body.trim()));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredRoutine {
     pub(crate) dialect: Dialect,

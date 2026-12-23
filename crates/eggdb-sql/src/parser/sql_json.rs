@@ -110,7 +110,7 @@ impl Parser<'_> {
         self.postgresql() || self.oracle()
     }
 
-    fn json_format_clause(&mut self) -> SqlResult<bool> {
+    pub(super) fn json_format_clause(&mut self) -> SqlResult<bool> {
         if !(self.is_word("format") && self.is_word_at(1, "json")) {
             return Ok(false);
         }

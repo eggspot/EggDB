@@ -20,7 +20,7 @@ pub(crate) fn result_type(name: &str) -> Option<SqlType> {
     INTERNAL_NAMES.contains(&name).then_some(SqlType::Text)
 }
 
-fn escaped(text: &str, attribute: bool) -> String {
+pub(crate) fn escaped(text: &str, attribute: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -67,6 +67,16 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         return None;
     }
     Some(evaluate(name, values))
+}
+
+/// The functions PostgreSQL has under their own names: `xmltext` and its like.
+pub(crate) fn declared_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
+    Some(match (name, values) {
+        ("xmltext", [text]) => evaluate(ESCAPE, std::slice::from_ref(text)),
+        ("xmlconcat2", parts) => evaluate(CONCAT, parts),
+        ("xmlvalidate", _) => Err(SqlError::not_supported("xmlvalidate is not implemented")),
+        _ => return None,
+    })
 }
 
 fn evaluate(name: &str, values: &[Value]) -> SqlResult<Value> {

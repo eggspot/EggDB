@@ -1,4 +1,5 @@
 use super::CatalogRelation;
+use super::builtin_functions;
 use super::oids::{self, OidRequest, Space};
 use super::types::{RegKind, RegValue, split_object_name};
 use crate::comments::StoredComment;
@@ -17,7 +18,22 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const SNAPSHOT_FUNCTIONS: [&str; 44] = [
+const SNAPSHOT_FUNCTIONS: [&str; 64] = [
+    "has_language_privilege",
+    "has_largeobject_privilege",
+    "pg_get_userbyid",
+    "pg_get_ruledef",
+    "pg_get_statisticsobjdef_columns",
+    "pg_opclass_is_visible",
+    "pg_opfamily_is_visible",
+    "shobj_description",
+    "to_regtype",
+    "to_regproc",
+    "to_regprocedure",
+    "to_regnamespace",
+    "to_regrole",
+    "format_type",
+    "pg_collation_for",
     "get_ddl",
     "pg_partition_ancestors",
     "pg_partition_tree",
@@ -62,6 +78,11 @@ const SNAPSHOT_FUNCTIONS: [&str; 44] = [
     "regrole",
     "regproc",
     "regprocedure",
+    "regoper",
+    "regoperator",
+    "regcollation",
+    "regconfig",
+    "regdictionary",
 ];
 
 const SNAPSHOT_FUNCTION_INITIALS: [bool; 256] = initials(&SNAPSHOT_FUNCTIONS);
@@ -91,7 +112,9 @@ fn names_snapshot_function(word: &str) -> bool {
 
 const SEQUENCE_FUNCTIONS: [&str; 3] = ["nextval", "currval", "setval"];
 
-const CATALOG_TEXT_HINTS: [&str; 6] = ["reg", "pg_", "description", "privilege", "acl", "get_ddl"];
+const CATALOG_TEXT_HINTS: [&str; 8] = [
+    "reg", "pg_", "description", "privilege", "acl", "get_ddl", "_to_xml", "_and_xmlschema",
+];
 
 pub(crate) fn text_needs_catalog(text: &str) -> bool {
     CATALOG_TEXT_HINTS
@@ -1354,13 +1377,28 @@ impl CatalogSnapshot {
             .and_then(|table| text(table, "server"))
     }
 
+    /// The type a table's rows have, or a type a user made, called `name`.
+    pub(super) fn type_named(&self, schema: Option<&str>, name: &str) -> Option<u32> {
+        self.user_types.resolve(schema, name).map(|found| found.oid).or_else(|| {
+            let at = self.find_relation(schema, name)?;
+            self.row_types.get(&at).copied()
+        })
+    }
+
+    fn row_type_name(&self, oid: u32) -> Option<String> {
+        self.row_types
+            .iter()
+            .find(|(_, type_oid)| **type_oid == oid)
+            .map(|(&at, _)| self.display_name(at))
+    }
+
     pub(crate) fn schema_named(&self, name: &str) -> Option<&SchemaEntry> {
         self.schema_names
             .get(name)
             .and_then(|&at| self.schemas.get(at))
     }
 
-    fn search_order(&self) -> impl Iterator<Item = &str> {
+    pub(super) fn search_order(&self) -> impl Iterator<Item = &str> {
         std::iter::once(crate::schemas::CATALOG_SCHEMA).chain(self.path.iter().map(String::as_str))
     }
 
@@ -1431,6 +1469,12 @@ impl CatalogSnapshot {
             .iter()
             .find(|(found, _)| *found == oid)
             .map(|(_, name)| (*name).to_owned())
+            .or_else(|| {
+                self.stored_roles
+                    .iter()
+                    .find(|role| super::server_relations::role_oid_of(self, &role.name) == oid)
+                    .map(|role| role.name.clone())
+            })
     }
 
     pub(crate) fn sqlserver_objects(&self) -> &crate::sqlserver_catalog::SqlServerObjects {
@@ -1530,14 +1574,18 @@ pub(crate) fn reg_from_text(kind: RegKind, text: &str) -> SqlResult<RegValue> {
             let known = schema
                 .as_deref()
                 .is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA);
-            let builtin = oids::BUILTIN_FUNCTIONS
-                .iter()
-                .find(|function| known && function.name == name)
-                .map(|function| function.oid);
-            match builtin {
-                Some(oid) => found(oid),
-                None => found(user_routine_oid(schema.as_deref(), &name, text)?),
+            let mut builtin = builtin_functions::named(&name).filter(|_| known);
+            match (builtin.next(), builtin.next()) {
+                (Some(_), Some(_)) => return Err(ambiguous("function", text)),
+                (Some(only), None) => found(only.oid),
+                (None, _) => found(user_routine_oid(schema.as_deref(), &name, text)?),
             }
+        }
+        RegKind::Oper => found(super::object_names::operator_oid(text)?),
+        RegKind::Operator => found(super::object_names::operator_with_operands_oid(text)?),
+        RegKind::Collation | RegKind::Config | RegKind::Dictionary => {
+            let (schema, name) = split_object_name(text, kind)?;
+            found(super::object_names::named_object_oid(&*require()?, kind, schema.as_deref(), &name)?)
         }
         RegKind::Class | RegKind::Namespace | RegKind::Role => {
             let (schema, name) = split_object_name(text, kind)?;
@@ -1563,15 +1611,13 @@ pub(crate) fn reg_from_text(kind: RegKind, text: &str) -> SqlResult<RegValue> {
                     found(schema_entry.oid)
                 }
                 _ => {
-                    let oid = if schema.is_none() && name == snapshot.user {
-                        oids::SESSION_USER
-                    } else {
-                        oids::PREDEFINED_ROLES
-                            .iter()
-                            .find(|(_, role)| schema.is_none() && *role == name)
-                            .map(|(oid, _)| *oid)
-                            .ok_or_else(|| missing(SqlState::UNDEFINED_OBJECT, "role", &name))?
-                    };
+                    let known = name == snapshot.user
+                        || oids::PREDEFINED_ROLES.iter().any(|(_, role)| *role == name)
+                        || snapshot.stored_roles.iter().any(|role| role.name == name);
+                    if schema.is_some() || !known {
+                        return Err(missing(SqlState::UNDEFINED_OBJECT, "role", &name));
+                    }
+                    let oid = super::server_relations::role_oid_of(&snapshot, &name);
                     found(oid)
                 }
             }
@@ -1589,14 +1635,18 @@ fn user_routine_oid(schema: Option<&str>, name: &str, text: &str) -> SqlResult<u
     match named.as_slice() {
         [only] => Ok(only.oid),
         [] => Err(missing(SqlState::UNDEFINED_FUNCTION, "function", text)),
-        _ => Err(SqlError::new(
-            SqlState::AMBIGUOUS_FUNCTION,
-            format!("more than one function named \"{text}\""),
-        )),
+        _ => Err(ambiguous("function", text)),
     }
 }
 
-fn argument_list(text: &str) -> SqlResult<(String, Vec<String>)> {
+pub(super) fn ambiguous(what: &str, text: &str) -> SqlError {
+    SqlError::new(
+        SqlState::AMBIGUOUS_FUNCTION,
+        format!("more than one {what} named \"{text}\""),
+    )
+}
+
+pub(super) fn argument_list(text: &str) -> SqlResult<(String, Vec<String>)> {
     let Some(open) = text.find('(') else {
         return Err(SqlError::new(
             SqlState::INVALID_TEXT_REPRESENTATION,
@@ -1636,7 +1686,7 @@ fn argument_list(text: &str) -> SqlResult<(String, Vec<String>)> {
     Ok((name, arguments))
 }
 
-fn input_argument_oids(definition: &crate::routines::RoutineDefinition) -> Vec<u32> {
+pub(super) fn input_argument_oids(definition: &crate::routines::RoutineDefinition) -> Vec<u32> {
     definition
         .parameters
         .iter()
@@ -1655,9 +1705,8 @@ fn procedure_oid(text: &str) -> SqlResult<u32> {
     let known = schema
         .as_deref()
         .is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA);
-    if let Some(function) = oids::BUILTIN_FUNCTIONS
-        .iter()
-        .find(|function| known && function.name == base && function.argument_types == wanted.as_slice())
+    if let Some(function) = builtin_functions::named(&base)
+        .find(|function| known && function.argument_types == wanted)
     {
         return Ok(function.oid);
     }
@@ -1680,11 +1729,11 @@ fn procedure_display_name(snapshot: Option<&CatalogSnapshot>, oid: u32) -> Optio
             .collect::<Vec<_>>()
             .join(",")
     };
-    if let Some(function) = oids::BUILTIN_FUNCTIONS.iter().find(|function| function.oid == oid) {
+    if let Some(function) = builtin_functions::with_oid(oid) {
         return Some(format!(
             "{}({})",
             function.name,
-            shown_arguments(function.argument_types)
+            shown_arguments(&function.argument_types)
         ));
     }
     let snapshot = snapshot?;
@@ -1724,7 +1773,9 @@ pub(crate) fn reg_from_oid(kind: RegKind, oid: u32) -> RegValue {
                 .relation_index(oid)
                 .map(|at| snapshot.display_name(at))
         }),
-        RegKind::Type => oids::builtin_type(oid).map(|_| oids::format_type(oid, None)),
+        RegKind::Type => Some(oids::format_type(oid, None))
+            .filter(|name| name != "???")
+            .or_else(|| snapshot.as_ref().and_then(|snapshot| snapshot.row_type_name(oid))),
         RegKind::Namespace => oids::SYSTEM_SCHEMAS
             .iter()
             .find(|(found, ..)| *found == oid)
@@ -1737,7 +1788,15 @@ pub(crate) fn reg_from_oid(kind: RegKind, oid: u32) -> RegValue {
             .map(|name| quote_ident(&name)),
         RegKind::Role => snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.role_name(oid))
+            .and_then(|snapshot| {
+                snapshot.role_name(oid).or_else(|| {
+                    snapshot
+                        .stored_roles
+                        .iter()
+                        .find(|role| super::server_relations::role_oid_of(snapshot, &role.name) == oid)
+                        .map(|role| role.name.clone())
+                })
+            })
             .or_else(|| (oid == oids::SESSION_USER).then(session_user).flatten())
             .or_else(|| {
                 oids::PREDEFINED_ROLES
@@ -1747,10 +1806,13 @@ pub(crate) fn reg_from_oid(kind: RegKind, oid: u32) -> RegValue {
             })
             .map(|name| quote_ident(&name)),
         RegKind::Procedure => procedure_display_name(snapshot.as_deref(), oid),
-        RegKind::Proc => oids::BUILTIN_FUNCTIONS
-            .iter()
-            .find(|function| function.oid == oid)
-            .map(|function| function.name.to_owned())
+        RegKind::Oper => super::object_names::operator_name(oid, false),
+        RegKind::Operator => super::object_names::operator_name(oid, true),
+        RegKind::Collation | RegKind::Config | RegKind::Dictionary => snapshot
+            .as_ref()
+            .and_then(|snapshot| super::object_names::object_name(snapshot, kind, oid)),
+        RegKind::Proc => builtin_functions::with_oid(oid)
+            .map(builtin_functions::shown_name)
             .or_else(|| {
                 snapshot
                     .as_ref()

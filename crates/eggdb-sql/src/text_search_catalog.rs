@@ -16,7 +16,7 @@ const RECORD_VERSION: u8 = 1;
 const MAX_MAPPED_DICTIONARIES: usize = 64;
 const SIMPLE_DICTIONARY: &str = "simple";
 const STEM_SUFFIX: &str = "_stem";
-const TEXT_SEARCH_FUNCTIONS: [&str; 9] = [
+const TEXT_SEARCH_FUNCTIONS: [&str; 12] = [
     "to_tsvector",
     "to_tsquery",
     "plainto_tsquery",
@@ -26,6 +26,9 @@ const TEXT_SEARCH_FUNCTIONS: [&str; 9] = [
     "json_to_tsvector",
     "jsonb_to_tsvector",
     "regconfig",
+    "regdictionary",
+    "ts_lexize",
+    "get_current_ts_config",
 ];
 
 /// Which kind of text search object a command names.

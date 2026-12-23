@@ -970,6 +970,22 @@ fn array_value(element: ArrayElement, items: Vec<Value>) -> SqlResult<Value> {
     Ok(Value::Array(Box::new(ArrayValue::new(element, items))))
 }
 
+fn sorted(array: &ArrayValue, descending: bool, nulls_first: bool) -> SqlResult<Value> {
+    let mut items = array.items.clone();
+    items.sort_by(|left, right| match (left.is_null(), right.is_null()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) if nulls_first => std::cmp::Ordering::Less,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) if nulls_first => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        _ if descending => crate::types::compare_values(right, left),
+        _ => crate::types::compare_values(left, right),
+    });
+    let mut arranged = ArrayValue::new(array.element, items);
+    arranged.lower_bound = array.lower_bound;
+    Ok(Value::Array(Box::new(arranged)))
+}
+
 fn shuffled(array: &ArrayValue, count: usize) -> SqlResult<Value> {
     let mut items = array.items.clone();
     for at in 0..count.min(items.len()) {
@@ -1103,6 +1119,17 @@ fn editing_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
             }
         }
         ("array_reverse", [Value::Array(array)]) => array_value(array.element, array.items.iter().rev().cloned().collect()),
+        ("array_sort", [array, flags @ ..]) if flags.len() <= 2 => {
+            if array.is_null() || flags.iter().any(Value::is_null) {
+                return Some(Ok(Value::Null));
+            }
+            let flag = |at: usize| flags.get(at).map(|flag| matches!(flag, Value::Boolean(true)));
+            let Value::Array(array) = array else {
+                return None;
+            };
+            let descending = flag(0).unwrap_or(false);
+            sorted(array, descending, flag(1).unwrap_or(descending))
+        }
         ("array_fill", [_, Value::Null, ..]) => Err(SqlError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "dimension array or low bound array cannot be null")),
         ("array_fill", [item, Value::Array(dimensions), rest @ ..]) if rest.len() <= 1 => {
             let lengths: Vec<Option<i64>> = dimensions.items.iter().map(Value::as_integer).collect();
@@ -1706,7 +1733,7 @@ pub(crate) fn function_type(
             _ => None,
         },
         "array_any" | "array_all" => Some(SqlType::Boolean),
-        "array_append" | "array_cat" | "array_remove" | "array_replace" | "trim_array" | "array_reverse" | "array_shuffle"
+        "array_append" | "array_cat" | "array_remove" | "array_replace" | "trim_array" | "array_reverse" | "array_shuffle" | "array_sort"
         | "array_sample" => {
             match arguments.first().and_then(|array| crate::typing::static_type(array, scope)) {
                 Some(SqlType::Array(element)) => Some(SqlType::Array(element)),

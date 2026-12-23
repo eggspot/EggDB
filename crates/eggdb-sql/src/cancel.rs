@@ -125,6 +125,23 @@ pub(crate) fn check() -> SqlResult<()> {
     Ok(())
 }
 
+const MICROS_PER_SECOND: f64 = 1_000_000.0;
+
+/// `pg_sleep_for` and `pg_sleep_until`.
+pub(crate) fn function(name: &str, values: &[crate::types::Value]) -> Option<SqlResult<crate::types::Value>> {
+    use crate::types::Value;
+    let micros = match (name, values) {
+        ("pg_sleep_for", [Value::Interval(length)]) => {
+            const MICROS_PER_DAY: f64 = 86_400.0 * MICROS_PER_SECOND;
+            const DAYS_PER_MONTH: f64 = 30.0;
+            (f64::from(length.months) * DAYS_PER_MONTH + f64::from(length.days)) * MICROS_PER_DAY + length.micros as f64
+        }
+        ("pg_sleep_until", [Value::TimestampTz(until)]) => *until as f64 - crate::datetime::system_now() as f64,
+        _ => return None,
+    };
+    Some(sleep(micros / MICROS_PER_SECOND).map(|()| Value::Text(String::new())))
+}
+
 pub(crate) struct Watch {
     signal: Option<Arc<AtomicBool>>,
     deadline: Option<Instant>,

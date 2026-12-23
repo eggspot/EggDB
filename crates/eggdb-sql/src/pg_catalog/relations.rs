@@ -212,7 +212,8 @@ pub(crate) fn build(
         CatalogRelation::LargeObjectMetadata => large_object_metadata_rows(snapshot),
         CatalogRelation::PublicationRel => publication_rel_rows(snapshot),
         CatalogRelation::StatisticExt => statistic_ext_rows(snapshot),
-        CatalogRelation::PublicationNamespace | CatalogRelation::Rewrite => Vec::new(),
+        CatalogRelation::PublicationNamespace => Vec::new(),
+        CatalogRelation::Rewrite => rewrite_rows(snapshot),
         CatalogRelation::AuthMembers => super::server_relations::membership_rows(snapshot),
         CatalogRelation::Opclass => {
             let mut rows = super::operator_families::class_rows();
@@ -1170,8 +1171,36 @@ fn enum_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// Each built-in range type with its subtype, its multirange, the operator class it is ordered
+/// by, and the functions that normalise a range and measure its width.
+const BUILT_IN_RANGES: [(u32, u32, u32, u32, &str, &str); 6] = [
+    (3904, 23, 4451, 1978, "int4range_canonical", "int4range_subdiff"),
+    (3906, 1700, 4532, 3125, "", "numrange_subdiff"),
+    (3908, 1114, 4533, 3128, "", "tsrange_subdiff"),
+    (3910, 1184, 4534, 3127, "", "tstzrange_subdiff"),
+    (3912, 1082, 4535, 3122, "daterange_canonical", "daterange_subdiff"),
+    (3926, 20, 4536, 3124, "int8range_canonical", "int8range_subdiff"),
+];
+
+fn function_called(name: &str) -> Value {
+    super::builtin_functions::named(name)
+        .next()
+        .map_or_else(regproc_none, |function| regproc(function.oid, function.name))
+}
+
 fn range_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
-    snapshot
+    let built_in = BUILT_IN_RANGES.iter().map(|&(range, subtype, multirange, class, canonical, width)| {
+        Row::new(CatalogRelation::Range)
+            .set("rngtypid", oid(range))
+            .set("rngsubtype", oid(subtype))
+            .set("rngmultitypid", oid(multirange))
+            .set("rngcollation", oid(0))
+            .set("rngsubopc", oid(class))
+            .set("rngcanonical", function_called(canonical))
+            .set("rngsubdiff", function_called(width))
+            .done()
+    });
+    let of_users = snapshot
         .user_types
         .types()
         .iter()
@@ -1188,8 +1217,8 @@ fn range_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     .done(),
             ),
             _ => None,
-        })
-        .collect()
+        });
+    built_in.chain(of_users).collect()
 }
 
 fn type_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
@@ -1292,23 +1321,89 @@ fn builtin_type_rows() -> Vec<Vec<Value>> {
             ] {
                 row = row.set(name, regproc_none());
             }
-            if found.category == 'A' && found.element != 0 && !matches!(found.oid, 22 | 30) {
-                for (column, function) in [
-                    ("typinput", oids::ARRAY_IN),
-                    ("typoutput", oids::ARRAY_OUT),
-                    ("typreceive", oids::ARRAY_RECV),
-                    ("typsend", oids::ARRAY_SEND),
-                ] {
-                    let name = oids::BUILTIN_FUNCTIONS
-                        .iter()
-                        .find(|builtin| builtin.oid == function)
-                        .map_or("-", |builtin| builtin.name);
-                    row = row.set(column, regproc(function, name));
-                }
+            let is_array = found.category == 'A' && found.element != 0 && !matches!(found.oid, 22 | 30);
+            for (column, function) in type_functions(found.typname, is_array) {
+                row = row.set(column, function);
             }
             row.done()
         })
+        .chain(oids::LISTED_TYPES.iter().flat_map(listed_type_rows))
         .collect()
+}
+
+/// The functions that read and write a type's values: `int4in`, or `array_in` for an array.
+fn type_functions(typname: &str, is_array: bool) -> Vec<(&'static str, Value)> {
+    [
+        ("typinput", oids::ARRAY_IN, "in"),
+        ("typoutput", oids::ARRAY_OUT, "out"),
+        ("typreceive", oids::ARRAY_RECV, "recv"),
+        ("typsend", oids::ARRAY_SEND, "send"),
+        ("typmodin", 0, "typmodin"),
+        ("typmodout", 0, "typmodout"),
+    ]
+    .into_iter()
+    .filter_map(|(column, of_arrays, suffix)| {
+        let function = match is_array {
+            true => super::builtin_functions::with_oid(of_arrays),
+            false => super::builtin_functions::named(&format!("{typname}{suffix}"))
+                .next()
+                .or_else(|| super::builtin_functions::named(&format!("{typname}_{suffix}")).next()),
+        }?;
+        Some((column, regproc(function.oid, function.name)))
+    })
+    .collect()
+}
+
+/// The rows of a listed type and of the arrays of it.
+fn listed_type_rows(listed: &oids::ListedType) -> Vec<Vec<Value>> {
+    let row = |id: u32, typname: &str, is_array: bool| {
+        let mut row = Row::new(CatalogRelation::Type)
+            .set("oid", oid(id))
+            .set("typname", text(typname))
+            .set("typnamespace", oid(oids::PG_CATALOG))
+            .set("typowner", oid(oids::SESSION_USER))
+            .set("typlen", small(if is_array { -1 } else { i64::from(listed.length) }))
+            .set("typbyval", flag(!is_array && listed.by_value))
+            .set("typtype", Value::Text(if is_array { 'b' } else { listed.kind }.to_string()))
+            .set("typcategory", Value::Text(if is_array { 'A' } else { listed.category }.to_string()))
+            .set("typispreferred", flag(false))
+            .set("typisdefined", flag(true))
+            .set("typdelim", text(","))
+            .set("typrelid", oid(0))
+            .set("typelem", oid(if is_array { listed.oid } else { 0 }))
+            .set("typarray", oid(if is_array { 0 } else { listed.array }))
+            .set(
+                "typalign",
+                Value::Text(if is_array && listed.align != 'd' { 'i' } else { listed.align }.to_string()),
+            )
+            .set("typstorage", Value::Text(if is_array { 'x' } else { listed.storage }.to_string()))
+            .set("typnotnull", flag(false))
+            .set("typbasetype", oid(0))
+            .set("typtypmod", int(-1))
+            .set("typndims", int(0))
+            .set("typcollation", oid(0));
+        for name in [
+            "typsubscript",
+            "typinput",
+            "typoutput",
+            "typreceive",
+            "typsend",
+            "typmodin",
+            "typmodout",
+            "typanalyze",
+        ] {
+            row = row.set(name, regproc_none());
+        }
+        for (column, function) in type_functions(typname, is_array) {
+            row = row.set(column, function);
+        }
+        row.done()
+    };
+    let mut rows = vec![row(listed.oid, listed.typname, false)];
+    if listed.array != 0 {
+        rows.push(row(listed.array, &format!("_{}", listed.typname), true));
+    }
+    rows
 }
 
 pub(crate) fn user_aggregate_oid(definition: &crate::user_aggregates::AggregateDefinition) -> u32 {
@@ -1406,7 +1501,8 @@ fn routine_proc_row(snapshot: &CatalogSnapshot, routine: &RoutineEntry) -> Vec<V
             oid(routines::result_type_oid(snapshot, definition)),
         )
         .set("proargtypes", vector(ArrayElement::OidVector, inputs))
-        .set("prosrc", text(&definition.body));
+        .set("prosrc", text(&definition.body))
+        .set("prosqlbody", definition.sql_body().map_or(Value::Null, Value::Text));
     let listed = routines::every_parameter(definition);
     if routines::lists_every_parameter(definition) {
         row = row
@@ -1484,11 +1580,24 @@ fn language_rows() -> Vec<Vec<Value>> {
         .collect()
 }
 
+const ANY: u32 = 2276;
+const ANY_ARRAY: u32 = 2277;
+const ANY_ELEMENT: u32 = 2283;
+const ANY_COMPATIBLE: u32 = 5077;
+const ANY_COMPATIBLE_ARRAY: u32 = 5078;
+
 fn builtin_proc_rows() -> Vec<Vec<Value>> {
-    oids::BUILTIN_FUNCTIONS
+    super::builtin_functions::every()
         .iter()
         .map(|function| {
             let arguments = function.argument_types.len() as i64;
+            let last = function.argument_types.last().copied().filter(|_| function.variadic).unwrap_or(0);
+            let variadic = match last {
+                ANY | 0 => last,
+                ANY_ARRAY => ANY_ELEMENT,
+                ANY_COMPATIBLE_ARRAY => ANY_COMPATIBLE,
+                array => oids::element_of(array),
+            };
             Row::new(CatalogRelation::Proc)
                 .set("oid", oid(function.oid))
                 .set("proname", text(function.name))
@@ -1496,15 +1605,15 @@ fn builtin_proc_rows() -> Vec<Vec<Value>> {
                 .set("proowner", oid(oids::SESSION_USER))
                 .set("prolang", oid(routines::INTERNAL_LANGUAGE))
                 .set("procost", Value::Real(1.0))
-                .set("prorows", Value::Real(0.0))
-                .set("provariadic", oid(0))
+                .set("prorows", Value::Real(if function.returns_set { 1000.0 } else { 0.0 }))
+                .set("provariadic", oid(variadic))
                 .set("prosupport", regproc_none())
-                .set("prokind", text("f"))
+                .set("prokind", Value::Text(function.kind.to_string()))
                 .set("prosecdef", flag(false))
                 .set("proleakproof", flag(false))
-                .set("proisstrict", flag(true))
-                .set("proretset", flag(false))
-                .set("provolatile", text("s"))
+                .set("proisstrict", flag(function.strict))
+                .set("proretset", flag(function.returns_set))
+                .set("provolatile", Value::Text(function.volatility.to_string()))
                 .set("proparallel", text("s"))
                 .set("pronargs", small(arguments))
                 .set("pronargdefaults", small(0))
@@ -2344,6 +2453,11 @@ const PG_NAMESPACE_OID: u32 = 2615;
 const PG_AUTHID_OID: u32 = 1260;
 const PG_PROC_OID: u32 = 1255;
 
+/// The object identifier of a collation a user made.
+pub(super) fn user_collation_oid(name: &str) -> u32 {
+    hashed_oid(COLLATION_OIDS, name)
+}
+
 pub(crate) fn hashed_oid(base: u32, text: &str) -> u32 {
     let hash = text
         .bytes()
@@ -2664,7 +2778,7 @@ fn collation_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     rows.extend(snapshot.user_collations.iter().map(|collation| {
         let icu = collation.provider == "icu";
         Row::new(CatalogRelation::Collation)
-            .set("oid", oid(hashed_oid(COLLATION_OIDS, &collation.name)))
+            .set("oid", oid(user_collation_oid(&collation.name)))
             .set("collname", text(&collation.name))
             .set("collnamespace", oid(oids::PUBLIC))
             .set("collowner", oid(oids::SESSION_USER))
@@ -2724,18 +2838,109 @@ fn buffer_cache_rows() -> Vec<Vec<Value>> {
         .collect()
 }
 
+const RULE_OIDS: u32 = 0x5C00_0000;
+const VIEW_RULE: &str = "_RETURN";
+
+/// A rule as `pg_rewrite` holds it: one that `CREATE RULE` made, or the one every view has.
+pub(super) struct RuleWithOid {
+    pub(super) oid: u32,
+    pub(super) table: u32,
+    pub(super) name: String,
+    pub(super) event: &'static str,
+    pub(super) instead: bool,
+    pub(super) conditional: bool,
+    pub(super) definition: String,
+}
+
+/// The event of a written rule, whether it runs instead, and whether it has a condition.
+fn rule_parts(definition: &str) -> (&'static str, bool, bool) {
+    let tokens = crate::lexer::tokenize(definition).unwrap_or_default();
+    let words: Vec<String> = tokens
+        .iter()
+        .map(|token| match &token.kind {
+            crate::lexer::TokenKind::Word(word) => word.to_ascii_lowercase(),
+            _ => String::new(),
+        })
+        .collect();
+    let after = |wanted: &str, from: usize| {
+        words.iter().enumerate().skip(from).find(|(_, word)| *word == wanted).map(|(at, _)| at + 1)
+    };
+    let on = after("on", 0).unwrap_or(0);
+    let event = match words.get(on).map(String::as_str) {
+        Some("update") => "UPDATE",
+        Some("delete") => "DELETE",
+        Some("select") => "SELECT",
+        _ => "INSERT",
+    };
+    let action = after("do", on).unwrap_or(words.len());
+    let instead = words.get(action).is_some_and(|word| word == "instead");
+    let conditional = words.get(on..action).is_some_and(|between| between.iter().any(|word| word == "where"));
+    (event, instead, conditional)
+}
+
+/// Every rule, those of the views first.
+pub(super) fn rules_with_oids(snapshot: &CatalogSnapshot) -> Vec<RuleWithOid> {
+    let of_views = snapshot.relations.iter().filter_map(|entry| match &entry.source {
+        RelationSource::View(view) => Some(RuleWithOid {
+            oid: hashed_oid(RULE_OIDS, &format!("{}\0{VIEW_RULE}", entry.internal)),
+            table: entry.oid,
+            name: VIEW_RULE.to_owned(),
+            event: "SELECT",
+            instead: true,
+            conditional: false,
+            definition: format!(
+                "CREATE RULE \"{VIEW_RULE}\" AS\n    ON SELECT TO {} DO INSTEAD {};",
+                snapshot.qualified_name(snapshot.find_internal(&entry.internal)?),
+                view.shown_query()?.trim_end_matches(';')
+            ),
+        }),
+        _ => None,
+    });
+    let written = snapshot.rules.iter().filter_map(|rule| {
+        let (event, instead, conditional) = rule_parts(&rule.definition);
+        Some(RuleWithOid {
+            oid: hashed_oid(RULE_OIDS, &format!("{}\0{}", rule.table, rule.name)),
+            table: snapshot.relations.get(snapshot.find_internal(&rule.table)?)?.oid,
+            name: rule.name.clone(),
+            event,
+            instead,
+            conditional,
+            definition: format!("CREATE {};", rule.definition),
+        })
+    });
+    of_views.chain(written).collect()
+}
+
+fn rewrite_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    rules_with_oids(snapshot)
+        .iter()
+        .map(|rule| {
+            let event = match rule.event {
+                "SELECT" => "1",
+                "UPDATE" => "2",
+                "INSERT" => "3",
+                _ => "4",
+            };
+            Row::new(CatalogRelation::Rewrite)
+                .set("oid", oid(rule.oid))
+                .set("rulename", text(&rule.name))
+                .set("ev_class", oid(rule.table))
+                .set("ev_type", text(event))
+                .set("ev_enabled", text("O"))
+                .set("is_instead", flag(rule.instead))
+                .done()
+        })
+        .collect()
+}
+
 fn rule_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     snapshot
         .rules
         .iter()
         .map(|rule| {
-            let (schema, table) = match rule.table.split_once('.') {
-                Some((schema, table)) => (schema.to_owned(), table.to_owned()),
-                None => ("public".to_owned(), rule.table.clone()),
-            };
             Row::new(CatalogRelation::Rules)
-                .set("schemaname", text(&schema))
-                .set("tablename", text(&table))
+                .set("schemaname", text(crate::schemas::schema_of(&rule.table)))
+                .set("tablename", text(crate::schemas::base_name(&rule.table)))
                 .set("rulename", text(&rule.name))
                 .set("definition", text(&format!("CREATE {};", rule.definition)))
                 .done()

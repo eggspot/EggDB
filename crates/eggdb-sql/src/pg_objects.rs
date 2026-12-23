@@ -1260,7 +1260,7 @@ pub(crate) fn every_rule(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredRule>
     Ok(entries(reader, RULE)?
         .into_iter()
         .filter_map(|(name, parts)| {
-            let (table, rule) = name.split_once('\0')?;
+            let (table, rule) = name.rsplit_once('\0')?;
             Some(StoredRule {
                 table: table.to_owned(),
                 name: rule.to_owned(),

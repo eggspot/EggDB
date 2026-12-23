@@ -1,0 +1,209 @@
+pg_proc pronamespace pg_namespace
+pg_proc proowner pg_authid
+pg_proc prolang pg_language
+pg_proc provariadic pg_type opt
+pg_proc prosupport pg_proc opt
+pg_proc prorettype pg_type
+pg_proc proargtypes pg_type array
+pg_proc proallargtypes pg_type array
+pg_proc protrftypes pg_type array
+pg_type typnamespace pg_namespace
+pg_type typowner pg_authid
+pg_type typrelid pg_class opt
+pg_type typsubscript pg_proc opt
+pg_type typelem pg_type opt
+pg_type typarray pg_type opt
+pg_type typinput pg_proc
+pg_type typoutput pg_proc
+pg_type typreceive pg_proc opt
+pg_type typsend pg_proc opt
+pg_type typmodin pg_proc opt
+pg_type typmodout pg_proc opt
+pg_type typanalyze pg_proc opt
+pg_type typbasetype pg_type opt
+pg_type typcollation pg_collation opt
+pg_attribute attrelid pg_class
+pg_attribute atttypid pg_type opt
+pg_attribute attcollation pg_collation opt
+pg_class relnamespace pg_namespace
+pg_class reltype pg_type opt
+pg_class reloftype pg_type opt
+pg_class relowner pg_authid
+pg_class relam pg_am opt
+pg_class reltablespace pg_tablespace opt
+pg_class reltoastrelid pg_class opt
+pg_class relrewrite pg_class opt
+pg_attrdef adrelid pg_class
+pg_attrdef adrelid,adnum pg_attribute.attrelid,attnum
+pg_constraint connamespace pg_namespace
+pg_constraint conrelid pg_class opt
+pg_constraint contypid pg_type opt
+pg_constraint conindid pg_class opt
+pg_constraint conparentid pg_constraint opt
+pg_constraint confrelid pg_class opt
+pg_constraint conpfeqop pg_operator array
+pg_constraint conppeqop pg_operator array
+pg_constraint conffeqop pg_operator array
+pg_constraint conexclop pg_operator array
+pg_constraint conrelid,conkey pg_attribute.attrelid,attnum array
+pg_constraint confrelid,confkey pg_attribute.attrelid,attnum array
+pg_inherits inhrelid pg_class
+pg_inherits inhparent pg_class
+pg_index indexrelid pg_class
+pg_index indrelid pg_class
+pg_index indcollation pg_collation array,opt
+pg_index indclass pg_opclass array
+pg_index indrelid,indkey pg_attribute.attrelid,attnum array,opt
+pg_operator oprnamespace pg_namespace
+pg_operator oprowner pg_authid
+pg_operator oprleft pg_type opt
+pg_operator oprright pg_type
+pg_operator oprresult pg_type opt
+pg_operator oprcom pg_operator opt
+pg_operator oprnegate pg_operator opt
+pg_operator oprcode pg_proc opt
+pg_operator oprrest pg_proc opt
+pg_operator oprjoin pg_proc opt
+pg_opfamily opfmethod pg_am
+pg_opfamily opfnamespace pg_namespace
+pg_opfamily opfowner pg_authid
+pg_opclass opcmethod pg_am
+pg_opclass opcnamespace pg_namespace
+pg_opclass opcowner pg_authid
+pg_opclass opcfamily pg_opfamily
+pg_opclass opcintype pg_type
+pg_opclass opckeytype pg_type opt
+pg_am amhandler pg_proc
+pg_amop amopfamily pg_opfamily
+pg_amop amoplefttype pg_type
+pg_amop amoprighttype pg_type
+pg_amop amopopr pg_operator
+pg_amop amopmethod pg_am
+pg_amop amopsortfamily pg_opfamily opt
+pg_amproc amprocfamily pg_opfamily
+pg_amproc amproclefttype pg_type
+pg_amproc amprocrighttype pg_type
+pg_amproc amproc pg_proc
+pg_language lanowner pg_authid
+pg_language lanplcallfoid pg_proc opt
+pg_language laninline pg_proc opt
+pg_language lanvalidator pg_proc opt
+pg_largeobject_metadata lomowner pg_authid
+pg_largeobject loid pg_largeobject_metadata
+pg_aggregate aggfnoid pg_proc
+pg_aggregate aggtransfn pg_proc
+pg_aggregate aggfinalfn pg_proc opt
+pg_aggregate aggcombinefn pg_proc opt
+pg_aggregate aggserialfn pg_proc opt
+pg_aggregate aggdeserialfn pg_proc opt
+pg_aggregate aggmtransfn pg_proc opt
+pg_aggregate aggminvtransfn pg_proc opt
+pg_aggregate aggmfinalfn pg_proc opt
+pg_aggregate aggsortop pg_operator opt
+pg_aggregate aggtranstype pg_type
+pg_aggregate aggmtranstype pg_type opt
+pg_statistic starelid pg_class
+pg_statistic starelid,staattnum pg_attribute.attrelid,attnum
+pg_statistic_ext stxrelid pg_class
+pg_statistic_ext stxnamespace pg_namespace
+pg_statistic_ext stxowner pg_authid
+pg_statistic_ext stxrelid,stxkeys pg_attribute.attrelid,attnum array
+pg_statistic_ext_data stxoid pg_statistic_ext
+pg_rewrite ev_class pg_class
+pg_trigger tgrelid pg_class
+pg_trigger tgparentid pg_trigger opt
+pg_trigger tgfoid pg_proc
+pg_trigger tgconstrrelid pg_class opt
+pg_trigger tgconstrindid pg_class opt
+pg_trigger tgconstraint pg_constraint opt
+pg_trigger tgrelid,tgattr pg_attribute.attrelid,attnum array
+pg_event_trigger evtowner pg_authid
+pg_event_trigger evtfoid pg_proc
+pg_description classoid pg_class
+pg_cast castsource pg_type
+pg_cast casttarget pg_type
+pg_cast castfunc pg_proc opt
+pg_enum enumtypid pg_type
+pg_namespace nspowner pg_authid
+pg_conversion connamespace pg_namespace
+pg_conversion conowner pg_authid
+pg_conversion conproc pg_proc
+pg_depend classid pg_class
+pg_depend refclassid pg_class
+pg_database datdba pg_authid
+pg_database dattablespace pg_tablespace
+pg_db_role_setting setdatabase pg_database opt
+pg_db_role_setting setrole pg_authid opt
+pg_tablespace spcowner pg_authid
+pg_auth_members roleid pg_authid
+pg_auth_members member pg_authid
+pg_auth_members grantor pg_authid
+pg_shdepend dbid pg_database opt
+pg_shdepend classid pg_class
+pg_shdepend refclassid pg_class
+pg_shdescription classoid pg_class
+pg_ts_config cfgnamespace pg_namespace
+pg_ts_config cfgowner pg_authid
+pg_ts_config cfgparser pg_ts_parser
+pg_ts_config_map mapcfg pg_ts_config
+pg_ts_config_map mapdict pg_ts_dict
+pg_ts_dict dictnamespace pg_namespace
+pg_ts_dict dictowner pg_authid
+pg_ts_dict dicttemplate pg_ts_template
+pg_ts_parser prsnamespace pg_namespace
+pg_ts_parser prsstart pg_proc
+pg_ts_parser prstoken pg_proc
+pg_ts_parser prsend pg_proc
+pg_ts_parser prsheadline pg_proc opt
+pg_ts_parser prslextype pg_proc
+pg_ts_template tmplnamespace pg_namespace
+pg_ts_template tmplinit pg_proc opt
+pg_ts_template tmpllexize pg_proc
+pg_extension extowner pg_authid
+pg_extension extnamespace pg_namespace
+pg_extension extconfig pg_class array
+pg_foreign_data_wrapper fdwowner pg_authid
+pg_foreign_data_wrapper fdwhandler pg_proc opt
+pg_foreign_data_wrapper fdwvalidator pg_proc opt
+pg_foreign_server srvowner pg_authid
+pg_foreign_server srvfdw pg_foreign_data_wrapper
+pg_user_mapping umuser pg_authid opt
+pg_user_mapping umserver pg_foreign_server
+pg_foreign_table ftrelid pg_class
+pg_foreign_table ftserver pg_foreign_server
+pg_policy polrelid pg_class
+pg_policy polroles pg_authid array,opt
+pg_default_acl defaclrole pg_authid
+pg_default_acl defaclnamespace pg_namespace opt
+pg_init_privs classoid pg_class
+pg_seclabel classoid pg_class
+pg_shseclabel classoid pg_class
+pg_collation collnamespace pg_namespace
+pg_collation collowner pg_authid
+pg_partitioned_table partrelid pg_class
+pg_partitioned_table partdefid pg_class opt
+pg_partitioned_table partclass pg_opclass array
+pg_partitioned_table partcollation pg_collation array,opt
+pg_partitioned_table partrelid,partattrs pg_attribute.attrelid,attnum array,opt
+pg_range rngtypid pg_type
+pg_range rngsubtype pg_type
+pg_range rngmultitypid pg_type
+pg_range rngcollation pg_collation opt
+pg_range rngsubopc pg_opclass
+pg_range rngcanonical pg_proc opt
+pg_range rngsubdiff pg_proc opt
+pg_transform trftype pg_type
+pg_transform trflang pg_language
+pg_transform trffromsql pg_proc opt
+pg_transform trftosql pg_proc opt
+pg_sequence seqrelid pg_class
+pg_sequence seqtypid pg_type
+pg_publication pubowner pg_authid
+pg_publication_namespace pnpubid pg_publication
+pg_publication_namespace pnnspid pg_namespace
+pg_publication_rel prpubid pg_publication
+pg_publication_rel prrelid pg_class
+pg_subscription subdbid pg_database
+pg_subscription subowner pg_authid
+pg_subscription_rel srsubid pg_subscription
+pg_subscription_rel srrelid pg_class

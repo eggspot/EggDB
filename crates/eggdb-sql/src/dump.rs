@@ -359,6 +359,12 @@ fn write_rows(
     Ok(())
 }
 
+/// Writes the database as [`dump_sql`] does in PostgreSQL's dialect, with the figures `ANALYZE`
+/// found about its tables, so the restored database plans its queries as well at once.
+pub fn dump_sql_with_statistics(session: &mut Session<'_>, out: &mut dyn Write) -> SqlResult<DumpReport> {
+    postgresql::write(session, out, true)
+}
+
 /// Writes the database as plain SQL in `dialect`, so that dialect's own client, or `eggdb
 /// restore`, loads it into an empty database. In PostgreSQL's dialect it holds every object of
 /// the database, read from one snapshot; in the others the tables, their rows and their
@@ -369,7 +375,7 @@ pub fn dump_sql(
     out: &mut dyn Write,
 ) -> SqlResult<DumpReport> {
     if dialect == Dialect::PostgreSql {
-        return postgresql::write(session, out);
+        return postgresql::write(session, out, false);
     }
     let mut report = DumpReport::default();
     let relations = session.relations()?;

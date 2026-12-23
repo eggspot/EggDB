@@ -1751,7 +1751,23 @@ fn write_large_objects(session: &mut Session<'_>, out: &mut dyn Write) -> SqlRes
     })
 }
 
-fn write_script(session: &mut Session<'_>, out: &mut dyn Write) -> SqlResult<DumpReport> {
+fn write_planner_statistics(session: &mut Session<'_>, out: &mut dyn Write, tables: &[TableDefinition]) -> SqlResult<()> {
+    session.read(|reader, _| {
+        let counts = crate::statistics::every_row_count(reader)?;
+        let columns = crate::statistics::every_column_statistics(reader)?;
+        for table in tables {
+            let known = columns.get(&table.name).map(Vec::as_slice).unwrap_or_default();
+            for statement in
+                crate::statistics_functions::restoring_statements(&table.name, counts.get(&table.name).copied(), known)
+            {
+                writeln!(out, "{statement}").map_err(io_error)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn write_script(session: &mut Session<'_>, out: &mut dyn Write, with_statistics: bool) -> SqlResult<DumpReport> {
     let event_triggers = session.stored_event_triggers()?;
     let Plan { before_rows, rows, after_rows } = session.read(|reader, cache| plan(reader, cache, &event_triggers))?;
     let relations: BTreeMap<String, Relation> = session
@@ -1771,17 +1787,20 @@ fn write_script(session: &mut Session<'_>, out: &mut dyn Write) -> SqlResult<Dum
     report.objects += write_large_objects(session, out)?;
     writeln!(out).map_err(io_error)?;
     out.write_all(after_rows.sql.as_bytes()).map_err(io_error)?;
+    if with_statistics {
+        write_planner_statistics(session, out, &rows)?;
+    }
     writeln!(out, "RESET search_path;").map_err(io_error)?;
     Ok(report)
 }
 
 /// Writes the whole database, read from one snapshot.
-pub(super) fn write(session: &mut Session<'_>, out: &mut dyn Write) -> SqlResult<DumpReport> {
+pub(super) fn write(session: &mut Session<'_>, out: &mut dyn Write, with_statistics: bool) -> SqlResult<DumpReport> {
     if session.dialect() != Dialect::PostgreSql || session.in_block() {
-        return write_script(session, out);
+        return write_script(session, out, with_statistics);
     }
     session.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &mut |_| {})?;
-    let outcome = write_script(session, out);
+    let outcome = write_script(session, out, with_statistics);
     let ended = session.execute(if outcome.is_ok() { "COMMIT" } else { "ROLLBACK" }, &mut |_| {});
     let report = outcome?;
     ended.map(|()| report)

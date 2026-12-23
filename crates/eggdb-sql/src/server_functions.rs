@@ -51,6 +51,7 @@ pub(crate) fn type_called(word: &str) -> Option<SqlType> {
     Some(match word {
         "text" => SqlType::Text,
         "varchar" => SqlType::Varchar(None),
+        "bpchar" => SqlType::Bpchar(None),
         "bool" => SqlType::Boolean,
         "int2" => SqlType::SmallInt,
         "int4" => SqlType::Integer,
@@ -77,6 +78,15 @@ pub(crate) fn type_called(word: &str) -> Option<SqlType> {
                 .or_else(|| DefinedType::builtin_base_named(other).map(SqlType::Defined));
         }
     })
+}
+
+/// The type with the object identifier `oid` in PostgreSQL's catalog.
+pub(crate) fn type_numbered(oid: u32) -> Option<SqlType> {
+    let name = match crate::pg_catalog::builtin_type(oid) {
+        Some(found) => found.typname,
+        None => DefinedType::builtin_base_name(oid)?,
+    };
+    type_called(name)
 }
 
 /// Splits `name type, name type` into its pairs.
@@ -149,9 +159,18 @@ pub(crate) fn every() -> impl Iterator<Item = &'static ServerFunction> {
     declared().values()
 }
 
+/// The declared functions whose names have no underscore; every other name without one is
+/// turned away before the list is searched.
+const WITHOUT_UNDERSCORE: [&str; 7] =
+    ["amvalidate", "btequalimage", "btvarstrequalimage", "oidvectortypes", "xmlconcat2", "xmltext", "xmlvalidate"];
+
+fn may_be_declared(name: &str) -> bool {
+    name.contains('_') || WITHOUT_UNDERSCORE.iter().any(|declared| name.eq_ignore_ascii_case(declared))
+}
+
 /// The declared function `name`, in PostgreSQL's dialect.
 pub(crate) fn named(name: &str) -> Option<&'static ServerFunction> {
-    if !name.contains('_') || crate::constraints::current_dialect() != Dialect::PostgreSql {
+    if !may_be_declared(name) || crate::constraints::current_dialect() != Dialect::PostgreSql {
         return None;
     }
     declared().get(name)
@@ -159,7 +178,7 @@ pub(crate) fn named(name: &str) -> Option<&'static ServerFunction> {
 
 /// Whether a statement that names `word` needs the catalog loaded for this function.
 pub(crate) fn reads_catalog(word: &str) -> bool {
-    word.contains('_')
+    may_be_declared(word)
         && if word.bytes().any(|byte| byte.is_ascii_uppercase()) {
             declared().get(word.to_ascii_lowercase().as_str())
         } else {
@@ -170,7 +189,9 @@ pub(crate) fn reads_catalog(word: &str) -> bool {
 
 /// The names of the function's parameters, for a call that names its arguments.
 pub(crate) fn parameter_names(name: &str) -> Option<Vec<&'static str>> {
-    named(name).map(|function| function.parameters.iter().map(|parameter| parameter.name).collect())
+    named(name)
+        .map(|function| function.parameters.iter().map(|parameter| parameter.name).collect())
+        .or_else(|| crate::query_functions::parameter_names(name))
 }
 
 pub(crate) fn scalar_type(name: &str) -> Option<SqlType> {
@@ -261,6 +282,12 @@ impl ServerFunction {
             .or_else(|| crate::replication_slots::function(self.name, &values))
             .or_else(|| crate::replication_origins::function(self.name, &values))
             .or_else(|| crate::usage_functions::function(self.name, &values))
+            .or_else(|| crate::cancel::function(self.name, &values))
+            .or_else(|| crate::type_functions::input_function(self.name, &values))
+            .or_else(|| crate::xml_functions::declared_function(self.name, &values))
+            .or_else(|| crate::server_files::function(self.name, &values))
+            .or_else(|| crate::statistics_functions::function(self.name, &values))
+            .or_else(|| crate::pg_catalog::object_function(self.name, &values))
             .unwrap_or_else(|| Err(self.missing()))
     }
 
@@ -277,6 +304,9 @@ impl ServerFunction {
             .or_else(|| crate::usage_functions::rows(self.name, &values))
             .or_else(|| crate::session_views::rows(self.name).map(Ok))
             .or_else(|| crate::sign_in_rules::rows(self.name))
+            .or_else(|| crate::type_functions::input_rows(self.name, &values))
+            .or_else(|| crate::server_files::rows(self.name, &values))
+            .or_else(|| crate::statistics_functions::rows(self.name, &values))
             .or_else(|| crate::pg_catalog::server_relation_rows(self.name, &values))
             .unwrap_or_else(|| Err(self.missing()))
     }
@@ -352,6 +382,7 @@ mod tests {
         assert_eq!(every().count(), lines, "a line does not read, or two name one function");
         for line in DECLARATIONS.lines() {
             let types = line.split(['(', ')', ',', ' ']).filter(|word| word.starts_with('_') || word.starts_with("pg_lsn"));
+            assert!(may_be_declared(line.trim_start_matches(['~', '@']).split('(').next().unwrap()), "{line}");
             for word in types {
                 let word = word.trim_end_matches(['?', '*']);
                 if word.starts_with('_') {

@@ -569,8 +569,10 @@ fn extended_statistics_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn
 }
 
 /// The most common combinations of a statistics object as JSON, which `pg_mcv_list_items`
-/// reads: `[[["a", "b"], 0.5], ...]`.
-fn combinations_text(object: &crate::extended_statistics::ExtendedObject) -> Value {
+/// reads: the values, how often they are found, and how often they would be if the columns had
+/// nothing to do with each other, `[[["a", "b"], 0.5, 0.25], ...]`.
+fn combinations_text(snapshot: &CatalogSnapshot, found: &StatisticsObject<'_>) -> Value {
+    let object = found.object;
     if object.mcv.is_empty() {
         return Value::Null;
     }
@@ -585,7 +587,10 @@ fn combinations_text(object: &crate::extended_statistics::ExtendedObject) -> Val
                 }
                 crate::json::write_string(value, &mut shown);
             }
-            shown.push_str(&format!("], {frequency}]"));
+            let base = found
+                .independent_frequency(snapshot, values)
+                .map_or_else(|| "null".to_owned(), |base| base.to_string());
+            shown.push_str(&format!("], {frequency}, {base}]"));
             shown
         })
         .collect();
@@ -598,7 +603,7 @@ fn extended_data_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> 
         "stxdinherit" => flag(false),
         "stxdndistinct" => found.distinct(),
         "stxddependencies" => found.dependencies(),
-        "stxdmcv" => combinations_text(found.object),
+        "stxdmcv" => combinations_text(snapshot, found),
         _ => Value::Null,
     })
 }
@@ -919,6 +924,9 @@ pub(crate) fn function_rows(name: &str, values: &[Value]) -> Option<SqlResult<Ve
     let from_catalog = |build: &dyn Fn(&CatalogSnapshot) -> SqlResult<Vec<Vec<Value>>>| {
         Some(super::snapshot::require().and_then(|snapshot| build(&snapshot)))
     };
+    if let Some(rows) = super::object_functions::rows(name, values) {
+        return Some(rows);
+    }
     let relation = match name {
         "pg_show_all_settings" => Some(CatalogRelation::Settings),
         "pg_lock_status" => Some(CatalogRelation::Monitoring(MonitoringRelation::Locks)),

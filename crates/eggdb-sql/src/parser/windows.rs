@@ -165,6 +165,27 @@ impl Parser<'_> {
         })
     }
 
+    /// The `FILTER` and `OVER` that may follow an aggregate, with `present` as one more
+    /// condition on its rows.
+    pub(super) fn filtered_clauses(&mut self, aggregate: Expr, present: Option<Expr>) -> SqlResult<Expr> {
+        let written = if self.filter_follows() { Some(self.aggregate_filter()?) } else { None };
+        let position = aggregate.position;
+        let filter = match (written, present) {
+            (Some(written), Some(present)) => Some(Expr {
+                kind: ExprKind::And(vec![written, present]),
+                position,
+            }),
+            (written, present) => written.or(present),
+        };
+        if self.over_follows() {
+            return self.windowed_aggregate(aggregate, filter);
+        }
+        Ok(match filter {
+            Some(condition) => crate::aggregate::filtered(aggregate, condition),
+            None => aggregate,
+        })
+    }
+
     fn user_aggregate_clauses(&mut self, expr: Expr, filtered: bool) -> SqlResult<Expr> {
         let position = expr.position;
         let filter = if filtered {

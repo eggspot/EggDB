@@ -181,6 +181,7 @@ pub(crate) fn is_routine_call(name: &str) -> bool {
         || name == crate::user_expressions::OPERATOR_CHOICE
         || name == crate::user_expressions::BUILT_IN_CHOICE
         || name == crate::operator_classes::ORDER_LABEL
+        || crate::query_functions::is_function(name)
 }
 
 pub(crate) fn mentions_routine_call(expr: &Expr) -> bool {
@@ -746,7 +747,7 @@ fn prepare_exprs(
 }
 
 fn is_prepared(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Function { name, .. } if name != ROUTINE_CALL && is_routine_call(name))
+    matches!(&expr.kind, ExprKind::Function { name, .. } if name != ROUTINE_CALL && is_routine_call(name) && !crate::query_functions::is_function(name))
 }
 
 fn is_operator_call(expr: &Expr) -> bool {
@@ -993,6 +994,9 @@ impl Preparing<'_> {
         let mut is_routine = |function: &str| resolve(writer, tables, function).map(|found| found.is_some());
         let packed = user_expressions::packed_operators(&objects, &symbol, operands, &mut is_routine)?;
         if packed.is_empty() {
+            if crate::operator_functions::has_symbol(&symbol, operands) {
+                return Ok(());
+            }
             return Err(crate::pg_objects::missing_operator(arguments).at(expr.position));
         }
         let casts = user_expressions::packed_implicit_casts(&objects, &mut is_routine)?;

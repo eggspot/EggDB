@@ -115,6 +115,16 @@ pub enum RegKind {
     Proc,
     /// `regprocedure`: a function named with its argument types.
     Procedure,
+    /// `regoper`: an operator.
+    Oper,
+    /// `regoperator`: an operator named with its operands' types.
+    Operator,
+    /// `regcollation`: a collation.
+    Collation,
+    /// `regconfig`: a text search configuration.
+    Config,
+    /// `regdictionary`: a text search dictionary.
+    Dictionary,
 }
 
 /// A `reg*` value: an object identifier with the name its type shows for it.
@@ -138,6 +148,11 @@ impl RegKind {
             Self::Role => "regrole",
             Self::Proc => "regproc",
             Self::Procedure => "regprocedure",
+            Self::Oper => "regoper",
+            Self::Operator => "regoperator",
+            Self::Collation => "regcollation",
+            Self::Config => "regconfig",
+            Self::Dictionary => "regdictionary",
         }
     }
 }
@@ -196,6 +211,11 @@ pub(crate) fn cast_type_named(word: &str) -> Option<SqlType> {
         "regrole" => SqlType::Catalog(CatalogType::Reg(RegKind::Role)),
         "regproc" => SqlType::Catalog(CatalogType::Reg(RegKind::Proc)),
         "regprocedure" => SqlType::Catalog(CatalogType::Reg(RegKind::Procedure)),
+        "regoper" => SqlType::Catalog(CatalogType::Reg(RegKind::Oper)),
+        "regoperator" => SqlType::Catalog(CatalogType::Reg(RegKind::Operator)),
+        "regcollation" => SqlType::Catalog(CatalogType::Reg(RegKind::Collation)),
+        "regconfig" => SqlType::Catalog(CatalogType::Reg(RegKind::Config)),
+        "regdictionary" => SqlType::Catalog(CatalogType::Reg(RegKind::Dictionary)),
         "int2vector" => SqlType::Array(ArrayElement::Int2Vector),
         "oidvector" => SqlType::Array(ArrayElement::OidVector),
         _ => return None,
@@ -600,13 +620,21 @@ fn plain_type_oid(name: &str) -> SqlResult<Option<u32>> {
         return Ok(Some(1186));
     }
     let (schema, base) = split_object_name(name, RegKind::Type)?;
-    if schema
+    let in_catalog = schema
         .as_deref()
-        .is_some_and(|schema| schema != crate::schemas::CATALOG_SCHEMA)
-    {
-        return Ok(None);
-    }
-    Ok(super::oids::builtin_type_named(&base).map(|found| found.oid))
+        .is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA);
+    let builtin = in_catalog
+        .then(|| {
+            super::oids::builtin_type_named(&base)
+                .map(|found| found.oid)
+                .or_else(|| super::oids::listed_type_named(&base))
+        })
+        .flatten();
+    Ok(builtin.or_else(|| {
+        super::snapshot::current()
+            .and_then(|snapshot| snapshot.type_named(schema.as_deref(), &base))
+            .or_else(|| crate::user_types::oid_named(schema.as_deref(), &base))
+    }))
 }
 
 fn modifiers_are_numbers(inside: &str) -> SqlResult<()> {
@@ -825,8 +853,7 @@ fn element_or_array(oid: u32, array: bool, shown: &str) -> SqlResult<u32> {
     if !array {
         return Ok(oid);
     }
-    super::oids::builtin_type(oid)
-        .map(|found| found.array)
+    Some(super::oids::array_of(oid))
         .filter(|array| *array != 0)
         .ok_or_else(|| missing_type(&format!("{shown}[]")))
 }

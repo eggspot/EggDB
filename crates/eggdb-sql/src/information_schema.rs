@@ -656,7 +656,10 @@ fn tables_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         "table_type",
                         character_data(if view { "VIEW" } else { "BASE TABLE" }),
                     )
-                    .set("is_insertable_into", yes_or_no(!view))
+                    .set(
+                        "is_insertable_into",
+                        yes_or_no(crate::pg_catalog::updatable_and_insertable(snapshot, entry).1),
+                    )
                     .set(
                         "user_defined_type_catalog",
                         typed_as.map_or(Value::Null, |_| identifier(&snapshot.database)),
@@ -926,11 +929,13 @@ fn columns_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         let Some(view) = is_view(entry) else {
             continue;
         };
+        let open: Option<Vec<String>> = view.then(|| crate::pg_catalog::updatable_columns(snapshot, entry));
         for (position, column) in relation_columns(snapshot, at, entry)
             .into_iter()
             .enumerate()
         {
-            rows.push(column_row(snapshot, entry, view, position + 1, &column));
+            let updatable = open.as_ref().is_none_or(|open| open.iter().any(|name| name == column.name));
+            rows.push(column_row(snapshot, entry, updatable, position + 1, &column));
         }
     }
     rows
@@ -939,7 +944,7 @@ fn columns_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
 fn column_row(
     snapshot: &CatalogSnapshot,
     entry: &RelationEntry,
-    view: bool,
+    updatable: bool,
     number: usize,
     column: &ColumnFacts<'_>,
 ) -> Vec<Value> {
@@ -1011,7 +1016,7 @@ fn column_row(
             "generation_expression",
             column.generation.map_or(Value::Null, character_data),
         )
-        .set("is_updatable", yes_or_no(!view));
+        .set("is_updatable", yes_or_no(updatable));
     if let Some(udt_name) = described.udt_name {
         row = row
             .set("udt_catalog", identifier(&snapshot.database))
@@ -1092,22 +1097,20 @@ fn views_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 },
                 _ => "NONE",
             };
-            let mut row = InformationRow::new(InformationRelation::Views)
+            let (updatable, insertable) = crate::pg_catalog::updatable_and_insertable(snapshot, entry);
+            let [updates, deletes, inserts] = crate::pg_catalog::changed_by_triggers(snapshot, entry);
+            InformationRow::new(InformationRelation::Views)
                 .set("table_catalog", identifier(&snapshot.database))
                 .set("table_schema", identifier(&entry.schema))
                 .set("table_name", identifier(&entry.name))
                 .set("view_definition", definition)
-                .set("check_option", character_data(check_option));
-            for flag in [
-                "is_updatable",
-                "is_insertable_into",
-                "is_trigger_updatable",
-                "is_trigger_deletable",
-                "is_trigger_insertable_into",
-            ] {
-                row = row.set(flag, yes_or_no(false));
-            }
-            row.done()
+                .set("check_option", character_data(check_option))
+                .set("is_updatable", yes_or_no(updatable))
+                .set("is_insertable_into", yes_or_no(insertable))
+                .set("is_trigger_updatable", yes_or_no(updates))
+                .set("is_trigger_deletable", yes_or_no(deletes))
+                .set("is_trigger_insertable_into", yes_or_no(inserts))
+                .done()
         })
         .collect()
 }

@@ -442,16 +442,108 @@ pub(crate) fn result_type(name: &str) -> Option<SqlType> {
     }
 }
 
-/// The range operators `<<`, `>>` and `&&` when both sides are addresses.
-pub(crate) fn range_operator(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
-    let operator = match name {
-        crate::ranges::LEFT_OF => "<<",
-        crate::ranges::RIGHT_OF => ">>",
-        crate::ranges::OVERLAPS => "&&",
-        _ => return None,
-    };
+impl Address {
+    fn number(self) -> u128 {
+        let whole = u128::from_be_bytes(self.bytes);
+        if self.v6 { whole } else { whole >> 96 }
+    }
+
+    fn numbered(self, number: u128) -> Self {
+        let whole = if self.v6 { number } else { number << 96 };
+        Self { bytes: whole.to_be_bytes(), ..self }
+    }
+
+    fn most(self) -> u128 {
+        if self.v6 { u128::MAX } else { u128::from(u32::MAX) }
+    }
+
+    /// The address `by` places further on.
+    fn moved(self, by: i128) -> SqlResult<Self> {
+        let number = self.number();
+        let moved = if by < 0 {
+            number.checked_sub(by.unsigned_abs())
+        } else {
+            number.checked_add(by.unsigned_abs())
+        };
+        moved.filter(|moved| *moved <= self.most()).map(|moved| self.numbered(moved)).ok_or_else(|| {
+            SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "result is out of range")
+        })
+    }
+}
+
+fn hardware_value(kind: NetworkKind, bytes: &[u8]) -> Value {
+    let text = bytes.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(":");
+    value(NetworkValue { kind, text })
+}
+
+fn different_sizes(verb: &str) -> SqlError {
+    SqlError::new(
+        SqlState::INVALID_PARAMETER_VALUE,
+        format!("cannot {verb} inet values of different sizes"),
+    )
+}
+
+/// The answer of `~`, `&`, `|`, `+` and `-` for addresses, and of the operators that ask which
+/// network holds which; `None` when no operand is an address.
+pub(crate) fn by_symbol(symbol: &str, values: &[Value]) -> Option<SqlResult<Value>> {
+    if let [left, right] = values
+        && let Some(answer) = contains(symbol, left, right)
+    {
+        return Some(answer);
+    }
+    let combine = |a: u8, b: u8| if symbol == "&" { a & b } else { a | b };
     match values {
-        [left, right] => contains(operator, left, right),
+        [only] if symbol == "~" => {
+            let network = network_of(only)?;
+            Some(Ok(match parsed_address(network) {
+                Some(found) => inet(found.numbered(!found.number() & found.most())),
+                None => {
+                    let bytes: Vec<u8> = hardware_bytes(&network.text).into_iter().map(|byte| !byte).collect();
+                    hardware_value(network.kind, &bytes)
+                }
+            }))
+        }
+        [left, right] if matches!(symbol, "&" | "|") => {
+            let (a, b) = (network_of(left)?, network_of(right)?);
+            match (parsed_address(a), parsed_address(b)) {
+                (Some(a), Some(b)) if a.v6 == b.v6 => {
+                    let mut bytes = a.bytes;
+                    for (byte, other) in bytes.iter_mut().zip(b.bytes) {
+                        *byte = combine(*byte, other);
+                    }
+                    Some(Ok(inet(Address { bytes, bits: a.bits.max(b.bits), ..a })))
+                }
+                (Some(_), Some(_)) => Some(Err(different_sizes(if symbol == "&" { "AND" } else { "OR" }))),
+                (None, None) if a.kind == b.kind => {
+                    let bytes: Vec<u8> = hardware_bytes(&a.text)
+                        .into_iter()
+                        .zip(hardware_bytes(&b.text))
+                        .map(|(own, other)| combine(own, other))
+                        .collect();
+                    Some(Ok(hardware_value(a.kind, &bytes)))
+                }
+                _ => None,
+            }
+        }
+        [left, right] if matches!(symbol, "+" | "-") => {
+            let address = |value: &Value| network_of(value).and_then(parsed_address);
+            let by = |value: &Value| value.as_integer().map(i128::from);
+            let answer = match (address(left), address(right), symbol) {
+                (Some(from), None, "+") => from.moved(by(right)?).map(inet),
+                (Some(from), None, _) => from.moved(-by(right)?).map(inet),
+                (None, Some(from), "+") => from.moved(by(left)?).map(inet),
+                (Some(a), Some(b), "-") if a.v6 != b.v6 => Err(different_sizes("subtract")),
+                (Some(a), Some(b), "-") => {
+                    let (own, other) = (a.number(), b.number());
+                    let apart = i64::try_from(own.abs_diff(other)).ok().map(|apart| if own < other { -apart } else { apart });
+                    apart.map(Value::BigInt).ok_or_else(|| {
+                        SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "result is out of range")
+                    })
+                }
+                _ => return None,
+            };
+            Some(answer)
+        }
         _ => None,
     }
 }

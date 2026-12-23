@@ -443,12 +443,7 @@ pub(crate) fn release_function(
     while let Some((table, dependent)) = first_dependent(&*writer, function)? {
         let described = dependent.described(&table);
         if !cascade {
-            return Err(SqlError::new(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!("cannot drop {signature} because other objects depend on it"),
-            )
-            .with_detail(format!("{described} depends on {signature}"))
-            .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
+            return Err(still_needed(&described, signature));
         }
         dependent.drop(writer, tables, &table)?;
         let notice = format!("drop cascades to {described}");
@@ -460,5 +455,36 @@ pub(crate) fn release_function(
         }
         notices.push(notice);
     }
+    while let Some((domain, check)) = domain_check_calling(&*writer, function)? {
+        let described = format!("constraint {check} on domain {}", display(&domain));
+        if !cascade {
+            return Err(still_needed(&described, signature));
+        }
+        crate::user_types::drop_domain_check(writer, &domain, &check)?;
+        notices.push(format!("drop cascades to {described}"));
+    }
     Ok(notices)
+}
+
+fn still_needed(described: &str, signature: &str) -> SqlError {
+    SqlError::new(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        format!("cannot drop {signature} because other objects depend on it"),
+    )
+    .with_detail(format!("{described} depends on {signature}"))
+    .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
+}
+
+fn domain_check_calling(reader: &dyn KeyValueRead, function: &str) -> SqlResult<Option<(String, String)>> {
+    let session_path = crate::schemas::relation_path(reader)?;
+    let named = RenamedObject {
+        kind: RenamedKind::Routine,
+        from: function,
+        to: function,
+    };
+    crate::user_types::domain_check_calling(reader, &|text, schema| {
+        let mut path = session_path.clone();
+        path.push(schema.to_owned());
+        named.rewritten(text, &path).is_some()
+    })
 }

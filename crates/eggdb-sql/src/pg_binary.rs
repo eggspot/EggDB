@@ -44,7 +44,9 @@ const MONEY_OID: u32 = crate::money::MONEY_OID;
 const BIT_OID: u32 = crate::bit_strings::BIT_OID;
 const VARBIT_OID: u32 = crate::bit_strings::VARBIT_OID;
 
-const IDENTIFIER_OIDS: [u32; 7] = [26, 28, 24, 2205, 2206, 4089, 4096];
+const IDENTIFIER_OIDS: [u32; 13] = [
+    26, 28, 24, 2202, 2203, 2204, 2205, 2206, 3734, 3769, 4089, 4096, 4191,
+];
 
 const ARRAY_OIDS: [u32; 16] = [
     1000, 1005, 1007, 1009, 1014, 1015, 1016, 1021, 1022, 1231, 1028, 1003, 1002, 1034, 22, 30,

@@ -52,17 +52,6 @@ fn ts_stat_weights(text: &str) -> SqlResult<Option<String>> {
     ))
 }
 
-fn no_operator(symbol: &str, position: usize) -> SqlError {
-    SqlError::new(
-        SqlState::UNDEFINED_FUNCTION,
-        format!("operator does not exist: {symbol}"),
-    )
-    .with_hint(
-        "No operator matches the given name and argument types. You might need to add explicit type casts.",
-    )
-    .at(position)
-}
-
 enum EarlierSubscripts {
     None,
     Elements(Vec<Expr>),
@@ -153,7 +142,6 @@ impl Parser<'_> {
     }
 
     pub(super) fn explicit_operator(&mut self, left: Expr) -> SqlResult<Expr> {
-        let position = self.position();
         self.at += 1;
         self.expect(&TokenKind::LeftParen)?;
         let schema = match self.identifier_at(0) {
@@ -170,9 +158,6 @@ impl Parser<'_> {
         let symbol: &str = symbol;
         self.at += 1;
         self.expect(&TokenKind::RightParen)?;
-        if let Some(schema) = schema.filter(|schema| schema != "pg_catalog") {
-            return Err(no_operator(&format!("{schema}.{symbol}"), position));
-        }
         let comparison = match symbol {
             "=" => Some(BinaryOperator::Equal),
             "<>" | "!=" => Some(BinaryOperator::NotEqual),
@@ -182,68 +167,42 @@ impl Parser<'_> {
             ">=" => Some(BinaryOperator::GreaterOrEqual),
             _ => None,
         };
-        if let Some(operator) = comparison
+        let symbol = symbol.to_owned();
+        let elsewhere = schema.is_some_and(|schema| schema != crate::schemas::CATALOG_SCHEMA);
+        if let Some(operator) = comparison.filter(|_| !elsewhere)
             && self.at_quantified()
         {
             return self.quantified_comparison(left, operator);
         }
-        let like = match symbol {
-            "~~" => Some((false, false)),
-            "!~~" => Some((true, false)),
-            "~~*" => Some((false, true)),
-            "!~~*" => Some((true, true)),
-            _ => None,
-        };
-        let operator = comparison.or(match symbol {
-            "+" => Some(BinaryOperator::Add),
-            "-" => Some(BinaryOperator::Subtract),
-            "*" => Some(BinaryOperator::Multiply),
-            "/" => Some(BinaryOperator::Divide),
-            "%" => Some(BinaryOperator::Modulo),
-            "^" => Some(BinaryOperator::Power),
-            "||" => Some(BinaryOperator::Concat),
-            "~" => Some(BinaryOperator::RegexMatch),
-            "~*" => Some(BinaryOperator::RegexMatchFolded),
-            "!~" => Some(BinaryOperator::RegexNoMatch),
-            "!~*" => Some(BinaryOperator::RegexNoMatchFolded),
-            "->" => Some(BinaryOperator::JsonField),
-            "->>" => Some(BinaryOperator::JsonFieldText),
-            "#>" => Some(BinaryOperator::JsonPath),
-            "#>>" => Some(BinaryOperator::JsonPathText),
-            "@>" => Some(BinaryOperator::JsonContains),
-            "<@" => Some(BinaryOperator::JsonContainedIn),
-            "?" => Some(BinaryOperator::JsonHasKey),
-            "?|" => Some(BinaryOperator::JsonHasAnyKey),
-            "?&" => Some(BinaryOperator::JsonHasAllKeys),
-            "#-" => Some(BinaryOperator::JsonDeletePath),
-            "@?" => Some(BinaryOperator::JsonPathExists),
-            "@@" => Some(BinaryOperator::TextSearchMatch),
-            "<->" => Some(BinaryOperator::VectorL2Distance),
-            "<=>" => Some(BinaryOperator::VectorCosineDistance),
-            "<#>" => Some(BinaryOperator::VectorNegativeInnerProduct),
-            "<+>" => Some(BinaryOperator::VectorL1Distance),
-            _ => None,
-        });
-        if operator.is_none() && like.is_none() {
-            return Err(no_operator(symbol, position));
-        }
         let right = self.expression_above(Level::Additive)?;
-        if let Some((negated, case_insensitive)) = like {
+        if elsewhere {
             let position = left.position;
             return Ok(Expr {
-                kind: ExprKind::Like {
-                    expr: Box::new(left),
-                    pattern: Box::new(right),
-                    negated,
-                    case_insensitive,
-                },
+                kind: crate::operator_functions::looked_up(&symbol, left, right),
                 position,
             });
         }
-        match operator {
-            Some(operator) => Ok(Self::binary(left, operator, right)),
-            None => Err(no_operator(symbol, position)),
+        Ok(crate::operator_functions::infix(&symbol, left, right))
+    }
+
+    /// `OPERATOR(schema.symbol)` where an operand is due: its schema and its symbol.
+    pub(super) fn explicit_prefix_operator(&mut self) -> Option<(Option<String>, String)> {
+        if !self.is_word("operator") || self.peek_kind_at(1) != &TokenKind::LeftParen {
+            return None;
         }
+        let (schema, at) = match self.identifier_at(2) {
+            Some(schema) if self.peek_kind_at(3) == &TokenKind::Dot => (Some(schema.to_owned()), 4),
+            _ => (None, 2),
+        };
+        let TokenKind::Operator(symbol) = self.peek_kind_at(at) else {
+            return None;
+        };
+        let symbol = (*symbol).to_owned();
+        if self.peek_kind_at(at + 1) != &TokenKind::RightParen {
+            return None;
+        }
+        self.at += at + 2;
+        Some((schema, symbol))
     }
 
     pub(super) fn collate(&mut self, expr: Expr) -> SqlResult<Expr> {
@@ -726,6 +685,34 @@ impl Parser<'_> {
         Some(list)
     }
 
+    /// `COLLATION FOR (value)`: the collation's name, written as an identifier.
+    pub(super) fn collation_for(&mut self) -> SqlResult<Expr> {
+        let position = self.peek().start;
+        self.at += 2;
+        self.expect(&TokenKind::LeftParen)?;
+        let argument = self.expression()?;
+        self.expect(&TokenKind::RightParen)?;
+        let named = match &argument.kind {
+            ExprKind::Function { name, arguments } if name == "collate" => arguments.get(1).and_then(|collation| {
+                match &collation.kind {
+                    ExprKind::Literal(crate::ast::Literal::String(collation)) => Some(collation.clone()),
+                    _ => None,
+                }
+            }),
+            _ => None,
+        };
+        let kind = match named {
+            Some(collation) => {
+                ExprKind::Literal(crate::ast::Literal::String(crate::pg_keywords::quote_ident(&collation)))
+            }
+            None => ExprKind::Function {
+                name: "pg_collation_for".to_owned(),
+                arguments: vec![argument],
+            },
+        };
+        Ok(Expr { kind, position })
+    }
+
     pub(super) fn postgresql_trim(&mut self, name: Name) -> SqlResult<Expr> {
         self.expect(&TokenKind::LeftParen)?;
         let internal = if self.take_word("leading") {
@@ -759,6 +746,9 @@ impl Parser<'_> {
     }
 
     pub(super) fn postgresql_function(&mut self, name: &Name) -> SqlResult<Option<Expr>> {
+        if let Some(built) = self.json_building_call(name)? {
+            return Ok(Some(built));
+        }
         match name.text.as_str() {
             "position" => self.position_call(name).map(Some),
             "overlay" => self.overlay_call(name).map(Some),

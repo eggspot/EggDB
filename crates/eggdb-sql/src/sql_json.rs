@@ -28,7 +28,9 @@ pub(crate) const POPULATE: [&str; 4] = [
 
 /// The populate functions that return one row, which an expression or a select list takes as
 /// one composite value.
-pub(crate) const SCALAR_POPULATE: [&str; 2] = ["json_populate_record", "jsonb_populate_record"];
+/// Whether `jsonb_populate_record` would take the document.
+pub(crate) const POPULATE_VALID: &str = "jsonb_populate_record_valid";
+pub(crate) const SCALAR_POPULATE: [&str; 3] = ["json_populate_record", "jsonb_populate_record", POPULATE_VALID];
 
 /// `json(b)_populate_record(base, document)` in an expression or a select list: the base row
 /// (a composite type's or a record's) with each field the document's object names filled from
@@ -63,6 +65,24 @@ pub(crate) fn populate_scalar(
     name: &str,
     arguments: &[Expr],
 ) -> SqlResult<Value> {
+    if name != POPULATE_VALID {
+        return populated(evaluator, name, arguments);
+    }
+    if let [_, document] = arguments
+        && evaluator.eval(document, None)?.is_null()
+    {
+        return Ok(Value::Null);
+    }
+    match populated(evaluator, "jsonb_populate_record", arguments) {
+        Ok(_) => Ok(Value::Boolean(true)),
+        Err(error) if error.state().code().starts_with("22") || error.state().code().starts_with("23") => {
+            Ok(Value::Boolean(false))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn populated(evaluator: &Evaluator<'_>, name: &str, arguments: &[Expr]) -> SqlResult<Value> {
     let [base, document] = arguments else {
         return Err(row_type_required(name));
     };

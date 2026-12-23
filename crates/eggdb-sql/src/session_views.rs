@@ -23,6 +23,7 @@ pub struct PreparedListing {
 
 thread_local! {
     static PREPARED: RefCell<Vec<PreparedListing>> = const { RefCell::new(Vec::new()) };
+    static CHANNELS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The prepared statements the statement about to run may list.
@@ -33,6 +34,11 @@ pub(crate) fn publish(prepared: Vec<PreparedListing>) {
             *held = prepared;
         }
     });
+}
+
+/// The channels the session listens on, for `pg_listening_channels`.
+pub(crate) fn publish_channels(channels: Vec<String>) {
+    CHANNELS.with(|held| *held.borrow_mut() = channels);
 }
 
 /// Whether `word` names a view or function over the prepared statements.
@@ -77,11 +83,14 @@ fn prepared_rows() -> Vec<Vec<Value>> {
     })
 }
 
-/// The rows of `pg_cursor` and `pg_prepared_statement`.
+/// The rows of `pg_cursor`, `pg_prepared_statement` and `pg_listening_channels`.
 pub(crate) fn rows(name: &str) -> Option<Vec<Vec<Value>>> {
     match name {
         "pg_cursor" => Some(cursor_rows()),
         "pg_prepared_statement" => Some(prepared_rows()),
+        "pg_listening_channels" => {
+            Some(CHANNELS.with(|held| held.borrow().iter().map(|channel| vec![text(channel)]).collect()))
+        }
         _ => None,
     }
 }

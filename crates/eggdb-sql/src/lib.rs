@@ -125,6 +125,9 @@ mod indexes;
 mod inverted_index;
 mod online_rebuild;
 mod operator_classes;
+mod operator_functions;
+mod hash_functions;
+mod type_functions;
 mod ordered_labels;
 mod table_settings;
 #[cfg(test)]
@@ -247,6 +250,7 @@ mod invisible_columns;
 mod privacy;
 mod property_graphs;
 mod pushdown;
+mod query_functions;
 mod random;
 mod ranges;
 mod records;
@@ -275,6 +279,7 @@ mod schema;
 mod schemas;
 mod search_cycle;
 mod sequences;
+mod server_files;
 mod server_functions;
 mod served_databases;
 mod session;
@@ -322,6 +327,7 @@ mod statement_image;
 mod statistical_aggregates;
 mod column_statistics;
 mod statistics;
+mod statistics_functions;
 mod step_times;
 mod store;
 mod stored_expressions;
@@ -345,6 +351,7 @@ mod sqlserver_fulltext;
 mod table_sample;
 mod text_search;
 mod bit_strings;
+mod geometric_operators;
 mod geometric_types;
 mod money;
 mod network_types;
@@ -532,6 +539,7 @@ mod window_tests;
 #[cfg(test)]
 mod with_statement_tests;
 mod xml_functions;
+mod xml_mapping;
 mod xml_path;
 
 pub use mysql_spatial::mysql_geometry_bytes;
@@ -552,7 +560,7 @@ pub use destructive::{
     DestructiveKind, DestructivePart, DestructiveStatement, destructive_statement,
 };
 pub use dialect::Dialect;
-pub use dump::{DumpReport, dump_sql, is_sql_key};
+pub use dump::{DumpReport, dump_sql, dump_sql_with_statistics, is_sql_key};
 pub use eggdb_auth::scram::{ScramParts, parse_scram_verifier};
 pub use enums::EnumValue;
 pub use error::{SqlError, SqlResult, SqlState};
@@ -567,7 +575,7 @@ pub use mysql_errors::Warning;
 pub use native_functions::{
     NativeAggregate, NativeAggregateState, NativeFunction, NativeFunctions, with_native_functions,
 };
-pub use new_files::{FileReader, NewFileWriter};
+pub use new_files::{FileFacts, FileReader, NewFileWriter};
 pub use mysql_variables::MYSQL_COMPATIBLE_VERSION;
 pub use notifications::Notification;
 pub use numeric::Numeric;

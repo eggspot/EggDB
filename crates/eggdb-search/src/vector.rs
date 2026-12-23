@@ -420,6 +420,23 @@ impl TsVector {
         Self { lexemes }
     }
 
+    /// This vector followed by `next`, whose positions come after the last one here, as `||`
+    /// joins two vectors.
+    pub fn followed_by(&self, next: &Self) -> Self {
+        let last = self.lexemes.values().flatten().map(|stored| position_of(*stored)).max().unwrap_or(0);
+        let mut lexemes = self.lexemes.clone();
+        for (lexeme, positions) in &next.lexemes {
+            let own = lexemes.entry(lexeme.clone()).or_default();
+            for &later in positions {
+                let position = position_of(later).saturating_add(last).min(MAX_POSITION);
+                if own.last().is_none_or(|stored| position_of(*stored) < position) {
+                    own.push(stored(position, weight_of(later)));
+                }
+            }
+        }
+        Self { lexemes }
+    }
+
     /// Only the positions whose weight is in `weights`, a lexeme left with none dropped, as
     /// `ts_filter` does.
     pub fn filtered(&self, weights: &[Weight]) -> Self {

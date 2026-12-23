@@ -221,3 +221,108 @@ pg_get_aios() set record(pid int4, io_id int4, io_generation int8, state text, o
 @pg_lock_status() set record(locktype text, database oid, relation oid, page int4, tuple int2, virtualxid text, transactionid xid, classid oid, objid oid, objsubid int2, virtualtransaction text, pid int4, mode text, granted bool, fastpath bool, waitstart timestamptz)
 @pg_prepared_xact() set record(transaction xid, gid text, prepared timestamptz, ownerid oid, dbid oid)
 @pg_get_publication_tables(pubname _text*) set record(pubid oid, relid oid, attrs int2vector, qual text)
+@pg_describe_object(classid oid, objid oid, objsubid int4) text
+@pg_identify_object(classid oid, objid oid, objsubid int4) record(type text, schema text, name text, identity text)
+@pg_identify_object_as_address(classid oid, objid oid, objsubid int4) record(type text, object_names _text, object_args _text)
+@pg_get_object_address(type text, object_names _text, object_args _text) record(classid oid, objid oid, objsubid int4)
+@pg_get_acl(classid oid, objid oid, objsubid int4) _aclitem
+@pg_get_function_sqlbody(oid oid) text
+@pg_get_function_arg_default(oid oid, argument int4) text
+@pg_get_statisticsobjdef(oid oid) text
+@pg_get_statisticsobjdef_expressions(oid oid) _text
+@pg_get_partition_constraintdef(oid oid) text
+pg_get_keywords() set record(word text, catcode char, barelabel bool, catdesc text, baredesc text)
+@pg_index_has_property(index regclass, property text) bool
+@pg_index_column_has_property(index regclass, column int4, property text) bool
+@pg_indexam_has_property(am oid, property text) bool
+@pg_relation_is_updatable(relation regclass, include_triggers bool) int4
+@pg_column_is_updatable(relation regclass, column int2, include_triggers bool) bool
+@pg_sequence_parameters(sequence_oid oid) record(start_value int8, minimum_value int8, maximum_value int8, increment int8, cycle_option bool, cache_size int8, data_type oid)
+@pg_sequence_last_value(sequence regclass) int8
+@pg_get_sequence_data(sequence_oid regclass) record(last_value int8, is_called bool)
+@pg_collation_for(value any) text
+@pg_basetype(type regtype) regtype
+@to_regoper(name text) regoper
+@to_regoperator(name text) regoperator
+@to_regcollation(name text) regcollation
+@to_regtypemod(type text) int4
+@pg_get_catalog_foreign_keys() set record(fktable regclass, fkcols _text, pktable regclass, pkcols _text, is_array bool, is_opt bool)
+@pg_get_replica_identity_index(relation regclass) regclass
+@pg_filenode_relation(tablespace oid, filenode oid) regclass
+@pg_tablespace_databases(tablespace oid) set oid
+pg_options_to_table(options_array _text) set record(option_name text, option_value text)
+pg_listening_channels() set text
+pg_get_loaded_modules() set record(module_name text, version text, file_name text)
+pg_get_wal_resource_managers() set record(rm_id int4, rm_name text, rm_builtin bool)
+pg_extension_config_dump(table regclass, condition text) void
+oidvectortypes(types oidvector) text
+pg_column_toast_chunk_id(value any) oid
+pg_import_system_collations(schema regnamespace) int4
+pg_indexam_progress_phasename(am oid, phasenum int8) text
+pg_numa_available() bool
+pg_log_backend_memory_contexts(pid int4) bool
+pg_isolation_test_session_is_blocked(pid int4, interesting_pids _int4) bool
+@pg_timezone_abbrevs_abbrevs() set record(abbrev text, utc_offset interval, is_dst bool)
+pg_timezone_abbrevs_zone() set record(abbrev text, utc_offset interval, is_dst bool)
+pg_stop_making_pinned_objects() void
+pg_nextoid(catalog regclass, column name, index regclass) oid
+postgresql_fdw_validator(options _text, catalog oid) bool
+@fmgr_c_validator(function oid) void
+@fmgr_internal_validator(function oid) void
+@fmgr_sql_validator(function oid) void
+@pg_collation_actual_version(collation oid) text
+@pg_database_collation_actual_version(database oid) text
+@amvalidate(opclass oid) bool
+btequalimage(type oid) bool
+btvarstrequalimage(type oid) bool
+@brin_summarize_new_values(index regclass) int4
+@brin_summarize_range(index regclass, block int8) int4
+@brin_desummarize_range(index regclass, block int8) void
+@gin_clean_pending_list(index regclass) int8
+gist_translate_cmptype_common(cmptype int4) int2
+@row_security_active(table any) bool
+~@satisfies_hash_partition(parent oid, modulus int4, remainder int4, key any*) bool
+binary_upgrade_add_sub_rel_state(subname text, relid oid, relstate char, sublsn pg_lsn) void
+binary_upgrade_create_empty_extension(name text, schema text, relocatable bool, version text, config _oid, condition _text, requires _text) void
+binary_upgrade_logical_slot_has_caught_up(slot name) bool
+binary_upgrade_replorigin_advance(subname text, remote_commit pg_lsn) void
+binary_upgrade_set_missing_value(table oid, attribute text, value text) void
+binary_upgrade_set_next_array_pg_type_oid(oid oid) void
+binary_upgrade_set_next_heap_pg_class_oid(oid oid) void
+binary_upgrade_set_next_heap_relfilenode(oid oid) void
+binary_upgrade_set_next_index_pg_class_oid(oid oid) void
+binary_upgrade_set_next_index_relfilenode(oid oid) void
+binary_upgrade_set_next_multirange_array_pg_type_oid(oid oid) void
+binary_upgrade_set_next_multirange_pg_type_oid(oid oid) void
+binary_upgrade_set_next_pg_authid_oid(oid oid) void
+binary_upgrade_set_next_pg_enum_oid(oid oid) void
+binary_upgrade_set_next_pg_tablespace_oid(oid oid) void
+binary_upgrade_set_next_pg_type_oid(oid oid) void
+binary_upgrade_set_next_toast_pg_class_oid(oid oid) void
+binary_upgrade_set_next_toast_relfilenode(oid oid) void
+binary_upgrade_set_record_init_privs(record bool) void
+pg_input_is_valid(string text, type text) bool
+pg_input_error_info(string text, type text) record(message text, detail text, hint text, sql_error_code text)
+pg_sleep_for(duration interval) void
+pg_sleep_until(until timestamptz) void
+xmltext(text text) text
+xmlvalidate(document text, schema text) bool
+@pg_read_file(filename text, offset any?, length int8?, missing_ok bool?) text
+@pg_read_binary_file(filename text, offset any?, length int8?, missing_ok bool?) bytea
+@pg_ls_dir(dirname text, missing_ok bool?, include_dot_dirs bool?) set text
+@pg_ls_logdir() set record(name text, size int8, modification timestamptz)
+@pg_ls_waldir() set record(name text, size int8, modification timestamptz)
+@pg_ls_summariesdir() set record(name text, size int8, modification timestamptz)
+@pg_ls_archive_statusdir() set record(name text, size int8, modification timestamptz)
+@pg_ls_tmpdir(tablespace oid?) set record(name text, size int8, modification timestamptz)
+@pg_ls_logicalsnapdir() set record(name text, size int8, modification timestamptz)
+@pg_ls_logicalmapdir() set record(name text, size int8, modification timestamptz)
+@pg_ls_replslotdir(slot_name text) set record(name text, size int8, modification timestamptz)
+@pg_stat_file(filename text, missing_ok bool?) record(size int8, access timestamptz, modification timestamptz, change timestamptz, creation timestamptz, isdir bool)
+pg_rotate_logfile() bool
+~@pg_restore_relation_stats(kwargs any*) bool
+~@pg_restore_attribute_stats(kwargs any*) bool
+@pg_clear_relation_stats(schemaname text, relname text) void
+@pg_clear_attribute_stats(schemaname text, relname text, attname text, inherited bool) void
+@pg_mcv_list_items(mcv_list any) set record(index int4, values _text, nulls _bool, frequency float8, base_frequency float8)
+~xmlconcat2(first text, second text) text

@@ -1,3 +1,4 @@
+use super::builtin_functions;
 use super::oids;
 use super::relations::{index_columns, index_is_unique, index_method, index_sort_options};
 use super::routines::ArgumentList;
@@ -17,10 +18,11 @@ const INTEGER: Option<SqlType> = Some(SqlType::Integer);
 const BOOLEAN: Option<SqlType> = Some(SqlType::Boolean);
 const TEXT: Option<SqlType> = Some(SqlType::Text);
 const INTERNAL_CHAR: Option<SqlType> = Some(SqlType::Catalog(CatalogType::InternalChar));
-const NOT_FOUND: [&str; 4] = ["42P01", "3F000", "42704", "42883"];
+const NOT_FOUND: [&str; 5] = ["42P01", "3F000", "42704", "42883", "42725"];
 const PG_CLASS: u32 = 1259;
-const PG_NAMESPACE: u32 = 2615;
-const PG_CONSTRAINT: u32 = 2606;
+const PG_AUTHID: u32 = 1260;
+const PG_LARGEOBJECT: u32 = 2613;
+const PG_SHDESCRIPTION: u32 = 2396;
 
 pub(crate) fn argument_types(name: &str) -> Option<&'static [Option<SqlType>]> {
     Some(match name {
@@ -325,9 +327,10 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
                 snapshot::current().and_then(|snapshot| super::relations::statistics_object_columns(&snapshot, object))
             })
             .map_or(Value::Null, Value::Text)),
-        ("pg_get_ruledef" | "pg_get_statisticsobjdef_columns", _) => Ok(Value::Null),
-        ("pg_opclass_is_visible" | "pg_opfamily_is_visible", _) => Ok(Value::Null),
-        ("shobj_description", _) => Ok(Value::Null),
+        ("pg_get_statisticsobjdef_columns", _) => Ok(Value::Null),
+        ("pg_opclass_is_visible" | "pg_opfamily_is_visible", _) => {
+            super::object_functions::visibility(name, first.unwrap_or(0)).unwrap_or(Ok(Value::Null))
+        }
         ("pg_get_serial_sequence", [table, column]) => serial_sequence(table, column),
         ("to_regclass", [text]) => registered(RegKind::Class, text),
         ("to_regtype", [text]) => registered(RegKind::Type, text),
@@ -339,7 +342,7 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
     })
 }
 
-fn registered(kind: RegKind, text: &Value) -> SqlResult<Value> {
+pub(super) fn registered(kind: RegKind, text: &Value) -> SqlResult<Value> {
     let Some(text) = text.to_text() else {
         return Ok(Value::Null);
     };
@@ -431,7 +434,7 @@ fn with_snapshot(name: &str, values: &[Value], first: Option<u32>) -> SqlResult<
         ),
         ("pg_function_is_visible", [_]) => match snapshot.routine(object) {
             Some(routine) => Value::Boolean(snapshot.routine_is_visible(routine)),
-            None if builtin_function(object).is_some() => Value::Boolean(true),
+            None if builtin_functions::with_oid(object).is_some() => Value::Boolean(true),
             None => Value::Null,
         },
         ("pg_get_functiondef", [_]) => text(
@@ -449,8 +452,10 @@ fn with_snapshot(name: &str, values: &[Value], first: Option<u32>) -> SqlResult<
         }
         ("pg_get_function_result", [_]) => text(match snapshot.routine(object) {
             Some(routine) => super::routines::function_result(&routine.definition),
-            None => builtin_function(object)
-                .map(|function| oids::format_type(function.result_type, None)),
+            None => builtin_functions::with_oid(object).map(|function| {
+                let result = oids::format_type(function.result_type, None);
+                if function.returns_set { format!("SETOF {result}") } else { result }
+            }),
         }),
         ("pg_get_indexdef", [_]) => text(index_definition(&snapshot, object, 0, false)),
         ("pg_get_indexdef", [_, column, rest @ ..]) => text(index_definition(
@@ -467,17 +472,24 @@ fn with_snapshot(name: &str, values: &[Value], first: Option<u32>) -> SqlResult<
         )),
         ("obj_description", [_]) => text(description(&snapshot, object, None, 0)?),
         ("obj_description", [_, catalog]) => {
-            let class = match catalog {
-                Value::Text(name) => match name.as_str() {
-                    "pg_class" => PG_CLASS,
-                    "pg_namespace" => PG_NAMESPACE,
-                    "pg_constraint" => PG_CONSTRAINT,
-                    _ => return Ok(Value::Null),
-                },
-                _ => return Ok(Value::Null),
-            };
-            text(description(&snapshot, object, Some(class), 0)?)
+            match catalog_named(catalog) {
+                Some(class) => text(description(&snapshot, object, Some(class), 0)?),
+                None => Value::Null,
+            }
         }
+        ("shobj_description", [_, catalog]) => match catalog_named(catalog) {
+            Some(class) => {
+                let shared = super::object_identity::records(&snapshot, PG_SHDESCRIPTION)?.find(|comment| {
+                    comment.oid("objoid") == object && comment.oid("classoid") == class
+                });
+                match shared {
+                    Some(comment) => Value::Text(comment.text("description")),
+                    None => text(description(&snapshot, object, Some(class), 0)?),
+                }
+            }
+            None => Value::Null,
+        },
+        ("pg_get_ruledef", _) => text(super::object_functions::rule_definition(&snapshot, object)?),
         ("col_description", [_, column]) => match column.as_integer() {
             Some(column) => text(description(&snapshot, object, Some(PG_CLASS), column)?),
             None => Value::Null,
@@ -486,10 +498,14 @@ fn with_snapshot(name: &str, values: &[Value], first: Option<u32>) -> SqlResult<
     })
 }
 
-fn builtin_function(oid: u32) -> Option<&'static oids::BuiltinFunction> {
-    oids::BUILTIN_FUNCTIONS
-        .iter()
-        .find(|function| function.oid == oid)
+/// The number of the catalog that a description function names.
+fn catalog_named(name: &Value) -> Option<u32> {
+    let name = name.to_text()?;
+    match name.as_str() {
+        "pg_authid" => Some(PG_AUTHID),
+        "pg_largeobject" => Some(PG_LARGEOBJECT),
+        _ => CatalogRelation::every().find(|relation| relation.name() == name).map(CatalogRelation::oid),
+    }
 }
 
 fn routine_arguments(snapshot: &CatalogSnapshot, oid: u32, list: ArgumentList) -> Option<String> {
@@ -498,11 +514,16 @@ fn routine_arguments(snapshot: &CatalogSnapshot, oid: u32, list: ArgumentList) -
             &routine.definition,
             list,
         )),
-        None => builtin_function(oid).map(|function| {
+        None => builtin_functions::with_oid(oid).map(|function| {
+            let last = function.argument_types.len().saturating_sub(1);
             function
                 .argument_types
                 .iter()
-                .map(|&argument| oids::format_type(argument, None))
+                .enumerate()
+                .map(|(at, &argument)| {
+                    let shown = oids::format_type(argument, None);
+                    if function.variadic && at == last { format!("VARIADIC {shown}") } else { shown }
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         }),

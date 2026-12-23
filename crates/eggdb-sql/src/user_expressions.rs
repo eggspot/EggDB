@@ -418,6 +418,13 @@ pub(crate) fn chosen_operator(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> 
             return run(cast, at);
         }
     }
+    if crate::operator_functions::has_symbol(symbol, operands.exprs.len()) {
+        let values: Vec<Value> =
+            operands.exprs.iter().map(|operand| evaluator.eval(operand, None)).collect::<SqlResult<_>>()?;
+        if let Some(answer) = crate::operator_functions::by_symbol(evaluator, symbol, &values) {
+            return answer;
+        }
+    }
     Err(SqlError::new(
         SqlState::UNDEFINED_FUNCTION,
         format!("operator does not exist: {}", operands.written(symbol)),

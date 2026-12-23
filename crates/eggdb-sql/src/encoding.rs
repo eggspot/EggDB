@@ -2807,12 +2807,18 @@ fn encode_row_value(out: &mut Vec<u8>, value: &Value) {
 
 const OID_TAG: u8 = 22;
 const REG_TAG: u8 = 23;
-const REG_KINDS: [crate::pg_catalog::RegKind; 5] = [
+const REG_KINDS: [crate::pg_catalog::RegKind; 11] = [
     crate::pg_catalog::RegKind::Class,
     crate::pg_catalog::RegKind::Type,
     crate::pg_catalog::RegKind::Namespace,
     crate::pg_catalog::RegKind::Role,
     crate::pg_catalog::RegKind::Proc,
+    crate::pg_catalog::RegKind::Procedure,
+    crate::pg_catalog::RegKind::Oper,
+    crate::pg_catalog::RegKind::Operator,
+    crate::pg_catalog::RegKind::Collation,
+    crate::pg_catalog::RegKind::Config,
+    crate::pg_catalog::RegKind::Dictionary,
 ];
 
 fn reg_kind_code(kind: crate::pg_catalog::RegKind) -> u8 {

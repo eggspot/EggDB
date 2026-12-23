@@ -238,6 +238,99 @@ fn listed_texts(value: &Value) -> Vec<String> {
     }
 }
 
+/// The query a value holds, read as `tsquery` reads its input when it is plain text.
+fn query_value(value: &Value) -> SqlResult<TsQuery> {
+    let written = match value {
+        Value::Defined(_) => value.clone(),
+        other => crate::types::parse_input(
+            &other.to_text().unwrap_or_default(),
+            crate::types::SqlType::Defined(crate::types::DefinedType::TSQUERY),
+        )?,
+    };
+    let written = text(&written).unwrap_or_default();
+    Ok(TsQuery::parse_literal(&written).unwrap_or(TsQuery::Empty))
+}
+
+/// The operands of a run of the same operator, left to right; `None` for another query.
+fn operands(query: &TsQuery, all: bool) -> Option<Vec<TsQuery>> {
+    let (left, right) = match (query, all) {
+        (TsQuery::And(left, right), true) | (TsQuery::Or(left, right), false) => (left, right),
+        _ => return None,
+    };
+    let part = |query: &TsQuery| operands(query, all).unwrap_or_else(|| vec![query.clone()]);
+    let mut found = part(left);
+    found.extend(part(right));
+    Some(found)
+}
+
+fn joined(parts: Vec<TsQuery>, all: bool) -> TsQuery {
+    let pair = if all { TsQuery::And } else { TsQuery::Or };
+    parts
+        .into_iter()
+        .filter(|part| *part != TsQuery::Empty)
+        .reduce(|left, right| pair(Box::new(left), Box::new(right)))
+        .unwrap_or(TsQuery::Empty)
+}
+
+/// `parts` without one of each of `removed`; `None` when one is missing.
+fn without_each(mut parts: Vec<TsQuery>, removed: &[TsQuery]) -> Option<Vec<TsQuery>> {
+    for part in removed {
+        let at = parts.iter().position(|found| found == part)?;
+        parts.remove(at);
+    }
+    Some(parts)
+}
+
+fn substituted(query: TsQuery, target: &TsQuery, substitute: &TsQuery) -> TsQuery {
+    if query == *target {
+        return substitute.clone();
+    }
+    for all in [true, false] {
+        let Some(parts) = operands(&query, all) else {
+            continue;
+        };
+        let removed = operands(target, all).unwrap_or_else(|| vec![target.clone()]);
+        let mut replaced = false;
+        let mut kept = parts;
+        while let Some(rest) = without_each(kept.clone(), &removed) {
+            kept = rest;
+            replaced = true;
+        }
+        let mut kept: Vec<TsQuery> =
+            kept.into_iter().map(|part| substituted(part, target, substitute)).collect();
+        if replaced {
+            kept.push(substitute.clone());
+        }
+        return joined(kept, all);
+    }
+    match query {
+        TsQuery::Not(inner) => match substituted(*inner, target, substitute) {
+            TsQuery::Empty => TsQuery::Empty,
+            inner => TsQuery::Not(Box::new(inner)),
+        },
+        TsQuery::Phrase(left, right, distance) => {
+            let sides = (substituted(*left, target, substitute), substituted(*right, target, substitute));
+            match sides {
+                (TsQuery::Empty, side) | (side, TsQuery::Empty) => side,
+                (left, right) => TsQuery::Phrase(Box::new(left), Box::new(right), distance),
+            }
+        }
+        other => other,
+    }
+}
+
+/// `query` with each target of `pairs` replaced by its substitute, one pair after another.
+pub(crate) fn rewritten(query: &Value, pairs: &[(Value, Value)]) -> SqlResult<Value> {
+    let mut found = query_value(query)?;
+    for (target, substitute) in pairs {
+        let target = query_value(target)?;
+        if target != TsQuery::Empty {
+            found = substituted(found, &target, &query_value(substitute)?);
+        }
+    }
+    Ok(crate::text_types::tsquery_value(found.to_string()))
+}
+
 fn vector_function(name: &str, values: &[Value]) -> SqlResult<Value> {
     let wrong = || {
         SqlError::new(
@@ -305,6 +398,48 @@ fn vector_function(name: &str, values: &[Value]) -> SqlResult<Value> {
         }
         _ => return Err(wrong()),
     })
+}
+
+/// The operators that combine and compare text search queries (`&&`, `||`, `!!`, `@>` and
+/// `<@`) and `||` between two vectors; `None` for other operands.
+pub(crate) fn query_operator(symbol: &str, values: &[Value]) -> Option<SqlResult<Value>> {
+    let vector = |value: &Value| match value {
+        Value::Defined(defined) => match defined.as_ref() {
+            crate::types::DefinedValue::TsVector(written) => Some(vector_of(written)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let ("||", [left, right]) = (symbol, values)
+        && let (Some(left), Some(right)) = (vector(left), vector(right))
+    {
+        return Some(Ok(crate::text_types::tsvector_value(left.followed_by(&right).to_string())));
+    }
+    let queries: Vec<TsQuery> = values
+        .iter()
+        .map(|value| match value {
+            Value::Defined(defined) => match defined.as_ref() {
+                crate::types::DefinedValue::TsQuery(written) => Some(query_of(written)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let holds = |outer: &TsQuery, inner: &TsQuery| {
+        let own = outer.terms();
+        inner.terms().iter().all(|(lexeme, _)| own.iter().any(|(held, _)| held == lexeme))
+    };
+    let made = |query: TsQuery| crate::text_types::tsquery_value(query.to_string());
+    let answer = match (symbol, queries.as_slice()) {
+        ("!!", [TsQuery::Empty]) => made(TsQuery::Empty),
+        ("!!", [only]) => made(TsQuery::Not(Box::new(only.clone()))),
+        ("&&" | "||", [TsQuery::Empty, only] | [only, TsQuery::Empty]) => made(only.clone()),
+        ("&&", [left, right]) => made(TsQuery::And(Box::new(left.clone()), Box::new(right.clone()))),
+        ("||", [left, right]) => made(TsQuery::Or(Box::new(left.clone()), Box::new(right.clone()))),
+        ("@>", [outer, inner]) | ("<@", [inner, outer]) => Value::Boolean(holds(outer, inner)),
+        _ => return None,
+    };
+    Some(Ok(answer))
 }
 
 /// The names of the tsvector and tsquery functions `vector_function` answers.

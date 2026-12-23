@@ -2908,7 +2908,13 @@ user must exist as a role with `LOGIN`.
   index's first column, a hash table built once for any other equality, every pair otherwise),
   each table's rows estimated from its own filters; an outer join keeps its place after them. A
   query selecting `*`, or reading a table never analyzed, keeps the written order.
-- Next: `TABLESAMPLE`.
+- Statistics by hand, as `pg_dump --statistics` writes them: `pg_restore_relation_stats` and
+  `pg_restore_attribute_stats` take name and value pairs, warn about a figure they can't use and
+  then answer false, and `pg_clear_relation_stats` and `pg_clear_attribute_stats` forget them. Only
+  a superuser and the table's owner may. EggDB counts a table's pages itself, so `relpages`,
+  `relallvisible` and `relallfrozen` are accepted and change nothing. `eggdb export
+  --with-statistics` writes these calls into a dump.
+- `pg_mcv_list_items(stxdmcv)` lists the combinations an extended statistics object found.
 
 ## Partitioned tables
 A table can be split into partitions by range, list or hash, as PostgreSQL does:
@@ -3092,7 +3098,9 @@ In the PostgreSQL dialect (D152), as PostgreSQL's manual describes them:
   domain's default fills a column that has none of its own. `ALTER DOMAIN` takes `SET DEFAULT`,
   `DROP DEFAULT`, `SET NOT NULL`, `DROP NOT NULL`, `ADD CONSTRAINT ... [NOT VALID]` (existing
   columns are checked unless `NOT VALID`), `VALIDATE CONSTRAINT`, `DROP CONSTRAINT [IF EXISTS]`,
-  `RENAME CONSTRAINT`, `RENAME TO` and `SET SCHEMA`. A domain may be over another domain.
+  `RENAME CONSTRAINT`, `RENAME TO` and `SET SCHEMA`. A domain may be over another domain. A check
+  may call your own `IMMUTABLE` functions, whose `DROP` is then `2BP01` without `CASCADE`; a cast to
+  such a domain is checked when its statement ends, before anything is kept.
 - `DROP TYPE` / `DROP DOMAIN [IF EXISTS] name, ... [CASCADE]`: a type used by a column or by
   another type is `2BP01`; `CASCADE` drops the columns that use it. `ALTER TYPE ... RENAME TO`,
   `SET SCHEMA` and `OWNER TO` work on every kind.
@@ -5409,6 +5417,27 @@ statistics in `pg_stats_ext` and `pg_stats_ext_exprs`, and the rest of PostgreSQ
 there too: `pg_amop`, `pg_amproc`, `pg_opfamily`, `pg_statistic`, `pg_statistic_ext_data`,
 `pg_default_acl`, `pg_init_privs`, `pg_parameter_acl`, `pg_shdepend`, `pg_shseclabel`,
 `pg_replication_origin`, `pg_subscription_rel` and `pg_transform`.
+
+**Operators, functions and objects by name and number.** `pg_operator` and `pg_proc` list every
+built-in operator and function of PostgreSQL 18 with its own number, and `OPERATOR(pg_catalog.op)`
+and the function under an operator (`int4pl(1, 2)`) work for the ones EggDB computes.
+`regproc`, `regprocedure`, `regoper`, `regoperator`, `regtype`, `regrole`, `regconfig`,
+`regdictionary`, `regcollation` and `regnamespace` read and write names.
+`pg_describe_object`, `pg_identify_object`, `pg_identify_object_as_address`,
+`pg_get_object_address`, `pg_get_acl`, `pg_get_ruledef`, `pg_get_function_sqlbody` and their like
+answer for every kind of object, and the `has_*_privilege` functions for every kind that has
+privileges.
+
+**Tables as XML.** `table_to_xml`, `query_to_xml`, `cursor_to_xml`, `schema_to_xml` and
+`database_to_xml` write rows as PostgreSQL does (`nulls`, `tableforest`, `targetns`), the
+`_to_xmlschema` forms describe them in XML Schema, and `_to_xml_and_xmlschema` write both. The
+query only reads. They run inside a statement, not in a default, a check or an index.
+
+**Files of the server's machine.** `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir` and
+`pg_stat_file` need a superuser or `pg_read_server_files`, and a session that may read files: the
+command line's may, a server's may not (`0A000`). EggDB keeps its log and its write-ahead log in the
+database file, so `pg_ls_waldir`, `pg_ls_logdir` and the others that list PostgreSQL's own
+directories have no rows, and `pg_rotate_logfile` answers false.
 
 **Extensions.** `CREATE EXTENSION` records a built-in extension, whose types and functions every
 database has already, or runs the script of one that EggDB brings; `pg_available_extensions` lists

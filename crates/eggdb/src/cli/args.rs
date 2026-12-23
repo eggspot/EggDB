@@ -462,7 +462,7 @@ impl CommandName {
             OptionName::ParquetCompression => self == Self::Export,
             OptionName::Dbf | OptionName::Copybook | OptionName::Ebcdic => self == Self::Import,
             OptionName::Iceberg => matches!(self, Self::Import | Self::Export),
-            OptionName::SqlDump | OptionName::WholeDump => self == Self::Export,
+            OptionName::SqlDump | OptionName::WholeDump | OptionName::WithStatistics => self == Self::Export,
             OptionName::OnConflict
             | OptionName::Csv
             | OptionName::Header
@@ -725,6 +725,7 @@ enum OptionName {
     Arrow,
     SqlDump,
     WholeDump,
+    WithStatistics,
     LockDays,
     ForRelease,
     ArchiveChanges,
@@ -938,6 +939,7 @@ impl OptionName {
             b"arrow" => Self::Arrow,
             b"sql" => Self::SqlDump,
             b"dump" => Self::WholeDump,
+            b"with-statistics" => Self::WithStatistics,
             b"table" => Self::Table,
             b"header" => Self::Header,
             b"delimiter" => Self::Delimiter,
@@ -1001,6 +1003,7 @@ impl OptionName {
                 | Self::Roles
                 | Self::Header
                 | Self::WholeDump
+                | Self::WithStatistics
                 | Self::KeepNulls
                 | Self::Unicode
                 | Self::Native
@@ -1183,6 +1186,7 @@ pub(crate) struct CsvOptions {
     pub(crate) arrow: Option<PathBuf>,
     pub(crate) sql_dump: Option<eggdb_sql::Dialect>,
     pub(crate) whole_dump: bool,
+    pub(crate) with_statistics: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2529,6 +2533,7 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             }
             OptionName::Header => request.csv.header = true,
             OptionName::WholeDump => request.csv.whole_dump = true,
+            OptionName::WithStatistics => request.csv.with_statistics = true,
             OptionName::KeepNulls => request.csv.keep_nulls = true,
             OptionName::Unicode => request.csv.unicode = true,
             OptionName::Native => request.csv.native = true,
@@ -3290,6 +3295,9 @@ fn parse_collection_name(option: Option<&str>, value: &OsStr) -> Result<String, 
 
 fn check_csv_options(request: &Request) -> Result<(), String> {
     let csv = &request.csv;
+    if csv.with_statistics && !csv.whole_dump && csv.sql_dump != Some(eggdb_sql::Dialect::PostgreSql) {
+        return Err("--with-statistics goes with --sql postgresql or --dump".to_owned());
+    }
     if csv.whole_dump {
         if csv.sql_dump.is_some()
             || csv.parquet.is_some()

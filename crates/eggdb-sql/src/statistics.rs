@@ -13,6 +13,46 @@ const RECORD_VERSION: u8 = 1;
 const RECORD_WITH_COLUMNS: u8 = 2;
 const RECORD_WITH_ELEMENTS: u8 = 3;
 
+/// The row count of a table that has figures for its columns only.
+const UNKNOWN_ROWS: u64 = u64::MAX;
+
+/// A change to a table's statistics that a function asked for.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StatisticsChange {
+    /// `None` forgets the count.
+    Rows { table: String, rows: Option<u64> },
+    Column {
+        table: String,
+        statistics: Box<ColumnStatistics>,
+    },
+    Forget { table: String, column: String },
+}
+
+impl StatisticsChange {
+    pub(crate) fn apply(&self, writer: &mut dyn KeyValueWrite) -> SqlResult<()> {
+        let (Self::Rows { table, .. } | Self::Column { table, .. } | Self::Forget { table, .. }) = self;
+        let key = statistics_key(table);
+        let (mut rows, mut columns) = match writer.get(&key)? {
+            Some(bytes) => (decode(&bytes)?, decode_columns(&bytes)?),
+            None => (UNKNOWN_ROWS, Vec::new()),
+        };
+        match self {
+            Self::Rows { rows: given, .. } => rows = given.unwrap_or(UNKNOWN_ROWS),
+            Self::Column { statistics, .. } => {
+                match columns.iter_mut().find(|known| known.column == statistics.column) {
+                    Some(known) => known.clone_from(statistics),
+                    None => columns.push((**statistics).clone()),
+                }
+            }
+            Self::Forget { column, .. } => columns.retain(|known| known.column != *column),
+        }
+        if rows == UNKNOWN_ROWS && columns.is_empty() {
+            return writer.delete(&key).map(drop);
+        }
+        writer.put(&key, &encode(rows, &columns))
+    }
+}
+
 fn statistics_key(table: &str) -> Vec<u8> {
     let mut key = NAMESPACE.to_vec();
     key.push(STATISTICS_SPACE);
@@ -168,7 +208,9 @@ pub(crate) fn every_row_count(reader: &dyn KeyValueRead) -> SqlResult<HashMap<St
                 .and_then(|table| Ok((table.to_owned(), decode(value)?)));
             match decoded {
                 Ok((table, rows)) => {
-                    counts.insert(table, rows);
+                    if rows != UNKNOWN_ROWS {
+                        counts.insert(table, rows);
+                    }
                     Ok(true)
                 }
                 Err(error) => {

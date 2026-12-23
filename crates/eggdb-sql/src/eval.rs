@@ -1191,6 +1191,12 @@ impl Evaluator<'_> {
             BinaryOperator::JsonContains | BinaryOperator::JsonContainedIn => {
                 let (left, right) = self.pair(left, right)?;
                 let contains = operator == BinaryOperator::JsonContains;
+                if matches!(left, Value::Defined(_))
+                    && let Some(result) =
+                        crate::text_search::query_operator(operator.symbol(), &[left.clone(), right.clone()])
+                {
+                    return result;
+                }
                 if let Some(result) = crate::ltree::containment(contains, &left, &right) {
                     return result;
                 }
@@ -1307,6 +1313,14 @@ impl Evaluator<'_> {
             return joined.map(Concatenated::scalar);
         }
         if let Some(joined) = crate::bit_strings::concatenated(&left_operand.value, &right_operand.value) {
+            return joined.map(Concatenated::scalar);
+        }
+        if matches!(left_operand.value, Value::Defined(_))
+            && let Some(joined) = crate::text_search::query_operator(
+                BinaryOperator::Concat.symbol(),
+                &[left_operand.value.clone(), right_operand.value.clone()],
+            )
+        {
             return joined.map(Concatenated::scalar);
         }
         if let Some(joined) = crate::ltree::concatenated(&left_operand.value, &right_operand.value) {
@@ -1714,6 +1728,9 @@ impl Evaluator<'_> {
             "array_all" => return crate::arrays::quantified(self, arguments, true),
             "collate" => return crate::string_functions::collated(self, arguments),
             "pg_typeof" => return self.pg_typeof(arguments),
+            name if crate::query_functions::is_function(name) => {
+                return crate::query_functions::evaluate(self, name, arguments);
+            }
             name if crate::sql_json::SCALAR_POPULATE.contains(&name) => {
                 return crate::sql_json::populate_scalar(self, name, arguments);
             }
@@ -1727,7 +1744,10 @@ impl Evaluator<'_> {
                 return crate::user_aggregates::fold(self, &self.arguments(arguments)?);
             }
             crate::pg_objects::USER_OPERATOR | crate::pg_objects::USER_PREFIX_OPERATOR => {
-                return Err(crate::pg_objects::missing_operator(arguments));
+                let (Some(symbol), Some(operands)) = (arguments.first(), arguments.get(1..)) else {
+                    return Err(crate::pg_objects::missing_operator(arguments));
+                };
+                return crate::operator_functions::run_looked_up(symbol, self, &self.arguments(operands)?);
             }
             crate::pg_objects::USER_CAST => return crate::pg_objects::user_cast(self, arguments),
             crate::user_expressions::OPERATOR_CHOICE => {
@@ -1908,13 +1928,15 @@ impl Evaluator<'_> {
         if let Some(result) = crate::ranges::function(name, &values) {
             return result;
         }
-        if let Some(result) = crate::network_types::range_operator(name, &values) {
-            return result;
+        if let Some(symbol) = crate::ranges::symbol_of(name) {
+            if name == crate::geometric_types::SAME_FUNCTION && values.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            if let Some(result) = crate::operator_functions::of_types(symbol, &values) {
+                return result;
+            }
         }
         if let Some(result) = crate::bit_strings::operator(name, &values) {
-            return result;
-        }
-        if let Some(result) = crate::geometric_types::operator(name, &values) {
             return result;
         }
         if let Some(result) = crate::contrib_types::function(name, &values) {
@@ -2182,6 +2204,12 @@ impl Evaluator<'_> {
             },
             _ => match (crate::ranges::constructor(name), self.correlation) {
                 (Some(oid), _) => crate::ranges::construct_from_values(oid, &values),
+                (None, _) if crate::type_functions::is_function(name) => {
+                    crate::type_functions::call(self, name, &values).unwrap_or_else(|| Err(unknown()))
+                }
+                (None, _) if crate::operator_functions::is_function(name) => {
+                    crate::operator_functions::call(self, name, &values).unwrap_or_else(|| Err(unknown()))
+                }
                 (None, Some(correlation)) if crate::set_returning::named(name).is_none() => {
                     correlation.call_routine(
                         name,
@@ -2204,6 +2232,7 @@ pub(crate) fn is_builtin_function(name: &str) -> bool {
         || crate::advisory_locks::application_function_type(&name).is_some()
         || crate::set_returning::named(&name).is_some()
         || crate::server_functions::named(&name).is_some()
+        || crate::query_functions::is_function(&name)
     {
         return true;
     }
@@ -3007,6 +3036,11 @@ pub(crate) fn arithmetic(
         return result;
     }
     if let Some(result) = crate::ranges::multiranges::arithmetic(operator, left, right) {
+        return result;
+    }
+    if (matches!(left, Value::Defined(_)) || matches!(right, Value::Defined(_)))
+        && let Some(result) = crate::network_types::by_symbol(operator.symbol(), &[left.clone(), right.clone()])
+    {
         return result;
     }
     refuse_infinite_date_without_infinities(left)?;

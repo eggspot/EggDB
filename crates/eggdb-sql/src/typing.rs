@@ -57,6 +57,10 @@ fn arithmetic_type(
     if let Some(sql_type) = crate::geometric_types::arithmetic_type(operator, left_type, right_type) {
         return Some(sql_type);
     }
+    let is_address = |sql_type: SqlType| sql_type.defined().and_then(crate::network_types::kind_of).is_some();
+    if is_address(left_type) || is_address(right_type) {
+        return crate::operator_functions::symbol_type(operator.symbol(), &[Some(left_type), Some(right_type)]);
+    }
     if crate::ranges::multiranges::is_multirange_type(left_type)
         && left_type == right_type
         && matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply)
@@ -337,6 +341,44 @@ fn defined_function_type(
     crate::ranges::function_type(name, first(), second)
 }
 
+/// The type of an operator the grammar writes as a call.
+fn operator_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<SqlType> {
+    let types = |operands: &[Expr]| -> Vec<Option<SqlType>> {
+        operands
+            .iter()
+            .map(|operand| static_type(operand, scope).filter(|_| !is_untyped_literal(operand)))
+            .collect()
+    };
+    if name == crate::pg_objects::USER_OPERATOR || name == crate::pg_objects::USER_PREFIX_OPERATOR {
+        let ExprKind::Literal(Literal::String(symbol)) = &arguments.first()?.kind else {
+            return None;
+        };
+        return crate::operator_functions::symbol_type(symbol, &types(arguments.get(1..)?));
+    }
+    let symbol = crate::ranges::symbol_of(name)?;
+    let operands = types(arguments);
+    if !operands.iter().any(|operand| matches!(operand, Some(SqlType::Defined(_)))) {
+        return None;
+    }
+    crate::operator_functions::symbol_type(symbol, &operands)
+}
+
+/// The type of a call to a function PostgreSQL's catalog keeps for a type or an operator.
+fn catalog_function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<SqlType> {
+    let of_type = crate::type_functions::is_function(name);
+    if !of_type && !crate::operator_functions::is_function(name) {
+        return None;
+    }
+    let operands: Vec<Option<SqlType>> = arguments
+        .iter()
+        .map(|argument| static_type(argument, scope).filter(|_| !is_untyped_literal(argument)))
+        .collect();
+    match of_type {
+        true => crate::type_functions::result_type(name, &operands),
+        false => crate::operator_functions::result_type(name, &operands),
+    }
+}
+
 fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<SqlType> {
     if name == crate::pg_objects::USER_CAST {
         return arguments.get(2).and_then(|cast| static_type(cast, scope));
@@ -350,6 +392,9 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
             .into_iter()
             .all(|operand| static_type(operand, scope).is_some_and(|own| !matches!(own, SqlType::Defined(_))));
         return built_in.then(|| static_type(original, scope)).flatten();
+    }
+    if let Some(sql_type) = operator_type(name, arguments, scope) {
+        return Some(sql_type);
     }
     if name == crate::bit_strings::FIT_FUNCTION {
         return Some(crate::bit_strings::fitted_type(arguments));
@@ -375,6 +420,12 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     }
     if name == crate::oracle_collections::IS_A_SET || name == crate::oracle_collections::IS_EMPTY {
         return Some(SqlType::Boolean);
+    }
+    if name == crate::sql_json::POPULATE_VALID {
+        return Some(SqlType::Boolean);
+    }
+    if let Some(sql_type) = crate::query_functions::result_type(name) {
+        return Some(sql_type);
     }
     if let Some(sql_type) = crate::xml_functions::result_type(name) {
         return Some(sql_type);
@@ -624,6 +675,14 @@ fn concatenation_type(left: &Expr, right: &Expr, scope: Scope<'_>) -> SqlType {
     if left_type.is_some_and(crate::bit_strings::is_bit_type) && right_type.is_some_and(crate::bit_strings::is_bit_type) {
         return SqlType::Defined(crate::types::DefinedType::VARBIT);
     }
+    for searched in [crate::types::DefinedType::TSVECTOR, crate::types::DefinedType::TSQUERY] {
+        let searched = Some(SqlType::Defined(searched));
+        if left_type == searched && right_type.is_none_or(|_| right_type == searched)
+            || right_type == searched && left_type.is_none()
+        {
+            return searched.unwrap_or(SqlType::Text);
+        }
+    }
     let hstore = crate::hstore_functions::is_hstore_type;
     if (hstore(left_type) && (hstore(right_type) || is_untyped_literal(right)))
         || (hstore(right_type) && (hstore(left_type) || is_untyped_literal(left)))
@@ -846,7 +905,9 @@ pub(crate) fn static_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
                 .all(|result| static_type(result, scope) == Some(first_type))
                 .then_some(first_type)
         }
-        ExprKind::Function { name, arguments } => function_type(name, arguments, scope),
+        ExprKind::Function { name, arguments } => {
+            function_type(name, arguments, scope).or_else(|| catalog_function_type(name, arguments, scope))
+        }
         ExprKind::OracleFunction { name, arguments } => oracle_function_type(name, arguments),
         ExprKind::SqliteFunction { .. } => None,
         ExprKind::SqlServerFunction {
