@@ -2,9 +2,10 @@ use crate::ast::{Expr, ExprKind, GenerationSpec};
 use crate::dialect::Dialect;
 use crate::encoding::{GeneratedColumn, TableDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::eval::{Evaluator, Scope, Source};
+use crate::eval::{Scope, Source};
 use crate::lexer::{TokenKind, tokenize_in};
 use crate::parser::Parser;
+use crate::store::KeyValueRead;
 use crate::types::{SqlType, Value};
 
 const SQLSERVER_SESSION_VARIABLES: &[&str] = &[
@@ -106,18 +107,23 @@ impl Generator {
         Ok(Some(Self { steps }))
     }
 
-    pub(crate) fn fill(&self, table: &TableDefinition, row: &mut [Value]) -> SqlResult<()> {
+    pub(crate) fn fill(
+        &self,
+        reader: &dyn KeyValueRead,
+        table: &TableDefinition,
+        row: &mut [Value],
+    ) -> SqlResult<()> {
         let rule = crate::execute::assignment_rule;
         for (column, expr, dialect) in &self.steps {
             let Some(definition) = table.columns.get(*column) else {
                 continue;
             };
-            let evaluated = Evaluator {
-                scope: table_scope(table),
-                row: &*row,
-                correlation: None,
-            }
-            .eval(expr, Some(definition.sql_type))?;
+            let evaluated = crate::stored_expressions::evaluate(
+                reader,
+                table_scope(table),
+                row,
+                |evaluator| evaluator.eval(expr, Some(definition.sql_type)),
+            )?;
             let value = rule(*dialect)(evaluated, definition)?;
             if let Some(slot) = row.get_mut(*column) {
                 *slot = value;
@@ -144,6 +150,46 @@ fn ordered(mut pending: Vec<PendingStep>) -> Option<Vec<(usize, Expr, Dialect)>>
 }
 
 pub(crate) fn define(
+    reader: &dyn KeyValueRead,
+    table: &mut TableDefinition,
+    specs: &[(usize, &GenerationSpec)],
+    dialect: Dialect,
+) -> SqlResult<()> {
+    let written: Vec<(usize, GenerationSpec)> = specs
+        .iter()
+        .map(|&(column, spec)| Ok((column, settled_spec(reader, table, spec, dialect)?)))
+        .collect::<SqlResult<_>>()?;
+    let settled: Vec<(usize, &GenerationSpec)> =
+        written.iter().map(|(column, spec)| (*column, spec)).collect();
+    define_settled(table, &settled, dialect)
+}
+
+fn settled_spec(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    spec: &GenerationSpec,
+    dialect: Dialect,
+) -> SqlResult<GenerationSpec> {
+    let mut spec = spec.clone();
+    if spec.dialect.unwrap_or(dialect) != Dialect::PostgreSql {
+        return Ok(spec);
+    }
+    let found = crate::stored_expressions::settled(
+        reader,
+        table,
+        &spec.expr,
+        &spec.text,
+        crate::stored_expressions::KeptBy::GeneratedColumn,
+    )
+    .map_err(|error| error.at_if_unplaced(spec.position))?;
+    if let Some(found) = found {
+        spec.text = found.text;
+        spec.expr = found.shape;
+    }
+    Ok(spec)
+}
+
+fn define_settled(
     table: &mut TableDefinition,
     specs: &[(usize, &GenerationSpec)],
     dialect: Dialect,
@@ -260,13 +306,18 @@ fn check_expression(
     Ok(())
 }
 
+/// Refuses a user's functions in the generated columns of the dialects other than PostgreSQL's,
+/// where [`define`] settles them.
 pub(crate) fn refuse_routine_calls(
-    reader: &dyn crate::store::KeyValueRead,
+    reader: &dyn KeyValueRead,
     tables: &mut crate::execute::TableCache,
     table: &TableDefinition,
     specs: &[(usize, &GenerationSpec)],
     dialect: Dialect,
 ) -> SqlResult<()> {
+    if dialect == Dialect::PostgreSql {
+        return Ok(());
+    }
     for &(column, spec) in specs {
         let mut names = Vec::new();
         called_names(&spec.expr, &mut names);

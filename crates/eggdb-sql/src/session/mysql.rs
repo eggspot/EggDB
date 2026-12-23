@@ -137,7 +137,7 @@ fn create_statement(table: &TableSchema, constraints: &[String]) -> String {
             .collect();
         lines.push(format!("  PRIMARY KEY ({})", key.join(",")));
     }
-    for index in &table.indexes {
+    for index in table.indexes.iter().filter(|index| !index.primary) {
         let columns: Vec<String> = index
             .columns
             .iter()

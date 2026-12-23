@@ -6,6 +6,7 @@ use crate::encoding::{
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{self, TableCache};
+use crate::index_expressions::Deferral;
 use crate::session::QueryResult;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use std::collections::{BTreeMap, HashSet, VecDeque};
@@ -605,6 +606,7 @@ pub(crate) fn inherited_check(check: &CheckConstraint, position: usize) -> Const
         no_inherit: false,
         nulls_not_distinct: false,
         included: Vec::new(),
+        deferral: Deferral::default(),
     }
 }
 

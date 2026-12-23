@@ -891,10 +891,21 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     .done()
             })
             .collect(),
-        MonitoringRelation::Operator => snapshot
-            .user_operators
-            .iter()
+        MonitoringRelation::Operator => super::operators::builtin()
             .map(|operator| {
+                row()
+                    .set("oid", Value::Oid(operator.oid))
+                    .set("oprname", Value::Text(operator.name.to_owned()))
+                    .set("oprnamespace", Value::Oid(oids::PG_CATALOG))
+                    .set("oprowner", Value::Oid(oids::SESSION_USER))
+                    .set("oprkind", Value::Text("b".to_owned()))
+                    .set("oprleft", Value::Oid(operator.left))
+                    .set("oprright", Value::Oid(operator.right))
+                    .set("oprresult", Value::Oid(operator.result))
+                    .set("oprcode", Value::Oid(0))
+                    .done()
+            })
+            .chain(snapshot.user_operators.iter().map(|operator| {
                 row()
                     .set(
                         "oid",
@@ -912,7 +923,7 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     .set("oprresult", Value::Oid(0))
                     .set("oprcode", Value::Oid(0))
                     .done()
-            })
+            }))
             .collect(),
         MonitoringRelation::TsParser => vec![
             row()

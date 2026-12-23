@@ -1,6 +1,7 @@
 use crate::ast::ReferentialAction;
 use crate::datetime;
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::Deferral;
 use crate::interval::{Interval, IntervalFields};
 use crate::numeric::Numeric;
 use crate::type_affinity::TypeAffinity;
@@ -80,6 +81,9 @@ const COMPUTED_EXPRESSIONS: u8 = 1;
 const COMPUTED_PREDICATE: u8 = 2;
 const COMPUTED_INCLUDED: u8 = 4;
 const COMPUTED_OPERATORS: u8 = 8;
+const COMPUTED_DEFERRABLE: u8 = 16;
+const COMPUTED_INITIALLY_DEFERRED: u8 = 32;
+const COMPUTED_PRIMARY: u8 = 64;
 const SEQUENCE_SPACE: u8 = 0x05;
 const REFERENCE_SPACE: u8 = 0x06;
 const NO_PRECISION: u8 = 0xFF;
@@ -1086,6 +1090,12 @@ impl TableDefinition {
         for status in &self.constraint_statuses {
             put_bytes(out, status.name.as_bytes());
             out.push(status.flags());
+            if !status.delete_places.is_empty() {
+                put_varint(out, status.delete_places.len() as u64);
+                for &place in &status.delete_places {
+                    put_varint(out, place as u64);
+                }
+            }
         }
     }
 
@@ -1856,7 +1866,11 @@ fn decode_options(
         }
         if flags & INDEX_COMPUTED != 0 {
             index.computed = decode_computed(reader, index.columns.len(), column_count)?;
-            if index.unique && index.is_exclusion() {
+            let constraint = index.is_exclusion() || (index.unique && !without_constraint);
+            if (index.unique && index.is_exclusion())
+                || (index.computed.deferral.is_deferrable() && !constraint)
+                || (index.computed.primary && (!index.unique || without_constraint || !index.is_over_columns()))
+            {
                 return Err(reader.damaged());
             }
         }
@@ -1905,7 +1919,10 @@ fn encode_computed(out: &mut Vec<u8>, computed: &crate::index_expressions::Compu
         part(!computed.expressions.is_empty(), COMPUTED_EXPRESSIONS)
             | part(computed.predicate.is_some(), COMPUTED_PREDICATE)
             | part(!computed.included.is_empty(), COMPUTED_INCLUDED)
-            | part(!computed.operators.is_empty(), COMPUTED_OPERATORS),
+            | part(!computed.operators.is_empty(), COMPUTED_OPERATORS)
+            | part(computed.deferral.is_deferrable(), COMPUTED_DEFERRABLE)
+            | part(computed.deferral == Deferral::InitiallyDeferred, COMPUTED_INITIALLY_DEFERRED)
+            | part(computed.primary, COMPUTED_PRIMARY),
     );
     for expression in &computed.expressions {
         match expression {
@@ -1937,9 +1954,23 @@ fn decode_computed(
 ) -> SqlResult<crate::index_expressions::Computed> {
     let mut computed = crate::index_expressions::Computed::default();
     let parts = reader.byte()?;
-    if parts == 0 || parts & !(COMPUTED_EXPRESSIONS | COMPUTED_PREDICATE | COMPUTED_INCLUDED | COMPUTED_OPERATORS) != 0 {
+    let known = COMPUTED_EXPRESSIONS
+        | COMPUTED_PREDICATE
+        | COMPUTED_INCLUDED
+        | COMPUTED_OPERATORS
+        | COMPUTED_DEFERRABLE
+        | COMPUTED_INITIALLY_DEFERRED
+        | COMPUTED_PRIMARY;
+    if parts == 0 || parts & !known != 0 {
         return Err(reader.damaged());
     }
+    computed.deferral = match (parts & COMPUTED_DEFERRABLE != 0, parts & COMPUTED_INITIALLY_DEFERRED != 0) {
+        (false, false) => Deferral::NotDeferrable,
+        (true, false) => Deferral::InitiallyImmediate,
+        (true, true) => Deferral::InitiallyDeferred,
+        (false, true) => return Err(reader.damaged()),
+    };
+    computed.primary = parts & COMPUTED_PRIMARY != 0;
     if parts & COMPUTED_EXPRESSIONS != 0 {
         for _ in 0..width {
             computed.expressions.push(match reader.byte()? {

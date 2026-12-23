@@ -458,7 +458,7 @@ pub(crate) fn create_table(
         .filter_map(|(index, definition)| definition.generated.as_ref().map(|spec| (index, spec)))
         .collect();
     if !generated.is_empty() {
-        crate::generated_columns::define(&mut table, &generated, dialect)?;
+        crate::generated_columns::define(&*writer, &mut table, &generated, dialect)?;
         crate::generated_columns::refuse_routine_calls(
             &*writer, tables, &table, &generated, dialect,
         )?;
@@ -473,6 +473,7 @@ pub(crate) fn create_table(
         if others.is_none() {
             others = Some(indexes::every_table(writer)?);
         }
+        let spec = crate::stored_expressions::settled_index(&*writer, &table, &spec)?;
         let orders = crate::operator_classes::orders_for(&*writer, &table, &spec, dialect)?;
         indexes::define_index(
             others.as_deref().unwrap_or(&[]),
@@ -505,7 +506,7 @@ pub(crate) fn create_table(
     for spec in specs {
         match &spec.kind {
             ConstraintKind::Check { expr, text } => {
-                constraints::define_check(&mut table, spec, expr, text, dialect)?;
+                constraints::define_check(&*writer, &mut table, spec, expr, text, dialect)?;
             }
             ConstraintKind::ForeignKey(key) => foreign_keys.push((spec, key)),
             ConstraintKind::PrimaryKey(_) | ConstraintKind::Unique(_) | ConstraintKind::Exclude(_) => {}
@@ -1822,6 +1823,9 @@ pub(crate) fn insert_rows(
         )?),
         None => None,
     };
+    if dialect == Dialect::PostgreSql && !matches!(insert.on_duplicate, OnDuplicate::Fail) {
+        ConflictArbiter::refuse_deferrable(arbiter, &table)?;
+    }
     if updates.is_some() && arbiter.is_some_and(|arbiter| arbiter.exclusion_of(&table).is_some()) {
         return Err(SqlError::new(
             SqlState::WRONG_OBJECT_TYPE,
@@ -2410,8 +2414,13 @@ impl ConflictArbiter {
         if expressions.is_empty() && !primary_key.is_empty() && primary_key == columns {
             return Ok(Self::PrimaryKey);
         }
-        let expressions: Vec<Expr> = expressions.iter().cloned().map(without_places).collect();
-        let predicate = predicate.cloned().map(without_places);
+        let as_stored = |mut expr: Expr| {
+            crate::stored_expressions::name_calls_as_stored(&mut expr);
+            crate::stored_expressions::name_unmarked_calls_as_stored(&mut expr);
+            without_places(expr)
+        };
+        let expressions: Vec<Expr> = expressions.iter().cloned().map(as_stored).collect();
+        let predicate = predicate.cloned().map(as_stored);
         let covers = |index: &crate::encoding::IndexDefinition| {
             let mut indexed: Vec<usize> = index.plain_columns().map(|(_, column)| column).collect();
             indexed.sort_unstable();
@@ -2464,12 +2473,37 @@ impl ConflictArbiter {
         }
     }
 
+    /// Refuses to look for conflicts in an index whose rows may be in conflict for a while.
+    fn refuse_deferrable(arbiter: Option<Self>, table: &TableDefinition) -> SqlResult<()> {
+        let looked_in = match arbiter {
+            Some(Self::PrimaryKey) => return Ok(()),
+            Some(Self::UniqueIndex(position)) => table.indexes.get(position..=position).unwrap_or_default(),
+            None => table.indexes.as_slice(),
+        };
+        if looked_in.iter().all(crate::encoding::IndexDefinition::is_immediate) {
+            return Ok(());
+        }
+        Err(SqlError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters",
+        ))
+    }
+
     fn decides(self, conflict: &Conflict) -> bool {
         match self {
             Self::PrimaryKey => conflict.index.is_none(),
             Self::UniqueIndex(position) => conflict.index == Some(position),
         }
     }
+}
+
+/// The index of the exclusion constraint `target` names in the partitioned `table`: each partition
+/// looks in its own one.
+pub(crate) fn exclusion_arbiter(table: &TableDefinition, target: &ConflictTarget) -> SqlResult<Option<u32>> {
+    let ConflictTarget::Constraint(name) = target else {
+        return Ok(None);
+    };
+    Ok(ConflictArbiter::named(table, name)?.exclusion_of(table).map(|index| index.id))
 }
 
 pub(crate) fn routed_conflict_target(
@@ -2480,11 +2514,6 @@ pub(crate) fn routed_conflict_target(
         return Ok(target.clone());
     };
     let arbiter = ConflictArbiter::named(table, name)?;
-    if arbiter.exclusion_of(table).is_some() {
-        return Err(SqlError::not_supported("ON CONFLICT ON CONSTRAINT with an exclusion constraint of a partitioned table")
-            .with_hint("Leave the constraint out: ON CONFLICT DO NOTHING.")
-            .at(name.position));
-    }
     let columns = match arbiter {
         ConflictArbiter::PrimaryKey => table.primary_key.clone(),
         ConflictArbiter::UniqueIndex(position) => table
@@ -2854,7 +2883,7 @@ impl<'a> StoredRows<'a> {
             return Ok(UpsertOutcome::Skipped);
         }
         if let Some(checks) = self.checks {
-            checks.generate(table, &mut combined)?;
+            checks.generate(&*writer, table, &mut combined)?;
         }
         if combined == existing {
             if let Some((firing, tables)) = firing {
@@ -2873,7 +2902,7 @@ impl<'a> StoredRows<'a> {
         }
         check_not_null(table, &combined)?;
         if let Some(checks) = self.checks {
-            checks.check(table, &combined)?;
+            checks.check(&*writer, table, &combined)?;
         }
         if self.track || !table.foreign_keys.is_empty() {
             self.changes.push(RowChange {
@@ -2947,11 +2976,11 @@ impl<'a> StoredRows<'a> {
             self.fill_auto_increment(writer, row)?;
         }
         if let Some(checks) = self.checks {
-            checks.generate(table, row)?;
+            checks.generate(&*writer, table, row)?;
         }
         check_not_null(table, row)?;
         if let Some(checks) = self.checks {
-            checks.check(table, row)?;
+            checks.check(&*writer, table, row)?;
         }
         self.encoded.clear();
         encode_row_into(&mut self.encoded, row);
@@ -5562,8 +5591,8 @@ pub(crate) fn update_rows(
                 };
             }
             crate::on_update_timestamps::stamp(&table, &old_row, &mut new_row, &targets)?;
-            checks.generate(&table, &mut new_row)?;
-            match settle_row_constraints(&table, &checks, &mut new_row, resolution, may_move) {
+            checks.generate(&*writer, &table, &mut new_row)?;
+            match settle_row_constraints(&*writer, &table, &checks, &mut new_row, resolution, may_move) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) if stops_keeping_changes(resolution, &error) => {
@@ -5595,8 +5624,8 @@ pub(crate) fn update_rows(
             {
                 continue;
             }
-            checks.generate(&table, &mut new_row)?;
-            match settle_row_constraints(&table, &checks, &mut new_row, resolution, may_move) {
+            checks.generate(&*writer, &table, &mut new_row)?;
+            match settle_row_constraints(&*writer, &table, &checks, &mut new_row, resolution, may_move) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) if stops_keeping_changes(resolution, &error) => {

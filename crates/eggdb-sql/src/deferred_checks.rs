@@ -1,4 +1,7 @@
+use crate::encoding::{IndexDefinition, TableDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::Deferral;
+use crate::store::KeyValueRead;
 use crate::triggers::StatementTriggerCall;
 use crate::types::Value;
 use std::cell::RefCell;
@@ -19,6 +22,13 @@ pub(crate) enum PendingCheck {
         constraint: String,
         values: Vec<Value>,
     },
+    /// A row that met another one in the index of a deferrable unique or exclusion constraint.
+    Unique {
+        table: String,
+        index: u32,
+        constraint: String,
+        row_key: Vec<u8>,
+    },
     Trigger(Box<StatementTriggerCall>),
 }
 
@@ -29,9 +39,9 @@ impl PendingCheck {
 
     pub(crate) fn constraint(&self) -> &str {
         match self {
-            Self::ParentOfChild { constraint, .. } | Self::ChildrenOfParent { constraint, .. } => {
-                constraint
-            }
+            Self::ParentOfChild { constraint, .. }
+            | Self::ChildrenOfParent { constraint, .. }
+            | Self::Unique { constraint, .. } => constraint,
             Self::Trigger(call) => &call.trigger.name,
         }
     }
@@ -91,6 +101,7 @@ impl DeferredState {
             .iter()
             .filter_map(|check| match check {
                 PendingCheck::Trigger(call) => Some(call.table.to_string()),
+                PendingCheck::Unique { table, .. } => Some(table.clone()),
                 PendingCheck::ParentOfChild { .. } | PendingCheck::ChildrenOfParent { .. } => None,
             })
             .collect()
@@ -116,7 +127,8 @@ impl DeferredState {
     }
 }
 
-/// Refuses to change a table whose deferred constraint triggers have not fired yet.
+/// Refuses to change a table whose deferred constraint triggers and uniqueness checks are still to
+/// come.
 pub(crate) fn refuse_pending_triggers(
     command: &str,
     table: &str,
@@ -137,7 +149,7 @@ pub(crate) fn refuse_pending_triggers(
 fn too_many() -> SqlError {
     SqlError::new(
         SqlState::PROGRAM_LIMIT_EXCEEDED,
-        format!("a transaction may defer at most {MAX_PENDING} foreign key checks and constraint triggers"),
+        format!("a transaction may defer at most {MAX_PENDING} constraint checks and constraint triggers"),
     )
     .with_hint("Commit sooner, or run SET CONSTRAINTS ALL IMMEDIATE to check what is pending.")
 }
@@ -322,13 +334,13 @@ pub(crate) fn defer(check: PendingCheck) -> SqlResult<()> {
         let Ok(mut frames) = frames.try_borrow_mut() else {
             return Err(SqlError::new(
                 SqlState::INTERNAL_ERROR,
-                "a deferred foreign key check could not be recorded",
+                "a deferred constraint check could not be recorded",
             ));
         };
         let Some(frame) = frames.last_mut() else {
             return Err(SqlError::new(
                 SqlState::INTERNAL_ERROR,
-                "a deferred foreign key check outside a statement",
+                "a deferred constraint check outside a statement",
             ));
         };
         if frame.statement.pending.len() >= MAX_PENDING {
@@ -337,6 +349,60 @@ pub(crate) fn defer(check: PendingCheck) -> SqlResult<()> {
         frame.statement.pending.push(check);
         Ok(())
     })
+}
+
+/// Leaves the conflict of the row stored under `row_key` for later when `index` backs a deferrable
+/// constraint: for the end of the transaction while the constraint is deferred, else for the end of
+/// the running statement. `false` when nothing would look at it again, so it counts at once.
+pub(crate) fn postponed(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row_key: &[u8],
+) -> SqlResult<bool> {
+    if index.is_immediate() {
+        return Ok(false);
+    }
+    let constraint = constraint_named(reader, table, index)?;
+    let deferred = is_deferred(&constraint, index.computed.deferral == Deferral::InitiallyDeferred);
+    let check = PendingCheck::Unique {
+        table: table.name.clone(),
+        index: index.id,
+        constraint,
+        row_key: row_key.to_vec(),
+    };
+    if deferred {
+        defer(check)?;
+        return Ok(true);
+    }
+    crate::triggers::queue_check(check)
+}
+
+/// The name `SET CONSTRAINTS` knows the constraint of `index` by: that of the partitioned table the
+/// index came from, or its own.
+fn constraint_named(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+) -> SqlResult<String> {
+    let mut tables = crate::execute::TableCache::default();
+    let catalog = crate::partitions::catalog(reader, &mut tables)?;
+    let mut place = (table.name.clone(), index.id);
+    while let Some((parent, parent_index)) = catalog.parent_index_of(&place.0, place.1) {
+        place = (parent.to_owned(), parent_index);
+    }
+    if place.0 == table.name {
+        return Ok(index.name.clone());
+    }
+    Ok(tables
+        .table(reader, &place.0)?
+        .and_then(|parent| parent.indexes.iter().find(|known| known.id == place.1).map(|known| known.name.clone()))
+        .unwrap_or_else(|| index.name.clone()))
+}
+
+/// Refuses more work than a statement or transaction may leave for its end.
+pub(crate) fn check_room(waiting: usize) -> SqlResult<()> {
+    if waiting >= MAX_PENDING { Err(too_many()) } else { Ok(()) }
 }
 
 #[cfg(test)]

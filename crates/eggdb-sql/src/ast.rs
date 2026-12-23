@@ -1,4 +1,5 @@
 use crate::dialect::Dialect;
+use crate::index_expressions::Deferral;
 use crate::types::{SqlType, Value};
 use std::sync::Arc;
 
@@ -1089,8 +1090,44 @@ pub(crate) struct ConstraintSpec {
     pub(crate) not_valid: bool,
     pub(crate) no_inherit: bool,
     pub(crate) nulls_not_distinct: bool,
-    /// The columns a unique constraint's index includes.
+    /// The columns the index of a key constraint includes.
     pub(crate) included: Vec<Name>,
+    pub(crate) deferral: Deferral,
+}
+
+impl ConstraintSpec {
+    /// Whether an index beside the rows has to back this primary key: the rows can't be stored
+    /// under a key that two of them may share for a while, or that names more than its columns.
+    pub(crate) fn is_indexed_primary_key(&self) -> bool {
+        matches!(self.kind, ConstraintKind::PrimaryKey(_))
+            && (self.deferral.is_deferrable() || !self.included.is_empty())
+    }
+
+    /// The index that backs a primary key or unique constraint; `None` for any other.
+    pub(crate) fn key_index(&self) -> Option<IndexSpec> {
+        let (columns, primary) = match &self.kind {
+            ConstraintKind::PrimaryKey(columns) => (columns, true),
+            ConstraintKind::Unique(columns) => (columns, false),
+            _ => return None,
+        };
+        Some(IndexSpec {
+            name: self.name.clone(),
+            unique: true,
+            nulls_not_distinct: self.nulls_not_distinct,
+            collations: Vec::new(),
+            operator_classes: Vec::new(),
+            columns: columns.clone(),
+            position: self.position,
+            method: crate::encoding::IndexMethod::BTree,
+            sort_options: crate::encoding::SortOptions::default(),
+            computed: crate::index_expressions::ComputedSpec {
+                included: self.included.clone(),
+                deferral: self.deferral,
+                primary,
+                ..Default::default()
+            },
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

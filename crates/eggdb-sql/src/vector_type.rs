@@ -3,6 +3,7 @@
 //! the floats, all big-endian (D796).
 
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::Deferral;
 use crate::types::{DefinedValue, Value};
 use std::cmp::Ordering;
 
@@ -158,6 +159,7 @@ pub(crate) fn dimensions_check(column: &crate::ast::Name, dimensions: u32) -> cr
         no_inherit: false,
         nulls_not_distinct: false,
         included: Vec::new(),
+        deferral: Deferral::default(),
     }
 }
 

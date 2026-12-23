@@ -52,6 +52,7 @@ fn in_table_terms(expr: &Expr, table: &TableDefinition, scope: Scope<'_>) -> Opt
             .all(|child| renamed(child, table, scope))
     }
     let mut expr = expr.clone();
+    crate::stored_expressions::name_calls_as_stored(&mut expr);
     renamed(&mut expr, table, scope).then(|| without_places(expr))
 }
 

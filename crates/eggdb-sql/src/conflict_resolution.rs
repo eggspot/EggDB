@@ -17,6 +17,7 @@ pub(crate) fn conflict_resolution_applies(error: &SqlError) -> bool {
 }
 
 pub(crate) fn settle_row_constraints(
+    reader: &dyn KeyValueRead,
     table: &TableDefinition,
     checks: &PreparedChecks,
     row: &mut [Value],
@@ -29,7 +30,7 @@ pub(crate) fn settle_row_constraints(
     let row: &[Value] = row;
     let checked = execute::check_not_null_of(table, row).and_then(|()| {
         if !checks.is_empty() && !(may_move && !checks.fits_partition(row)) {
-            checks.check(table, row)
+            checks.check(reader, table, row)
         } else {
             Ok(())
         }

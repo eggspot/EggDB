@@ -1902,12 +1902,12 @@ pub(crate) fn store_updates_resolving(
         {
             continue;
         }
-        checks.generate(table, &mut new_row)?;
+        checks.generate(&*writer, table, &mut new_row)?;
         let fits = execute::check_not_null_of(table, &new_row).and_then(|()| {
             if checks.is_empty() || (moved.is_some() && !checks.fits_partition(&new_row)) {
                 Ok(())
             } else {
-                checks.check(table, &new_row)
+                checks.check(&*writer, table, &new_row)
             }
         });
         match fits {

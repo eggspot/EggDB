@@ -1772,9 +1772,12 @@ fn index_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("indnkeyatts", small(count))
                 .set("indisunique", flag(index_is_unique(owner, *index)))
                 .set("indnullsnotdistinct", flag(index_nulls_not_distinct(owner, *index)))
-                .set("indisprimary", flag(*index == IndexSource::Primary))
+                .set(
+                    "indisprimary",
+                    flag(*index == IndexSource::Primary || secondary.is_some_and(|found| found.computed.primary)),
+                )
                 .set("indisexclusion", flag(secondary.is_some_and(IndexDefinition::is_exclusion)))
-                .set("indimmediate", flag(true))
+                .set("indimmediate", flag(secondary.is_none_or(IndexDefinition::is_immediate)))
                 .set("indisclustered", flag(false))
                 .set("indisvalid", flag(index_is_valid(snapshot, owner, *index)))
                 .set("indcheckxmin", flag(false))
@@ -1865,6 +1868,22 @@ pub(crate) fn referenced_index(
     snapshot.index_relation(parent, wanted)
 }
 
+/// The number of the operator each part of an exclusion constraint is compared with.
+fn exclusion_operators(table: &TableDefinition, index: &IndexDefinition) -> Vec<Value> {
+    index
+        .computed
+        .operators
+        .iter()
+        .enumerate()
+        .map(|(position, operator)| {
+            let found = index
+                .key_column(table, position)
+                .and_then(|part| super::operators::comparing(operator, part.sql_type));
+            oid(found.unwrap_or(0))
+        })
+        .collect()
+}
+
 fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let mut rows = Vec::with_capacity(snapshot.constraints.len());
     let mut of_tables: std::collections::HashMap<usize, Vec<&ConstraintEntry>> =
@@ -1886,9 +1905,12 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             .set("oid", oid(constraint.oid))
             .set("conname", text(&constraint.name))
             .set("connamespace", oid(entry.namespace))
-            .set("contype", text(constraint.source.code()))
-            .set("condeferrable", flag(false))
-            .set("condeferred", flag(false))
+            .set(
+                "contype",
+                text(if constraint.source.is_primary_key_of(table) { "p" } else { constraint.source.code() }),
+            )
+            .set("condeferrable", flag(constraint.is_deferrable(table)))
+            .set("condeferred", flag(constraint.is_initially_deferred(table)))
             .set("convalidated", flag(true))
             .set("conrelid", oid(entry.oid))
             .set("contypid", oid(0))
@@ -1907,12 +1929,7 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             .set("conislocal", flag(true))
             .set("coninhcount", small(0))
             .set("connoinherit", flag(true));
-        row = row
-            .set(
-                "condeferred",
-                flag(table.is_initially_deferred(&constraint.name)),
-            )
-            .set("convalidated", flag(table.is_validated(&constraint.name)));
+        row = row.set("convalidated", flag(table.is_validated(&constraint.name)));
         if let Some(parent) = parent_constraint(snapshot, &of_tables, table, constraint.source) {
             row = row
                 .set("conparentid", oid(parent))
@@ -1936,7 +1953,10 @@ fn constraint_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             ConstraintSource::Exclusion(at) => {
                 if let Some(index) = table.indexes.get(at) {
                     let numbers = ArrayValue::new(ArrayElement::SmallInt, key_numbers(index));
-                    row = row.set("conkey", Value::Array(Box::new(numbers)));
+                    let operators = ArrayValue::new(ArrayElement::Oid, exclusion_operators(table, index));
+                    row = row
+                        .set("conkey", Value::Array(Box::new(numbers)))
+                        .set("conexclop", Value::Array(Box::new(operators)));
                 }
             }
             ConstraintSource::Check(at) => {

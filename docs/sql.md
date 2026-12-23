@@ -2055,7 +2055,7 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   target's columns and then theirs, and naming the target again in the list without an alias is
   `42712`, as in PostgreSQL. Under row-level security the statement sees and changes only the rows the
   policies let through, and the rows it writes must pass them. A view as its target is `0A000`.
-- `BEGIN [WORK | TRANSACTION] [READ ONLY | READ WRITE] [ISOLATION LEVEL ...]`,
+- `BEGIN [WORK | TRANSACTION] [READ ONLY | READ WRITE] [ISOLATION LEVEL ...] [[NOT] DEFERRABLE]`,
   `START TRANSACTION`, `COMMIT`/`END`, `ROLLBACK`/`ABORT`. `SET SESSION CHARACTERISTICS AS
   TRANSACTION ...` and `SET TRANSACTION ...` take every isolation level and `[NOT] DEFERRABLE`
   (D131): every transaction runs serializable, so the level changes nothing, as `SHOW
@@ -3135,9 +3135,13 @@ that meet a condition (`CREATE UNIQUE INDEX ON jobs (queue) WHERE state = 'runni
 an expression's index when it compares or sorts by the same expression, and a partial index when its
 `WHERE` holds the index's condition or a narrower comparison with a constant. A unique one checks
 only the rows it keeps. Expressions and conditions take built-in functions whose answer never
-changes, as in PostgreSQL (`42P17` otherwise); a function you wrote yourself is refused.
-`INCLUDE (columns)` is kept and shown, on an index and on a `UNIQUE` constraint; EggDB reads the
-other columns from the row. `DROP COLUMN` drops every index that reads the column, and a renamed
+changes, as in PostgreSQL (`42P17` otherwise), and functions you wrote yourself when they are marked
+`IMMUTABLE`: the index keeps the function's schema, so it means the same under every `search_path`, and
+`DROP FUNCTION` is refused (`2BP01`) while an index, a generated column or a `CHECK` calls it, unless
+`CASCADE` drops those too. `REINDEX` after you replace such a function with one that answers otherwise.
+A `COLLATE` may stand inside the expression's parentheses or after them.
+`INCLUDE (columns)` is kept and shown, on an index and on a `UNIQUE` or `PRIMARY KEY` constraint; EggDB
+reads the other columns from the row. `DROP COLUMN` drops every index that reads the column, and a renamed
 column is renamed in them.
 
 **Exclusion constraints.** `EXCLUDE [USING method] (element WITH operator, ...) [WHERE (condition)]`
@@ -3145,8 +3149,10 @@ in `CREATE TABLE` or `ALTER TABLE ... ADD` refuses a row (`23P01`) when a stored
 every operator, so `EXCLUDE USING gist (room WITH =, during WITH &&)` keeps two stays from
 overlapping in one room. `=` works on every type without the `btree_gist` extension; the first range
 column compared with `&&` is searched by its bounds. A row with a NULL in the constraint, or outside
-its condition, is never refused. `ON CONFLICT DO NOTHING` skips such a row. The constraint is checked
-row by row and can't be `DEFERRABLE`.
+its condition, is never refused. `ON CONFLICT [ON CONSTRAINT name] DO NOTHING` skips a row the constraint
+would refuse, on a partitioned table too. The constraint is checked row by row, or later when it is
+`DEFERRABLE` (see [deferrable keys](#deferrable-keys)). `pg_constraint.conexclop` names its operators,
+which `pg_operator` lists with the other comparison, arithmetic, text, JSON, array and range operators.
 
 **GIN and trigram indexes.** An index `USING gin` on an array, a `tsvector` or a `jsonb` column, or
 with `gin_trgm_ops` on a text column, keeps one entry for each distinct element, lexeme, key and
@@ -3197,6 +3203,17 @@ in an indexed column, as PostgreSQL, MySQL and SQLite do. It is checked across t
 statement: a multi-row `INSERT` that repeats a value fails whole, and an `UPDATE` checks after
 every row moved, so swapping two unique values in one `UPDATE` works. `CREATE UNIQUE INDEX` on
 a table that already holds a value twice fails and leaves nothing behind.
+
+<a id="deferrable-keys"></a>**Deferrable keys.** In the PostgreSQL dialect a `UNIQUE`, `PRIMARY KEY` or
+`EXCLUDE` constraint, of a column or of the table, may be `DEFERRABLE`. Rows may then share a value while
+a statement runs, and are checked when it ends; after `SET CONSTRAINTS {name, ... | ALL} DEFERRED`, or
+when it is declared `INITIALLY DEFERRED`, they are checked at `COMMIT` or at `SET CONSTRAINTS ...
+IMMEDIATE`. As in PostgreSQL, such a key can't be the target of a foreign key or of `ON CONFLICT`
+(`55000`), and a table with checks to come can't be altered, truncated or dropped (`55006`). A partitioned
+table's constraint is deferred under the parent's name. The rows of a table whose primary key is
+deferrable, or has `INCLUDE` columns, are stored under a number of their own, and the key is an index
+beside them. `ALTER TABLE ... ADD [CONSTRAINT name] {UNIQUE | PRIMARY KEY} USING INDEX index [DEFERRABLE]`
+makes a plain unique index the table already has the constraint's.
 
 **When an index is used.** Without statistics, the planner follows fixed rules: for each of the
 primary key and the indexes it takes the longest leading run of columns compared with
@@ -3286,8 +3303,8 @@ when the statement ends. `SET CONSTRAINTS` naming a missing constraint is `42704
 not deferrable `42809`, and outside a transaction block it warns and does nothing. In a function,
 procedure or `DO` block it works on the running transaction: `IMMEDIATE` does the work deferred so far
 before the next statement, so an `EXCEPTION` clause can catch what fails. A transaction
-holds at most 4,194,304 deferred checks and triggers (`54000`). `DEFERRABLE` unique keys and primary keys are
-recorded and checked immediately. A child is found
+holds at most 4,194,304 deferred checks and triggers (`54000`). Unique, primary and exclusion constraints
+can be deferred too (see [deferrable keys](#deferrable-keys)). A child is found
 through an index on its key columns when there is one: create one on large children, as in
 PostgreSQL. `TRUNCATE` of a referenced table is `0A000`. At most 1,024 checks and 1,024 foreign
 keys a table, a foreign key of at most 32 columns. In SQLite foreign keys are enforced only after
@@ -5641,8 +5658,10 @@ its identity columns (count; each its column number and `1` for `ALWAYS` or `2` 
 DEFAULT`, in column order) and, for each index in order, its method (`0` `btree`, `1` `hash`), a
 byte `1` when it is a unique index without a constraint (`0` otherwise), and two 32-bit
 little-endian masks of its columns by key position, `DESC` and `NULLS FIRST`. That byte also has `64` when the index
-keeps expressions, a condition, included columns or exclusion operators, which follow it: a byte
-saying which of the four are there (`1`, `2`, `4`, `8`), each expression as its dialect code, text,
+keeps expressions, a condition, included columns or exclusion operators, or backs a deferrable constraint
+or a primary key beside the rows, which follow it: a byte
+saying which of the four are there (`1`, `2`, `4`, `8`) and whether the constraint it backs is `DEFERRABLE`
+(`16`), `INITIALLY DEFERRED` (`32`, never without `16`) and the table's primary key (`64`), each expression as its dialect code, text,
 name and type, and the columns and operators in order. An auto-increment
 column `BY DEFAULT` needs no entry. A table with a Transact-SQL `DEFAULT` kept as written or an
 `IDENTITY(seed, increment)` other than (1, 1) is written in version 9 too (D147), with two more
@@ -5876,8 +5895,7 @@ The other differences:
   is built in memory before it prints (a `SELECT` without `ORDER BY` holds only the rows it
   returns; `ORDER BY` holds every matching row and sorts them, unless a key gives the order or
   a `LIMIT` lets it keep only the first rows, D341).
-- Indexes: partial indexes (`WHERE`), indexes on expressions, `INCLUDE`,
-  `NULLS [NOT] DISTINCT` and index methods other than B-tree and hash answer `0A000`; a `USING
+- Indexes: a `USING
   hash` index is kept and shown as `hash` but stored like a B-tree, so it also serves ranges and
   `ORDER BY`. `DESC` and `NULLS FIRST` in an index are kept and shown, and the index is stored in
   ascending order, which serves `ORDER BY ... DESC` by reading it backward; an `ORDER BY` that
@@ -5957,7 +5975,7 @@ The other differences:
   `pg_dump` writes `serial` and identity columns) has none of these limits. `OVERRIDING USER
   VALUE` also ignores a value given for a `serial` column, which EggDB keeps as an identity
   column.
-- Constraints are checked when each statement ends, except deferred foreign keys (checked at
+- Constraints are checked when each statement ends, except deferred ones (checked at
   `COMMIT`); `RESTRICT` behaves as `NO ACTION`, so a statement that changes a referenced key and puts it
   back, such as the key swap `UPDATE p SET id = 3 - id` over ids 1 and 2, passes where
   PostgreSQL's immediate `RESTRICT` refuses it.

@@ -4,8 +4,9 @@ use crate::ast::{
     ConstraintSpec, CreateSequence, EngineColumnOption, ForeignKeySpec, Name, ReferentialAction, SequenceOptions,
     Statement,
 };
-use crate::encoding::{IdentityGeneration, IdentitySeed, integer_type_range};
+use crate::encoding::{IdentityGeneration, IdentitySeed, IndexMethod, integer_type_range};
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::Deferral;
 use crate::lexer::TokenKind;
 use crate::types::SqlType;
 
@@ -28,6 +29,14 @@ impl ConstraintTail {
                 key.initially_deferred = true;
                 key.deferrable = true;
             }
+        }
+    }
+
+    pub(super) fn deferral(&self) -> Deferral {
+        match self.deferrable {
+            _ if self.initially_deferred => Deferral::InitiallyDeferred,
+            Some(true) => Deferral::InitiallyImmediate,
+            _ => Deferral::NotDeferrable,
         }
     }
 }
@@ -137,6 +146,11 @@ impl Parser<'_> {
         name: Option<Name>,
         position: usize,
     ) -> SqlResult<ConstraintSpec> {
+        let mut included = Vec::new();
+        let mut deferral = Deferral::default();
+        if self.at_constraint_using_index() {
+            return self.constraint_using_index(name, position);
+        }
         let kind = if self.take_word("check") {
             self.check_body()?
         } else if self.take_word("foreign") {
@@ -157,11 +171,12 @@ impl Parser<'_> {
             } else {
                 self.index_column_list(true)?
             };
-            self.refuse_included_primary_key()?;
+            included = self.included_columns(IndexMethod::BTree)?;
+            deferral = self.key_deferral("PRIMARY KEY")?;
             ConstraintKind::PrimaryKey(columns)
         } else if self.is_word("unique") {
             let spec = self.unique_constraint(None, position)?;
-            let tail = if self.oracle() || self.postgresql() {
+            let tail = if self.oracle() {
                 self.constraint_tail()?
             } else {
                 ConstraintTail::default()
@@ -175,6 +190,7 @@ impl Parser<'_> {
                 not_valid: tail.not_valid,
                 no_inherit: tail.no_inherit,
                 nulls_not_distinct: spec.nulls_not_distinct,
+                deferral: spec.computed.deferral,
                 included: spec.computed.included,
             });
         } else if self.at_exclusion_constraint() {
@@ -194,7 +210,60 @@ impl Parser<'_> {
             not_valid: tail.not_valid,
             no_inherit: tail.no_inherit,
             nulls_not_distinct: false,
+            included,
+            deferral,
+        })
+    }
+
+    /// When a key constraint is checked, from the words after it.
+    pub(super) fn key_deferral(&mut self, constraint: &str) -> SqlResult<Deferral> {
+        if !self.postgresql() {
+            return Ok(Deferral::default());
+        }
+        let position = self.position();
+        let tail = self.constraint_tail()?;
+        for (written, words) in [(tail.not_valid, "NOT VALID"), (tail.no_inherit, "NO INHERIT")] {
+            if written {
+                return Err(SqlError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("{constraint} constraints cannot be marked {words}"),
+                )
+                .at(position));
+            }
+        }
+        Ok(tail.deferral())
+    }
+
+    fn at_constraint_using_index(&self) -> bool {
+        let words = match () {
+            () if self.is_word("unique") => 1,
+            () if self.is_word("primary") && self.is_word_at(1, "key") => 2,
+            () => return false,
+        };
+        self.postgresql() && self.is_word_at(words, "using") && self.is_word_at(words + 1, "index")
+    }
+
+    /// `{UNIQUE | PRIMARY KEY} USING INDEX name`, which makes an index the table has its key.
+    fn constraint_using_index(&mut self, name: Option<Name>, position: usize) -> SqlResult<ConstraintSpec> {
+        let (kind, shown) = if self.take_word("unique") {
+            (ConstraintKind::Unique(Vec::new()), "UNIQUE")
+        } else {
+            self.at += 2;
+            (ConstraintKind::PrimaryKey(Vec::new()), "PRIMARY KEY")
+        };
+        self.at += 2;
+        let index = self.name()?;
+        Ok(ConstraintSpec {
+            name,
+            kind,
+            position,
+            column: None,
+            using_index: Some(index),
+            not_valid: false,
+            no_inherit: false,
+            nulls_not_distinct: false,
             included: Vec::new(),
+            deferral: self.key_deferral(shown)?,
         })
     }
 
@@ -398,6 +467,7 @@ impl Parser<'_> {
             no_inherit: tail.no_inherit,
             nulls_not_distinct: false,
             included: Vec::new(),
+            deferral: Deferral::default(),
         });
         Ok(true)
     }

@@ -445,6 +445,18 @@ impl ConstraintSource {
             Self::Exclusion(_) => "x",
         }
     }
+
+    /// The index of `table` that backs the constraint, when the rows aren't stored under its key.
+    pub(crate) fn index_of(self, table: &TableDefinition) -> Option<&crate::encoding::IndexDefinition> {
+        match self {
+            Self::Unique(at) | Self::Exclusion(at) => table.indexes.get(at),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_primary_key_of(self, table: &TableDefinition) -> bool {
+        self == Self::Primary || self.index_of(table).is_some_and(|index| index.computed.primary)
+    }
 }
 
 pub(crate) struct ConstraintEntry {
@@ -453,6 +465,24 @@ pub(crate) struct ConstraintEntry {
     pub(crate) table: usize,
     pub(crate) index_relation: Option<usize>,
     pub(crate) source: ConstraintSource,
+}
+
+impl ConstraintEntry {
+    pub(crate) fn is_deferrable(&self, table: &TableDefinition) -> bool {
+        match self.source {
+            ConstraintSource::Foreign(at) => table.foreign_keys.get(at).is_some_and(|key| key.deferrable),
+            source => source.index_of(table).is_some_and(|index| !index.is_immediate()),
+        }
+    }
+
+    pub(crate) fn is_initially_deferred(&self, table: &TableDefinition) -> bool {
+        match self.source {
+            ConstraintSource::Foreign(_) => table.is_initially_deferred(&self.name),
+            source => source.index_of(table).is_some_and(|index| {
+                index.computed.deferral == crate::index_expressions::Deferral::InitiallyDeferred
+            }),
+        }
+    }
 }
 
 pub(crate) struct DefaultEntry {
@@ -1099,7 +1129,7 @@ impl CatalogSnapshot {
             for (position, index) in table.indexes.iter().enumerate() {
                 if index.unique && index.backs_unique_constraint {
                     add(
-                        b'u',
+                        if index.computed.primary { b'p' } else { b'u' },
                         index.name.clone(),
                         index_relation(IndexSource::Secondary(position)),
                         ConstraintSource::Unique(position),

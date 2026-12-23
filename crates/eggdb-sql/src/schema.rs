@@ -49,6 +49,12 @@ pub struct IndexSchema {
     pub exclusion_operators: Vec<String>,
     /// Whether two NULLs count as the same value (`NULLS NOT DISTINCT`).
     pub nulls_not_distinct: bool,
+    /// Whether it backs the table's primary key: one that is deferrable or has included columns.
+    pub primary: bool,
+    /// Whether it backs a `DEFERRABLE` constraint, checked when the statement ends.
+    pub deferrable: bool,
+    /// Whether that constraint is `INITIALLY DEFERRED`: checked when the transaction commits.
+    pub initially_deferred: bool,
 }
 
 /// How one column of an [`IndexSchema`] sorts.
@@ -93,6 +99,22 @@ impl IndexSchema {
         }
     }
 
+    fn included_clause(&self, name: &dyn Fn(&str) -> String) -> String {
+        if self.included.is_empty() {
+            return String::new();
+        }
+        let names: Vec<String> = self.included.iter().map(|column| name(column)).collect();
+        format!(" INCLUDE ({})", names.join(", "))
+    }
+
+    fn deferral_words(&self) -> &'static str {
+        match (self.deferrable, self.initially_deferred) {
+            (false, _) => "",
+            (true, false) => " DEFERRABLE",
+            (true, true) => " DEFERRABLE INITIALLY DEFERRED",
+        }
+    }
+
     /// The `CREATE INDEX` statement that makes this index on `table` in `dialect`, ended by `;`.
     pub fn create_statement_in(&self, table: &str, dialect: crate::Dialect) -> String {
         let name = |text: &str| match dialect {
@@ -109,8 +131,8 @@ impl IndexSchema {
     }
 
     /// The statement that makes this index on the table written as `on`, or the `ALTER TABLE` that
-    /// adds the `EXCLUDE` constraint it backs. A dialect without partial indexes gets an index of
-    /// every row, which can't be unique.
+    /// adds the constraint it backs: `EXCLUDE`, a deferrable one or such a primary key. A dialect
+    /// without partial indexes gets an index of every row, which can't be unique.
     pub(crate) fn statement(
         &self,
         on: &str,
@@ -127,12 +149,25 @@ impl IndexSchema {
             format!("{shown}{}", self.column_options(position, dialect))
         };
         let parts: Vec<String> = self.columns.iter().enumerate().map(part).collect();
-        let included = if self.included.is_empty() || !(postgresql || dialect == crate::Dialect::SqlServer) {
-            String::new()
+        let included = if postgresql || dialect == crate::Dialect::SqlServer {
+            self.included_clause(name)
         } else {
-            let names: Vec<String> = self.included.iter().map(|column| name(column)).collect();
-            format!(" INCLUDE ({})", names.join(", "))
+            String::new()
         };
+        let deferral = self.deferral_words();
+        if postgresql && self.unique && (self.primary || self.deferrable) {
+            let kind = match (self.primary, self.nulls_not_distinct) {
+                (true, _) => "PRIMARY KEY",
+                (false, true) => "UNIQUE NULLS NOT DISTINCT",
+                (false, false) => "UNIQUE",
+            };
+            let columns: Vec<String> = self.columns.iter().map(|column| name(column)).collect();
+            return format!(
+                "ALTER TABLE {on} ADD CONSTRAINT {} {kind} ({}){included}{deferral};",
+                name(&self.name),
+                columns.join(", ")
+            );
+        }
         if postgresql && !self.exclusion_operators.is_empty() {
             let parts: Vec<String> = parts
                 .iter()
@@ -141,7 +176,7 @@ impl IndexSchema {
                 .collect();
             let condition = self.predicate.as_ref().map_or_else(String::new, |text| format!(" WHERE ({text})"));
             return format!(
-                "ALTER TABLE {on} ADD CONSTRAINT {} EXCLUDE USING {} ({}){included}{condition};",
+                "ALTER TABLE {on} ADD CONSTRAINT {} EXCLUDE USING {} ({}){included}{condition}{deferral};",
                 name(&self.name),
                 self.method,
                 parts.join(", ")
@@ -274,18 +309,11 @@ impl TableSchema {
     /// ended by `;` and a line break; empty without indexes.
     pub fn index_statements_in(&self, dialect: crate::Dialect) -> String {
         let mut out = String::new();
-        for index in &self.indexes {
-            let statement = index.create_statement_in(&self.name, dialect);
-            let statement = if self.schema != crate::schemas::DEFAULT_SCHEMA
-                && dialect == crate::Dialect::PostgreSql
-            {
-                statement.replacen(
-                    &format!(" ON {} ", quoted(&self.name)),
-                    &format!(" ON {} ", self.qualified_name()),
-                    1,
-                )
+        for index in self.indexes.iter().filter(|index| !index.primary) {
+            let statement = if dialect == crate::Dialect::PostgreSql {
+                index.statement(&self.qualified_name(), dialect, &quoted, false)
             } else {
-                statement
+                index.create_statement_in(&self.name, dialect)
             };
             out.push_str(&statement);
             out.push('\n');
@@ -352,7 +380,14 @@ impl TableSchema {
             .collect();
         if !self.primary_key.is_empty() {
             let key: Vec<String> = self.primary_key.iter().map(|name| quoted(name)).collect();
-            parts.push(format!("PRIMARY KEY ({})", key.join(", ")));
+            let backing = self.indexes.iter().find(|index| index.primary);
+            parts.push(format!(
+                "PRIMARY KEY ({}){}",
+                key.join(", "),
+                backing.map_or_else(String::new, |index| {
+                    format!("{}{}", index.included_clause(&quoted), index.deferral_words())
+                })
+            ));
         }
         format!(
             "CREATE TABLE {} ({});",
@@ -467,7 +502,8 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
             })
             .collect(),
         primary_key: definition
-            .primary_key
+            .primary_index()
+            .map_or(definition.primary_key.as_slice(), |index| index.columns.as_slice())
             .iter()
             .filter_map(|&index| definition.columns.get(index))
             .map(|column| column.name.clone())
@@ -509,6 +545,9 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
                     .collect(),
                 exclusion_operators: index.computed.operators.clone(),
                 nulls_not_distinct: index.nulls_not_distinct,
+                primary: index.computed.primary,
+                deferrable: index.computed.deferral.is_deferrable(),
+                initially_deferred: index.computed.deferral == crate::index_expressions::Deferral::InitiallyDeferred,
             })
             .collect(),
     }

@@ -5,11 +5,11 @@ use crate::ast::{Expr, ExprKind, IndexSpec, Name};
 use crate::dialect::Dialect;
 use crate::encoding::{Column, IndexDefinition, TableDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::eval::Evaluator;
 use crate::lexer::tokenize_in;
 use crate::parser::Parser;
 use crate::partitions::table_scope;
 use crate::store::KeyValueRead;
+use crate::stored_expressions::{KeptBy, settled};
 use crate::types::{SqlType, Value};
 use std::sync::OnceLock;
 
@@ -25,6 +25,8 @@ pub(crate) struct ExpressionSpec {
 /// list of columns holds the name PostgreSQL gives it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct ComputedSpec {
+    pub(crate) deferral: Deferral,
+    pub(crate) primary: bool,
     pub(crate) expressions: Vec<Option<ExpressionSpec>>,
     pub(crate) predicate: Option<ExpressionSpec>,
     pub(crate) included: Vec<Name>,
@@ -34,6 +36,33 @@ pub(crate) struct ComputedSpec {
 impl ComputedSpec {
     pub(crate) fn expression_at(&self, position: usize) -> Option<&ExpressionSpec> {
         self.expressions.get(position).and_then(Option::as_ref)
+    }
+}
+
+/// When a unique or exclusion constraint looks at the rows a statement wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Deferral {
+    /// As each row is written.
+    #[default]
+    NotDeferrable,
+    /// `DEFERRABLE`: when the statement ends, unless `SET CONSTRAINTS` puts it off.
+    InitiallyImmediate,
+    /// `DEFERRABLE INITIALLY DEFERRED`: when the transaction commits.
+    InitiallyDeferred,
+}
+
+impl Deferral {
+    pub(crate) fn is_deferrable(self) -> bool {
+        self != Self::NotDeferrable
+    }
+
+    /// The words of a constraint's definition, after a space.
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Self::NotDeferrable => "",
+            Self::InitiallyImmediate => " DEFERRABLE",
+            Self::InitiallyDeferred => " DEFERRABLE INITIALLY DEFERRED",
+        }
     }
 }
 
@@ -63,6 +92,11 @@ pub(crate) struct Computed {
     pub(crate) included: Vec<usize>,
     /// The operator of each part of an exclusion constraint; empty for any other index.
     pub(crate) operators: Vec<String>,
+    /// When the constraint the index backs is checked.
+    pub(crate) deferral: Deferral,
+    /// Whether the index backs the table's primary key. The rows then keep a hidden key of their
+    /// own: the primary key is deferrable, or has included columns.
+    pub(crate) primary: bool,
 }
 
 /// `expr` with no positions and no table names, so two spellings of one expression are equal.
@@ -142,13 +176,11 @@ impl IndexExpression {
         found
     }
 
-    fn value(&self, table: &TableDefinition, row: &[Value]) -> SqlResult<Value> {
-        let evaluator = Evaluator {
-            scope: table_scope(table),
-            row,
-            correlation: None,
-        };
-        let value = evaluator.eval(self.parsed()?, Some(self.column.sql_type))?;
+    fn value(&self, reader: &dyn KeyValueRead, table: &TableDefinition, row: &[Value]) -> SqlResult<Value> {
+        let expr = self.parsed()?;
+        let value = crate::stored_expressions::evaluate(reader, table_scope(table), row, |evaluator| {
+            evaluator.eval(expr, Some(self.column.sql_type))
+        })?;
         crate::execute::assignment_rule(self.dialect)(value, &self.column)
     }
 
@@ -211,6 +243,17 @@ impl<'r> KeyValues<'r> {
     }
 }
 
+impl TableDefinition {
+    /// The index that backs the primary key, when the rows aren't stored under it.
+    pub(crate) fn primary_index(&self) -> Option<&IndexDefinition> {
+        self.indexes.iter().find(|index| index.computed.primary)
+    }
+
+    pub(crate) fn has_primary_key(&self) -> bool {
+        !self.primary_key.is_empty() || self.primary_index().is_some()
+    }
+}
+
 impl IndexDefinition {
     /// Whether the index keeps every row under the values of plain columns, as a key does.
     pub(crate) fn is_over_columns(&self) -> bool {
@@ -219,7 +262,12 @@ impl IndexDefinition {
 
     /// Whether the index makes its columns a key of the table.
     pub(crate) fn is_unique_key(&self) -> bool {
-        self.unique && self.is_over_columns()
+        self.unique && self.is_immediate() && self.is_over_columns()
+    }
+
+    /// Whether no statement ever sees two rows the index keeps apart.
+    pub(crate) fn is_immediate(&self) -> bool {
+        !self.computed.deferral.is_deferrable()
     }
 
     pub(crate) fn is_exclusion(&self) -> bool {
@@ -271,25 +319,25 @@ impl IndexDefinition {
     }
 
     /// Whether `row` meets the predicate of a partial index.
-    pub(crate) fn takes(&self, table: &TableDefinition, row: &[Value]) -> SqlResult<bool> {
+    pub(crate) fn takes(&self, reader: &dyn KeyValueRead, table: &TableDefinition, row: &[Value]) -> SqlResult<bool> {
         let Some(predicate) = &self.computed.predicate else {
             return Ok(true);
         };
-        let evaluator = Evaluator {
-            scope: table_scope(table),
-            row,
-            correlation: None,
-        };
-        Ok(evaluator.boolean(predicate.parsed()?, "WHERE")? == Some(true))
+        let expr = predicate.parsed()?;
+        let answer = crate::stored_expressions::evaluate(reader, table_scope(table), row, |evaluator| {
+            evaluator.boolean(expr, "WHERE")
+        })?;
+        Ok(answer == Some(true))
     }
 
     /// The values the index keeps `row` under; `None` when it doesn't keep it.
     pub(crate) fn key_values<'r>(
         &'r self,
+        reader: &dyn KeyValueRead,
         table: &TableDefinition,
         row: &'r [Value],
     ) -> SqlResult<Option<KeyValues<'r>>> {
-        if !self.takes(table, row)? {
+        if !self.takes(reader, table, row)? {
             return Ok(None);
         }
         if self.computed.expressions.is_empty() {
@@ -298,7 +346,7 @@ impl IndexDefinition {
         let mut values = Vec::with_capacity(self.columns.len());
         for (position, &column) in self.columns.iter().enumerate() {
             values.push(match self.expression_at(position) {
-                Some(expression) => expression.value(table, row)?,
+                Some(expression) => expression.value(reader, table, row)?,
                 None => row.get(column).cloned().unwrap_or(Value::Null),
             });
         }
@@ -338,51 +386,12 @@ impl IndexDefinition {
     }
 }
 
-fn called_names<'e>(expr: &'e Expr, names: &mut Vec<&'e str>) {
-    if let ExprKind::Function { name, .. } = &expr.kind
-        && !name.starts_with('*')
-        && !names.contains(&name.as_str())
-    {
-        names.push(name);
-    }
-    for child in crate::eval::children(expr) {
-        called_names(child, names);
-    }
-}
-
 fn not_immutable(place: &str, position: usize) -> SqlError {
     SqlError::new(
         SqlState::INVALID_OBJECT_DEFINITION,
         format!("functions in index {place} must be marked IMMUTABLE"),
     )
     .at(position)
-}
-
-/// Refuses functions made with `CREATE FUNCTION` in the expressions and predicate of `spec`.
-pub(crate) fn refuse_user_functions(reader: &dyn KeyValueRead, spec: &IndexSpec) -> SqlResult<()> {
-    let computed = &spec.computed;
-    let parts = computed.expressions.iter().flatten().map(|part| (part, "expression"));
-    for (part, place) in parts.chain(computed.predicate.iter().map(|part| (part, "predicate"))) {
-        let mut names = Vec::new();
-        called_names(&part.expr, &mut names);
-        for name in names {
-            let Some(found) = crate::routines::resolve(reader, &mut crate::execute::TableCache::default(), name)? else {
-                continue;
-            };
-            let changing = found.routines.iter().any(|routine| {
-                routine.kind == crate::routines::RoutineKind::Function
-                    && routine.volatility != crate::routines::Volatility::Immutable
-            });
-            return Err(if changing {
-                not_immutable(place, part.position)
-            } else {
-                SqlError::not_supported(format!("a user-defined function in an index {place}"))
-                    .with_hint("Write the function's expression in the index's definition instead.")
-                    .at(part.position)
-            });
-        }
-    }
-    Ok(())
 }
 
 fn checked_type(
@@ -411,7 +420,9 @@ fn checked_type(
     Ok(crate::typing::static_type(expr, table_scope(table)))
 }
 
-/// The type of the expression `spec` in an index of `table`, checked as PostgreSQL checks it.
+/// The type of the expression `spec` in an index of `table`, checked as PostgreSQL checks it. Its
+/// calls of a user's functions are settled first
+/// ([`crate::stored_expressions::settled_index`]).
 pub(crate) fn expression_type(table: &TableDefinition, spec: &ExpressionSpec) -> SqlResult<SqlType> {
     checked_type(table, spec, ("expression", "index expressions"))?.ok_or_else(|| {
         SqlError::not_supported("an index expression whose type is not known when the index is made")
@@ -482,27 +493,35 @@ pub(crate) fn computed_of(table: &TableDefinition, spec: &IndexSpec, dialect: Di
         predicate,
         included: included_columns(table, spec)?,
         operators: written.operators.clone(),
+        deferral: written.deferral,
+        primary: written.primary,
     })
 }
 
 /// Gives the expressions of `table`'s indexes their types again after a column's type changed.
-pub(crate) fn retype_expressions(table: &mut TableDefinition) -> SqlResult<()> {
+pub(crate) fn retype_expressions(reader: &dyn KeyValueRead, table: &mut TableDefinition) -> SqlResult<()> {
     let mut indexes = std::mem::take(&mut table.indexes);
     for index in &mut indexes {
         for (position, expression) in index.computed.expressions.iter_mut().enumerate() {
             let Some(expression) = expression else {
                 continue;
             };
-            let Some(spec) = expression.spec() else {
+            let Some(mut spec) = expression.spec() else {
                 return Err(crate::encoding::corrupt("index expression"));
             };
+            if let Some(found) = settled(reader, table, &spec.expr, &spec.text, KeptBy::IndexExpression)? {
+                spec.expr = found.shape;
+            }
             let sql_type = expression_type(table, &spec)?;
             if index.method.is_searched() && index.own_orders.get(position).is_none_or(Option::is_none) {
                 crate::indexes::check_orderable(sql_type, 0)?;
             }
             expression.column.sql_type = sql_type;
         }
-        if let Some(predicate) = index.computed.predicate.as_ref().and_then(IndexExpression::spec) {
+        if let Some(mut predicate) = index.computed.predicate.as_ref().and_then(IndexExpression::spec) {
+            if let Some(found) = settled(reader, table, &predicate.expr, &predicate.text, KeptBy::IndexPredicate)? {
+                predicate.expr = found.shape;
+            }
             checked_predicate(table, &predicate, Dialect::PostgreSql)?;
         }
     }
@@ -538,6 +557,8 @@ pub(crate) fn computed_spec(table: &TableDefinition, index: &IndexDefinition) ->
             })
             .collect(),
         operators: index.computed.operators.clone(),
+        deferral: index.computed.deferral,
+        primary: index.computed.primary,
     }
 }
 
@@ -563,6 +584,8 @@ pub(crate) fn same_computed(
             .collect()
     };
     left.computed.operators == right.computed.operators
+        && left.computed.deferral == right.computed.deferral
+        && left.computed.primary == right.computed.primary
         && expressions(left) == expressions(right)
         && predicate(left) == predicate(right)
         && included(left_table, left) == included(right_table, right)

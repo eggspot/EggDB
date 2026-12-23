@@ -492,6 +492,46 @@ pub(crate) struct Parser<'t> {
     stored_conditions: bool,
 }
 
+enum WrittenPrimaryKey {
+    OfTheRows(Option<Name>, Vec<Name>),
+    InAnIndex(IndexSpec),
+}
+
+fn deferrable_key_of(
+    column: &ColumnDefinition,
+    name: Option<Name>,
+    kind: crate::ast::ConstraintKind,
+    deferral: crate::index_expressions::Deferral,
+) -> crate::ast::ConstraintSpec {
+    crate::ast::ConstraintSpec {
+        name,
+        kind,
+        position: column.name.position,
+        column: Some(column.name.clone()),
+        using_index: None,
+        not_valid: false,
+        no_inherit: false,
+        nulls_not_distinct: false,
+        included: Vec::new(),
+        deferral,
+    }
+}
+
+/// Takes the deferrable keys the columns of a new table declare, as the indexes that back them.
+fn deferrable_column_keys(columns: &mut [ColumnDefinition]) -> Vec<IndexSpec> {
+    let mut keys = Vec::new();
+    for column in columns {
+        column.constraints.retain(|spec| match spec.key_index() {
+            Some(key) => {
+                keys.push(key);
+                false
+            }
+            None => true,
+        });
+    }
+    keys
+}
+
 /// Where the columns of the table being read take their types from when they are written
 /// without one.
 enum TypedColumns {
@@ -2025,6 +2065,9 @@ impl<'t> Parser<'t> {
             } else if self.mysql() && self.take_word("with") {
                 self.expect_word("consistent")?;
                 self.expect_word("snapshot")?;
+            } else if self.postgresql() && self.take_word("deferrable") {
+            } else if self.postgresql() && self.is_word("not") && self.is_word_at(1, "deferrable") {
+                self.at += 2;
             } else if self.is_word("deferrable") || self.is_word("not") {
                 return Err(self.not_supported("DEFERRABLE"));
             } else {
@@ -2258,12 +2301,16 @@ impl<'t> Parser<'t> {
                     } else {
                         self.name_list()?
                     };
-                    self.refuse_included_primary_key()?;
                     if primary_key.is_some() {
                         return Err(multiple_primary_keys(&name, position));
                     }
-                    primary_key = Some((key, position));
-                    primary_key_name = constraint;
+                    match self.written_primary_key(constraint, key, position)? {
+                        WrittenPrimaryKey::OfTheRows(name, key) => {
+                            primary_key = Some((key, position));
+                            primary_key_name = name;
+                        }
+                        WrittenPrimaryKey::InAnIndex(index) => indexes.push(index),
+                    }
                     if self.sqlite() {
                         self.sqlite_conflict_clause()?;
                     }
@@ -2312,6 +2359,7 @@ impl<'t> Parser<'t> {
         if has_list {
             self.expect(&TokenKind::RightParen)?;
         }
+        indexes.extend(deferrable_column_keys(&mut columns));
         if let Some(TypedColumns::OfType(attributes)) = self.typed_columns.take() {
             columns = typed_table_columns(attributes, columns, name.position)?;
         }
@@ -2436,13 +2484,32 @@ impl<'t> Parser<'t> {
             && (self.is_word_at(1, "using") || self.peek_kind_at(1) == &TokenKind::LeftParen)
     }
 
-    fn refuse_included_primary_key(&self) -> SqlResult<()> {
-        if self.postgresql() && self.is_word("include") {
-            return Err(self
-                .not_supported("INCLUDE on a primary key")
-                .with_hint("Leave INCLUDE out: EggDB keeps every column of a row beside its primary key."));
+    /// What follows the columns of a table's `PRIMARY KEY`, and where that puts the key.
+    fn written_primary_key(
+        &mut self,
+        name: Option<Name>,
+        columns: Vec<Name>,
+        position: usize,
+    ) -> SqlResult<WrittenPrimaryKey> {
+        let mut spec = crate::ast::ConstraintSpec {
+            name,
+            kind: crate::ast::ConstraintKind::PrimaryKey(Vec::new()),
+            position,
+            column: None,
+            using_index: None,
+            not_valid: false,
+            no_inherit: false,
+            nulls_not_distinct: false,
+            included: self.included_columns(IndexMethod::BTree)?,
+            deferral: self.key_deferral("PRIMARY KEY")?,
+        };
+        if !spec.is_indexed_primary_key() {
+            return Ok(WrittenPrimaryKey::OfTheRows(spec.name, columns));
         }
-        Ok(())
+        spec.kind = crate::ast::ConstraintKind::PrimaryKey(columns);
+        spec.key_index()
+            .map(WrittenPrimaryKey::InAnIndex)
+            .ok_or_else(|| self.unexpected())
     }
 
     fn table_constraint_not_supported(&self) -> SqlError {
@@ -2494,6 +2561,7 @@ impl<'t> Parser<'t> {
             self.sqlite_conflict_clause()?;
         }
         let included = self.included_columns(IndexMethod::BTree)?;
+        let deferral = self.key_deferral("UNIQUE")?;
         Ok(IndexSpec {
             name,
             unique: true,
@@ -2506,6 +2574,7 @@ impl<'t> Parser<'t> {
             sort_options,
             computed: crate::index_expressions::ComputedSpec {
                 included,
+                deferral,
                 ..Default::default()
             },
         })
@@ -2618,7 +2687,16 @@ impl<'t> Parser<'t> {
             };
             if self.column_constraint(&mut column, constraint.clone())? {
             } else if self.take_word("unique") {
-                column.unique_nulls_not_distinct = self.nulls_distinctness()?;
+                let nulls_not_distinct = self.nulls_distinctness()?;
+                let deferral = self.key_deferral("UNIQUE")?;
+                if deferral.is_deferrable() {
+                    let kind = crate::ast::ConstraintKind::Unique(vec![column.name.clone()]);
+                    let mut key = deferrable_key_of(&column, constraint, kind, deferral);
+                    key.nulls_not_distinct = nulls_not_distinct;
+                    column.constraints.push(key);
+                    continue;
+                }
+                column.unique_nulls_not_distinct = nulls_not_distinct;
                 column.unique = Some(constraint);
                 if self.sqlserver() {
                     self.skip_clustering();
@@ -2635,6 +2713,13 @@ impl<'t> Parser<'t> {
                 }
             } else if self.take_word("primary") {
                 self.expect_word("key")?;
+                let deferral = self.key_deferral("PRIMARY KEY")?;
+                if deferral.is_deferrable() {
+                    let kind = crate::ast::ConstraintKind::PrimaryKey(vec![column.name.clone()]);
+                    let key = deferrable_key_of(&column, constraint, kind, deferral);
+                    column.constraints.push(key);
+                    continue;
+                }
                 column.primary_key = true;
                 if self.sqlserver() {
                     self.skip_clustering();

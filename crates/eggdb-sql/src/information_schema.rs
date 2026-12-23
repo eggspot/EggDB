@@ -1289,24 +1289,21 @@ fn table_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         let Some(owner) = constraint_table(snapshot, constraint.table) else {
             continue;
         };
-        let deferrable = match constraint.source {
-            ConstraintSource::Foreign(at) => owner
-                .table
-                .foreign_keys
-                .get(at)
-                .is_some_and(|key| key.deferrable),
-            _ => false,
-        };
+        let is_primary = constraint.source.is_primary_key_of(owner.table);
+        let deferral = (
+            constraint.is_deferrable(owner.table),
+            constraint.is_initially_deferred(owner.table),
+        );
         let nulls_distinct = match constraint.source {
-            ConstraintSource::Unique(_) => yes_or_no(true),
+            ConstraintSource::Unique(_) if !is_primary => yes_or_no(true),
             _ => Value::Null,
         };
         rows.push(table_constraint_row(
             snapshot,
             owner.entry,
             &constraint.name,
-            constraint_type(constraint.source),
-            deferrable,
+            if is_primary { "PRIMARY KEY" } else { constraint_type(constraint.source) },
+            deferral,
             nulls_distinct,
         ));
     }
@@ -1316,7 +1313,7 @@ fn table_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             not_null.entry,
             &not_null.name,
             "CHECK",
-            false,
+            (false, false),
             Value::Null,
         ));
     }
@@ -1328,7 +1325,7 @@ fn table_constraint_row(
     entry: &RelationEntry,
     name: &str,
     kind: &str,
-    deferrable: bool,
+    (deferrable, initially_deferred): (bool, bool),
     nulls_distinct: Value,
 ) -> Vec<Value> {
     InformationRow::new(InformationRelation::TableConstraints)
@@ -1340,7 +1337,7 @@ fn table_constraint_row(
         .set("table_name", identifier(&entry.name))
         .set("constraint_type", character_data(kind))
         .set("is_deferrable", yes_or_no(deferrable))
-        .set("initially_deferred", yes_or_no(false))
+        .set("initially_deferred", yes_or_no(initially_deferred))
         .set("enforced", yes_or_no(true))
         .set("nulls_distinct", nulls_distinct)
         .done()

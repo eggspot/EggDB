@@ -7,7 +7,7 @@
 //! which no definition names any more.
 
 use crate::encoding::{
-    TableDefinition, decode_row, encode_row, index_prefix, prefix_end, rows_prefix, table_key,
+    IndexDefinition, TableDefinition, decode_row, encode_row, index_prefix, prefix_end, rows_prefix, table_key,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
@@ -78,6 +78,24 @@ fn remove_shadow_row(writer: &mut dyn KeyValueWrite, shadow: &TableDefinition, k
     Ok(())
 }
 
+/// Whether the constraint `rebuilt` backs is deferrable and `table` itself holds the conflict, whose
+/// check then waits for the end of the statement or of the transaction.
+fn waits_in(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    rebuilt: &IndexDefinition,
+    row: &[Value],
+    key: &[u8],
+) -> SqlResult<bool> {
+    if rebuilt.is_immediate() {
+        return Ok(false);
+    }
+    match table.indexes.iter().find(|index| index.name == rebuilt.name) {
+        Some(index) => Ok(indexes::unique_conflict(reader, table, index, row, key)?.is_some()),
+        None => Ok(false),
+    }
+}
+
 /// Writes `row`, just stored under `key` in `table`, into the definition an online rebuild is
 /// making, converted to its column types; nothing when no rebuild runs. A value that does not
 /// convert, or a converted row that collides on a unique index, refuses the write.
@@ -90,11 +108,17 @@ pub(crate) fn mirror_write(
     let Some(shadow) = &table.rebuild else {
         return Ok(());
     };
+    let written = row;
     let row = converted(shadow, row)?;
     let target = shadow_key(table, shadow, &row, key);
     remove_shadow_row(writer, shadow, &target)?;
-    if let Some((position, other)) = indexes::first_unique_conflict(writer, shadow, &row, &target)? {
-        return Err(indexes::conflict_error(&*writer, shadow, &shadow.indexes[position], &row, &other));
+    for index in &shadow.indexes {
+        let Some(other) = indexes::unique_conflict(&*writer, shadow, index, &row, &target)? else {
+            continue;
+        };
+        if !waits_in(&*writer, table, index, written, key)? {
+            return Err(indexes::conflict_error(&*writer, shadow, index, &row, &other));
+        }
     }
     writer.put(&target, &encode_row(&row))?;
     indexes::put_entries(writer, shadow, &row, &target)

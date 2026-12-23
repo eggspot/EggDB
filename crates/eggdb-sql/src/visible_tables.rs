@@ -1009,6 +1009,7 @@ fn narrowed_update(
 }
 
 fn narrowed_insert(
+    reader: &dyn KeyValueRead,
     narrowed: &Narrowed,
     writes: &NarrowedWrites,
     shown_values: &[Value],
@@ -1058,8 +1059,8 @@ fn narrowed_insert(
     }
     crate::constraints::PreparedChecks::of(full)
         .and_then(|checks| {
-            checks.generate(full, &mut new)?;
-            checks.check(full, &new)
+            checks.generate(reader, full, &mut new)?;
+            checks.check(reader, full, &new)
         })
         .map_err(|error| hidden_check_failed(&table, &error))?;
     Ok(Ok(NarrowedRow { old: None, new }))
@@ -2336,7 +2337,7 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
                 let old = row_of_width(&stored, &narrowed.full.columns)?;
                 narrowed_update(narrowed, writes, old, &shown_values)
             }
-            None => narrowed_insert(narrowed, writes, &shown_values)?,
+            None => narrowed_insert(&self.inner, narrowed, writes, &shown_values)?,
         };
         match planned {
             Ok(row) => Ok(row),

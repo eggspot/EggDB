@@ -5,7 +5,7 @@ use crate::encoding::{
     reference_key, references_prefix, rows_prefix,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::eval::{Evaluator, Scope, Source, check_columns, reject_aggregates};
+use crate::eval::{Scope, Source, check_columns, reject_aggregates};
 use crate::execute::{self, TableCache};
 use crate::lexer::{TokenKind, swap_uniform_case, tokenize_in};
 use crate::memory::WorkMemory;
@@ -414,14 +414,24 @@ impl PreparedChecks {
             .is_none_or(|partition| partition.holds(row))
     }
 
-    pub(crate) fn generate(&self, table: &TableDefinition, row: &mut [Value]) -> SqlResult<()> {
+    pub(crate) fn generate(
+        &self,
+        reader: &dyn KeyValueRead,
+        table: &TableDefinition,
+        row: &mut [Value],
+    ) -> SqlResult<()> {
         match &self.generator {
-            Some(generator) => generator.fill(table, row),
+            Some(generator) => generator.fill(reader, table, row),
             None => Ok(()),
         }
     }
 
-    pub(crate) fn check(&self, table: &TableDefinition, row: &[Value]) -> SqlResult<()> {
+    pub(crate) fn check(
+        &self,
+        reader: &dyn KeyValueRead,
+        table: &TableDefinition,
+        row: &[Value],
+    ) -> SqlResult<()> {
         if let Some(partitioned) = &self.partitioned {
             return Err(partitioned.no_partition(row));
         }
@@ -432,12 +442,10 @@ impl PreparedChecks {
             domains.check(row)?;
         }
         for (position, expr) in &self.checks {
-            let evaluator = Evaluator {
-                scope: table_scope(table),
-                row,
-                correlation: None,
-            };
-            if evaluator.boolean(expr, "CHECK")? == Some(false) {
+            let answer = crate::stored_expressions::evaluate(reader, table_scope(table), row, |evaluator| {
+                evaluator.boolean(expr, "CHECK")
+            })?;
+            if answer == Some(false) {
                 return Err(check_failed(table, &table.checks[*position], row));
             }
         }
@@ -1236,7 +1244,7 @@ fn apply_action(
                         changed_by_before_triggers = true;
                     }
                     if let Some(checks) = &checks {
-                        checks.generate(child, &mut updated)?;
+                        checks.generate(&*writer, child, &mut updated)?;
                     }
                     execute::check_not_null_of(child, &updated)?;
                     if checks
@@ -1247,7 +1255,7 @@ fn apply_action(
                         crate::partition_dml::move_row(writer, tables, child, updated.clone())?;
                     } else {
                         if let Some(checks) = &checks {
-                            checks.check(child, &updated)?;
+                            checks.check(&*writer, child, &updated)?;
                         }
                         execute::replace_stored_row(writer, child, &row_key, &row, &updated)?;
                     }
@@ -1396,6 +1404,7 @@ fn too_many_constraints(table: &TableDefinition) -> SqlError {
 }
 
 pub(crate) fn define_check(
+    reader: &dyn KeyValueRead,
     table: &mut TableDefinition,
     spec: &ConstraintSpec,
     expr: &Expr,
@@ -1407,6 +1416,18 @@ pub(crate) fn define_check(
         Some((expr, text, dialect)) => (expr, text.as_str(), *dialect),
         None => (expr, text, dialect),
     };
+    let settled = if dialect == Dialect::PostgreSql {
+        crate::stored_expressions::settled(
+            reader,
+            table,
+            expr,
+            text,
+            crate::stored_expressions::KeptBy::Check,
+        )?
+    } else {
+        None
+    };
+    let text = settled.as_ref().map_or(text, |settled| settled.text.as_str());
     if let Some(name) = &spec.name {
         check_identifier(name)?;
     }
@@ -1617,16 +1638,20 @@ pub(crate) fn define_foreign_key(
             }
             found
         }
-        None => {
-            if parent.primary_key.is_empty() {
+        None => match parent.primary_index() {
+            Some(index) if !index.is_immediate() => {
+                return Err(deferrable_key("primary key", &parent.name).at(key.parent.position));
+            }
+            Some(index) => index.columns.clone(),
+            None if parent.primary_key.is_empty() => {
                 return Err(invalid_key(format!(
                     "there is no primary key for referenced table \"{}\"",
                     parent.name
                 ))
                 .at(key.parent.position));
             }
-            parent.primary_key.clone()
-        }
+            None => parent.primary_key.clone(),
+        },
     };
     if parent_columns.len() != columns.len() {
         return Err(invalid_key(
@@ -1646,6 +1671,14 @@ pub(crate) fn define_foreign_key(
             .indexes
             .iter()
             .any(|index| index.is_unique_key() && !index.building && matches_key(&index.columns));
+    let only_deferrable = !unique
+        && parent
+            .indexes
+            .iter()
+            .any(|index| index.unique && !index.is_immediate() && matches_key(&index.columns));
+    if only_deferrable {
+        return Err(deferrable_key("unique constraint", &parent.name).at(key.parent.position));
+    }
     if !unique {
         return Err(invalid_key(format!(
             "there is no unique constraint matching given keys for referenced table \"{}\"",
@@ -1769,10 +1802,30 @@ pub(crate) fn check_pending(
                 return Err(SqlError::new(
                     SqlState::INTERNAL_ERROR,
                     format!(
-                        "the deferred trigger \"{}\" was left to a foreign key check",
+                        "the deferred trigger \"{}\" was left to a constraint check",
                         call.trigger.name
                     ),
                 ));
+            }
+            PendingCheck::Unique {
+                table,
+                index,
+                row_key,
+                ..
+            } => {
+                let Some(table) = tables.table(reader, table)? else {
+                    continue;
+                };
+                let Some(index) = table.indexes.iter().find(|known| known.id == *index) else {
+                    continue;
+                };
+                let Some(stored) = reader.get(row_key)? else {
+                    continue;
+                };
+                let row = decode_row(&stored, &table.columns)?;
+                if let Some(other) = crate::indexes::unique_conflict(reader, &table, index, &row, row_key)? {
+                    return Err(crate::indexes::conflict_error(reader, &table, index, &row, &other));
+                }
             }
             PendingCheck::ParentOfChild {
                 child,
@@ -1855,6 +1908,17 @@ pub(crate) fn check_pending(
     Ok(())
 }
 
+#[cold]
+fn deferrable_key(kind: &str, parent: &str) -> SqlError {
+    SqlError::new(
+        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!(
+            "cannot use a deferrable {kind} for referenced table \"{}\"",
+            crate::schemas::base_name(parent)
+        ),
+    )
+}
+
 pub(crate) fn deferrable_constraint(
     reader: &dyn KeyValueRead,
     name: &str,
@@ -1866,6 +1930,8 @@ pub(crate) fn deferrable_constraint(
                 return Ok(Some(true));
             }
             found = Some(false);
+        } else if table.indexes.iter().any(|index| index.name == name && !index.is_immediate()) {
+            return Ok(Some(true));
         } else if table.constraint_name_taken(name) {
             found = found.or(Some(false));
         }
@@ -1924,12 +1990,10 @@ pub(crate) fn validate_existing(
         };
         for row in &batch {
             if let Some((position, expr)) = &checks {
-                let evaluator = Evaluator {
-                    scope: table_scope(table),
-                    row,
-                    correlation: None,
-                };
-                if evaluator.boolean(expr, "CHECK")? == Some(false) {
+                let answer = crate::stored_expressions::evaluate(&*writer, table_scope(table), row, |evaluator| {
+                    evaluator.boolean(expr, "CHECK")
+                })?;
+                if answer == Some(false) {
                     let check = &table.checks[*position];
                     return Err(match context().dialect {
                         Dialect::PostgreSql => SqlError::new(

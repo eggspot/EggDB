@@ -516,7 +516,7 @@ fn a_generated_column_joins_a_partitioned_table_through_alter_table() {
 }
 
 #[test]
-fn postgresql_refuses_user_functions_in_a_generation_expression_by_their_volatility() {
+fn postgresql_takes_only_immutable_user_functions_in_a_generation_expression() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);
     last(
@@ -532,12 +532,14 @@ fn postgresql_refuses_user_functions_in_a_generation_expression_by_their_volatil
         "CREATE TABLE g1 (a int, b float8 GENERATED ALWAYS AS (vf(a)) STORED)",
     );
     assert_eq!(error.message(), "generation expression is not immutable");
-    let error = fails(
+    last(
         &mut session,
         "CREATE TABLE g2 (a int, b int GENERATED ALWAYS AS (twice(a)) STORED)",
     );
-    assert_eq!(error.state().code(), "0A000");
-    last(&mut session, "CREATE TABLE g2 (a int)");
+    last(&mut session, "INSERT INTO g2 (a) VALUES (3)");
+    last(&mut session, "UPDATE g2 SET a = a + 1");
+    assert_eq!(last(&mut session, "SELECT a, b FROM g2"), "a|b\n4|8\nSELECT 1");
+    assert_eq!(fails(&mut session, "DROP FUNCTION twice(int)").state().code(), "2BP01");
     let error = fails(
         &mut session,
         "ALTER TABLE g2 ADD COLUMN c float8 GENERATED ALWAYS AS (vf(a)) STORED",

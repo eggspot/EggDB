@@ -963,7 +963,7 @@ impl Catalog<'_> {
             if index.building {
                 continue;
             }
-            if index.backs_unique_constraint {
+            if index.backs_unique_constraint && index.is_immediate() && !index.computed.primary {
                 let nulls = if index.nulls_not_distinct { " NULLS NOT DISTINCT" } else { "" };
                 let included = if index.computed.included.is_empty() {
                     String::new()
@@ -980,7 +980,7 @@ impl Catalog<'_> {
                 continue;
             }
             script.line(&shown.statement(&sql_name(&table.name), Dialect::PostgreSql, &|name| quote_ident(name), known));
-            if index.is_exclusion() {
+            if index.is_constraint() {
                 script.report.constraints += 1;
             } else {
                 script.report.indexes += 1;

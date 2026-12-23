@@ -150,6 +150,21 @@ pub(crate) fn called_name(arguments: &[Expr]) -> String {
     }
 }
 
+/// The name and the arguments of a marked call that names none of its arguments.
+pub(crate) fn positional_call(expr: &Expr) -> Option<(String, &[Expr])> {
+    let ExprKind::Function { name, arguments } = &expr.kind else {
+        return None;
+    };
+    if name != ROUTINE_CALL {
+        return None;
+    }
+    let call = marked_parts(arguments).ok()?;
+    call.names
+        .iter()
+        .all(Option::is_none)
+        .then_some((call.name, call.arguments))
+}
+
 fn sql_type_name(expr: &Expr) -> String {
     match &expr.kind {
         ExprKind::Cast { sql_type, .. } => sql_type.name(),
@@ -1186,6 +1201,22 @@ impl Preparing<'_> {
         call.row_independent && (self.prefetch == Prefetch::Everything || !call.volatile)
     }
 
+    /// `name` with the schema of `found` when that is not the first one of the search path, so an
+    /// unqualified marked call always means the first.
+    fn name_wherever_found(&self, name: String, found: &str) -> SqlResult<String> {
+        if crate::schemas::is_qualified(&name) || crate::plpgsql::local_routines(&name).is_some() {
+            return Ok(name);
+        }
+        let schema = crate::schemas::schema_of(found);
+        let path = crate::schemas::relation_path(&*self.writer)?;
+        let first = path.iter().find(|schema| *schema != crate::temporary::SCHEMA);
+        Ok(if first.is_some_and(|first| first == schema) {
+            name
+        } else {
+            crate::schemas::written_qualified(schema, &name)
+        })
+    }
+
     fn user_call(&mut self, expr: &Expr) -> SqlResult<Option<UserCall>> {
         let ExprKind::Function { name, arguments } = &expr.kind else {
             return Ok(None);
@@ -1205,6 +1236,12 @@ impl Preparing<'_> {
             routine.kind == RoutineKind::Function && routine.volatility == Volatility::Volatile
         });
         let row_independent = call_arguments(expr).iter().all(is_row_independent);
+        let name = match found.routines.first() {
+            Some(routine) if !marked && routine.dialect == Dialect::PostgreSql => {
+                self.name_wherever_found(name, &routine.name)?
+            }
+            _ => name,
+        };
         Ok(Some(UserCall {
             name,
             names,

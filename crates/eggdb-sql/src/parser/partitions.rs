@@ -87,12 +87,16 @@ impl Parser<'_> {
             } else if self.is_word("primary") && self.is_word_at(1, "key") {
                 self.at += 2;
                 let key = self.name_list()?;
-                self.refuse_included_primary_key()?;
                 if own.primary_key.is_some() {
                     return Err(super::multiple_primary_keys(table, position));
                 }
-                own.primary_key = Some((key, position));
-                own.primary_key_name = constraint;
+                match self.written_primary_key(constraint, key, position)? {
+                    super::WrittenPrimaryKey::OfTheRows(name, key) => {
+                        own.primary_key = Some((key, position));
+                        own.primary_key_name = name;
+                    }
+                    super::WrittenPrimaryKey::InAnIndex(index) => own.indexes.push(index),
+                }
             } else if self.at_table_constraint() {
                 own.constraints
                     .push(self.table_constraint_body(constraint, position)?);
@@ -108,6 +112,7 @@ impl Parser<'_> {
             }
         }
         self.typed_columns = None;
+        own.indexes.extend(super::deferrable_column_keys(&mut own.columns));
         self.expect(&TokenKind::RightParen)?;
         Ok(own)
     }

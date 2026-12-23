@@ -2,6 +2,7 @@ use crate::ast::{
     AlterTrigger, AlterTriggerAction, CreateTrigger, DropTrigger, EnableTrigger, Name,
     TriggerPlacement,
 };
+use crate::deferred_checks::PendingCheck;
 use crate::dialect::Dialect;
 use crate::encoding::{
     TableDefinition, ViewDefinition, decode_triggers, encode_triggers, prefix_end, trigger_key,
@@ -1109,6 +1110,7 @@ pub(crate) struct ChangedRow {
 struct StatementFrame {
     settings: Arc<Settings>,
     pending: Vec<StatementTriggerCall>,
+    checks: Vec<PendingCheck>,
 }
 
 struct ActiveTrigger {
@@ -1413,6 +1415,7 @@ pub(crate) fn enter_statement(settings: Arc<Settings>) -> StatementScope {
             state.frames.push(StatementFrame {
                 settings,
                 pending: Vec::new(),
+                checks: Vec::new(),
             });
             depth
         }
@@ -1431,6 +1434,7 @@ pub(crate) fn finish_nested_statement(
     settings: &Settings,
     scope: StatementScope,
 ) -> SqlResult<()> {
+    timing::run_queued_checks(writer, tables)?;
     let pending = scope.take_pending();
     drop(scope);
     let (calls, others): (Vec<_>, Vec<_>) = pending
@@ -1438,6 +1442,31 @@ pub(crate) fn finish_nested_statement(
         .partition(|call| call.trigger.action.uses_routine_interpreter());
     queue_statement_calls(others);
     timing::run_functions(writer, tables, settings, calls)
+}
+
+/// Leaves a constraint check for the end of the running statement; `false` when no statement runs.
+pub(crate) fn queue_check(check: PendingCheck) -> SqlResult<bool> {
+    STATE.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return Ok(false);
+        };
+        let Some(frame) = state.frames.last_mut() else {
+            return Ok(false);
+        };
+        crate::deferred_checks::check_room(frame.checks.len())?;
+        frame.checks.push(check);
+        Ok(true)
+    })
+}
+
+fn take_queued_checks() -> Vec<PendingCheck> {
+    STATE.with(|state| {
+        state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut state| state.frames.last_mut().map(|frame| std::mem::take(&mut frame.checks)))
+            .unwrap_or_default()
+    })
 }
 
 fn take_queued_calls() -> Vec<StatementTriggerCall> {

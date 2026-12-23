@@ -3,6 +3,7 @@
 //! the bitwise operators and functions PostgreSQL gives them.
 
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::Deferral;
 use crate::types::{DefinedType, DefinedValue, SqlType, Value};
 
 pub(crate) const BIT_OID: u32 = 1560;
@@ -163,6 +164,7 @@ pub(crate) fn length_check(column: &crate::ast::Name, length: u32) -> crate::ast
         no_inherit: false,
         nulls_not_distinct: false,
         included: Vec::new(),
+        deferral: Deferral::default(),
     }
 }
 

@@ -3,6 +3,7 @@ mod deparse;
 mod functions;
 mod monitoring;
 mod oids;
+mod operators;
 mod policies;
 mod privilege_inquiry;
 mod relations;

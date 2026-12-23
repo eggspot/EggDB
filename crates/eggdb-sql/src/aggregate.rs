@@ -1070,12 +1070,17 @@ pub(crate) fn analyze(select: &Select, scope: Scope<'_>) -> SqlResult<Grouping> 
         .sources()
         .iter()
         .filter(|source| {
-            !source.table.primary_key.is_empty()
-                && source
+            let grouped = |key: &[usize]| {
+                !key.is_empty()
+                    && key
+                        .iter()
+                        .all(|&column| always_grouped.contains(&Some(source.offset + column)))
+            };
+            grouped(&source.table.primary_key)
+                || source
                     .table
-                    .primary_key
-                    .iter()
-                    .all(|&index| always_grouped.contains(&Some(source.offset + index)))
+                    .primary_index()
+                    .is_some_and(|index| index.is_immediate() && grouped(&index.columns))
         })
         .map(|source| source.offset..source.offset + source.table.columns.len())
         .collect();

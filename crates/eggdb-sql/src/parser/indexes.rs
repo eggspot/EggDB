@@ -78,6 +78,17 @@ const BTREE_STORAGE_PARAMETERS: [&str; 7] = [
     "autosummarize",
 ];
 
+/// The expression in `text`, which stops before the name of its collation.
+fn before_collate(text: &str) -> &str {
+    const COLLATE: &str = "collate";
+    let text = text.trim_end();
+    let split = text.len().saturating_sub(COLLATE.len());
+    match text.get(split..) {
+        Some(word) if word.eq_ignore_ascii_case(COLLATE) => text.get(..split).unwrap_or(text).trim(),
+        _ => text.trim(),
+    }
+}
+
 impl Parser<'_> {
     pub(super) fn at_index_definition(&self) -> bool {
         if self.sqlserver() {
@@ -182,7 +193,7 @@ impl Parser<'_> {
                     expressions: columns.expressions,
                     predicate,
                     included,
-                    operators: Vec::new(),
+                    ..ComputedSpec::default()
                 },
             },
             table,
@@ -267,9 +278,6 @@ impl Parser<'_> {
             None
         };
         let tail = self.constraint_tail()?;
-        if tail.deferrable == Some(true) || tail.initially_deferred {
-            return Err(self.not_supported("a deferrable exclusion constraint").at(position));
-        }
         if tail.not_valid {
             return Err(SqlError::syntax("EXCLUDE constraints cannot be marked NOT VALID", position));
         }
@@ -288,6 +296,8 @@ impl Parser<'_> {
                 predicate,
                 included,
                 operators: columns.operators,
+                deferral: tail.deferral(),
+                primary: false,
             },
         })
     }
@@ -543,10 +553,19 @@ impl Parser<'_> {
                         collation: Some(collation.clone()),
                     })
                 }
-                _ => Err(self
-                    .not_supported("COLLATE inside an index expression")
-                    .with_hint("Write COLLATE after the expression's closing parenthesis.")
-                    .at(position)),
+                (_, ExprKind::Literal(Literal::String(collation))) => Ok(IndexElement {
+                    name: Name {
+                        text: crate::index_expressions::part_name(collated),
+                        position,
+                    },
+                    expression: Some(ExpressionSpec {
+                        text: before_collate(&self.slice(start, named.position)).to_owned(),
+                        expr: collated.clone(),
+                        position,
+                    }),
+                    collation: Some(collation.clone()),
+                }),
+                _ => Err(self.not_supported("this COLLATE in an index expression").at(position)),
             };
         }
         Ok(IndexElement {

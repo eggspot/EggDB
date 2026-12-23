@@ -205,7 +205,7 @@ pub(crate) fn conflict(
     row: &[Value],
     own_row_key: &[u8],
 ) -> SqlResult<Option<Vec<u8>>> {
-    let Some(new) = index.key_values(table, row)? else {
+    let Some(new) = index.key_values(reader, table, row)? else {
         return Ok(None);
     };
     if new.has_null() {
@@ -231,7 +231,7 @@ pub(crate) fn conflict(
         }
         let bytes = reader.get(&key)?.ok_or_else(|| corrupt("index entry"))?;
         let other = decode_row(&bytes, &table.columns)?;
-        let values = index.key_values(table, &other)?.ok_or_else(|| corrupt("index entry"))?;
+        let values = index.key_values(reader, table, &other)?.ok_or_else(|| corrupt("index entry"))?;
         if excludes(table, index, &new, &values)? {
             found = Some(key);
             return Ok(false);

@@ -5,6 +5,7 @@ use crate::ast::{
     VariableTarget,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::Deferral;
 use crate::lexer::TokenKind;
 use crate::mysql_variables::MYSQL_COMPATIBLE_VERSION;
 use crate::settings::Settings;
@@ -1540,6 +1541,7 @@ impl MysqlColumnCheck {
             no_inherit: false,
             nulls_not_distinct: false,
             included: Vec::new(),
+            deferral: Deferral::default(),
         }
     }
 }

@@ -1006,7 +1006,7 @@ fn plan_over(
             .map(|(at, &column)| (column, index.collation_at(at)))
             .collect();
         if !columns.is_empty() {
-            keys.push((KeyChoice::Index(position), columns, index.unique && !index.has_own_order()));
+            keys.push((KeyChoice::Index(position), columns, index.unique && index.is_immediate() && !index.has_own_order()));
         }
     }
     let bounds = bounds_by_column(found, table);

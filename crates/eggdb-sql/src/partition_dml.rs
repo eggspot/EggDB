@@ -1,5 +1,5 @@
 use crate::ast::{
-    Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, JoinedTables, Name, OnDuplicate,
+    ConflictTarget, Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, JoinedTables, Name, OnDuplicate,
     Overriding, SelectItem, TableReference, Update,
 };
 use crate::constraints::{PreparedChecks, RowChange};
@@ -836,9 +836,13 @@ fn insert_routed(
             None => groups.push((child.to_owned(), columns, vec![values])),
         }
     }
-    let conflict_target = match &insert.conflict_target {
-        Some(target) => Some(execute::routed_conflict_target(table, target)?),
+    let exclusion = match &insert.conflict_target {
+        Some(target) => execute::exclusion_arbiter(table, target)?,
         None => None,
+    };
+    let conflict_target = match &insert.conflict_target {
+        Some(target) if exclusion.is_none() => Some(execute::routed_conflict_target(table, target)?),
+        _ => None,
     };
     let returning = own_columns(&insert.returning, table, &insert.table, None);
     let mut merged = Merged::default();
@@ -862,7 +866,10 @@ fn insert_routed(
             source: InsertSource::Values(rows),
             returning: returning.clone(),
             on_duplicate: insert.on_duplicate.clone(),
-            conflict_target: conflict_target.clone(),
+            conflict_target: match exclusion {
+                Some(index) => Some(own_exclusion(&*writer, tables, &child, index, &insert.table.name)?),
+                None => conflict_target.clone(),
+            },
             rollback_on_conflict: insert.rollback_on_conflict,
             keeps_changes_on_conflict: insert.keeps_changes_on_conflict,
             overriding: insert.overriding,
@@ -881,6 +888,30 @@ fn insert_routed(
         result.last_insert_id = identity.first_generated;
     }
     Ok(Routed::Done(result))
+}
+
+/// The constraint of the partition `child` that came from the exclusion constraint whose index is
+/// `parent_index` in its partitioned table.
+fn own_exclusion(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    child: &str,
+    parent_index: u32,
+    written: &Name,
+) -> SqlResult<ConflictTarget> {
+    let own = crate::partitions::catalog(reader, tables)?.child_index_of(child, parent_index);
+    let table = tables.table(reader, child)?;
+    table
+        .iter()
+        .flat_map(|table| &table.indexes)
+        .find(|index| Some(index.id) == own)
+        .map(|index| {
+            ConflictTarget::Constraint(Name {
+                text: index.name.clone(),
+                position: written.position,
+            })
+        })
+        .ok_or_else(|| crate::encoding::corrupt("partition index"))
 }
 
 fn skipped_row(error: SqlError) -> crate::mysql_errors::Warning {

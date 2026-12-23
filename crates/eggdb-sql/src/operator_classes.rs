@@ -249,7 +249,6 @@ pub(crate) fn orders_for(
     spec: &IndexSpec,
     dialect: Dialect,
 ) -> SqlResult<Vec<Option<OwnOrder>>> {
-    crate::index_expressions::refuse_user_functions(reader, spec)?;
     if dialect != Dialect::PostgreSql || spec.method != IndexMethod::BTree || !spec.computed.operators.is_empty() {
         return Ok(Vec::new());
     }

@@ -13,6 +13,8 @@ const SEQUENCE_FUNCTIONS: [&str; 3] = ["nextval", "currval", "setval"];
 pub(crate) enum RenamedKind {
     Sequence,
     Routine,
+    /// A routine whose every use is written with its schema.
+    RoutineWithItsSchema,
     Type,
 }
 
@@ -41,7 +43,10 @@ impl RenamedObject<'_> {
 
     fn new_name(&self, was_qualified: bool) -> String {
         let base = quote_ident(base_name(self.to));
-        if was_qualified || schema_of(self.from) != schema_of(self.to) {
+        if was_qualified
+            || self.kind == RenamedKind::RoutineWithItsSchema
+            || schema_of(self.from) != schema_of(self.to)
+        {
             format!("{}.{base}", quote_ident(schema_of(self.to)))
         } else {
             base
@@ -108,7 +113,9 @@ impl RenamedObject<'_> {
         }
         let next = tokens.get(end + 1).map(|token| &token.kind);
         let used = match self.kind {
-            RenamedKind::Routine => next == Some(&TokenKind::LeftParen),
+            RenamedKind::Routine | RenamedKind::RoutineWithItsSchema => {
+                next == Some(&TokenKind::LeftParen)
+            }
             RenamedKind::Type => {
                 previous == Some(&TokenKind::DoubleColon)
                     || in_cast && is_word(previous, "as")
@@ -301,6 +308,10 @@ mod tests {
         let routine = |text: &str| rewritten(RenamedKind::Routine, "f", "g", text);
         assert_eq!(routine("f(f) > public.f (2)").as_deref(), Some("g(f) > public.g (2)"));
         assert_eq!(routine("app.f(1) + f + 'f(1)'"), None);
+        assert_eq!(
+            rewritten(RenamedKind::RoutineWithItsSchema, "f", "f", "f(g(a)) + public.f(1)").as_deref(),
+            Some("public.f(g(a)) + public.f(1)")
+        );
     }
 
     #[test]

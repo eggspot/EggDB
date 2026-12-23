@@ -312,6 +312,7 @@ mod column_statistics;
 mod statistics;
 mod step_times;
 mod store;
+mod stored_expressions;
 mod exported_snapshots;
 mod synonyms;
 mod undo_marks;
@@ -404,6 +405,10 @@ mod implicit_transaction_tests;
 mod index_tests;
 #[cfg(test)]
 mod index_expression_tests;
+#[cfg(test)]
+mod deferrable_key_tests;
+#[cfg(test)]
+mod stored_expression_tests;
 #[cfg(test)]
 mod view_option_tests;
 #[cfg(test)]

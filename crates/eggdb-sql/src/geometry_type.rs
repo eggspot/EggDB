@@ -3,6 +3,7 @@
 //! it, read from hex EWKB, WKT or EWKT text, and sent in binary as the EWKB bytes.
 
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::index_expressions::Deferral;
 use crate::types::{DefinedValue, Value};
 use std::cmp::Ordering;
 
@@ -149,6 +150,7 @@ pub(crate) fn typmod_check(
         no_inherit: false,
         nulls_not_distinct: false,
         included: Vec::new(),
+        deferral: Deferral::default(),
     }))
 }
 

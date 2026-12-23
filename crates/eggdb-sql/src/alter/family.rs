@@ -5,9 +5,10 @@ use crate::ast::{
 };
 use crate::constraints;
 use crate::dialect::Dialect;
-use crate::encoding::{CommentKind, ForeignKey, IndexMethod, SortOptions, TableDefinition};
+use crate::encoding::{CommentKind, ForeignKey, TableDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
+use crate::index_expressions::Deferral;
 use crate::inheritance::{self, InheritanceCatalog};
 use crate::partitions::{self, PRIMARY_KEY_LINK, PartitionCatalog};
 use crate::store::{KeyValueRead, KeyValueWrite};
@@ -199,6 +200,7 @@ fn without_constraints(
             no_inherit: false,
             nulls_not_distinct,
             included: Vec::new(),
+            deferral: Deferral::default(),
         });
     };
     if let Some(name) = plain.unique.take() {
@@ -797,6 +799,9 @@ impl Reach<'_> {
 
     fn add_constraint(&mut self, name: &str, spec: &ConstraintSpec, only: bool) -> SqlResult<()> {
         let action = AlterAction::AddConstraint(spec.clone());
+        if spec.using_index.is_some() && self.dialect == Dialect::PostgreSql {
+            return self.change(name, &action);
+        }
         match &spec.kind {
             ConstraintKind::Check { expr, text } => self.add_check(name, spec, (expr, text), only),
             ConstraintKind::ForeignKey(key) => {
@@ -823,43 +828,11 @@ impl Reach<'_> {
                 }
                 Ok(())
             }
-            ConstraintKind::Unique(columns) => {
+            ConstraintKind::Unique(_) => {
                 if !only || !self.family.is_partitioned(name) {
                     return self.change(name, &action);
                 }
-                let create = CreateIndex {
-                    index: IndexSpec {
-                        name: spec.name.clone(),
-                        unique: true,
-                        nulls_not_distinct: spec.nulls_not_distinct,
-                        collations: Vec::new(),
-                        operator_classes: Vec::new(),
-                        columns: columns.clone(),
-                        position: spec.position,
-                        method: IndexMethod::BTree,
-                        sort_options: SortOptions::default(),
-                        computed: crate::index_expressions::ComputedSpec {
-                            included: spec.included.clone(),
-                            ..Default::default()
-                        },
-                    },
-                    table: Name {
-                        text: name.to_owned(),
-                        position: spec.position,
-                    },
-                    only: true,
-                    if_not_exists: false,
-                    online: false,
-                    sqlite_text: None,
-                };
-                crate::indexes::create_index_as(
-                    self.writer,
-                    self.tables,
-                    &create,
-                    self.dialect,
-                    true,
-                )
-                .map(|_| ())
+                super::add_key_index(self.writer, self.tables, name, spec, true, self.dialect)
             }
             ConstraintKind::Exclude(index) => {
                 if !only || !self.family.is_partitioned(name) {
@@ -880,6 +853,20 @@ impl Reach<'_> {
                     sqlite_text: None,
                 };
                 crate::indexes::create_index_as(self.writer, self.tables, &create, self.dialect, true).map(|_| ())
+            }
+            ConstraintKind::PrimaryKey(columns) if spec.is_indexed_primary_key() => {
+                let members = if only { vec![name.to_owned()] } else { self.family.below(name) };
+                for column in columns {
+                    for member in &members {
+                        if self.has_column(member, &column.text)? {
+                            self.mark_not_null(member, column)?;
+                        }
+                    }
+                }
+                if !only || !self.family.is_partitioned(name) {
+                    return self.change(name, &action);
+                }
+                super::add_key_index(self.writer, self.tables, name, spec, true, self.dialect)
             }
             ConstraintKind::PrimaryKey(columns) => {
                 self.add_primary_key(name, spec, columns, &action, only)
@@ -1580,6 +1567,7 @@ pub(crate) fn share_primary_key(
         no_inherit: false,
         nulls_not_distinct: false,
         included: Vec::new(),
+        deferral: Deferral::default(),
     });
     apply(writer, tables, &mut partition.to_owned(), &add, false, dialect).map(|_| ())
 }

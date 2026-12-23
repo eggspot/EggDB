@@ -577,11 +577,16 @@ pub(crate) fn constraint_definition(
         }
         ConstraintSource::Unique(at) => {
             let index = table.indexes.get(at)?;
+            let kind = match () {
+                () if index.computed.primary => "PRIMARY KEY",
+                () if index.nulls_not_distinct => "UNIQUE NULLS NOT DISTINCT",
+                () => "UNIQUE",
+            };
             format!(
-                "UNIQUE {}({}){}",
-                if index.nulls_not_distinct { "NULLS NOT DISTINCT " } else { "" },
+                "{kind} ({}){}{}",
                 column_list(table, &index.columns),
-                included_text(table, index)
+                included_text(table, index),
+                index.computed.deferral.words()
             )
         }
         ConstraintSource::Exclusion(at) => {
@@ -595,10 +600,11 @@ pub(crate) fn constraint_definition(
                 format!(" WHERE ({})", deparse::policy_condition_text(snapshot, constraint.table, &part.text))
             });
             format!(
-                "EXCLUDE USING {} ({}){}{predicate}",
+                "EXCLUDE USING {} ({}){}{predicate}{}",
                 index.method.name(),
                 parts.join(", "),
-                included_text(table, index)
+                included_text(table, index),
+                index.computed.deferral.words()
             )
         }
         ConstraintSource::Check(at) => format!(

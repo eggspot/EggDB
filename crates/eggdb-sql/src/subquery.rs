@@ -1725,6 +1725,27 @@ impl RowSubqueries {
     }
 }
 
+/// Runs `act` with an evaluator over one row that can call routines.
+pub(crate) fn with_routines<T>(
+    reader: &dyn KeyValueRead,
+    scope: Scope<'_>,
+    row: &[Value],
+    act: &dyn Fn(&Evaluator<'_>) -> SqlResult<T>,
+) -> SqlResult<T> {
+    let names = TempTableNames::default();
+    let env = Env {
+        reader,
+        names: &names,
+        columns_only: false,
+    };
+    let correlation = Correlation::new(&env, &[]);
+    act(&Evaluator {
+        scope,
+        row,
+        correlation: Some(&correlation),
+    })
+}
+
 /// The value of an expression that reads no row but may call routines.
 pub(crate) fn value_alone(reader: &dyn KeyValueRead, expr: &Expr) -> SqlResult<Value> {
     let names = TempTableNames::default();

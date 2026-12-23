@@ -1170,7 +1170,10 @@ fn not_null_constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                     .set("search_condition_vc", text(&condition))
                     .set("status", text("ENABLED"))
                     .set("deferrable", text("NOT DEFERRABLE"))
-                    .set("deferred", text("IMMEDIATE"))
+                    .set(
+                "deferred",
+                text(if constraint.is_initially_deferred(table) { "DEFERRED" } else { "IMMEDIATE" }),
+            )
                     .set("validated", text("VALIDATED"))
                     .set("generated", text("GENERATED NAME"))
                     .set("last_change", UNKNOWN_DATE)
@@ -1217,7 +1220,10 @@ fn constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
             .row()
             .set("owner", dictionary.owner(&entry.schema))
             .set("constraint_name", shown(&constraint.name))
-            .set("constraint_type", text(constraint_code(constraint.source)))
+            .set(
+                "constraint_type",
+                text(if constraint.source.is_primary_key_of(table) { "P" } else { constraint_code(constraint.source) }),
+            )
             .set("table_name", shown(&entry.name))
             .set("status", text("ENABLED"))
             .set("deferred", text("IMMEDIATE"))
@@ -1231,7 +1237,7 @@ fn constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                 ),
             )
             .set("last_change", UNKNOWN_DATE);
-        let mut deferrable = false;
+        let deferrable = constraint.is_deferrable(table);
         match constraint.source {
             ConstraintSource::Check(at) => {
                 let condition = table.checks.get(at).map(|check| check.expression.as_str());
@@ -1241,7 +1247,6 @@ fn constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
             }
             ConstraintSource::Foreign(at) => {
                 if let Some(key) = table.foreign_keys.get(at) {
-                    deferrable = key.deferrable;
                     row = row.set("delete_rule", text(delete_rule(key.on_delete)));
                 }
                 if let Some(referenced) = referenced_constraint(snapshot, constraint.table, at) {

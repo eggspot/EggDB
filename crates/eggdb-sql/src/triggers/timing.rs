@@ -21,6 +21,16 @@ pub(super) fn run_functions(
     Ok(())
 }
 
+/// Checks the rows the statement left in conflict on a deferrable constraint, now that it has moved
+/// every row.
+pub(super) fn run_queued_checks(writer: &mut dyn KeyValueWrite, tables: &mut TableCache) -> SqlResult<()> {
+    let checks = super::take_queued_checks();
+    if checks.is_empty() {
+        return Ok(());
+    }
+    crate::constraints::check_pending(&*writer, tables, &checks)
+}
+
 /// Fires the function triggers the statement queued, inside the statement's own write, so a
 /// trigger that fails undoes exactly what the statement did. Transact-SQL triggers stay queued:
 /// their batches run through the session.
@@ -29,11 +39,13 @@ pub(crate) fn run_queued_functions(
     tables: &mut TableCache,
     settings: &Settings,
 ) -> SqlResult<()> {
+    run_queued_checks(writer, tables)?;
     let (calls, batches): (Vec<_>, Vec<_>) = super::take_queued_calls()
         .into_iter()
         .partition(|call| call.trigger.action.uses_routine_interpreter());
     queue_statement_calls(batches);
-    run_functions(writer, tables, settings, calls)
+    run_functions(writer, tables, settings, calls)?;
+    run_queued_checks(writer, tables)
 }
 
 /// When to stop settling deferred work: once the listed work is done (`SET CONSTRAINTS`), or
@@ -44,7 +56,7 @@ pub(crate) enum SettleUntil {
     NothingIsPending,
 }
 
-/// Runs deferred constraint triggers and foreign key checks in the order they were deferred.
+/// Runs deferred constraint triggers and constraint checks in the order they were deferred.
 pub(crate) fn settle_deferred(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
@@ -74,6 +86,7 @@ pub(crate) fn settle_deferred(
             waiting.extend(take_statement_pending());
         }
     }
+    run_queued_checks(writer, tables)?;
     let batches = scope.take_pending();
     drop(scope);
     queue_statement_calls(batches);

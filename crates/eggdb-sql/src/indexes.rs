@@ -110,7 +110,7 @@ pub(crate) fn is_entry_of(
     row_key: &[u8],
     entry: &[u8],
 ) -> SqlResult<bool> {
-    let Some(values) = index.key_values(table, row)? else {
+    let Some(values) = index.key_values(reader, table, row)? else {
         return Ok(false);
     };
     if index.has_own_order() {
@@ -140,7 +140,7 @@ pub(crate) fn entry_keys(
     row: &[Value],
     row_key: &[u8],
 ) -> SqlResult<Vec<Vec<u8>>> {
-    let Some(values) = index.key_values(table, row)? else {
+    let Some(values) = index.key_values(reader, table, row)? else {
         return Ok(Vec::new());
     };
     if index.has_own_order() {
@@ -159,7 +159,7 @@ fn put_index_entries(
     row: &[Value],
     row_key: &[u8],
 ) -> SqlResult<()> {
-    let Some(values) = index.key_values(table, row)? else {
+    let Some(values) = index.key_values(&*writer, table, row)? else {
         return Ok(());
     };
     if index.inverted.is_empty() && !index.has_own_order() {
@@ -237,7 +237,7 @@ pub(crate) fn unique_conflict(
     if !index.unique {
         return Ok(None);
     }
-    let Some(values) = index.key_values(table, row)? else {
+    let Some(values) = index.key_values(reader, table, row)? else {
         return Ok(None);
     };
     if !index.nulls_not_distinct && values.has_null() {
@@ -279,6 +279,8 @@ pub(crate) fn unique_conflict(
     Ok(Some(key))
 }
 
+/// The first stored row an index keeps `row` apart from. A deferrable constraint's conflict is left
+/// for the end of the statement or of the transaction instead.
 pub(crate) fn first_unique_conflict(
     reader: &dyn KeyValueRead,
     table: &TableDefinition,
@@ -286,7 +288,9 @@ pub(crate) fn first_unique_conflict(
     own_row_key: &[u8],
 ) -> SqlResult<Option<(usize, Vec<u8>)>> {
     for (position, index) in table.indexes.iter().enumerate() {
-        if let Some(key) = unique_conflict(reader, table, index, row, own_row_key)? {
+        if let Some(key) = unique_conflict(reader, table, index, row, own_row_key)?
+            && !crate::deferred_checks::postponed(reader, table, index, own_row_key)?
+        {
             return Ok(Some((position, key)));
         }
     }
@@ -319,14 +323,19 @@ pub(crate) fn delete_entries(
     Ok(())
 }
 
-fn key_text(table: &TableDefinition, index: &IndexDefinition, row: &[Value]) -> (String, String) {
+fn key_text(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row: &[Value],
+) -> (String, String) {
     let names: Vec<&str> = (0..index.columns.len())
         .filter_map(|position| match index.expression_at(position) {
             Some(expression) => Some(expression.text.as_str()),
             None => index.key_column(table, position).map(|column| column.name.as_str()),
         })
         .collect();
-    let values = match index.key_values(table, row) {
+    let values = match index.key_values(reader, table, row) {
         Ok(Some(values)) => values,
         _ => KeyValues::of_columns(index, row),
     };
@@ -354,7 +363,7 @@ pub(crate) fn conflict_error(
             "conflicts with existing key",
         );
     }
-    unique_violation(table, index, row)
+    unique_violation(reader, table, index, row)
 }
 
 fn exclusion_error(
@@ -365,7 +374,7 @@ fn exclusion_error(
     message: String,
     relation: &str,
 ) -> SqlError {
-    let (names, values) = key_text(table, index, row);
+    let (names, values) = key_text(reader, table, index, row);
     let error = SqlError::new(SqlState::EXCLUSION_VIOLATION, message).with_table(&table.name);
     let other = reader
         .get(other_key)
@@ -374,15 +383,20 @@ fn exclusion_error(
         .and_then(|bytes| decode_row(&bytes, &table.columns).ok());
     match other {
         Some(other) => {
-            let (_, existing) = key_text(table, index, &other);
+            let (_, existing) = key_text(reader, table, index, &other);
             error.with_detail(format!("Key ({names})=({values}) {relation} ({names})=({existing})."))
         }
         None => error,
     }
 }
 
-fn unique_violation(table: &TableDefinition, index: &IndexDefinition, row: &[Value]) -> SqlError {
-    let (names, values) = key_text(table, index, row);
+fn unique_violation(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    row: &[Value],
+) -> SqlError {
+    let (names, values) = key_text(reader, table, index, row);
     SqlError::new(
         SqlState::UNIQUE_VIOLATION,
         format!(
@@ -411,7 +425,7 @@ fn duplicate_in_backfill(
             "conflicts with key",
         );
     }
-    let (names, values) = key_text(table, index, row);
+    let (names, values) = key_text(reader, table, index, row);
     SqlError::new(
         SqlState::UNIQUE_VIOLATION,
         format!("could not create unique index \"{}\"", index.name),
@@ -499,6 +513,7 @@ fn generated_name(
             crate::schemas::base_name(&table.name)
         ),
         Dialect::Oracle => "sys_c".to_owned(),
+        _ if spec.computed.primary => format!("{}_pkey", crate::schemas::base_name(&table.name)),
         Dialect::PostgreSql | Dialect::SqlServer => format!(
             "{}_{}_{}",
             crate::schemas::base_name(&table.name),
@@ -644,6 +659,13 @@ pub(crate) fn define_index(
     if table.indexes.len() >= MAX_INDEXES {
         return Err(too_many_indexes(table));
     }
+    if spec.computed.primary && table.has_primary_key() {
+        let name = Name {
+            text: table.name.clone(),
+            position: spec.position,
+        };
+        return Err(crate::partition_ddl::second_primary_key(&name, spec.position));
+    }
     let computed = crate::index_expressions::computed_of(table, spec, dialect).map_err(|error| error.at_if_unplaced(spec.position))?;
     let exclusion = !spec.computed.operators.is_empty();
     let mut columns: Vec<usize> = Vec::with_capacity(spec.columns.len());
@@ -696,6 +718,11 @@ pub(crate) fn define_index(
     };
     crate::generated_columns::virtual_index_refused(table, &columns)
         .map_err(|error| error.at(spec.position))?;
+    if spec.computed.primary {
+        for &column in &columns {
+            table.columns[column].not_null = true;
+        }
+    }
     let given = match (&spec.name, dialect) {
         (Some(_), Dialect::Sqlite) if constraint => None,
         (Some(name), _) => Some(name.text.clone()),
@@ -819,8 +846,9 @@ pub(crate) fn begin_online_index(
     }
     let mut definition = (*table).clone();
     let others = other_tables(writer, &table)?;
-    let orders = orders_for(&*writer, &definition, &create.index, dialect)?;
-    let position = define_index(&others, &mut definition, &create.index, dialect, false, orders)?;
+    let spec = crate::stored_expressions::settled_index(&*writer, &definition, &create.index)?;
+    let orders = orders_for(&*writer, &definition, &spec, dialect)?;
+    let position = define_index(&others, &mut definition, &spec, dialect, false, orders)?;
     past_linked_ids(&*writer, &mut definition, position)?;
     erase_index(writer, definition.id, definition.indexes[position].id)?;
     definition.indexes[position].building = true;
@@ -1174,8 +1202,9 @@ pub(crate) fn add_index(
 ) -> SqlResult<(TableDefinition, usize)> {
     let mut definition = table.clone();
     let others = other_tables(writer, table)?;
-    let orders = orders_for(&*writer, &definition, spec, dialect)?;
-    let position = define_index(&others, &mut definition, spec, dialect, constraint, orders)?;
+    let spec = crate::stored_expressions::settled_index(&*writer, &definition, spec)?;
+    let orders = orders_for(&*writer, &definition, &spec, dialect)?;
+    let position = define_index(&others, &mut definition, &spec, dialect, constraint, orders)?;
     past_linked_ids(&*writer, &mut definition, position)?;
     erase_index(writer, definition.id, definition.indexes[position].id)?;
     let mut memory = WorkMemory::new();
@@ -1438,7 +1467,7 @@ pub(crate) fn check_indexes(reader: &dyn KeyValueRead) -> SqlResult<IndexCheck> 
                 let row = decode_row(bytes, &table.columns)?;
                 for (index, expected) in table.indexes.iter().zip(&mut expected) {
                     let entries = entry_keys(reader, &table, index, &row, key)?;
-                    if entries.is_empty() && index.has_own_order() && index.takes(&table, &row)? {
+                    if entries.is_empty() && index.has_own_order() && index.takes(reader, &table, &row)? {
                         failure = Some(index_damaged(&table, index, "has no place for a value of a row"));
                         return Ok(false);
                     }
