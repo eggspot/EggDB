@@ -990,7 +990,7 @@ pub fn deliver_captured_changes<S: KeyValueStore>(
         if earlier.events_done > 0 || earlier.failures > 0 {
             write.delete(&CaptureRetry::key(target))?;
         }
-        crate::logical_decoding::prune(write.as_mut(), 1_000)?;
+        crate::logical_decoding::prune(&mut write, 1_000)?;
         write.commit_boxed()?;
         delivered += 1;
     }

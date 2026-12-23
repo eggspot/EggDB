@@ -141,7 +141,7 @@ pub(crate) fn enter_zone(zone: TimeZone) -> StatementClockGuard {
     }))
 }
 
-fn system_now() -> i64 {
+pub(crate) fn system_now() -> i64 {
     let since = eggdb_platform_core::time::SystemTime::now()
         .duration_since(eggdb_platform_core::time::UNIX_EPOCH)
         .map_or(0, |since| {

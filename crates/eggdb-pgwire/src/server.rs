@@ -155,6 +155,7 @@ pub fn serve_directory<D: DatabaseDirectory + Sync>(
     stop: &(dyn Fn() -> bool + Sync),
     log: &(dyn Fn(&str) + Sync),
 ) -> io::Result<usize> {
+    crate::walsender::install_binary_plugin();
     listener.set_nonblocking(true)?;
     if let Some(local) = local {
         local.set_nonblocking(true)?;

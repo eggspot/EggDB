@@ -1180,6 +1180,12 @@ impl Evaluator<'_> {
                 {
                     return result;
                 }
+                if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract)
+                    && let Some(result) =
+                        crate::log_positions::arithmetic(operator == BinaryOperator::Subtract, &left, &right)
+                {
+                    return result;
+                }
                 arithmetic(operator, &left, &right)
             }
             BinaryOperator::JsonContains | BinaryOperator::JsonContainedIn => {
@@ -1931,6 +1937,14 @@ impl Evaluator<'_> {
         if let Some(result) = crate::hstore_functions::function(name, &values) {
             return result;
         }
+        if name == "age"
+            && let [Value::Oid(xid)] = values.as_slice()
+        {
+            return crate::transaction_ids::age(*xid);
+        }
+        if let Some(result) = crate::server_functions::scalar(name, &values) {
+            return result;
+        }
         if let Some(result) = self.datetime_function(name, &values) {
             return result;
         }
@@ -2189,6 +2203,7 @@ pub(crate) fn is_builtin_function(name: &str) -> bool {
     if crate::advisory_locks::result_type(&name).is_some()
         || crate::advisory_locks::application_function_type(&name).is_some()
         || crate::set_returning::named(&name).is_some()
+        || crate::server_functions::named(&name).is_some()
     {
         return true;
     }

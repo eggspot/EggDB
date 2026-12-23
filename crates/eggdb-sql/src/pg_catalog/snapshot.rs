@@ -79,7 +79,9 @@ const fn initials(names: &[&str]) -> [bool; 256] {
 }
 
 fn names_snapshot_function(word: &str) -> bool {
-    word.as_bytes()
+    crate::server_functions::reads_catalog(word)
+        || word
+            .as_bytes()
         .first()
         .is_some_and(|first| SNAPSHOT_FUNCTION_INITIALS[usize::from(*first)])
         && SNAPSHOT_FUNCTIONS
@@ -575,6 +577,10 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) text_search: crate::text_search_catalog::CatalogEntries,
     pub(crate) composite_classes: Vec<CompositeClass>,
     pub(crate) row_types: HashMap<usize, u32>,
+    pub(crate) replication_slots: Vec<crate::replication_slots::Slot>,
+    pub(crate) replication_origins: Vec<crate::replication_origins::Origin>,
+    /// The newest capture sequence, which log positions count from.
+    pub(crate) log_sequence: u64,
 }
 
 fn composite_class_request(type_oid: u32) -> OidRequest {
@@ -981,6 +987,9 @@ impl CatalogSnapshot {
             text_search: crate::text_search_catalog::Catalog::load(reader)?.entries(),
             composite_classes,
             row_types,
+            replication_slots: crate::replication_slots::every(reader)?,
+            replication_origins: crate::replication_origins::every(reader)?,
+            log_sequence: crate::logical_decoding::log_sequence(reader)?,
         };
         snapshot.index_relations();
         snapshot.add_constraints_and_defaults();

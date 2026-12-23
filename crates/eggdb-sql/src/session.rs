@@ -37,6 +37,7 @@ mod full_text_tables;
 mod masking;
 mod invisible;
 mod logical_slots;
+pub(crate) mod server_actions;
 pub(crate) mod freshness;
 pub(crate) mod distributed;
 pub(crate) mod shard_move;
@@ -2541,6 +2542,10 @@ impl<'s> Session<'s> {
                 self.mysql() && matches!(statement, Statement::Insert(_) | Statement::Update(_)),
             );
             self.enter_sequences(flags.uses_sequences);
+            if matches!(self.block, Block::None) {
+                self.settings.transaction.takes_snapshot(self.store.erased_store_id());
+            }
+            crate::server_actions::clear();
             self.extra_results.clear();
             drop(take_notices_before_error());
             crate::deferred_checks::enter(&self.deferred.modes);
@@ -2609,6 +2614,10 @@ impl<'s> Session<'s> {
                 self.portals.close_at_transaction_end();
             }
             let result = self.keep_deferred(result);
+            let result = self.with_server_actions(result);
+            if matches!(self.block, Block::None) {
+                self.settings.transaction.ended(result.is_ok());
+            }
             crate::activity::statement_finished(result.is_ok());
             let raised = crate::notifications::take_raised();
             if result.is_ok() {
@@ -5435,6 +5444,7 @@ impl<'s> Session<'s> {
             return Err(SqlError::new(SqlState::INTERNAL_ERROR, "no transaction to prepare"));
         };
         let prepared = writer.prepare_boxed(gid);
+        self.settings.transaction.ended(prepared.is_ok());
         self.temporary.rollback();
         self.tables = TableCache::default();
         self.end_transaction_settings(prepared.is_ok());
@@ -5460,6 +5470,7 @@ impl<'s> Session<'s> {
         let pending = std::mem::take(&mut self.deferred.pending);
         self.deferred.clear();
         let ended = self.end_block_for_commit(implicit, &pending);
+        self.settings.transaction.ended(!failed && ended.is_ok());
         self.end_transaction_settings(!failed && ended.is_ok());
         ended
     }
@@ -5504,6 +5515,7 @@ impl<'s> Session<'s> {
         crate::large_objects::close_all();
         self.notifications.rollback();
         crate::activity::rolled_back();
+        self.settings.transaction.ended(false);
         self.deferred.clear();
         self.save_points.clear();
         self.savepoints.clear();

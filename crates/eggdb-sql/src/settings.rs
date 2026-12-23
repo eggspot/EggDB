@@ -494,6 +494,7 @@ pub(crate) struct Settings {
     pub(crate) open_connection: Option<std::sync::Arc<crate::admission::OpenConnection>>,
     pub(crate) role_before_set_role: Option<(Option<String>, bool)>,
     pub(crate) database_names: Vec<String>,
+    pub(crate) transaction: std::sync::Arc<crate::transaction_ids::TransactionIdentity>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -559,6 +560,7 @@ impl Default for Settings {
             open_connection: None,
             role_before_set_role: None,
             database_names: Vec::new(),
+            transaction: std::sync::Arc::default(),
         }
     }
 }

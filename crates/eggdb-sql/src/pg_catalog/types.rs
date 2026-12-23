@@ -427,6 +427,13 @@ pub(crate) fn convert(value: Value, kind: CatalogType, conversion: Conversion) -
             Value::Text(text) | Value::Bpchar(text) if conversion == Conversion::Explicit => {
                 parse_input(&text, kind)
             }
+            other if kind == CatalogType::Xid
+                && conversion == Conversion::Explicit
+                && crate::contrib_types::of_kind(&other, crate::contrib_types::ContribKind::Xid8).is_some() =>
+            {
+                let id = crate::contrib_types::contrib_of(&other).and_then(crate::contrib_types::ordering_number);
+                Ok(Value::Oid(crate::transaction_ids::short(id.unwrap_or(0))))
+            }
             other => match oid_number(&other) {
                 Some(number) => identifier_of(number).map(Value::Oid).ok_or_else(|| {
                     SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "OID out of range")

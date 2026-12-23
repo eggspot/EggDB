@@ -1,0 +1,76 @@
+pg_current_xact_id() xid8
+pg_current_xact_id_if_assigned() xid8
+txid_current() int8
+txid_current_if_assigned() int8
+pg_current_snapshot() pg_snapshot
+txid_current_snapshot() txid_snapshot
+pg_snapshot_xmin(snapshot pg_snapshot) xid8
+pg_snapshot_xmax(snapshot pg_snapshot) xid8
+pg_snapshot_xip(snapshot pg_snapshot) set xid8
+txid_snapshot_xmin(snapshot txid_snapshot) int8
+txid_snapshot_xmax(snapshot txid_snapshot) int8
+txid_snapshot_xip(snapshot txid_snapshot) set int8
+pg_visible_in_snapshot(xid xid8, snapshot pg_snapshot) bool
+txid_visible_in_snapshot(xid int8, snapshot txid_snapshot) bool
+pg_xact_status(xid xid8) text
+txid_status(xid int8) text
+pg_xact_commit_timestamp(xid xid) timestamptz
+pg_xact_commit_timestamp_origin(xid xid) record(timestamp timestamptz, roident oid)
+pg_last_committed_xact() record(xid xid, timestamp timestamptz, roident oid)
+mxid_age(xid xid) int4
+pg_get_multixact_members(multixid xid) set record(xid xid, mode text)
+@pg_current_wal_lsn() pg_lsn
+@pg_current_wal_insert_lsn() pg_lsn
+@pg_current_wal_flush_lsn() pg_lsn
+@pg_switch_wal() pg_lsn
+@pg_log_standby_snapshot() pg_lsn
+@pg_create_restore_point(name text) pg_lsn
+pg_backup_start(label text, fast bool?) pg_lsn
+pg_backup_stop(wait_for_archive bool?) record(lsn pg_lsn, labelfile text, spcmapfile text)
+pg_wal_lsn_diff(lsn1 pg_lsn, lsn2 pg_lsn) numeric
+pg_walfile_name(lsn pg_lsn) text
+pg_walfile_name_offset(lsn pg_lsn) record(file_name text, file_offset int4)
+pg_split_walfile_name(file_name text) record(segment_number numeric, timeline_id int8)
+pg_last_wal_receive_lsn() pg_lsn
+pg_last_wal_replay_lsn() pg_lsn
+pg_last_xact_replay_timestamp() timestamptz
+pg_promote(wait bool?, wait_seconds int4?) bool
+pg_wal_replay_pause() void
+pg_wal_replay_resume() void
+pg_is_wal_replay_paused() bool
+pg_get_wal_replay_pause_state() text
+pg_available_wal_summaries() set record(tli int8, start_lsn pg_lsn, end_lsn pg_lsn)
+pg_wal_summary_contents(tli int8, start_lsn pg_lsn, end_lsn pg_lsn) set record(relfilenode oid, reltablespace oid, reldatabase oid, relforknumber int2, relblocknumber int8, is_limit_block bool)
+pg_get_wal_summarizer_state() record(summarized_tli int8, summarized_lsn pg_lsn, pending_lsn pg_lsn, summarizer_pid int4)
+@pg_control_checkpoint() record(checkpoint_lsn pg_lsn, redo_lsn pg_lsn, redo_wal_file text, timeline_id int4, prev_timeline_id int4, full_page_writes bool, next_xid text, next_oid oid, next_multixact_id xid, next_multi_offset xid, oldest_xid xid, oldest_xid_dbid oid, oldest_active_xid xid, oldest_multi_xid xid, oldest_multi_dbid oid, oldest_commit_ts_xid xid, newest_commit_ts_xid xid, checkpoint_time timestamptz)
+pg_control_init() record(max_data_alignment int4, database_block_size int4, blocks_per_segment int4, wal_block_size int4, bytes_per_wal_segment int4, max_identifier_length int4, max_index_columns int4, max_toast_chunk_size int4, large_object_chunk_size int4, float8_pass_by_value bool, data_page_checksum_version int4, default_char_signedness bool)
+pg_control_recovery() record(min_recovery_end_lsn pg_lsn, min_recovery_end_timeline int4, backup_start_lsn pg_lsn, backup_end_lsn pg_lsn, end_of_backup_record_required bool)
+pg_control_system() record(pg_control_version int4, catalog_version_no int4, system_identifier int8, pg_control_last_modified timestamptz)
+@pg_logical_emit_message(transactional bool, prefix text, content any, flush bool?) pg_lsn
+@pg_create_logical_replication_slot(slot_name name, plugin name, temporary bool?, twophase bool?, failover bool?) record(slot_name name, lsn pg_lsn)
+@pg_create_physical_replication_slot(slot_name name, immediately_reserve bool?, temporary bool?) record(slot_name name, lsn pg_lsn)
+@pg_copy_logical_replication_slot(src_slot_name name, dst_slot_name name, temporary bool?, plugin name?) record(slot_name name, lsn pg_lsn)
+@pg_copy_physical_replication_slot(src_slot_name name, dst_slot_name name, temporary bool?) record(slot_name name, lsn pg_lsn)
+@pg_drop_replication_slot(slot_name name) void
+@pg_replication_slot_advance(slot_name name, upto_lsn pg_lsn) record(slot_name name, end_lsn pg_lsn)
+pg_sync_replication_slots() void
+@pg_get_replication_slots() set record(slot_name name, plugin name, slot_type text, datoid oid, temporary bool, active bool, active_pid int4, xmin xid, catalog_xmin xid, restart_lsn pg_lsn, confirmed_flush_lsn pg_lsn, wal_status text, safe_wal_size int8, two_phase bool, two_phase_at pg_lsn, inactive_since timestamptz, conflicting bool, invalidation_reason text, failover bool, synced bool)
+~@pg_logical_slot_get_changes(slot_name name, upto_lsn pg_lsn, upto_nchanges int4, options text*) set record(lsn pg_lsn, xid xid, data text)
+~@pg_logical_slot_peek_changes(slot_name name, upto_lsn pg_lsn, upto_nchanges int4, options text*) set record(lsn pg_lsn, xid xid, data text)
+~@pg_logical_slot_get_binary_changes(slot_name name, upto_lsn pg_lsn, upto_nchanges int4, options text*) set record(lsn pg_lsn, xid xid, data bytea)
+~@pg_logical_slot_peek_binary_changes(slot_name name, upto_lsn pg_lsn, upto_nchanges int4, options text*) set record(lsn pg_lsn, xid xid, data bytea)
+@pg_replication_origin_create(node_name text) oid
+@pg_replication_origin_drop(node_name text) void
+@pg_replication_origin_oid(node_name text) oid
+@pg_replication_origin_session_setup(node_name text) void
+pg_replication_origin_session_reset() void
+pg_replication_origin_session_is_setup() bool
+@pg_replication_origin_session_progress(flush bool) pg_lsn
+@pg_replication_origin_xact_setup(origin_lsn pg_lsn, origin_timestamp timestamptz) void
+pg_replication_origin_xact_reset() void
+@pg_replication_origin_advance(node_name text, lsn pg_lsn) void
+@pg_replication_origin_progress(node_name text, flush bool) pg_lsn
+@pg_show_replication_origin_status() set record(local_id oid, external_id text, remote_lsn pg_lsn, local_lsn pg_lsn)
+pg_config() set record(name text, setting text)
+pg_settings_get_flags(guc text) _text
+@pg_show_all_file_settings() set record(sourcefile text, sourceline int4, seqno int4, name text, setting text, applied bool, error text)

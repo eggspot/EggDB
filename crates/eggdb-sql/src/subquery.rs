@@ -1322,7 +1322,8 @@ fn generate_from(
 ) -> SqlResult<()> {
     match generated {
         GeneratedTable::Function(function)
-            if crate::set_returning::named(&function.name).is_none() =>
+            if crate::set_returning::named(&function.name).is_none()
+                && crate::routines::resolve(reader, tables, &function.name)?.is_some() =>
         {
             crate::routines::correlated_table_function_rows(reader, tables, function, evaluator)?
                 .into_iter()
@@ -3523,6 +3524,7 @@ fn prepare_generated(
                 }
                 GeneratedTable::Function(function) => {
                     let bound = crate::set_returning::bind_function(function, &evaluator)?;
+                    bound.prepare(env.reader)?;
                     Filling::Streamed {
                         columns: bound.columns(function, &label, alias_given),
                         function: bound,

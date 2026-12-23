@@ -1810,7 +1810,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   only an operand of a comparison or `IN` (MySQL's 1241, SQLite's `row value misused`), and
   Oracle compares rows only with `=` and `<>` (ORA-00920). SQL Server has no row constructors.
 - **Functions in `FROM`** (D128): `generate_series(start, stop [, step])` over `smallint`,
-  `integer` and `bigint` (a step of 0 is `22023`; `numeric` and time stamps answer `0A000`) and
+  `integer`, `bigint` and `numeric`, or over `date`, `timestamp` and `timestamptz` with an
+  `interval` step (a step of 0 is `22023`), and
   `unnest(array)`, also written `pg_catalog.generate_series` and `pg_catalog.unnest`, with
   `WITH ORDINALITY` (a `bigint` column `ordinality`) and `[AS] alias [(column, ...)]`; without
   a column list a one-column function's column takes the alias (`FROM generate_series(1, 3) s`
@@ -5429,6 +5430,28 @@ and `shobj_description`, which return NULL.
 `typsend` of every array type in `pg_type`; another name is `42883`. `regprocedure` (oid 2202)
 takes `name(type, ...)`, finds the function with exactly those input argument types (built-in or
 user routine), and shows it as `name(type,...)` (D390).
+
+**Transaction ids, log positions and replication from SQL.** `pg_current_xact_id()`,
+`pg_current_xact_id_if_assigned()`, `pg_current_snapshot()`, the `pg_snapshot_*` functions,
+`pg_visible_in_snapshot`, `pg_xact_status`, `pg_xact_commit_timestamp`, `pg_last_committed_xact`
+and the older `txid_*` names answer from the transactions this server has run since it started
+(an id it no longer remembers has the status NULL), with the types `xid8`, `pg_snapshot` and
+`txid_snapshot`. `pg_lsn` counts the changes captured for logical decoding, 16 to a transaction, so
+`pg_current_wal_lsn()` moves only while changes are captured; `pg_wal_lsn_diff`, `pg_walfile_name`,
+`pg_walfile_name_offset`, `pg_split_walfile_name`, the `pg_control_*` functions and `pg_config()`
+answer as PostgreSQL's do. A server that is not replaying a log refuses `pg_wal_replay_pause()`,
+`pg_promote()` and their family with `55000`, and `pg_backup_start` is `0A000`: copy a running
+database with `BACKUP TO` or `eggdb backup`. `pg_create_restore_point('<name>')` names the state the
+statement commits, and `eggdb restore ... --at <name>` stops there.
+
+`pg_create_logical_replication_slot(name, plugin [, temporary, twophase, failover])` takes the output
+plugins `pgoutput` and `test_decoding`; `pg_logical_slot_get_changes` and `peek_changes` (and their
+`_binary_` forms) read its changes in `FROM`, `pg_replication_slot_advance`,
+`pg_copy_logical_replication_slot` and `pg_drop_replication_slot` manage it, and physical slots are
+kept and listed too. The changes a statement makes to slots are applied when it has succeeded, and stay when its
+transaction rolls back. `pg_logical_emit_message` sends a message to the slots' readers, and the
+`pg_replication_origin_*` functions keep how far another server's changes are applied, saved with
+the transaction that applied them.
 
 psql's `+` forms (`\d+`, `\dt+`, `\dv+`, `\ds+`, `\di+`, `\dn+`, `\df+`: owner, access
 method, storage, size and descriptions), `\df`, `\dT`, `\dD`, `\dp` (grants as PostgreSQL's

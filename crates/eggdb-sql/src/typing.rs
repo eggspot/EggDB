@@ -486,6 +486,15 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     if let Some(sql_type) = crate::mysql_json::result_type(name) {
         return Some(sql_type);
     }
+    if let Some(sql_type) = crate::server_functions::scalar_type(name) {
+        return Some(sql_type);
+    }
+    if name == "age"
+        && let [argument] = arguments
+        && static_type(argument, scope) == Some(SqlType::Catalog(crate::pg_catalog::CatalogType::Xid))
+    {
+        return Some(SqlType::Integer);
+    }
     if let Some(sql_type) = crate::pg_administration::result_type(name) {
         return Some(sql_type);
     }
@@ -747,6 +756,20 @@ pub(crate) fn static_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
                 if crate::intarray::arithmetic_type(*operator, static_type(left, scope)).is_some() =>
             {
                 crate::intarray::arithmetic_type(*operator, static_type(left, scope))
+            }
+            BinaryOperator::Add | BinaryOperator::Subtract
+                if crate::log_positions::arithmetic_type(
+                    *operator == BinaryOperator::Subtract,
+                    static_type(left, scope),
+                    static_type(right, scope),
+                )
+                .is_some() =>
+            {
+                crate::log_positions::arithmetic_type(
+                    *operator == BinaryOperator::Subtract,
+                    static_type(left, scope),
+                    static_type(right, scope),
+                )
             }
             BinaryOperator::JsonField
                 if crate::contrib_types::kind_of_type(static_type(left, scope))

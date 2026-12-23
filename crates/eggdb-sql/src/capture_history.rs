@@ -19,10 +19,11 @@ pub fn is_definition_key(key: &[u8]) -> bool {
     crate::encoding::is_table_key(key)
 }
 
-/// Whether capture without triggers follows `key`: a table's row, its truncate mark, or its
-/// definition, which decoding needs once the table changes (#319).
+/// Whether capture without triggers follows `key`: a table's row, its truncate mark, a message
+/// for logical decoding, or a table's definition, which decoding needs once the table changes
+/// (#319).
 pub fn is_captured_key(key: &[u8]) -> bool {
-    crate::cdc::is_row_key(key) || is_definition_key(key)
+    crate::cdc::is_row_key(key) || is_definition_key(key) || crate::replication_messages::is_message_key(key)
 }
 
 fn history_key(table_id: u32, sequence: u64) -> Vec<u8> {
@@ -100,7 +101,7 @@ pub fn definition_history(sequence: u64, changed: &[CapturedKey]) -> Vec<(Vec<u8
 }
 
 /// Removes the kept definitions no capture record after `through` needs.
-pub(crate) fn prune(write: &mut dyn crate::store::BoxedWrite, through: u64) -> SqlResult<()> {
+pub(crate) fn prune(write: &mut dyn crate::store::KeyValueWrite, through: u64) -> SqlResult<()> {
     let read: &dyn KeyValueRead = &*write;
     let mut stale = Vec::new();
     read.scan(HISTORY_PREFIX, &prefix_end(HISTORY_PREFIX), ScanDirection::Forward, &mut |key, _| {
@@ -224,7 +225,7 @@ fn moved_to(known: &TableDefinition, old: Vec<Value>, left: &TableDefinition) ->
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cdc::{CAPTURE_PREFIX, encode_capture, table_definitions};
     use crate::memory_store::MemoryStore;
@@ -245,7 +246,7 @@ mod tests {
         found
     }
 
-    fn run_captured(store: &MemoryStore, sequence: u64, statements: &str) {
+    pub(crate) fn run_captured(store: &MemoryStore, sequence: u64, statements: &str) {
         let before = captured_keys(store);
         crate::Session::new(store).execute(statements, &mut |_| {}).unwrap();
         let after = captured_keys(store);
@@ -314,12 +315,12 @@ mod tests {
         run_captured(&store, 3, "ALTER TABLE eggs DROP COLUMN colour");
         let mut write: Box<dyn crate::store::BoxedWrite + '_> = Box::new(store.begin_write().unwrap());
         crate::logical_decoding::set_cdc_position(write.as_mut(), 1).unwrap();
-        assert_eq!(crate::logical_decoding::prune(write.as_mut(), 100).unwrap(), 1);
+        assert_eq!(crate::logical_decoding::prune(&mut write, 100).unwrap(), 1);
         write.commit_boxed().unwrap();
         assert_eq!(shown(&store), ["2 Insert eggs id=1 colour=brown"]);
         let mut write: Box<dyn crate::store::BoxedWrite + '_> = Box::new(store.begin_write().unwrap());
         crate::logical_decoding::set_cdc_position(write.as_mut(), 3).unwrap();
-        assert_eq!(crate::logical_decoding::prune(write.as_mut(), 100).unwrap(), 1);
+        assert_eq!(crate::logical_decoding::prune(&mut write, 100).unwrap(), 1);
         write.commit_boxed().unwrap();
         assert_eq!(crate::logical_decoding::capture_lsn(&store.begin_read().unwrap()).unwrap(), 3);
     }

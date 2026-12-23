@@ -207,12 +207,44 @@ pub(super) fn follow_page_store(db: &eggdb::Database, url: &str, options: &eggdb
     }
 }
 
+/// Marks a moment written as microseconds since 1970, which is how the commit of a named
+/// restore point is passed on.
+const EXACT_MOMENT: char = '@';
+
+/// The last microsecond `--at` covers.
+fn moment(text: &str) -> Result<u64, String> {
+    if let Some(micros) = text.strip_prefix(EXACT_MOMENT).and_then(|micros| micros.parse().ok()) {
+        return Ok(micros);
+    }
+    parse_time(text)
+        .map(|at_ms| u64::try_from(at_ms).unwrap_or(0).saturating_mul(1000).saturating_add(999))
+        .ok_or_else(|| {
+            format!("--at {text}: give a time such as 2026-10-31T12:00:00Z, or the name of a restore point in the change archive")
+        })
+}
+
+/// `at` with the name of a restore point (`pg_create_restore_point`) replaced by the moment of
+/// the commit that made it; the newest one of that name counts.
+fn placed(at: Option<&str>, events: &[eggdb::ArchivedEvent]) -> Option<String> {
+    let text = at?;
+    if moment(text).is_ok() {
+        return Some(text.to_owned());
+    }
+    let key = eggdb_sql::restore_point_key(text);
+    let made_at = events.iter().rev().find_map(|event| match event {
+        eggdb::ArchivedEvent::Commit(stamp, changes)
+            if changes.iter().any(|(changed, value)| *changed == key && value.is_some()) =>
+        {
+            Some(stamp.unix_micros())
+        }
+        _ => None,
+    });
+    Some(made_at.map_or_else(|| text.to_owned(), |micros| format!("{EXACT_MOMENT}{micros}")))
+}
+
 fn choose(entries: &[Archived], at: Option<&str>, shown: &str) -> Result<Archived, String> {
     let limit = match at {
-        Some(text) => Some(
-            parse_time(text)
-                .ok_or_else(|| format!("--at {text}: give a time such as 2026-10-31T12:00:00Z"))?,
-        ),
+        Some(text) => Some(i64::try_from(moment(text)? / 1000).unwrap_or(i64::MAX)),
         None => None,
     };
     entries
@@ -351,8 +383,12 @@ pub(super) fn restore_from_bucket_into(
 }
 
 fn restore_shipped(location: &impl ArchiveObjects, url: &str, at: Option<&str>, target: &Path) -> Result<(String, i64, u64), String> {
-    let at_micros = at_micros(at)?;
-    let history = shipped_archives(location)?.and_then(|archives| archives.history(at_micros));
+    let archives = shipped_archives(location)?;
+    let newest = archives.as_ref().filter(|_| at.is_some()).and_then(|archives| archives.history(None));
+    let at = placed(at, newest.as_ref().map_or(&[][..], |history| history.events()));
+    let at = at.as_deref();
+    let at_micros = at.map(moment).transpose()?;
+    let history = archives.and_then(|archives| archives.history(at_micros));
     let (file, taken_at_ms, stamp) = restore_from_objects(location, url, at, target, history.as_ref())?;
     let (Some(history), Some(stamp)) = (history, stamp) else {
         return Ok((file, taken_at_ms, 0));
@@ -364,14 +400,6 @@ fn restore_shipped(location: &impl ArchiveObjects, url: &str, at: Option<&str>, 
             Err(message)
         }
     }
-}
-
-fn at_micros(at: Option<&str>) -> Result<Option<u64>, String> {
-    at.map(|text| {
-        let at_ms = parse_time(text).ok_or_else(|| format!("--at {text}: give a time such as 2026-10-31T12:00:00Z"))?;
-        Ok(u64::try_from(at_ms).unwrap_or(0).saturating_mul(1000).saturating_add(999))
-    })
-    .transpose()
 }
 
 const LISTING_TRIES: usize = 5;
@@ -681,8 +709,7 @@ fn replay_into(path: &Path, directory: &Path, stamp: Option<u64>, at: Option<&st
 fn replay_from(path: &Path, changes: &Path, stamp: u64, at: Option<&str>) -> Result<eggdb::ReplayReport, String> {
     let up_to = match at {
         Some(text) => {
-            let at_ms = parse_time(text).ok_or_else(|| format!("--at {text} is not a time"))?;
-            let micros = u64::try_from(at_ms).unwrap_or(0).saturating_mul(1000).saturating_add(999);
+            let micros = moment(text)?;
             let last = eggdb::read_change_archive(changes)
                 .map_err(|error| format!("cannot read the change archive: {error}"))?
                 .into_iter()
@@ -1019,6 +1046,16 @@ impl Session<'_> {
         let failed = |message: String| Failure::database(message, Exit::DatabaseError);
         let shown = render::text(directory.display().to_string().as_bytes());
         let entries = manifest(directory).map_err(|error| failed(format!("cannot read {shown}/{MANIFEST}: {error}")))?;
+        let changes = directory.join(CHANGES);
+        let at = match at {
+            Some(text) if moment(text).is_err() && changes.is_dir() => {
+                let events = eggdb::read_change_archive(&changes)
+                    .map_err(|error| failed(format!("cannot read the change archive: {error}")))?;
+                placed(at, &events)
+            }
+            _ => at.map(str::to_owned),
+        };
+        let at = at.as_deref();
         let chosen = choose(&entries, at, &shown).map_err(failed)?;
         let base = match (&chosen.differential, &chosen.base) {
             (true, Some(base)) => entries

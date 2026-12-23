@@ -8,13 +8,12 @@
 //! committed by `COMMIT PREPARED` is sent with its prepare and its commit prepared (#318).
 
 use crate::replication::{format_lsn, parse_lsn};
-use eggdb_sql::logical_decoding::{DecodedChange, DecodedOperation, DecodedTransaction};
+use eggdb_sql::logical_decoding::{DecodedChange, DecodedMessage, DecodedOperation, DecodedTransaction};
 use eggdb_sql::{Session, SqlType, TimeZone, Value};
 use std::collections::HashSet;
 
 /// Microseconds from the Unix epoch to PostgreSQL's epoch, 2000-01-01.
 const POSTGRES_EPOCH_MICROS: i64 = 946_684_800_000_000;
-const SYSTEM_IDENTIFIER: &str = "7340012345678901234";
 const PLUGIN: &str = "pgoutput";
 
 /// A replication command of a `replication=database` connection.
@@ -47,6 +46,7 @@ pub(crate) struct OutputOptions {
     pub(crate) binary: bool,
     pub(crate) streaming: bool,
     pub(crate) two_phase: bool,
+    pub(crate) messages: bool,
     pub(crate) stream_above_bytes: usize,
 }
 
@@ -93,6 +93,7 @@ pub(crate) fn output_options(options: &[(String, String)]) -> Result<OutputOptio
         binary: binary(options),
         streaming,
         two_phase,
+        messages: switch(options, "messages")?.unwrap_or(false),
         stream_above_bytes: LOGICAL_DECODING_WORK_MEM,
     })
 }
@@ -162,18 +163,21 @@ pub(crate) fn publication_names(options: &[(String, String)]) -> Result<Vec<Stri
     Ok(names)
 }
 
-/// `transaction` with only the changes `filter` publishes; `None` when none is left, since
-/// an empty transaction is not sent.
-pub(crate) fn published(transaction: &DecodedTransaction, filter: &eggdb_sql::PublicationFilter) -> Option<DecodedTransaction> {
+/// `transaction` with only the changes `filter` publishes, and its messages when the
+/// subscriber asked for them; `None` when nothing is left, since an empty transaction is not
+/// sent.
+pub(crate) fn published(transaction: &DecodedTransaction, filter: &eggdb_sql::PublicationFilter, options: &OutputOptions) -> Option<DecodedTransaction> {
     let changes: Vec<_> = transaction
         .changes
         .iter()
         .filter(|change| filter.publishes(change))
         .map(|change| filter.narrowed(change))
         .collect();
-    (!changes.is_empty()).then(|| DecodedTransaction {
+    let messages = if options.messages { transaction.messages.clone() } else { Vec::new() };
+    (!changes.is_empty() || !messages.is_empty()).then(|| DecodedTransaction {
         lsn: transaction.lsn,
         changes,
+        messages,
         gid: transaction.gid.clone(),
     })
 }
@@ -351,6 +355,41 @@ fn change_message(change: &DecodedChange, binary: bool, xid: Option<u32>) -> Vec
     out
 }
 
+fn emitted_message(message: &DecodedMessage, lsn: u64, xid: Option<u32>) -> Vec<u8> {
+    let mut out = with_xid(b'M', xid);
+    out.push(u8::from(message.transactional));
+    out.extend_from_slice(&lsn.to_be_bytes());
+    put_string(&mut out, &message.prefix);
+    out.extend_from_slice(&u32::try_from(message.content.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(&message.content);
+    out
+}
+
+fn requested_publications(options: &[(String, String)]) -> Result<Vec<String>, String> {
+    output_options(options)?;
+    publication_names(options)
+}
+
+fn requested_messages(
+    transaction: &DecodedTransaction,
+    described: &mut HashSet<u32>,
+    options: &[(String, String)],
+    filter: &eggdb_sql::PublicationFilter,
+) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    let options = output_options(options)?;
+    Ok(published(transaction, filter, &options)
+        .map(|kept| transaction_messages(&kept, described, &options))
+        .unwrap_or_default())
+}
+
+/// Lets SQL's `pg_logical_slot_get_binary_changes` answer with the messages this module writes.
+pub(crate) fn install_binary_plugin() {
+    eggdb_sql::logical_decoding::set_binary_plugin(eggdb_sql::logical_decoding::BinaryPlugin {
+        publication_names: requested_publications,
+        messages: requested_messages,
+    });
+}
+
 fn now_postgres_micros() -> i64 {
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -446,6 +485,8 @@ fn change_messages(transaction: &DecodedTransaction, described: &mut HashSet<u32
         }
         messages.push((true, change_message(change, binary, xid)));
     }
+    let lsn = commit_lsn(transaction.lsn);
+    messages.extend(transaction.messages.iter().map(|message| (true, emitted_message(message, lsn, xid))));
     messages
 }
 
@@ -481,6 +522,9 @@ pub(crate) fn transaction_messages(transaction: &DecodedTransaction, described: 
     let lsn = commit_lsn(transaction.lsn);
     let time = now_postgres_micros();
     let xid = xid_of(transaction.lsn);
+    if transaction.changes.is_empty() && transaction.messages.iter().all(|message| !message.transactional) {
+        return transaction.messages.iter().map(|message| (lsn, emitted_message(message, lsn, None))).collect();
+    }
     let gid = transaction.gid.as_deref().filter(|_| options.two_phase);
     let streamed = options.streaming && streamed_size(transaction) > options.stream_above_bytes;
     let mut messages = Vec::with_capacity(transaction.changes.len() + 4);
@@ -560,7 +604,7 @@ pub(crate) fn flushed_lsn(data: &[u8]) -> Option<u64> {
 /// The row `IDENTIFY_SYSTEM` answers with: system id, timeline, current position, database.
 pub(crate) fn identify_row(session: &mut Session<'_>, database: &str) -> Vec<Option<String>> {
     let lsn = session.current_capture_lsn().map(commit_lsn).unwrap_or(0);
-    vec![Some(SYSTEM_IDENTIFIER.to_owned()), Some("1".to_owned()), Some(format_lsn(lsn)), Some(database.to_owned())]
+    vec![Some(eggdb_sql::SYSTEM_IDENTIFIER.to_string()), Some("1".to_owned()), Some(format_lsn(lsn)), Some(database.to_owned())]
 }
 
 /// The row `CREATE_REPLICATION_SLOT` answers with: slot name, consistent point, snapshot name
@@ -656,9 +700,10 @@ mod tests {
                     key_columns: vec![0],
                     operation: DecodedOperation::Insert,
                     before: None,
-                    after: Some(vec![Value::Integer(i64::from(row))]),
+                    after: Some(vec![Value::Integer(row)]),
                 })
                 .collect(),
+            messages: Vec::new(),
             gid: gid.map(str::to_owned),
         }
     }
@@ -689,7 +734,7 @@ mod tests {
 
     #[test]
     fn large_transactions_stream_in_blocks_before_their_stream_commit() {
-        let options = OutputOptions { binary: false, streaming: true, two_phase: false, stream_above_bytes: 0 };
+        let options = OutputOptions { binary: false, streaming: true, two_phase: false, messages: false, stream_above_bytes: 0 };
         let rows = i32::try_from(STREAM_BLOCK_CHANGES).unwrap() + 1;
         let messages = transaction_messages(&eggs_transaction(rows, None), &mut HashSet::new(), &options);
         let sent = kinds(&messages);
@@ -709,7 +754,7 @@ mod tests {
 
     #[test]
     fn prepared_transactions_send_their_prepare_and_commit_prepared_when_two_phase_is_on() {
-        let options = OutputOptions { binary: false, streaming: false, two_phase: true, stream_above_bytes: usize::MAX };
+        let options = OutputOptions { binary: false, streaming: false, two_phase: true, messages: false, stream_above_bytes: usize::MAX };
         let transaction = eggs_transaction(1, Some("order-7"));
         let messages = transaction_messages(&transaction, &mut HashSet::new(), &options);
         assert_eq!(kinds(&messages), "bRIPK");
@@ -730,5 +775,21 @@ mod tests {
         assert_eq!(kinds(&transaction_messages(&transaction, &mut HashSet::new(), &whole)), "BRIC");
         let streamed = OutputOptions { streaming: true, stream_above_bytes: 0, ..options };
         assert_eq!(kinds(&transaction_messages(&transaction, &mut HashSet::new(), &streamed)), "SRIEpK");
+    }
+
+    #[test]
+    fn emitted_messages_are_sent_inside_their_transaction_or_on_their_own() {
+        let options = OutputOptions { binary: false, streaming: false, two_phase: false, messages: true, stream_above_bytes: usize::MAX };
+        let message = |transactional| DecodedMessage { transactional, prefix: "audit".to_owned(), content: b"hi".to_vec() };
+        let mut transaction = eggs_transaction(1, None);
+        transaction.messages.push(message(true));
+        let sent = transaction_messages(&transaction, &mut HashSet::new(), &options);
+        assert_eq!(kinds(&sent), "BRIMC");
+        let body = &sent[3].1;
+        assert_eq!(body[1], 1);
+        assert_eq!(&body[2..10], &48u64.to_be_bytes());
+        assert_eq!(&body[10..], b"audit\0\0\0\0\x02hi");
+        let alone = DecodedTransaction { changes: Vec::new(), messages: vec![message(false)], ..transaction };
+        assert_eq!(kinds(&transaction_messages(&alone, &mut HashSet::new(), &options)), "M");
     }
 }

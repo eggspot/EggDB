@@ -753,8 +753,8 @@ fn class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 )
                 .set("reloptions", options)
                 .set("relrewrite", oid(0))
-                .set("relfrozenxid", oid(0))
-                .set("relminmxid", oid(0))
+                .set("relfrozenxid", oid(crate::transaction_ids::frozen_id()))
+                .set("relminmxid", oid(1))
                 .set("relacl", table_acl(snapshot, &entry.internal))
                 .done(),
         );
@@ -820,8 +820,8 @@ fn composite_class_row(snapshot: &CatalogSnapshot, class: &CompositeClass) -> Ve
         .set("relispartition", flag(false))
         .set("relpartbound", Value::Null)
         .set("relrewrite", oid(0))
-        .set("relfrozenxid", oid(0))
-        .set("relminmxid", oid(0))
+        .set("relfrozenxid", oid(crate::transaction_ids::frozen_id()))
+        .set("relminmxid", oid(1))
         .set("relacl", Value::Null)
         .done()
 }
@@ -2228,8 +2228,8 @@ fn database_row(name: &str, database: u32) -> Vec<Value> {
         .set("datistemplate", flag(false))
         .set("datallowconn", flag(true))
         .set("datconnlimit", int(-1))
-        .set("datfrozenxid", oid(0))
-        .set("datminmxid", oid(0))
+        .set("datfrozenxid", oid(crate::transaction_ids::frozen_id()))
+        .set("datminmxid", oid(1))
         .set("dattablespace", oid(oids::DEFAULT_TABLESPACE))
         .set("datcollate", text("C"))
         .set("datctype", text("C"))

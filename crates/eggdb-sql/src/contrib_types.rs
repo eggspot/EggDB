@@ -2,7 +2,8 @@
 //! `ltxtquery`, intarray's `query_int`, isn's `ean13`, `isbn13`, `ismn13`, `issn13`, `isbn`,
 //! `ismn`, `issn` and `upc`, and cube's `cube`. Each value is checked when it is made and kept
 //! in its canonical text form, so it prints, stores and travels as PostgreSQL's would; each
-//! kind compares in its own order. The operators they share with other types are dispatched
+//! kind compares in its own order. PostgreSQL's own `xid8`, `pg_lsn`, `pg_snapshot` and
+//! `txid_snapshot` are kept the same way. The operators they share with other types are dispatched
 //! here by the operands' kinds.
 
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -38,11 +39,19 @@ pub enum ContribKind {
     Upc,
     /// `cube`: a point or box of up to 100 dimensions.
     Cube,
+    /// `xid8`: a 64-bit transaction id.
+    Xid8,
+    /// `pg_lsn`: a position in the write-ahead log.
+    PgLsn,
+    /// `pg_snapshot`: which transactions had ended at one moment.
+    PgSnapshot,
+    /// `txid_snapshot`: the same with ids held to 63 bits.
+    TxidSnapshot,
 }
 
 impl ContribKind {
     /// Every kind.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 17] = [
         Self::Ltree,
         Self::Lquery,
         Self::Ltxtquery,
@@ -56,6 +65,10 @@ impl ContribKind {
         Self::Issn,
         Self::Upc,
         Self::Cube,
+        Self::Xid8,
+        Self::PgLsn,
+        Self::PgSnapshot,
+        Self::TxidSnapshot,
     ];
 
     /// Its SQL name.
@@ -74,12 +87,28 @@ impl ContribKind {
             Self::Issn => "issn",
             Self::Upc => "upc",
             Self::Cube => "cube",
+            Self::Xid8 => "xid8",
+            Self::PgLsn => "pg_lsn",
+            Self::PgSnapshot => "pg_snapshot",
+            Self::TxidSnapshot => "txid_snapshot",
         }
     }
 
-    /// Its type OID, from EggDB's range for built-in extension types.
+    /// Its type OID: PostgreSQL's own for its built-in types, and one from EggDB's range for
+    /// the types its extensions add.
     pub fn oid(self) -> u32 {
-        9010 + 2 * self as u32
+        match self {
+            Self::Xid8 => 5069,
+            Self::PgLsn => 3220,
+            Self::PgSnapshot => 5038,
+            Self::TxidSnapshot => 2970,
+            extension => 9010 + 2 * extension as u32,
+        }
+    }
+
+    /// Whether PostgreSQL has the type without any extension.
+    pub(crate) fn is_built_in(self) -> bool {
+        matches!(self, Self::Xid8 | Self::PgLsn | Self::PgSnapshot | Self::TxidSnapshot)
     }
 
     /// Its [`DefinedType`].
@@ -151,6 +180,34 @@ pub(crate) fn syntax_error(kind: ContribKind, text: &str) -> SqlError {
     )
 }
 
+/// A 64-bit transaction id in decimal, hexadecimal (`0x`) or octal (a leading zero).
+fn parse_xid8(text: &str) -> SqlResult<u64> {
+    let trimmed = text.trim();
+    let (digits, radix) = match trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        Some(rest) => (rest, 16),
+        None if trimmed.len() > 1 && trimmed.starts_with('0') => (&trimmed[1..], 8),
+        None => (trimmed, 10),
+    };
+    if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
+        return Err(syntax_error(ContribKind::Xid8, text));
+    }
+    u64::from_str_radix(digits, radix).map_err(|_| {
+        SqlError::new(
+            SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+            format!("value \"{text}\" is out of range for type xid8"),
+        )
+    })
+}
+
+/// The number an `xid8` or `pg_lsn` value stands for, which orders it.
+pub(crate) fn ordering_number(value: &ContribValue) -> Option<u64> {
+    match value.kind {
+        ContribKind::Xid8 => value.text.parse().ok(),
+        ContribKind::PgLsn => crate::log_positions::parse(&value.text),
+        _ => None,
+    }
+}
+
 /// The canonical text of a `kind` value written as `text`.
 pub(crate) fn canonical(text: &str, kind: ContribKind) -> SqlResult<String> {
     match kind {
@@ -159,6 +216,16 @@ pub(crate) fn canonical(text: &str, kind: ContribKind) -> SqlResult<String> {
         ContribKind::Ltxtquery => crate::ltree::parse_ltxtquery(text).map(|_| text.trim().to_owned()),
         ContribKind::QueryInt => crate::intarray::parse_query(text).map(|_| text.trim().to_owned()),
         ContribKind::Cube => crate::cube::parse(text).map(|cube| crate::cube::format(&cube)),
+        ContribKind::Xid8 => parse_xid8(text).map(|id| id.to_string()),
+        ContribKind::PgLsn => crate::log_positions::parse(text)
+            .map(crate::log_positions::text_of)
+            .ok_or_else(|| syntax_error(kind, text)),
+        ContribKind::PgSnapshot | ContribKind::TxidSnapshot => {
+            let largest = if kind == ContribKind::PgSnapshot { u64::MAX } else { i64::MAX as u64 };
+            crate::transaction_ids::Snapshot::parse(text, largest)
+                .map(|snapshot| snapshot.text())
+                .ok_or_else(|| syntax_error(kind, text))
+        }
         isn => crate::isn::canonical(text, isn),
     }
 }
@@ -189,6 +256,9 @@ pub(crate) fn compare(left: &ContribValue, right: &ContribValue) -> Ordering {
         (ContribKind::Ltree, ContribKind::Ltree) => crate::ltree::compare_paths(&left.text, &right.text),
         (ContribKind::Cube, ContribKind::Cube) => crate::cube::compare_text(&left.text, &right.text),
         (a, b) if a.is_isn() && b.is_isn() => crate::isn::compare(left, right),
+        (ContribKind::Xid8, ContribKind::Xid8) | (ContribKind::PgLsn, ContribKind::PgLsn) => {
+            ordering_number(left).cmp(&ordering_number(right))
+        }
         (a, b) if a == b => left.text.cmp(&right.text),
         (a, b) => a.cmp(&b),
     }

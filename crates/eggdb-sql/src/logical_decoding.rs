@@ -54,8 +54,42 @@ pub struct DecodedTransaction {
     pub lsn: u64,
     /// Its row changes.
     pub changes: Vec<DecodedChange>,
+    /// The messages `pg_logical_emit_message` put into it.
+    pub messages: Vec<DecodedMessage>,
     /// The identifier it was prepared under, when it was committed with `COMMIT PREPARED`.
     pub gid: Option<String>,
+}
+
+pub use crate::replication_messages::DecodedMessage;
+
+/// How the server's wire protocol writes decoded transactions for `pgoutput`, so SQL can
+/// return the same messages (`pg_logical_slot_get_binary_changes`).
+#[derive(Debug, Clone, Copy)]
+pub struct BinaryPlugin {
+    /// The publications the slot's options name.
+    pub publication_names: fn(&[(String, String)]) -> Result<Vec<String>, String>,
+    /// The messages of one transaction with their positions; the set holds the tables already
+    /// described.
+    pub messages: BinaryMessages,
+}
+
+/// Writes one transaction as `pgoutput` messages.
+pub type BinaryMessages = fn(
+    &DecodedTransaction,
+    &mut std::collections::HashSet<u32>,
+    &[(String, String)],
+    &crate::publications::PublicationFilter,
+) -> Result<Vec<(u64, Vec<u8>)>, String>;
+
+static BINARY_PLUGIN: std::sync::OnceLock<BinaryPlugin> = std::sync::OnceLock::new();
+
+/// Installs the writer of `pgoutput` messages; the first one installed stays.
+pub fn set_binary_plugin(plugin: BinaryPlugin) {
+    let _ = BINARY_PLUGIN.set(plugin);
+}
+
+pub(crate) fn binary_plugin() -> Option<BinaryPlugin> {
+    BINARY_PLUGIN.get().copied()
 }
 
 pub(crate) fn slot_key(name: &str) -> Vec<u8> {
@@ -97,21 +131,20 @@ pub fn capture_lsn(reader: &dyn KeyValueRead) -> SqlResult<u64> {
     Ok(last)
 }
 
-fn slots(reader: &dyn KeyValueRead) -> SqlResult<Vec<(String, u64)>> {
-    let mut found = Vec::new();
-    reader.scan(SLOT_PREFIX, &prefix_end(SLOT_PREFIX), ScanDirection::Forward, &mut |key, value| {
-        found.push((String::from_utf8_lossy(&key[SLOT_PREFIX.len()..]).into_owned(), number(value).unwrap_or(0)));
-        Ok(true)
-    })?;
-    Ok(found)
+/// The newest capture sequence known here: the last captured transaction's, or the furthest a
+/// consumer has come once the records it passed are gone.
+pub(crate) fn log_sequence(reader: &dyn KeyValueRead) -> SqlResult<u64> {
+    let slots = crate::replication_slots::every(reader)?;
+    let furthest = slots.iter().map(|slot| slot.sequence).max().unwrap_or(0);
+    Ok(capture_lsn(reader)?.max(cdc_position(reader)?).max(furthest))
 }
 
 /// The capture records every consumer has passed: the change data capture deliverer, when it
 /// ran, and every replication slot. `None` while there is no consumer.
 pub(crate) fn passed_by_all(reader: &dyn KeyValueRead) -> SqlResult<Option<u64>> {
     let mut least: Option<u64> = reader.get(CDC_POSITION_KEY)?.as_deref().and_then(number);
-    for (_, confirmed) in slots(reader)? {
-        least = Some(least.map_or(confirmed, |known| known.min(confirmed)));
+    for slot in crate::replication_slots::every(reader)?.iter().filter(|slot| slot.holds_changes()) {
+        least = Some(least.map_or(slot.sequence, |known| known.min(slot.sequence)));
     }
     Ok(least)
 }
@@ -127,7 +160,7 @@ pub(crate) fn set_cdc_position(write: &mut dyn crate::store::BoxedWrite, sequenc
 /// Removes the capture records every consumer has passed, at most `limit` of them, but never the
 /// newest one, whose sequence the next record counts on from, and the table definitions only
 /// they needed.
-pub(crate) fn prune(write: &mut dyn crate::store::BoxedWrite, limit: usize) -> SqlResult<usize> {
+pub(crate) fn prune(write: &mut dyn crate::store::KeyValueWrite, limit: usize) -> SqlResult<usize> {
     let read: &dyn KeyValueRead = &*write;
     let Some(passed) = passed_by_all(read)? else {
         return Ok(0);
@@ -197,6 +230,12 @@ pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlR
             .filter_map(|id| tables.after(*id, lsn))
             .map(|definition| change_of(definition, DecodedOperation::Truncate, None, None))
             .collect();
+        let messages = keys
+            .iter()
+            .filter(|(key, _, _)| crate::replication_messages::is_message_key(key))
+            .filter_map(|(_, before, after)| crate::replication_messages::decode(before.as_deref(), after.as_deref()))
+            .flatten()
+            .collect();
         for (key, before, after) in keys {
             let emptied = crate::capture_history::row_table(&key).is_some_and(|id| truncated.contains(&id));
             let captured = (key, before.filter(|_| !emptied), after);
@@ -211,7 +250,7 @@ pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlR
             };
             changes.push(change_of(row.definition, operation, row.before, row.after));
         }
-        transactions.push(DecodedTransaction { lsn, changes, gid });
+        transactions.push(DecodedTransaction { lsn, changes, messages, gid });
     }
     Ok(transactions)
 }

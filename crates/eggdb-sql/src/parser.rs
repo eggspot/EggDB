@@ -6497,6 +6497,16 @@ impl<'t> Parser<'t> {
             return self.window_call(function, arguments, Some(filter), &name);
         }
         if !named.is_empty() {
+            if let Some(parameters) = crate::server_functions::parameter_names(&name.text) {
+                arguments = placed_arguments(&name, &parameters, arguments, named)?;
+                return Ok(Expr {
+                    kind: ExprKind::Function {
+                        name: name.text,
+                        arguments,
+                    },
+                    position: name.position,
+                });
+            }
             if self.postgresql()
                 && !NAMED_PARAMETERS
                     .iter()
@@ -7081,6 +7091,44 @@ fn elements_cast(expr: Expr, sql_type: SqlType) -> Option<Expr> {
         kind: ExprKind::Function { name, arguments },
         position,
     })
+}
+
+/// The arguments of a declared server function in the order of its parameters, NULL for each
+/// one before the last that the call leaves out.
+fn placed_arguments(
+    function: &Name,
+    parameters: &[&str],
+    positional: Vec<Expr>,
+    named: Vec<(Name, Expr)>,
+) -> SqlResult<Vec<Expr>> {
+    let mut slots: Vec<Option<Expr>> = positional.into_iter().map(Some).collect();
+    for (parameter, value) in named {
+        let Some(at) = parameters.iter().position(|known| *known == parameter.text) else {
+            return Err(SqlError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                format!("function {}() has no argument named \"{}\"", function.text, parameter.text),
+            )
+            .at(parameter.position));
+        };
+        if slots.len() <= at {
+            slots.resize(at + 1, None);
+        }
+        if slots[at].replace(value).is_some() {
+            return Err(SqlError::syntax(
+                format!("argument name \"{}\" used more than once", parameter.text),
+                parameter.position,
+            ));
+        }
+    }
+    Ok(slots
+        .into_iter()
+        .map(|slot| {
+            slot.unwrap_or(Expr {
+                kind: ExprKind::Literal(Literal::Null),
+                position: function.position,
+            })
+        })
+        .collect())
 }
 
 fn named_arguments(

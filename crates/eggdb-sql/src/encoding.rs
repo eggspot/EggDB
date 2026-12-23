@@ -2441,6 +2441,9 @@ pub(crate) fn encode_key_value(out: &mut Vec<u8>, value: &Value) {
                 DefinedValue::Money(cents) => {
                     out.extend_from_slice(&((*cents as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
                 }
+                DefinedValue::Contrib(contrib) if crate::contrib_types::ordering_number(contrib).is_some() => {
+                    out.extend_from_slice(&crate::contrib_types::ordering_number(contrib).unwrap_or(0).to_be_bytes());
+                }
                 other => push_escaped_text(out, other.to_text().as_bytes()),
             }
         }

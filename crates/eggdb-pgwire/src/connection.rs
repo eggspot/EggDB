@@ -1987,8 +1987,12 @@ impl<'a, 's> Connection<'a, 's> {
 
     fn stream_changes(&mut self, slot: &str, start: u64, filter: &eggdb_sql::PublicationFilter, output: &crate::walsender::OutputOptions) -> bool {
         use crate::walsender::{flushed_lsn, keepalive, sequence_of, transaction_messages, xlog_data};
-        let confirmed = match self.session.logical_slot_position(slot) {
-            Ok(confirmed) => confirmed,
+        let held = self
+            .session
+            .use_logical_slot(slot)
+            .and_then(|held| self.session.logical_slot_position(slot).map(|confirmed| (held, confirmed)));
+        let (_held, confirmed) = match held {
+            Ok(found) => found,
             Err(error) => {
                 report_error(&mut self.wire, Severity::Error, &error, None);
                 self.ready_for_query();
@@ -2006,7 +2010,7 @@ impl<'a, 's> Connection<'a, 's> {
             match self.session.logical_changes_after(sent, REPLICATION_BATCH) {
                 Ok(transactions) => {
                     for transaction in &transactions {
-                        let published = crate::walsender::published(transaction, filter);
+                        let published = crate::walsender::published(transaction, filter, output);
                         for (lsn, message) in published.iter().flat_map(|kept| transaction_messages(kept, &mut described, output)) {
                             if self.wire.outbox.copy_data(&xlog_data(lsn, &message)).is_err() {
                                 return false;

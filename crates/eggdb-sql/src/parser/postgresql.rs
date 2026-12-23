@@ -484,6 +484,18 @@ impl Parser<'_> {
                 && self.peek_kind_at(3) == &TokenKind::LeftParen)
     }
 
+    fn table_function_arguments(
+        &self,
+        name: &Name,
+        positional: Vec<Expr>,
+        named: Vec<(Name, Expr)>,
+    ) -> SqlResult<Vec<Expr>> {
+        match crate::server_functions::parameter_names(&name.text) {
+            Some(parameters) => super::placed_arguments(name, &parameters, positional, named),
+            None => super::named_arguments(name, positional, named),
+        }
+    }
+
     pub(super) fn table_function(&mut self) -> SqlResult<TableReference> {
         let position = self.position();
         let schema = if self.peek_kind_at(1) == &TokenKind::Dot {
@@ -502,19 +514,27 @@ impl Parser<'_> {
         }
         self.expect(&TokenKind::LeftParen)?;
         let mut arguments = Vec::new();
+        let mut named = Vec::new();
         let populates = crate::sql_json::POPULATE.contains(&name.text.as_str());
         if !self.take(&TokenKind::RightParen) {
             loop {
-                arguments.push(if populates && arguments.is_empty() {
-                    self.populate_base()?
+                if let Some(parameter) = self.named_argument_name()? {
+                    named.push((parameter, self.expression()?));
                 } else {
-                    self.expression()?
-                });
+                    arguments.push(if populates && arguments.is_empty() {
+                        self.populate_base()?
+                    } else {
+                        self.expression()?
+                    });
+                }
                 if !self.take(&TokenKind::Comma) {
                     break;
                 }
             }
             self.expect(&TokenKind::RightParen)?;
+        }
+        if !named.is_empty() {
+            arguments = self.table_function_arguments(&name, arguments, named)?;
         }
         let ordinality = self.is_word("with") && self.is_word_at(1, "ordinality");
         if ordinality {

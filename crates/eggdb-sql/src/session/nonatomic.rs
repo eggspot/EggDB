@@ -94,6 +94,7 @@ impl NonatomicWrite<'_, '_> {
             self.objects.rollback();
             self.notifications.rollback();
             crate::activity::rolled_back();
+            crate::transaction_ids::ended(false);
             return Err(error);
         }
         self.objects.commit();
@@ -102,6 +103,7 @@ impl NonatomicWrite<'_, '_> {
         }
         self.notifications.commit();
         crate::activity::committed();
+        crate::transaction_ids::ended(true);
         sequences::mark_changes_committed();
         Ok(())
     }
@@ -112,6 +114,7 @@ impl NonatomicWrite<'_, '_> {
         self.objects.rollback();
         self.notifications.rollback();
         crate::activity::rolled_back();
+        crate::transaction_ids::ended(false);
     }
 }
 

@@ -329,6 +329,16 @@ fn sqlite_json_tree_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -
 }
 
 fn record_columns(name: &str) -> Vec<OutputColumn> {
+    if let Some(function) = crate::server_functions::named(name) {
+        return function
+            .columns()
+            .iter()
+            .map(|(column, sql_type)| OutputColumn {
+                name: (*column).to_owned(),
+                sql_type: Some(*sql_type),
+            })
+            .collect();
+    }
     if name == crate::sqlite_json::EACH || name == crate::sqlite_json::TREE {
         return crate::sqlite_json::EACH_COLUMNS
             .iter()
@@ -410,7 +420,9 @@ fn record_rows(
     values: &[Value],
     sink: &mut crate::json_functions::RecordSink<'_>,
 ) -> SqlResult<()> {
-    if name == crate::hstore_functions::EACH {
+    if let Some(written) = crate::server_functions::record_rows(name, values, sink) {
+        written
+    } else if name == crate::hstore_functions::EACH {
         crate::hstore_functions::each_records(values, sink)
     } else if name == crate::pg_catalog::acl::EXPLODE {
         crate::pg_catalog::acl::exploded_records(values, sink)
@@ -696,7 +708,63 @@ fn regexp_split_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> Sq
 pub(crate) const VALUES_LABEL: &str = "*VALUES*";
 
 pub(crate) fn named(name: &str) -> Option<&'static SetReturningFunction> {
-    FUNCTIONS.iter().find(|function| function.name == name)
+    FUNCTIONS
+        .iter()
+        .find(|function| function.name == name)
+        .or_else(|| {
+            crate::server_functions::named(name)?;
+            server_functions().iter().find(|function| function.name == name)
+        })
+}
+
+/// The functions of `server_functions.txt` that return rows.
+fn server_functions() -> &'static [SetReturningFunction] {
+    static DECLARED: std::sync::OnceLock<Vec<SetReturningFunction>> = std::sync::OnceLock::new();
+    DECLARED.get_or_init(|| {
+        crate::server_functions::every()
+            .filter(|function| !matches!(function.shape, crate::server_functions::Shape::Scalar(_)))
+            .map(|function| SetReturningFunction {
+                name: function.name,
+                result_type: record_type,
+                rows: no_rows,
+                fields: matches!(function.shape, crate::server_functions::Shape::Record { .. }),
+            })
+            .collect()
+    })
+}
+
+fn record_type(_types: &[Option<SqlType>]) -> SqlResult<SqlType> {
+    Ok(SqlType::Defined(crate::types::DefinedType::RECORD))
+}
+
+fn no_rows(_values: &[Value], _sql_type: SqlType, _sink: &mut RowSink<'_>) -> SqlResult<()> {
+    Ok(())
+}
+
+/// A function that returns one value, called in `FROM`: one row of one column.
+static SCALAR: SetReturningFunction = SetReturningFunction {
+    name: "*scalar*",
+    result_type: record_type,
+    rows: scalar_rows,
+    fields: false,
+};
+
+fn scalar_rows(values: &[Value], _sql_type: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
+    values.iter().cloned().try_for_each(sink)
+}
+
+impl SetReturningFunction {
+    fn type_for(&self, types: &[Option<SqlType>]) -> SqlResult<SqlType> {
+        match crate::server_functions::named(self.name) {
+            Some(function) => function.output_type(types),
+            None => (self.result_type)(types),
+        }
+    }
+
+    fn write_rows(&self, values: &[Value], sql_type: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
+        crate::server_functions::value_rows(self.name, values, sink)
+            .unwrap_or_else(|| (self.rows)(values, sql_type, sink))
+    }
 }
 
 fn type_list(types: &[Option<SqlType>]) -> String {
@@ -727,9 +795,95 @@ fn not_unique(name: &str, types: &[Option<SqlType>]) -> SqlError {
     )
 }
 
+/// The type of a series over numbers with a fraction or over points in time; `None` for one
+/// over whole numbers.
+fn wide_series_type(types: &[Option<SqlType>]) -> Option<SqlResult<SqlType>> {
+    let known = || types.iter().flatten();
+    if known().any(|sql_type| matches!(sql_type, SqlType::Numeric(_))) {
+        let numbers = known().all(|sql_type| {
+            matches!(sql_type, SqlType::Numeric(_) | SqlType::SmallInt | SqlType::Integer | SqlType::BigInt)
+        });
+        return Some(if numbers { Ok(SqlType::Numeric(None)) } else { Err(does_not_exist("generate_series", types)) });
+    }
+    let ends = types.get(..2)?;
+    let zoned = ends.iter().flatten().any(|sql_type| matches!(sql_type, SqlType::TimestampTz(_)));
+    let timed = zoned || ends.iter().flatten().any(|sql_type| matches!(sql_type, SqlType::Timestamp(_) | SqlType::Date));
+    if !timed {
+        return None;
+    }
+    let fits = ends
+        .iter()
+        .flatten()
+        .all(|sql_type| matches!(sql_type, SqlType::Timestamp(_) | SqlType::TimestampTz(_) | SqlType::Date))
+        && matches!(types.get(2), Some(None | Some(SqlType::Interval(_))));
+    Some(if !fits {
+        Err(does_not_exist("generate_series", types))
+    } else if zoned {
+        Ok(SqlType::TimestampTz(None))
+    } else if ends.iter().flatten().all(|sql_type| matches!(sql_type, SqlType::Date)) {
+        Ok(SqlType::TimestampTz(None))
+    } else {
+        Ok(SqlType::Timestamp(None))
+    })
+}
+
+/// The type of a series' argument: the series' own, except that points in time are an interval
+/// apart.
+fn series_argument_type(series: SqlType, index: usize) -> SqlType {
+    match series {
+        SqlType::Timestamp(_) | SqlType::TimestampTz(_) if index == 2 => SqlType::INTERVAL,
+        _ => series,
+    }
+}
+
+fn zero_step() -> SqlError {
+    SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "step size cannot equal zero")
+}
+
+/// A series whose values are found with SQL's own operators: each is the one before plus the
+/// step.
+fn stepped_rows(values: &[Value], sql_type: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
+    let numeric = matches!(sql_type, SqlType::Numeric(_));
+    let end = |value: &Value| conformed(value.clone(), sql_type);
+    let (start, stop, step) = match values {
+        [start, stop] => (end(start)?, end(stop)?, Value::Numeric(crate::numeric::Numeric::from_i64(1))),
+        [start, stop, step] if numeric => (end(start)?, end(stop)?, end(step)?),
+        [start, stop, step] => (end(start)?, end(stop)?, conformed(step.clone(), SqlType::INTERVAL)?),
+        _ => return Ok(()),
+    };
+    if start.is_null() || stop.is_null() || step.is_null() {
+        return Ok(());
+    }
+    let zero = if numeric {
+        Value::Numeric(crate::numeric::Numeric::from_i64(0))
+    } else {
+        Value::Interval(crate::interval::Interval::default())
+    };
+    let past = crate::types::compare_values(&step, &zero);
+    if past == std::cmp::Ordering::Equal {
+        return Err(zero_step());
+    }
+    let mut current = start;
+    loop {
+        if crate::types::compare_values(&current, &stop) == past {
+            return Ok(());
+        }
+        crate::cancel::check()?;
+        sink(current.clone())?;
+        let next = crate::eval::arithmetic(crate::ast::BinaryOperator::Add, &current, &step)?;
+        if crate::types::compare_values(&next, &current) == std::cmp::Ordering::Equal {
+            return Ok(());
+        }
+        current = next;
+    }
+}
+
 fn series_type(types: &[Option<SqlType>]) -> SqlResult<SqlType> {
     if !(2..=3).contains(&types.len()) {
         return Err(does_not_exist("generate_series", types));
+    }
+    if let Some(found) = wide_series_type(types) {
+        return found;
     }
     let mut widest: Option<SqlType> = None;
     for sql_type in types.iter().flatten() {
@@ -741,12 +895,6 @@ fn series_type(types: &[Option<SqlType>]) -> SqlResult<SqlType> {
                     _ => SqlType::SmallInt,
                 });
             }
-            SqlType::Numeric(_) | SqlType::Timestamp(_) | SqlType::TimestampTz(_) => {
-                return Err(SqlError::not_supported(format!(
-                    "generate_series over {} is not supported yet",
-                    sql_type.name()
-                )));
-            }
             _ => return Err(does_not_exist("generate_series", types)),
         }
     }
@@ -757,6 +905,9 @@ fn series_type(types: &[Option<SqlType>]) -> SqlResult<SqlType> {
 }
 
 fn series_rows(values: &[Value], sql_type: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
+    if matches!(sql_type, SqlType::Numeric(_) | SqlType::Timestamp(_) | SqlType::TimestampTz(_)) {
+        return stepped_rows(values, sql_type, sink);
+    }
     let number = |value: &Value| value.as_integer().map(i128::from);
     let (start, stop, step) = match values {
         [start, stop] => (number(start), number(stop), Some(1)),
@@ -767,10 +918,7 @@ fn series_rows(values: &[Value], sql_type: SqlType, sink: &mut RowSink<'_>) -> S
         return Ok(());
     };
     if step == 0 {
-        return Err(SqlError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "step size cannot equal zero",
-        ));
+        return Err(zero_step());
     }
     let mut current = start;
     while (step > 0 && current <= stop) || (step < 0 && current >= stop) {
@@ -1483,14 +1631,22 @@ impl RowCollector {
     }
 }
 
-fn function_of(function: &TableFunction) -> SqlResult<&'static SetReturningFunction> {
-    named(&function.name).ok_or_else(|| {
-        SqlError::not_supported(format!(
-            "the function {}() in FROM is not supported yet",
-            function.name
-        ))
-        .at(function.position)
-    })
+fn function_of(function: &TableFunction) -> &'static SetReturningFunction {
+    named(&function.name).unwrap_or(&SCALAR)
+}
+
+fn scalar_call(function: &TableFunction) -> Expr {
+    Expr {
+        kind: ExprKind::Function {
+            name: function.name.clone(),
+            arguments: function.arguments.clone(),
+        },
+        position: function.position,
+    }
+}
+
+fn is_scalar(found: &SetReturningFunction) -> bool {
+    found.name == SCALAR.name
 }
 
 fn function_columns(
@@ -1542,10 +1698,13 @@ pub(crate) fn table_function_columns(
     alias_given: bool,
     scope: Scope<'_>,
 ) -> SqlResult<Vec<OutputColumn>> {
-    let found = function_of(function)?;
+    let found = function_of(function);
     let types = argument_types(&function.arguments, scope);
-    let sql_type =
-        (found.result_type)(&types).map_err(|error| error.at_if_unplaced(function.position))?;
+    let sql_type = if is_scalar(found) {
+        crate::typing::static_type(&scalar_call(function), scope).unwrap_or(SqlType::Text)
+    } else {
+        found.type_for(&types).map_err(|error| error.at_if_unplaced(function.position))?
+    };
     Ok(function_columns(
         function,
         found,
@@ -1574,19 +1733,41 @@ pub(crate) struct BoundFunction {
     position: usize,
 }
 
+fn bind_scalar(function: &TableFunction, evaluator: &Evaluator<'_>) -> SqlResult<BoundFunction> {
+    let call = scalar_call(function);
+    let value = evaluator.eval(&call, None)?;
+    let sql_type = crate::typing::static_type(&call, evaluator.scope)
+        .or_else(|| value.sql_type())
+        .unwrap_or(SqlType::Text);
+    Ok(BoundFunction {
+        found: &SCALAR,
+        values: vec![value],
+        types: vec![Some(sql_type)],
+        defined_names: defined_names(function),
+        sql_type,
+        ordinality: function.ordinality,
+        position: function.position,
+    })
+}
+
 pub(crate) fn bind_function(
     function: &TableFunction,
     evaluator: &Evaluator<'_>,
 ) -> SqlResult<BoundFunction> {
-    let found = function_of(function)?;
+    let found = function_of(function);
+    if is_scalar(found) {
+        return bind_scalar(function, evaluator);
+    }
     let declared = argument_types(&function.arguments, evaluator.scope);
     let series_type = (found.name == "generate_series")
-        .then(|| (found.result_type)(&declared).ok())
+        .then(|| found.type_for(&declared).ok())
         .flatten();
     let mut values = Vec::with_capacity(function.arguments.len());
     let mut held = RowBytes::default();
     for (index, argument) in function.arguments.iter().enumerate() {
-        let hint = series_type.or_else(|| declared.get(index).copied().flatten());
+        let hint = series_type
+            .map(|series| series_argument_type(series, index))
+            .or_else(|| declared.get(index).copied().flatten());
         let value = evaluator.eval(argument, hint)?;
         held.add(&value)?;
         values.push(value);
@@ -1604,8 +1785,7 @@ pub(crate) fn bind_function(
             }
         })
         .collect();
-    let sql_type =
-        (found.result_type)(&types).map_err(|error| error.at_if_unplaced(function.position))?;
+    let sql_type = found.type_for(&types).map_err(|error| error.at_if_unplaced(function.position))?;
     Ok(BoundFunction {
         found,
         values,
@@ -1618,6 +1798,12 @@ pub(crate) fn bind_function(
 }
 
 impl BoundFunction {
+    /// Reads what the function needs from the store before it makes its rows.
+    pub(crate) fn prepare(&self, reader: &dyn crate::store::KeyValueRead) -> SqlResult<()> {
+        crate::server_functions::prepare(self.found.name, &self.values, reader)
+            .map_err(|error| error.at_if_unplaced(self.position))
+    }
+
     pub(crate) fn columns(
         &self,
         function: &TableFunction,
@@ -1735,7 +1921,7 @@ impl BoundFunction {
             };
             return produced.map_err(|error| error.at_if_unplaced(self.position));
         }
-        (self.found.rows)(&self.values, self.sql_type, &mut |value| {
+        self.found.write_rows(&self.values, self.sql_type, &mut |value| {
             ordinal += 1;
             let value = conformed(value, self.sql_type)?;
             store(if self.ordinality {
@@ -1868,7 +2054,9 @@ impl ResolvedFunction {
         if let Some(found) = self.sql_type {
             return Ok(found);
         }
-        let resolved = (self.found.result_type)(&value_types(arguments, &self.declared))
+        let resolved = self
+            .found
+            .type_for(&value_types(arguments, &self.declared))
             .map_err(|error| error.at_if_unplaced(self.position))?;
         self.sql_type = Some(resolved);
         Ok(resolved)
@@ -1878,16 +2066,17 @@ impl ResolvedFunction {
         let output_type = self.output_type(arguments)?;
         let arguments: Vec<Value> = arguments
             .iter()
-            .map(|value| {
+            .enumerate()
+            .map(|(index, value)| {
                 if self.found.name == "generate_series" {
-                    conformed(value.clone(), output_type)
+                    conformed(value.clone(), series_argument_type(output_type, index))
                 } else {
                     Ok(value.clone())
                 }
             })
             .collect::<SqlResult<_>>()?;
         let mut values = Vec::new();
-        (self.found.rows)(&arguments, output_type, &mut |value| {
+        self.found.write_rows(&arguments, output_type, &mut |value| {
             let value = conformed(value, output_type)?;
             pending.charge(crate::memory::held_bytes(&value).saturating_add(16))?;
             values.push(value);
@@ -1973,7 +2162,8 @@ fn prepare_item(
             let declared = span_types(columns, span);
             let sql_type = if declared.iter().all(Option::is_some) {
                 Some(
-                    (found.result_type)(&declared)
+                    found
+                        .type_for(&declared)
                         .map_err(|error| error.at_if_unplaced(*position))?,
                 )
             } else {
@@ -2115,6 +2305,7 @@ pub(crate) fn expanded(
                     produced.push(None);
                 }
                 PreparedItem::SetReturning(function, field) => {
+                    crate::server_functions::prepare(function.found.name, values, correlation.reader())?;
                     let mut generated = function.values(values, &mut pending)?;
                     if let Some(field) = field {
                         for value in &mut generated {
@@ -2276,7 +2467,13 @@ pub(crate) fn generate_rows(
             .rows
             .into_iter()
             .try_for_each(store),
-        GeneratedTable::Function(function) => bind_function(function, evaluator)?.generate(store),
+        GeneratedTable::Function(function) => {
+            let bound = bind_function(function, evaluator)?;
+            if let Some(correlation) = evaluator.correlation {
+                bound.prepare(correlation.reader())?;
+            }
+            bound.generate(store)
+        }
         GeneratedTable::Expansion(_)
         | GeneratedTable::Catalog(_)
         | GeneratedTable::Variable(_)
