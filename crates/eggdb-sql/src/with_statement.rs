@@ -548,12 +548,23 @@ fn run_parts(
     run_statement(writer, tables, &body, rows_read)
 }
 
-pub(crate) fn describe(
+/// The name `variable`, a relation a part of a `WITH` statement reads, was given in the statement.
+pub(crate) fn common_table_of(variable: &str) -> Option<&str> {
+    let numbered = variable
+        .strip_prefix(crate::temp_tables::HIDDEN_COLUMN_MARKER)?
+        .strip_prefix("with ")?;
+    numbered.split_once(' ').map(|(_, name)| name)
+}
+
+/// Hands `visit` each part of `with`, bound where it would run, and last the statement itself,
+/// which has no name. No part runs: the later ones see its columns without rows.
+pub(crate) fn visit_parts(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     with: &WithStatement,
     binding: &Binding<'_>,
-) -> SqlResult<Option<Vec<OutputColumn>>> {
+    visit: &mut dyn FnMut(&mut TableCache, Option<&Name>, &Statement) -> SqlResult<()>,
+) -> SqlResult<()> {
     let mut frame: Frame = (*crate::table_variables::current()).clone();
     let mut materialized: Vec<Materialized> = Vec::with_capacity(with.tables.len());
     for (number, table) in with.tables.iter().enumerate() {
@@ -573,6 +584,7 @@ pub(crate) fn describe(
         let columns = {
             let _entered = entered(&frame);
             bind(binding, reader, tables, &mut statement)?;
+            visit(tables, Some(name), &statement)?;
             described(reader, tables, &statement)?
         };
         let result =
@@ -590,7 +602,23 @@ pub(crate) fn describe(
     replace_in_statement(&mut body, &materialized)?;
     let _entered = entered(&frame);
     bind(binding, reader, tables, &mut body)?;
-    described(reader, tables, &body)
+    visit(tables, None, &body)
+}
+
+pub(crate) fn describe(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    with: &WithStatement,
+    binding: &Binding<'_>,
+) -> SqlResult<Option<Vec<OutputColumn>>> {
+    let mut columns = None;
+    visit_parts(reader, tables, with, binding, &mut |tables, name, statement| {
+        if name.is_none() {
+            columns = described(reader, tables, statement)?;
+        }
+        Ok(())
+    })?;
+    Ok(columns)
 }
 
 pub(crate) fn classify(

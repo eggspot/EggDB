@@ -1,4 +1,7 @@
-use crate::ast::{CommonTable, Expr, ExprKind, Literal, Query, Select, SetExpr, SetOperator, Statement};
+use crate::ast::{
+    CommonTable, Expr, ExprKind, GeneratedTable, Literal, Query, Select, SetExpr, SetOperator, Statement,
+    TableReference,
+};
 use crate::error::{SqlError, SqlResult};
 use crate::execute::{ExplainedQuery, TableCache};
 use crate::store::KeyValueRead;
@@ -23,6 +26,39 @@ fn reads_derived_tables(select: &Select) -> bool {
     })
 }
 
+/// Whether `select` reads the rows a function, a `VALUES` list or the engine itself makes, which
+/// PostgreSQL's plans show.
+fn reads_generated_tables(select: &Select) -> bool {
+    crate::constraints::current_dialect() == crate::Dialect::PostgreSql
+        && !crate::set_returning::select_needs_expansion(select)
+        && select.from.as_ref().is_some_and(|from| {
+            std::iter::once(&from.first)
+                .chain(from.joins.iter().map(|join| &join.table))
+                .any(|table| table.generated.is_some())
+        })
+}
+
+fn label_of(table: &TableReference) -> String {
+    table.alias.clone().unwrap_or_else(|| table.name.text.clone())
+}
+
+fn generated_scan(generated: &GeneratedTable, label: &str) -> String {
+    match generated {
+        GeneratedTable::Values(list) if list.rows.len() == 1 => "Result".to_owned(),
+        GeneratedTable::Values(_) => super::VALUES_SCAN.to_owned(),
+        GeneratedTable::Function(function) => super::scan_text("Function Scan", &function.name, label),
+        GeneratedTable::Catalog(relation) => super::scan_text("Seq Scan", relation.name(), label),
+        GeneratedTable::Variable(variable) => match crate::with_statement::common_table_of(variable) {
+            Some(name) => super::scan_text("CTE Scan", name, label),
+            None => super::scan_text("Named Tuplestore Scan", variable, label),
+        },
+        GeneratedTable::Sequence(name) | GeneratedTable::SystemColumns(name) => {
+            super::scan_text("Seq Scan", crate::schemas::base_name(name), label)
+        }
+        GeneratedTable::Expansion(_) => "ProjectSet".to_owned(),
+    }
+}
+
 fn names_common_table(select: &Select, ctes: &[CommonTable]) -> bool {
     select.from.as_ref().is_some_and(|from| {
         std::iter::once(&from.first)
@@ -40,7 +76,10 @@ pub(crate) fn explain_statement(
 ) -> SqlResult<Option<ExplainedQuery>> {
     match statement {
         Statement::Query(query) => explain_query(reader, tables, query, &[]).map(Some),
-        Statement::Select(select) if reads_derived_tables(select) && crate::execute::union_branches(select).is_none() => {
+        Statement::Select(select)
+            if reads_generated_tables(select)
+                || (reads_derived_tables(select) && crate::execute::union_branches(select).is_none()) =>
+        {
             explain_select(reader, tables, select, &[], None).map(Some)
         }
         _ => Ok(None),
@@ -91,7 +130,13 @@ fn recursive_plan(
     Ok(plan)
 }
 
-fn explain_query(reader: &dyn KeyValueRead, tables: &mut TableCache, query: &Query, outer: &[CommonTable]) -> SqlResult<ExplainedQuery> {
+/// The plan of `query`, which may name the WITH tables of `outer`.
+pub(super) fn explain_query(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    query: &Query,
+    outer: &[CommonTable],
+) -> SqlResult<ExplainedQuery> {
     let mut ctes: Vec<CommonTable> = outer.to_vec();
     let mut cte_plans = Vec::with_capacity(query.with.len());
     for cte in &query.with {
@@ -171,6 +216,7 @@ fn with_prepared_names(original: &Select, prepared: &Select) -> Select {
             }
             table.name.text = prepared_table.name.text.clone();
             table.derived = None;
+            table.generated = None;
         }
     }
     renamed
@@ -183,7 +229,8 @@ fn explain_select(
     ctes: &[CommonTable],
     worktable: Option<&str>,
 ) -> SqlResult<ExplainedQuery> {
-    let nested = reads_derived_tables(select) || names_common_table(select, ctes);
+    let nested =
+        reads_derived_tables(select) || reads_generated_tables(select) || names_common_table(select, ctes);
     if !nested {
         return if crate::subquery::needs_preparation(select) {
             super::explain_subplans(reader, tables, select)
@@ -205,6 +252,12 @@ fn explain_select(
         return Ok(explained);
     };
     for table in std::iter::once(&from.first).chain(from.joins.iter().map(|join| &join.table)) {
+        if let Some(generated) = &table.generated {
+            let label = label_of(table);
+            let scan = generated_scan(generated, &label);
+            explained.generated_scans.push((label, scan));
+            continue;
+        }
         match &table.derived {
             Some(derived) => {
                 let label = crate::join_groups::shown_label(table.alias.as_deref().unwrap_or("unnamed_subquery")).to_owned();
@@ -212,7 +265,7 @@ fn explain_select(
                 explained.derived_plans.push((label, plan));
             }
             None => {
-                let label = table.alias.clone().unwrap_or_else(|| table.name.text.clone());
+                let label = label_of(table);
                 if worktable == Some(table.name.text.as_str()) {
                     explained.worktable_scans.push((label, table.name.text.clone()));
                 } else if ctes.iter().any(|cte| cte.name.text == table.name.text) {

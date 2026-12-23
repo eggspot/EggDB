@@ -1,8 +1,8 @@
 use crate::Dialect;
 use crate::assigned_rows::{AssignedRow, assigned_field};
 use crate::ast::{
-    BinaryOperator, Expr, ExprKind, Insert, InsertSource, InsertValue, MergeInsertAction, MergeRowSecurity,
-    MergeStatement, MergeUpdate, Name, OnDuplicate, Overriding, SelectItem, TableReference,
+    BinaryOperator, Expr, ExprKind, Insert, InsertSource, InsertValue, MergeInsertAction, RowSecurityConditions,
+    MergeStatement, MergeUpdate, Name, OnDuplicate, Overriding, SelectItem, TableReference, TargetRowSecurity,
 };
 use crate::constraints::PreparedChecks;
 use crate::encoding::{Column, TableDefinition, ViewDefinition};
@@ -365,9 +365,8 @@ impl Targets {
         view: &TableReference,
         memory: &mut WorkMemory,
     ) -> SqlResult<Self> {
-        let every_row = crate::parser::every_column_of(view.clone(), view.name.position);
         let mut rows = Vec::new();
-        for row in execute::select(reader, tables, &every_row, false)?.rows {
+        for row in crate::triggers::every_shown_row(reader, tables, view)? {
             memory.charge_row(&row)?;
             rows.push((Vec::new(), row));
         }
@@ -474,7 +473,7 @@ struct PlannedDelete {
 }
 
 struct Security<'m> {
-    policies: Option<Cow<'m, MergeRowSecurity>>,
+    policies: Option<Cow<'m, RowSecurityConditions>>,
     subqueries: Option<RowSubqueries>,
 }
 
@@ -482,7 +481,7 @@ impl<'m> Security<'m> {
     fn prepare(
         reader: &dyn KeyValueRead,
         tables: &mut TableCache,
-        written: Option<&'m MergeRowSecurity>,
+        written: Option<&'m RowSecurityConditions>,
         scope: Scope<'_>,
     ) -> SqlResult<Self> {
         let Some(written) = written else {
@@ -518,7 +517,7 @@ impl<'m> Security<'m> {
         })
     }
 
-    fn policies(&self) -> Option<&MergeRowSecurity> {
+    fn policies(&self) -> Option<&RowSecurityConditions> {
         self.policies.as_deref()
     }
 
@@ -1355,7 +1354,7 @@ fn open_route(
 struct PolicyRows<'a> {
     scope: Scope<'a>,
     correlation: Option<&'a Correlation<'a>>,
-    policies: Option<&'a MergeRowSecurity>,
+    policies: Option<&'a RowSecurityConditions>,
     table: &'a str,
 }
 
@@ -1414,6 +1413,35 @@ impl PolicyRows<'_> {
             _ => Ok(()),
         }
     }
+}
+
+/// Refuses `rows`, the rows of `table` as an `UPDATE` left them, unless each meets what the
+/// role's policies ask of a new row.
+pub(crate) fn check_updated_rows<'r>(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    secured: &TargetRowSecurity,
+    table: &TableDefinition,
+    label: &str,
+    rows: impl Iterator<Item = &'r [Value]>,
+) -> SqlResult<()> {
+    let scope = Scope::One(Source {
+        table,
+        label,
+        offset: 0,
+    });
+    let security = Security::prepare(reader, tables, Some(&secured.conditions), scope)?;
+    let correlation = security.correlation(reader);
+    let policies = PolicyRows {
+        scope,
+        correlation: correlation.as_ref(),
+        policies: security.policies(),
+        table: &secured.table,
+    };
+    for row in rows {
+        policies.check_updated(row)?;
+    }
+    Ok(())
 }
 
 fn plan_actions(
@@ -2070,6 +2098,22 @@ fn returning_sources<'a>(
         star: (0..width).collect(),
         merged_names: Vec::new(),
     }
+}
+
+/// `merge` as `EXPLAIN` shows it: the statement on the table it changes, and whether its target
+/// is a view whose `INSTEAD OF` triggers do the work.
+pub(crate) fn statement_on_target(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    merge: &MergeStatement,
+) -> SqlResult<(MergeStatement, bool)> {
+    check_clauses(merge)?;
+    let source_columns = execute::select(reader, tables, &merge.source, true)?
+        .columns
+        .unwrap_or_default();
+    let target = MergeTarget::of(reader, tables, merge, &source_columns)?;
+    let on_view = matches!(target, MergeTarget::View(_));
+    Ok((target.statement(merge).clone(), on_view))
 }
 
 /// The columns a `MERGE ... RETURNING` answers with, without running it.

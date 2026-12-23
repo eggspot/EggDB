@@ -23,7 +23,7 @@ fn describe(content: &str) -> (String, Vec<(String, String)>) {
         None => head.trim().to_owned(),
     };
     let node_type = match node_type.as_str() {
-        "Update" | "Delete" | "Insert" if relation.is_some() => {
+        "Update" | "Delete" | "Insert" | "Merge" if relation.is_some() => {
             details.push(("Operation".to_owned(), node_type));
             "ModifyTable".to_owned()
         }

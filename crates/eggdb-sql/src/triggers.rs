@@ -32,7 +32,8 @@ pub(crate) use body::{
 pub(crate) use timing::{SettleUntil, run_queued_functions, settle_deferred};
 pub(crate) use transition::replace_transition_tables;
 pub(crate) use views::{
-    delete_instead_of_view, insert_instead_of_view, returned_columns_of_view, update_instead_of_view, view_table,
+    constant_select, delete_instead_of_view, every_shown_row, insert_instead_of_view, returned_columns_of_view,
+    update_instead_of_view, view_table,
 };
 
 #[cfg(test)]
@@ -1289,13 +1290,12 @@ impl RoutedStatement {
         })
     }
 
-    /// Adds `members`, tables the statement made while it ran, to those it changes.
+    /// Adds `members`, tables the statement made while it ran, to those it changes, or to those
+    /// of the statement it is a part of.
     pub(crate) fn reach(&mut self, members: &[String]) {
-        let Some(position) = self.route else {
-            return;
-        };
         ROUTES.with(|routes| {
             if let Ok(mut routes) = routes.try_borrow_mut()
+                && let Some(position) = self.route.or_else(|| routes.len().checked_sub(1))
                 && let Some(route) = routes.get_mut(position)
             {
                 route.members.extend(members.iter().cloned());

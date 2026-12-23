@@ -2,8 +2,8 @@ use crate::OutputColumn;
 use crate::ast::{
     AlterAction, AlterTable, ConflictResolution, ConstraintKind, CreateTable, Delete, DerivedTable,
     Expr, ExprKind, FromClause, GeneratedTable, Insert, InsertSource, InsertValue, JoinCondition,
-    JoinedTables, MergeStatement, Name, OnDuplicate, Query, Select, SelectItem, SetExpr, Statement,
-    TableReference, Update,
+    JoinedTables, MergeStatement, Name, OnDuplicate, Query, RowSecurityConditions, Select, SelectItem,
+    SetExpr, Statement, TableReference, TargetRowSecurity, Update,
 };
 use crate::column_privileges::{ColumnScopes, ScopeItem};
 use crate::dialect::Dialect;
@@ -484,31 +484,45 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    fn add_new_row_check(
+    /// What the role's policies ask of the rows a statement writes to `table`: with `reads_rows`,
+    /// also that the role may see them.
+    fn new_row_check(
         &mut self,
         table: &str,
         command: crate::row_security::PolicyCommand,
-        returning: &mut Option<Vec<SelectItem>>,
-    ) -> SqlResult<()> {
+        reads_rows: bool,
+    ) -> SqlResult<Option<Expr>> {
         let Some(settings) = self.settings else {
-            return Ok(());
+            return Ok(None);
         };
         if self.target_privilege.is_none() || !self.stack.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(text) = crate::row_security::new_row_condition(
             self.reader,
             settings,
             table,
             command,
-            returning.is_some(),
+            reads_rows,
         )?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let mut check = crate::row_security::condition_expression(&text, settings)?;
         self.walk_policy_expr(&mut check)?;
-        crate::row_security::append_new_row_check(returning, check);
+        Ok(Some(check))
+    }
+
+    fn add_new_row_check(
+        &mut self,
+        table: &str,
+        command: crate::row_security::PolicyCommand,
+        reads_rows: bool,
+        returning: &mut Option<Vec<SelectItem>>,
+    ) -> SqlResult<()> {
+        if let Some(check) = self.new_row_check(table, command, reads_rows)? {
+            crate::row_security::append_new_row_check(returning, check);
+        }
         Ok(())
     }
 
@@ -516,10 +530,10 @@ impl<'a> Resolver<'a> {
         &mut self,
         merge: &MergeStatement,
         checks_new_rows: bool,
-    ) -> SqlResult<Option<crate::ast::MergeRowSecurity>> {
+    ) -> SqlResult<Option<crate::ast::RowSecurityConditions>> {
         use crate::row_security::PolicyCommand;
         let table = merge.target.name.text.as_str();
-        let mut found = crate::ast::MergeRowSecurity {
+        let mut found = crate::ast::RowSecurityConditions {
             visible: self.row_security_filter(table, PolicyCommand::Select)?,
             updatable: self.row_security_filter(table, PolicyCommand::Update)?,
             deletable: self.row_security_filter(table, PolicyCommand::Delete)?,
@@ -2016,6 +2030,25 @@ pub(crate) fn resolve_view_body(
     Ok(resolver.finish())
 }
 
+/// `reference`, whose name is resolved, as a query reads its relation: a view as the query it
+/// stands for, a partitioned or inherited table as the rows of all its members.
+pub(crate) fn read_by_query(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    settings: Option<&Settings>,
+    reference: &TableReference,
+) -> SqlResult<TableReference> {
+    let mut read = reference.clone();
+    let relation = tables.relation(reader, &read.name.text)?;
+    let mut resolver = Resolver::new(reader, tables, settings, true)?;
+    match relation {
+        Some(Relation::View(view)) => resolver.expand(&mut read, view)?,
+        Some(Relation::Table(table)) => resolver.stored_table_reference(&mut read, &table, None)?,
+        None => {}
+    }
+    Ok(read)
+}
+
 fn merge_privileges(merge: &MergeStatement) -> Vec<crate::roles::Privilege> {
     let mut privileges = Vec::new();
     let clauses = || merge.matched.iter().chain(&merge.by_source);
@@ -2212,9 +2245,11 @@ impl Binding<'_> {
             reads,
             &conflict_columns,
         )?;
+        let returns_rows = insert.returning.is_some();
         resolver.add_new_row_check(
             &table,
             crate::row_security::PolicyCommand::Insert,
+            returns_rows,
             &mut insert.returning,
         )
     }
@@ -2300,6 +2335,7 @@ impl Binding<'_> {
         resolver.add_new_row_check(
             &table,
             crate::row_security::PolicyCommand::Update,
+            reads_rows,
             &mut update.returning,
         )
     }
@@ -2477,6 +2513,7 @@ impl Binding<'_> {
             Statement::Delete(delete) => self.delete(reader, tables, delete),
             Statement::Merge(merge) => self.merge(reader, tables, merge),
             Statement::Explain(explain) => self.statement(reader, tables, &mut explain.statement),
+            Statement::CreateTableAs(create) => self.statement(reader, tables, &mut create.query),
             _ => Ok(()),
         }
     }
@@ -2615,37 +2652,83 @@ fn listed_reference(tables: &FromClause, at: usize) -> Option<&TableReference> {
     }
 }
 
-fn joined_row_security_refused() -> SqlError {
-    SqlError::not_supported(
-        "UPDATE or DELETE joined with other tables on a table with row-level security for this role",
-    )
+fn listed_reference_mut(tables: &mut FromClause, at: usize) -> Option<&mut TableReference> {
+    match at.checked_sub(1) {
+        None => Some(&mut tables.first),
+        Some(join) => tables.joins.get_mut(join).map(|join| &mut join.table),
+    }
+}
+
+/// A target of a joined statement whose rows the role's policies limit, with the reference that
+/// reads the table itself in place of the one that shows only what the role may `SELECT`.
+struct SecuredTarget {
+    reference: TableReference,
+    security: TargetRowSecurity,
+}
+
+fn secure_targets(joined: &mut JoinedTables, secured: Vec<SecuredTarget>) {
+    for SecuredTarget { reference, security } in secured {
+        if let Some(listed) = security
+            .listed_at
+            .and_then(|at| listed_reference_mut(&mut joined.tables, at))
+        {
+            *listed = reference;
+        }
+        joined.row_security.push(security);
+    }
 }
 
 impl Resolver<'_> {
+    fn secured_target(
+        &mut self,
+        reference: &TableReference,
+        listed_at: Option<usize>,
+        command: crate::row_security::PolicyCommand,
+    ) -> SqlResult<Option<SecuredTarget>> {
+        use crate::row_security::PolicyCommand;
+        let table = reference.name.text.clone();
+        let mut visible = None;
+        self.restrict_to_policies(&table, &[command, PolicyCommand::Select], &mut visible)?;
+        if visible.is_none() {
+            return Ok(None);
+        }
+        let updated = if command == PolicyCommand::Update {
+            self.new_row_check(&table, command, true)?
+        } else {
+            None
+        };
+        Ok(Some(SecuredTarget {
+            reference: reference.clone(),
+            security: TargetRowSecurity {
+                listed_at,
+                table,
+                conditions: RowSecurityConditions {
+                    visible,
+                    updated,
+                    ..RowSecurityConditions::default()
+                },
+            },
+        }))
+    }
+
     fn joined_target(
         &mut self,
         reference: &mut TableReference,
+        listed_at: Option<usize>,
         command: crate::row_security::PolicyCommand,
         updated_columns: Option<&[String]>,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<Option<SecuredTarget>> {
         match updated_columns {
             Some(columns) => {
                 self.resolve_target(reference)?;
                 if self.target_privilege.is_some() {
                     let privilege = crate::roles::Privilege::Update;
                     self.check_written_columns(&reference.name.text, privilege, columns)?;
-                    self.check_new_rows(&reference.name.text, privilege)?;
                 }
             }
             None => self.target(reference)?,
         }
-        if self
-            .row_security_filter(&reference.name.text, command)?
-            .is_some()
-        {
-            return Err(joined_row_security_refused());
-        }
-        Ok(())
+        self.secured_target(reference, listed_at, command)
     }
 }
 
@@ -2725,6 +2808,7 @@ impl Binding<'_> {
         reader: &dyn KeyValueRead,
         tables: &mut TableCache,
         update: &mut Update,
+        written: &FromClause,
     ) -> SqlResult<()> {
         let Some(joined) = &mut update.from else {
             return Ok(());
@@ -2734,6 +2818,17 @@ impl Binding<'_> {
         }
         let mut candidates = Vec::new();
         for (at, reference) in joined.references().enumerate() {
+            let named = listed_reference(written, at)
+                .filter(|named| reference.derived.is_some() && named.derived.is_none() && named.generated.is_none());
+            let own_table = match named {
+                Some(named) => {
+                    let mut named = named.clone();
+                    self.resolver(reader, tables)?.resolve_target(&mut named)?;
+                    Some(named)
+                }
+                None => None,
+            };
+            let reference = own_table.as_ref().unwrap_or(reference);
             if let Some(table) = crate::joined_dml::stored_table(reader, tables, reference)? {
                 candidates.push((at, table));
             }
@@ -2779,7 +2874,7 @@ impl Binding<'_> {
                 .collect();
             self.joined_reads(reader, tables, table, joined, exprs, returning, filter)?;
         }
-        self.written_tables(reader, tables, update)?;
+        self.written_tables(reader, tables, update, &written)?;
         let Some(joined) = &update.from else {
             return Ok(());
         };
@@ -2805,7 +2900,8 @@ impl Binding<'_> {
         let main_columns = written_columns(main);
         let mut resolver = self.resolver(reader, tables)?;
         let update_command = crate::row_security::PolicyCommand::Update;
-        resolver.joined_target(&mut update.table, update_command, Some(&main_columns))?;
+        let mut secured = Vec::new();
+        secured.extend(resolver.joined_target(&mut update.table, main, update_command, Some(&main_columns))?);
         resolver.check_version_reads(&update.table, &update.returning)?;
         let target = update.table.name.text.clone();
         resolver.give_part_types(&target, assigned_parts(&mut update.assignments))?;
@@ -2815,8 +2911,11 @@ impl Binding<'_> {
             }
             if let Some(mut reference) = listed_reference(&written, at).cloned() {
                 let columns = written_columns(Some(at));
-                resolver.joined_target(&mut reference, update_command, Some(&columns))?;
+                secured.extend(resolver.joined_target(&mut reference, Some(at), update_command, Some(&columns))?);
             }
+        }
+        if let Some(joined) = &mut update.from {
+            secure_targets(joined, secured);
         }
         Ok(())
     }
@@ -2840,13 +2939,15 @@ impl Binding<'_> {
         self.joined_reads(reader, tables, table, joined, Vec::new(), returning, filter)?;
         let mut resolver = self.resolver(reader, tables)?;
         let delete_command = crate::row_security::PolicyCommand::Delete;
-        resolver.joined_target(table, delete_command, None)?;
+        let mut secured = Vec::new();
+        secured.extend(resolver.joined_target(table, joined.target_at, delete_command, None)?);
         resolver.check_version_reads(table, returning)?;
         for &at in &joined.more_targets_at {
             if let Some(mut reference) = listed_reference(&written, at).cloned() {
-                resolver.joined_target(&mut reference, delete_command, None)?;
+                secured.extend(resolver.joined_target(&mut reference, Some(at), delete_command, None)?);
             }
         }
+        secure_targets(joined, secured);
         Ok(())
     }
 }

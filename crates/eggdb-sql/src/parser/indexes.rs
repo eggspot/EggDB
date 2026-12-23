@@ -891,14 +891,19 @@ impl Parser<'_> {
         if !(self.is_word("select")
             || self.is_word("update")
             || self.is_word("delete")
-            || (self.postgresql() && (self.is_word("with") || self.peek_kind() == &TokenKind::LeftParen))
+            || (self.postgresql() && self.at_statement_only_postgresql_explains())
             || self.at_table_query_at(0))
         {
             return Err(
-                self.not_supported("EXPLAIN of a statement other than SELECT, UPDATE or DELETE")
+                self.not_supported("EXPLAIN of a statement other than SELECT, INSERT, UPDATE, DELETE or MERGE")
             );
         }
+        let position = self.position();
+        let creates = self.is_word("create");
         let statement = self.statement_body()?;
+        if creates && !matches!(statement, Statement::CreateTableAs(_)) {
+            return Err(SqlError::not_supported("EXPLAIN of a CREATE statement other than CREATE TABLE AS").at(position));
+        }
         Ok(Statement::Explain(Explain {
             style,
             analyze,
@@ -907,6 +912,13 @@ impl Parser<'_> {
             statement: Box::new(statement),
             plan_table: None,
         }))
+    }
+
+    fn at_statement_only_postgresql_explains(&self) -> bool {
+        self.peek_kind() == &TokenKind::LeftParen
+            || ["with", "insert", "merge", "values", "execute", "declare", "create"]
+                .iter()
+                .any(|word| self.is_word(word))
     }
 
     fn mysql_not_supported(&self, what: &str) -> SqlError {

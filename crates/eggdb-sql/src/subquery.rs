@@ -1610,9 +1610,9 @@ pub(crate) struct PreparedForExplain {
     pub(crate) correlated: Vec<PreparedForExplain>,
 }
 
-fn subplans_not_supported() -> SqlError {
+pub(crate) fn subplans_not_supported() -> SqlError {
     SqlError::not_supported(
-        "EXPLAIN of a query with derived tables, table functions, FULL JOIN ... USING, or WITH, set operations or an outer ORDER BY or LIMIT in a subquery",
+        "EXPLAIN of a query with derived tables, table functions, FULL JOIN ... USING, or WITH, set operations or an outer ORDER BY or LIMIT in a subquery that reads the row around it",
     )
 }
 
@@ -1630,31 +1630,16 @@ pub(crate) fn lone_select(query: &Query) -> Option<&Select> {
     }
 }
 
-fn subqueries_explain_as_subplans(expr: &Expr) -> bool {
-    match &expr.kind {
-        ExprKind::Subquery(subquery) => {
-            subquery
-                .test
-                .operand()
-                .is_none_or(subqueries_explain_as_subplans)
-                && lone_select(&subquery.query).is_some_and(explains_as_subplans)
-        }
-        _ => children(expr)
-            .into_iter()
-            .all(subqueries_explain_as_subplans),
-    }
-}
-
-fn explains_as_subplans(select: &Select) -> bool {
+/// Whether the planner reads `select` straight from tables, so that its plan is its own steps
+/// with its subqueries as subplans.
+pub(crate) fn explains_as_subplans(select: &Select) -> bool {
     let plain_from = select.from.as_ref().is_none_or(|from| {
         !join::has_full_using(from)
             && std::iter::once(&from.first)
                 .chain(from.joins.iter().map(|join| &join.table))
                 .all(|table| table.derived.is_none() && table.generated.is_none())
     });
-    plain_from
-        && !crate::set_returning::select_needs_expansion(select)
-        && select_expressions(select).all(subqueries_explain_as_subplans)
+    plain_from && !crate::set_returning::select_needs_expansion(select)
 }
 
 /// Explains `query`, a lone `SELECT` with its WITH tables, after its derived tables and WITH

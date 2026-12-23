@@ -1670,7 +1670,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   unique and without `ASC`, `DESC` or `NULLS`, as in PostgreSQL, `0A000` otherwise)
   and `DROP INDEX [CONCURRENTLY] [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`: secondary indexes, described under
   [Indexes](#indexes). An unnamed index is `table_columns_idx`.
-- `EXPLAIN statement` for `SELECT`, `UPDATE` and `DELETE`: the plan as PostgreSQL prints it
+- `EXPLAIN statement` for `SELECT`, `VALUES`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `WITH` (also one that changes
+  rows), `CREATE TABLE ... AS`, `EXECUTE` and `DECLARE ... CURSOR`: the plan as PostgreSQL prints it
   without costs (`Seq Scan on t`, `Index Scan using t_b on t`, `Index Scan Backward ...`,
   `Sort`, `Limit`, `Nested Loop`, `Hash Join`). A `SELECT`'s subqueries are drawn under the step
   that reads them, as PostgreSQL 16 draws them: an uncorrelated scalar, `EXISTS` or `ARRAY`
@@ -2052,8 +2053,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   rows is changed once, from one of them, as PostgreSQL's manual says (which one is not defined).
   `SET`, `WHERE` and `RETURNING` read the other tables' columns, `RETURNING *` returns the
   target's columns and then theirs, and naming the target again in the list without an alias is
-  `42712`, as in PostgreSQL. A view or a table with row-level security as its target, and `EXPLAIN` of
-  it are `0A000`.
+  `42712`, as in PostgreSQL. Under row-level security the statement sees and changes only the rows the
+  policies let through, and the rows it writes must pass them. A view as its target is `0A000`.
 - `BEGIN [WORK | TRANSACTION] [READ ONLY | READ WRITE] [ISOLATION LEVEL ...]`,
   `START TRANSACTION`, `COMMIT`/`END`, `ROLLBACK`/`ABORT`. `SET SESSION CHARACTERISTICS AS
   TRANSACTION ...` and `SET TRANSACTION ...` take every isolation level and `[NOT] DEFERRABLE`
@@ -2865,8 +2866,8 @@ writes must pass the role's `WITH CHECK` conditions (a policy's `USING` when it 
 policy for table "notes"` and writes nothing (D285); with `RETURNING`, the new rows must also be
 ones the role may see. Under row
 security, `COPY ... FROM` is refused as in PostgreSQL ("use INSERT statements instead"), and so
-are `INSERT ... ON CONFLICT DO UPDATE` and `REPLACE`, which would reach rows the policies hide. `COPY ... FROM` into a table with enabled `INSERT` triggers is refused too, since
-COPY does not fire them yet.
+are `INSERT ... ON CONFLICT DO UPDATE` and `REPLACE`, which would reach rows the policies hide. `COPY ... FROM` fires
+the table's `INSERT` triggers, as PostgreSQL's does: a `BEFORE` row trigger may change a row or leave it out.
 
 `ALTER TABLE [ONLY] t FORCE ROW LEVEL SECURITY` and `NO FORCE ROW LEVEL SECURITY` (D326) make the
 table's owner subject to its policies too, as on PostgreSQL. Every table's owner is a superuser
@@ -5134,7 +5135,8 @@ is kept in the view's definition, as the two security options are; a release bef
 an option refuses such a view as damaged.
 A statement that an `INSTEAD OF` trigger carries out answers `RETURNING` with the view's row as the trigger
 left it, and a PostgreSQL trigger that returns `NULL` leaves its row out of the count and of `RETURNING`.
-`TRUNCATE` and `COPY ... FROM` into a view are `0A000`. `SELECT *` is expanded when the view is created, so columns added to the table
+`COPY ... FROM` into a view hands each row to its `INSTEAD OF INSERT` trigger, and is `42809` for a view without
+one; `TRUNCATE` of a view is `0A000`. `SELECT *` is expanded when the view is created, so columns added to the table
 later do not appear. `OR REPLACE` keeps the existing columns' names and types and may add
 columns at the end (`42P16` otherwise); a view that would refer to itself, directly or through
 other views, is `42P17`. Views nest to 32 query levels and 1,024 `SELECT`s for a statement and
@@ -5882,8 +5884,7 @@ The other differences:
   mixes directions sorts. An index name is
   checked against tables and other indexes when the index is made, not when a table is made.
   `DROP INDEX` also drops the index of a `UNIQUE` constraint, which PostgreSQL refuses
-  (`2BP01`). `EXPLAIN` prints the plan's nodes without costs, conditions or `Filter` lines, and
-  `EXPLAIN ANALYZE` and `EXPLAIN (options)` answer `0A000`.
+  (`2BP01`).
 - Joins read the first table row by row and every later table once, except a table read
   through an index on its join columns, which is read once per row. A table whose whole
   primary key the `ON` or `USING` equalities fix is read by key for each row when the first
@@ -5983,8 +5984,9 @@ The other differences:
   distinct outer value, which costs more than one that names it in `WHERE`; and `INSERT ... VALUES` cannot have a subquery that names the
   inserted row. Subqueries nest at most 32 levels and a statement holds at most 1,024 `SELECT`s
   (`54001`). Every `WITH` query runs, even one nothing names, and `MATERIALIZED` and `NOT
-  MATERIALIZED` change nothing; a data-modifying `WITH` query may resolve conflicts (`ON CONFLICT`, whose clauses may name earlier `WITH` queries, D1141), while `EXPLAIN` of a query with
-  derived tables, or with `WITH` or set operations inside a subquery, answer `0A000`. A derived table, a `WITH` query, a `LATERAL` item and the operands of
+  MATERIALIZED` change nothing; a data-modifying `WITH` query may resolve conflicts (`ON CONFLICT`, whose clauses may name earlier `WITH` queries, D1141), while `EXPLAIN` of a
+  subquery that names the outer row and has derived tables, `WITH`, set operations, `ORDER BY` or `LIMIT` answers
+  `0A000`. A derived table, a `WITH` query, a `LATERAL` item and the operands of
   a set operation are held in memory, counted with the statement's other rows against the 1 GiB
   limit, and a correlated subquery keeps up to 32 MiB of results by outer value. A `LATERAL` item
   runs once per distinct set of the values it names, like a correlated subquery, and its join

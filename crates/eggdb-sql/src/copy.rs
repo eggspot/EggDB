@@ -13,7 +13,7 @@ pub(crate) use format::FieldKind;
 pub(crate) use format::{Fields, Input, Layout, MAX_RECORD_BYTES, RecordReader, RowWriter};
 
 use crate::ast::{CopySource, CopyStatement, Expr, Name};
-use crate::encoding::{Column, TableDefinition, decode_row_into, prefix_end, rows_prefix};
+use crate::encoding::{Column, TableDefinition, ViewDefinition, decode_row_into, prefix_end, rows_prefix};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{Evaluator, Scope, Source, check_columns, reject_aggregates};
 use crate::execute::{
@@ -22,6 +22,7 @@ use crate::execute::{
 };
 use crate::session::QueryResult;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
+use crate::triggers::{Firing, RoutedStatement, RowOutcome, TriggerEvent};
 use crate::types::{DefinedKind, SqlType, Value};
 use binary::{BinaryReader, BinaryWriter};
 use encodings::Transcoded;
@@ -236,14 +237,34 @@ fn copied_table(
         )
         .with_hint("Try the COPY (SELECT ...) TO variant.")
         .at(name.position)),
-        Some(Relation::View(_)) => Err(SqlError::new(
-            SqlState::WRONG_OBJECT_TYPE,
-            format!("cannot copy to view \"{}\"", name.text),
-        )
-        .with_hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger.")
-        .at(name.position)),
+        Some(Relation::View(_)) => Err(cannot_copy_to_view(&name.text).at(name.position)),
         None => Err(undefined_table(name)),
     }
+}
+
+fn cannot_copy_to_view(view: &str) -> SqlError {
+    SqlError::new(
+        SqlState::WRONG_OBJECT_TYPE,
+        format!("cannot copy to view \"{}\"", crate::schemas::display(view)),
+    )
+    .with_hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger.")
+}
+
+/// The view `name` names when its `INSTEAD OF INSERT` triggers take the rows copied to it.
+fn view_taking_rows(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    name: &Name,
+) -> SqlResult<Option<std::sync::Arc<ViewDefinition>>> {
+    let relation = tables
+        .relation(reader, &name.text)
+        .map_err(|error| error.at_if_unplaced(name.position))?;
+    Ok(match relation {
+        Some(Relation::View(view)) if crate::triggers::has_instead_of(reader, &view.name, TriggerEvent::Insert)? => {
+            Some(view)
+        }
+        _ => None,
+    })
 }
 
 fn table_source(copy: &CopyStatement) -> SqlResult<(&Name, &[Name])> {
@@ -381,6 +402,7 @@ fn binary_value(bytes: &[u8], column: &Column) -> SqlResult<Value> {
 
 struct Loader<'t> {
     table: &'t TableDefinition,
+    view: Option<&'t ViewDefinition>,
     layout: Layout,
     targets: Vec<usize>,
     slots: Vec<Option<usize>>,
@@ -681,7 +703,11 @@ pub(crate) fn copy_from_client(
     io: &mut CopyIo<'_, '_>,
 ) -> SqlResult<QueryResult> {
     let (name, columns) = table_source(copy)?;
-    let table = copied_table(writer, tables, name, false)?;
+    let view = view_taking_rows(&*writer, tables, name)?;
+    let table = match &view {
+        Some(view) => std::sync::Arc::new(crate::triggers::view_table(view)),
+        None => copied_table(writer, tables, name, false)?,
+    };
     let targets = written_targets_of(&table, columns)?;
     let names: Vec<&str> = targets
         .iter()
@@ -711,6 +737,7 @@ pub(crate) fn copy_from_client(
     }
     let mut loader = Loader {
         table: &table,
+        view: view.as_deref(),
         layout: Layout::of(&copy.options),
         slots,
         force_not_null,
@@ -822,6 +849,42 @@ fn load_all_rows(
     loaded
 }
 
+/// Gives each row to the `INSTEAD OF INSERT` triggers of `view` and counts those they took.
+fn load_through_view(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    loader: &mut Loader<'_>,
+    view: &ViewDefinition,
+    rows: &mut dyn RowSource,
+    condition: Option<&Expr>,
+) -> SqlResult<u64> {
+    let table = loader.table;
+    let Some(mut firing) = Firing::for_view(&mut *writer, tables, view, TriggerEvent::Insert, &[])? else {
+        return Err(cannot_copy_to_view(&view.name));
+    };
+    let mut row = Vec::with_capacity(table.columns.len());
+    let mut count = 0u64;
+    while let Some((line, read)) = rows.next_row(loader, &mut row)? {
+        if read == RowRead::Skipped {
+            continue;
+        }
+        let context = || format!("COPY {}, line {line}", shown_name(table));
+        if let Some(condition) = condition
+            && !kept_by(condition, table, &row).map_err(|error| with_context(error, context))?
+        {
+            continue;
+        }
+        let outcome = firing
+            .instead_row(writer, tables, None, Some(&mut row))
+            .map_err(|error| with_context(error, context))?;
+        if outcome == RowOutcome::Write {
+            count += 1;
+        }
+    }
+    firing.finish();
+    Ok(count)
+}
+
 fn load(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
@@ -829,6 +892,9 @@ fn load(
     rows: &mut dyn RowSource,
     condition: Option<&Expr>,
 ) -> SqlResult<u64> {
+    if let Some(view) = loader.view {
+        return load_through_view(writer, tables, loader, view, rows, condition);
+    }
     let table = loader.table;
     let checks =
         crate::constraints::PreparedChecks::of(table)?.with_partitions(writer, tables, table)?;
@@ -841,6 +907,14 @@ fn load(
     let mut row = Vec::with_capacity(table.columns.len());
     let mut count = 0u64;
     let routing = RoutedRows::of(writer, tables, table)?;
+    let statement = match &routing {
+        Some(routing) => Some(routing.open(writer, tables, table)?),
+        None => None,
+    };
+    let mut firing = match &routing {
+        Some(RoutedRows::Every) => None,
+        _ => Firing::for_table(&mut *writer, tables, table, TriggerEvent::Insert, &[])?,
+    };
     let mut routed = Vec::new();
     while let Some((line, read)) = rows.next_row(loader, &mut row)? {
         if read == RowRead::Skipped {
@@ -856,13 +930,23 @@ fn load(
             && routing.takes(&row)
         {
             routed.push(row.clone());
-            count += 1;
             if routed.len() >= ROUTED_BATCH_ROWS {
-                routing
+                count += routing
                     .flush(writer, tables, table, &mut routed)
                     .map_err(|error| with_context(error, context))?;
             }
             continue;
+        }
+        if let Some(firing) = firing.as_mut()
+            && firing.has_before()
+        {
+            let outcome = firing
+                .before_row(writer, tables, None, Some(&mut row))
+                .map_err(|error| with_context(error, context))?;
+            stored.forget_generated_ids();
+            if outcome == RowOutcome::Skip {
+                continue;
+            }
         }
         stored
             .insert(writer, &mut row)
@@ -871,12 +955,25 @@ fn load(
             .push(&row)
             .map_err(|error| with_context(error, context))?;
         count += 1;
+        if let Some(firing) = firing.as_mut() {
+            firing
+                .after_row(writer, tables, None, Some(row.as_slice()))
+                .map_err(|error| with_context(error, context))?;
+            stored.forget_generated_ids();
+        }
         if !deferred_parents && children.len() >= FOREIGN_KEY_BATCH_ROWS {
             children.check_and_forget(writer, tables)?;
         }
     }
     if let Some(routing) = &routing {
-        routing.flush(writer, tables, table, &mut routed)?;
+        count += routing.flush(writer, tables, table, &mut routed)?;
+    }
+    drop(stored);
+    if let Some(firing) = firing {
+        firing.finish();
+    }
+    if let Some(statement) = statement {
+        statement.finish();
     }
     children.check(writer, tables)?;
     Ok(count)
@@ -912,6 +1009,27 @@ impl RoutedRows {
             .then_some(Self::OutsideOwnHashPartition { root, constraint }))
     }
 
+    fn root<'n>(&'n self, table: &'n TableDefinition) -> &'n str {
+        match self {
+            Self::Every => &table.name,
+            Self::OutsideOwnHashPartition { root, .. } => root,
+        }
+    }
+
+    /// The whole `COPY` as one statement on `table`, so its statement triggers fire once however
+    /// many batches of rows the partitions get.
+    fn open(
+        &self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        table: &TableDefinition,
+    ) -> SqlResult<RoutedStatement> {
+        let root = self.root(table);
+        let mut members = crate::partitions::catalog(&*writer, tables)?.descendants_of(root);
+        members.push(root.to_owned());
+        RoutedStatement::open(writer, tables, table, TriggerEvent::Insert, &[], &members)
+    }
+
     fn takes(&self, row: &[Value]) -> bool {
         match self {
             Self::Every => true,
@@ -919,20 +1037,19 @@ impl RoutedRows {
         }
     }
 
+    /// Inserts `rows` through the table they are routed from and answers with how many were
+    /// stored.
     fn flush(
         &self,
         writer: &mut dyn KeyValueWrite,
         tables: &mut TableCache,
         table: &TableDefinition,
         rows: &mut Vec<Vec<Value>>,
-    ) -> SqlResult<()> {
+    ) -> SqlResult<u64> {
         if rows.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        let target = match self {
-            Self::Every => table.name.clone(),
-            Self::OutsideOwnHashPartition { root, .. } => root.clone(),
-        };
+        let target = self.root(table).to_owned();
         let values = rows
             .drain(..)
             .map(|row| {
@@ -974,7 +1091,7 @@ impl RoutedRows {
             keeps_changes_on_conflict: false,
             overriding: Some(crate::ast::Overriding::SystemValue),
         };
-        crate::execute::insert(writer, tables, &insert).map(|_| ())
+        crate::execute::insert(writer, tables, &insert).map(|result| crate::statement_statistics::rows_of(&result))
     }
 }
 

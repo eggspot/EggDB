@@ -1826,3 +1826,100 @@ fn reject_limit_needs_on_error_ignore_and_a_positive_count() {
         ]
     );
 }
+
+fn copied_with_triggers(session: &mut Session<'_>, setup: &str) {
+    rows(
+        session,
+        "CREATE TABLE seen (n serial, what text);
+         CREATE FUNCTION note() RETURNS trigger AS $$ BEGIN
+           INSERT INTO seen (what) VALUES (TG_WHEN || ' ' || TG_LEVEL || ' ' || TG_TABLE_NAME);
+           IF TG_LEVEL = 'ROW' AND TG_WHEN = 'BEFORE' THEN
+             IF NEW.name = 'skip' THEN RETURN NULL; END IF;
+             NEW.name := upper(NEW.name);
+           END IF;
+           RETURN NEW; END $$ LANGUAGE plpgsql",
+    );
+    rows(session, setup);
+}
+
+#[test]
+fn copy_from_fires_a_tables_insert_triggers() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    copied_with_triggers(
+        &mut session,
+        "CREATE TABLE t (id integer PRIMARY KEY, name text);
+         CREATE TRIGGER a BEFORE INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION note();
+         CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION note();
+         CREATE TRIGGER c AFTER INSERT ON t FOR EACH STATEMENT EXECUTE FUNCTION note()",
+    );
+    assert_eq!(
+        copy_in(&mut session, "COPY t FROM STDIN", "1\tann\n2\tskip\n3\tbob\n").unwrap(),
+        "COPY 2"
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, name FROM t ORDER BY id"),
+        "id|name\n1|ANN\n3|BOB\nSELECT 2"
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT what FROM seen ORDER BY n"),
+        "what\nBEFORE STATEMENT t\nBEFORE ROW t\nBEFORE ROW t\nBEFORE ROW t\nAFTER STATEMENT t\nSELECT 5"
+    );
+}
+
+#[test]
+fn copy_from_into_a_partitioned_table_fires_its_statement_triggers_once() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    copied_with_triggers(
+        &mut session,
+        "CREATE TABLE p (id integer, name text) PARTITION BY RANGE (id);
+         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (1000);
+         CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (1000) TO (9000);
+         CREATE TRIGGER a BEFORE INSERT ON p FOR EACH STATEMENT EXECUTE FUNCTION note();
+         CREATE TRIGGER c AFTER INSERT ON p FOR EACH STATEMENT EXECUTE FUNCTION note()",
+    );
+    let data: String = (0..3000).map(|id| format!("{id}\tx\n")).collect();
+    assert_eq!(copy_in(&mut session, "COPY p FROM STDIN", &data).unwrap(), "COPY 3000");
+    assert_eq!(
+        rows(&mut session, "SELECT what FROM seen ORDER BY n"),
+        "what\nBEFORE STATEMENT p\nAFTER STATEMENT p\nSELECT 2"
+    );
+    rows(
+        &mut session,
+        "CREATE TRIGGER b BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION note()",
+    );
+    assert_eq!(
+        copy_in(&mut session, "COPY p FROM STDIN", "4000\tskip\n4001\ty\n").unwrap(),
+        "COPY 1"
+    );
+}
+
+#[test]
+fn copy_from_into_a_view_needs_an_instead_of_insert_trigger() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    rows(
+        &mut session,
+        "CREATE TABLE base (id integer, name text);
+         CREATE VIEW v AS SELECT id, name FROM base",
+    );
+    let refused = copy_in(&mut session, "COPY v FROM STDIN", "1\ta\n").unwrap_err();
+    assert_eq!(refused.state(), SqlState::WRONG_OBJECT_TYPE);
+    assert_eq!(refused.message(), "cannot copy to view \"v\"");
+    rows(
+        &mut session,
+        "CREATE FUNCTION keep() RETURNS trigger AS $$ BEGIN
+           IF NEW.id < 0 THEN RETURN NULL; END IF;
+           INSERT INTO base VALUES (NEW.id * 10, NEW.name); RETURN NEW; END $$ LANGUAGE plpgsql;
+         CREATE TRIGGER keep INSTEAD OF INSERT ON v FOR EACH ROW EXECUTE FUNCTION keep()",
+    );
+    assert_eq!(
+        copy_in(&mut session, "COPY v FROM STDIN", "1\ta\n-1\tb\n2\tc\n").unwrap(),
+        "COPY 2"
+    );
+    assert_eq!(
+        rows(&mut session, "SELECT id, name FROM base ORDER BY id"),
+        "id|name\n10|a\n20|c\nSELECT 2"
+    );
+}

@@ -822,7 +822,7 @@ impl<'s> Session<'s> {
         let dialect = self.dialect;
         self.read(|reader, tables| {
             binding.statement(reader, tables, &mut planned)?;
-            crate::explain::plan(reader, tables, &planned, crate::ast::ExplainStyle::QueryPlan, dialect)
+            crate::explain::plan(reader, tables, &binding, &planned, crate::ast::ExplainStyle::QueryPlan, dialect)
         })
         .ok()
     }
@@ -3108,7 +3108,7 @@ impl<'s> Session<'s> {
         }
         let refuses_writes = self.transaction_is_read_only();
         match copy.direction {
-            CopyDirection::FromClient => self.write("COPY FROM", |writer, tables| {
+            CopyDirection::FromClient => self.write_firing_triggers("COPY FROM", |writer, tables| {
                 if let CopySource::Table { name, columns } = &mut copy.source {
                     if let Some(relation) =
                         crate::pg_catalog::catalog_reference(writer, &name.text)?
@@ -3136,17 +3136,6 @@ impl<'s> Session<'s> {
                             "COPY FROM not supported with row-level security",
                         )
                         .with_hint("Use INSERT statements instead."));
-                    }
-                    if crate::triggers::fire_on(
-                        writer,
-                        tables,
-                        &name.text,
-                        crate::triggers::TriggerEvent::Insert,
-                    )? {
-                        return Err(SqlError::not_supported(
-                            "COPY FROM into a table with INSERT triggers",
-                        )
-                        .with_hint("Use INSERT statements, which fire the triggers, or disable them for the load."));
                     }
                 }
                 if let Some(condition) = &mut copy.condition {
@@ -3208,6 +3197,30 @@ impl<'s> Session<'s> {
         }
     }
 
+    /// Puts the statement `EXPLAIN` plans in the place of one that only names it: the prepared
+    /// one for `EXECUTE`, and the query for `DECLARE ... CURSOR`.
+    fn name_explained_statement(&mut self, statement: &mut Statement) -> SqlResult<()> {
+        let named = match statement {
+            Statement::Prepared(crate::ast::PreparedCommand::Execute(execute)) => {
+                let execute = execute.clone();
+                Some(self.executed_statement(&execute)?)
+            }
+            Statement::Cursor(crate::ast::CursorCommand::Declare { query, .. }) => Some((**query).clone()),
+            Statement::CreateTableAs(create) => {
+                if let Statement::Prepared(crate::ast::PreparedCommand::Execute(execute)) = &create.query {
+                    let execute = execute.clone();
+                    create.query = self.prepared_query(&execute)?;
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some(named) = named {
+            *statement = named;
+        }
+        Ok(())
+    }
+
     fn explain_analyze(
         &mut self,
         explain: &Explain,
@@ -3233,7 +3246,7 @@ impl<'s> Session<'s> {
         let costs = explain.costs && dialect == Dialect::PostgreSql;
         let plan = self.read(|reader, tables| {
             binding.statement(reader, tables, &mut planned)?;
-            let mut plan = crate::explain::plan(reader, tables, &planned, style, dialect)?;
+            let mut plan = crate::explain::plan(reader, tables, &binding, &planned, style, dialect)?;
             if costs {
                 plan.add_costs(reader)?;
             }
@@ -3265,6 +3278,7 @@ impl<'s> Session<'s> {
         };
         let analyzed = crate::explain::Analyzed {
             rows,
+            returned_rows: if result.columns.is_some() { rows } else { 0 },
             planning,
             execution,
             buffers,
@@ -3278,9 +3292,9 @@ impl<'s> Session<'s> {
             style @ (crate::ast::ExplainStyle::PostgresJson
             | crate::ast::ExplainStyle::PostgresYaml
             | crate::ast::ExplainStyle::PostgresXml) => {
-                crate::explain::render_analyzed_formatted(&plan.query, plan.modified.as_ref(), analyzed, style, plan.cost_rows())
+                crate::explain::render_analyzed_formatted(&plan.query, analyzed, style, plan.cost_rows())
             }
-            _ => crate::explain::render_analyzed(&plan.query, plan.modified.as_ref(), analyzed, plan.cost_rows()),
+            _ => crate::explain::render_analyzed(&plan.query, analyzed, plan.cost_rows()),
         })
     }
 
@@ -4020,16 +4034,24 @@ impl<'s> Session<'s> {
                 self.explain_into_plan_table(&explain)
             }
             Statement::Explain(explain) if explain.analyze => {
-                let explain = explain.clone();
+                let mut explain = explain.clone();
+                self.name_explained_statement(&mut explain.statement)?;
                 self.explain_analyze(&explain, io)
             }
             Statement::Explain(explain) => {
                 let style = explain.style;
                 let costs = explain.costs && dialect == Dialect::PostgreSql;
+                self.name_explained_statement(&mut explain.statement)?;
+                let binding = &Binding {
+                    target_privilege: binding
+                        .target_privilege
+                        .map(|_| crate::roles::target_privilege(&explain.statement)),
+                    ..*binding
+                };
                 let _describing = crate::materialized_views::describing();
                 self.read(|reader, tables| {
                     binding.statement(reader, tables, &mut explain.statement)?;
-                    let mut planned = crate::explain::plan(reader, tables, &explain.statement, style, dialect)?;
+                    let mut planned = crate::explain::plan(reader, tables, binding, &explain.statement, style, dialect)?;
                     if costs {
                         planned.add_costs(reader)?;
                     }

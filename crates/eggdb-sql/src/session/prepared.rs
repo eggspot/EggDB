@@ -68,8 +68,14 @@ impl Session<'_> {
         self.failing_block_on_error(result)
     }
 
+    pub(super) fn executed_statement(&mut self, execute: &ExecutePrepared) -> SqlResult<Statement> {
+        let statement = self.prepared_statement(execute);
+        self.failing_block_on_error(statement)
+    }
+
     pub(super) fn executed_prepared_flags(&self, statement: &Statement) -> Option<StatementFlags> {
         let execute = match statement {
+            Statement::Explain(explain) => return self.executed_prepared_flags(&explain.statement),
             Statement::Prepared(PreparedCommand::Execute(execute)) => execute,
             Statement::CreateTableAs(create) => match &create.query {
                 Statement::Prepared(PreparedCommand::Execute(execute)) => execute,
@@ -83,8 +89,7 @@ impl Session<'_> {
     }
 
     pub(super) fn prepared_query(&mut self, execute: &ExecutePrepared) -> SqlResult<Statement> {
-        let statement = self.prepared_statement(execute);
-        let statement = self.failing_block_on_error(statement)?;
+        let statement = self.executed_statement(execute)?;
         if !matches!(statement, Statement::Select(_) | Statement::Query(_)) {
             let refused = Err(SqlError::new(
                 SqlState::WRONG_OBJECT_TYPE,

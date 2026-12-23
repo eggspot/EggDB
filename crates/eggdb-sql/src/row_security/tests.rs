@@ -524,23 +524,95 @@ fn a_joined_table_with_row_security_joins_only_the_visible_rows() {
         .unwrap(),
         "DELETE 0"
     );
-    let refused = run(
-        &mut ada,
-        "DELETE FROM notes USING marks WHERE notes.id = marks.id",
-    )
-    .expect_err("a joined DELETE of a table with row-level security");
-    assert_eq!(refused.state(), SqlState::FEATURE_NOT_SUPPORTED);
-    assert!(
-        refused.message().contains("row-level security"),
-        "{refused}"
+    assert_eq!(
+        run(
+            &mut ada,
+            "DELETE FROM notes USING marks WHERE notes.id = marks.id AND marks.id > 1 RETURNING notes.id, marks.note"
+        )
+        .unwrap(),
+        "id|note\n3|a2\nDELETE 1"
     );
     assert_eq!(
         run(&mut admin, "SELECT id, note FROM marks ORDER BY id").unwrap(),
         "id|note\n1|a1\n2|m2\n3|a2\nSELECT 3"
     );
     assert_eq!(
-        run(&mut admin, "SELECT count(*) FROM notes").unwrap(),
-        "count\n3\nSELECT 1"
+        run(&mut admin, "SELECT id FROM notes ORDER BY id").unwrap(),
+        "id\n1\n2\nSELECT 2"
+    );
+}
+
+#[test]
+fn a_joined_update_reaches_only_visible_rows_and_checks_the_new_ones() {
+    let store = MemoryStore::default();
+    owned_documents(
+        &store,
+        &[
+            "CREATE POLICY own ON docs USING (owner = current_user)",
+            "CREATE TABLE edits (id integer, owner text, body text)",
+            "INSERT INTO edits VALUES (1, 'ada', 'edited'), (2, 'grace', 'forged')",
+            "GRANT SELECT ON edits TO ada",
+        ],
+    );
+    let mut ada = as_role(&store, "ada");
+    assert_eq!(
+        run(
+            &mut ada,
+            "UPDATE docs AS d SET body = e.body FROM edits AS e WHERE d.id = e.id RETURNING d.id, d.body"
+        )
+        .unwrap(),
+        "id|body\n1|edited\nUPDATE 1"
+    );
+    let before = stored_rows(&store);
+    violates(
+        &mut ada,
+        "UPDATE docs SET owner = e.owner FROM edits AS e WHERE e.owner = 'grace'",
+    );
+    violates(
+        &mut ada,
+        "UPDATE docs SET owner = 'grace' FROM edits AS e WHERE docs.id = e.id",
+    );
+    assert_eq!(stored_rows(&store), before);
+}
+
+#[test]
+fn a_joined_statement_never_evaluates_its_conditions_on_hidden_rows() {
+    let store = MemoryStore::default();
+    owned_documents(
+        &store,
+        &[
+            "CREATE POLICY own ON docs USING (owner = current_user)",
+            "CREATE TABLE one (n integer)",
+            "INSERT INTO one VALUES (1)",
+            "GRANT SELECT ON one TO ada",
+        ],
+    );
+    let mut ada = as_role(&store, "ada");
+    assert_eq!(
+        run(
+            &mut ada,
+            "DELETE FROM docs USING one WHERE CASE WHEN docs.owner = 'grace' THEN 1 / (one.n - 1) = 0 ELSE false END"
+        )
+        .unwrap(),
+        "DELETE 0"
+    );
+}
+
+#[test]
+fn an_update_that_reads_rows_may_not_make_them_invisible() {
+    let store = MemoryStore::default();
+    owned_documents(
+        &store,
+        &[
+            "CREATE POLICY readable ON docs FOR SELECT USING (owner = current_user)",
+            "CREATE POLICY writable ON docs FOR UPDATE USING (true) WITH CHECK (true)",
+        ],
+    );
+    let mut ada = as_role(&store, "ada");
+    violates(&mut ada, "UPDATE docs SET owner = 'grace' WHERE id = 1");
+    assert_eq!(
+        run(&mut ada, "UPDATE docs SET owner = 'grace'").unwrap(),
+        "UPDATE 2"
     );
 }
 

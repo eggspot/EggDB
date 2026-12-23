@@ -702,15 +702,21 @@ fn type_parts(
     Ok(())
 }
 
-pub(crate) fn update(
-    writer: &mut dyn KeyValueWrite,
+/// A statement on a view as the one on the table under it, which also answers whether each row
+/// it writes meets the check options of `view`.
+pub(crate) struct OnTable<S> {
+    pub(crate) statement: S,
+    checked: bool,
+    view: String,
+}
+
+pub(crate) fn update_on_table(
+    reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     update: &Update,
-    rows_read: RowsRead,
-) -> SqlResult<QueryResult> {
-    let levels = chain(writer, tables, &update.table, "update")?;
+) -> SqlResult<OnTable<Update>> {
+    let levels = chain(reader, tables, &update.table, "update")?;
     let mut statement = update.clone();
-    let user_returning = statement.returning.is_some();
     let mut checks = Checks::new();
     for level in &levels {
         statement.assignments = mapped_assignments(std::mem::take(&mut statement.assignments), level, "update")?;
@@ -720,16 +726,25 @@ pub(crate) fn update(
         checks.descend(level);
         statement.table = level.base.clone();
     }
-    type_parts(&*writer, tables, &statement.table, assigned_parts(&mut statement.assignments))?;
+    type_parts(reader, tables, &statement.table, assigned_parts(&mut statement.assignments))?;
     let check = checks.condition();
     with_check(&mut statement.returning, check.as_ref());
-    let result = execute::update_reading(writer, tables, &statement, rows_read)?;
-    checked(
-        result,
-        check.is_some(),
-        user_returning,
-        &first_view(&levels),
-    )
+    Ok(OnTable {
+        statement,
+        checked: check.is_some(),
+        view: first_view(&levels),
+    })
+}
+
+pub(crate) fn update(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    update: &Update,
+    rows_read: RowsRead,
+) -> SqlResult<QueryResult> {
+    let on_table = update_on_table(&*writer, tables, update)?;
+    let result = execute::update_reading(writer, tables, &on_table.statement, rows_read)?;
+    checked(result, on_table.checked, update.returning.is_some(), &on_table.view)
 }
 
 fn listed_width(source: &InsertSource) -> Option<usize> {
@@ -739,15 +754,13 @@ fn listed_width(source: &InsertSource) -> Option<usize> {
     }
 }
 
-pub(crate) fn insert(
-    writer: &mut dyn KeyValueWrite,
+pub(crate) fn insert_on_table(
+    reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     insert: &Insert,
-    rows_read: RowsRead,
-) -> SqlResult<QueryResult> {
-    let levels = chain(writer, tables, &insert.table, "insert into")?;
+) -> SqlResult<OnTable<Insert>> {
+    let levels = chain(reader, tables, &insert.table, "insert into")?;
     let mut statement = insert.clone();
-    let user_returning = statement.returning.is_some();
     let defaults_only = matches!(statement.source, InsertSource::DefaultValues);
     let mut checks = Checks::new();
     for level in &levels {
@@ -787,17 +800,42 @@ pub(crate) fn insert(
         statement.table = level.base.clone();
     }
     if let OnDuplicate::Update(assignments, _) = &mut statement.on_duplicate {
-        type_parts(&*writer, tables, &statement.table, assigned_parts(assignments))?;
+        type_parts(reader, tables, &statement.table, assigned_parts(assignments))?;
     }
     let check = checks.condition();
     with_check(&mut statement.returning, check.as_ref());
-    let result = execute::insert_reading(writer, tables, &statement, rows_read)?;
-    checked(
-        result,
-        check.is_some(),
-        user_returning,
-        &first_view(&levels),
-    )
+    Ok(OnTable {
+        statement,
+        checked: check.is_some(),
+        view: first_view(&levels),
+    })
+}
+
+pub(crate) fn insert(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    insert: &Insert,
+    rows_read: RowsRead,
+) -> SqlResult<QueryResult> {
+    let on_table = insert_on_table(&*writer, tables, insert)?;
+    let result = execute::insert_reading(writer, tables, &on_table.statement, rows_read)?;
+    checked(result, on_table.checked, insert.returning.is_some(), &on_table.view)
+}
+
+pub(crate) fn delete_on_table(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    delete: &Delete,
+) -> SqlResult<Delete> {
+    let levels = chain(reader, tables, &delete.table, "delete from")?;
+    let mut statement = delete.clone();
+    for level in &levels {
+        let filter = statement.filter.take().map(|filter| mapped(filter, level));
+        statement.filter = conjoined(filter, level.condition.clone());
+        statement.returning = mapped_returning(statement.returning.take(), level);
+        statement.table = level.base.clone();
+    }
+    Ok(statement)
 }
 
 pub(crate) fn delete(
@@ -806,15 +844,8 @@ pub(crate) fn delete(
     delete: &Delete,
     rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
-    let levels = chain(writer, tables, &delete.table, "delete from")?;
-    let mut statement = delete.clone();
-    for level in &levels {
-        let filter = statement.filter.take().map(|filter| mapped(filter, level));
-        statement.filter = conjoined(filter, level.condition.clone());
-        statement.returning = mapped_returning(statement.returning.take(), level);
-        statement.table = level.base.clone();
-    }
-    execute::delete_reading(writer, tables, &statement, rows_read)
+    let on_table = delete_on_table(&*writer, tables, delete)?;
+    execute::delete_reading(writer, tables, &on_table, rows_read)
 }
 
 /// Which rows a clause of a `MERGE` reads.

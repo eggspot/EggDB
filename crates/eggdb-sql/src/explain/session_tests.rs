@@ -903,15 +903,15 @@ fn explain_shows_derived_tables_with_tables_and_set_operations() {
     let mut session = postgresql_tables(&store);
     assert_eq!(
         plan(&mut session, "EXPLAIN SELECT * FROM (SELECT ten FROM tenk1 ORDER BY ten) AS d"),
-        ["Subquery Scan on d", "  ->  Sort", "        ->  Seq Scan on tenk1"]
+        ["Subquery Scan on d", "  ->  Sort", "        ->  Seq Scan on tenk1", "EXPLAIN"]
     );
     assert_eq!(
         plan(&mut session, "EXPLAIN WITH w AS (SELECT four FROM tenk1) SELECT * FROM w"),
-        ["CTE Scan on w", "  CTE w", "    ->  Seq Scan on tenk1"]
+        ["CTE Scan on w", "  CTE w", "    ->  Seq Scan on tenk1", "EXPLAIN"]
     );
     assert_eq!(
         plan(&mut session, "EXPLAIN SELECT ten FROM tenk1 UNION SELECT ten FROM onek"),
-        ["HashAggregate", "  ->  Append", "        ->  Seq Scan on tenk1", "        ->  Seq Scan on onek"]
+        ["HashAggregate", "  ->  Append", "        ->  Seq Scan on tenk1", "        ->  Seq Scan on onek", "EXPLAIN"]
     );
     assert_eq!(
         plan(&mut session, "EXPLAIN SELECT ten FROM tenk1 INTERSECT SELECT ten FROM onek"),
@@ -922,6 +922,7 @@ fn explain_shows_derived_tables_with_tables_and_set_operations() {
             "              ->  Seq Scan on tenk1",
             "        ->  Subquery Scan on \"*SELECT* 2\"",
             "              ->  Seq Scan on onek",
+            "EXPLAIN",
         ]
     );
 }
@@ -935,7 +936,7 @@ fn explain_shows_recursive_with_tables_and_subqueries_beside_derived_tables() {
             &mut session,
             "EXPLAIN WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3) SELECT * FROM n",
         ),
-        ["CTE Scan on n", "  CTE n", "    ->  Recursive Union", "          ->  Result", "          ->  WorkTable Scan on n"]
+        ["CTE Scan on n", "  CTE n", "    ->  Recursive Union", "          ->  Result", "          ->  WorkTable Scan on n", "EXPLAIN"]
     );
     let with_subquery = plan(
         &mut session,
@@ -943,4 +944,270 @@ fn explain_shows_recursive_with_tables_and_subqueries_beside_derived_tables() {
     );
     assert_eq!(with_subquery.first().map(String::as_str), Some("Subquery Scan on d"), "{with_subquery:?}");
     assert!(with_subquery.iter().any(|line| line.contains("SubPlan")), "{with_subquery:?}");
+}
+
+#[test]
+fn explain_insert_shows_the_query_it_reads_and_how_it_settles_conflicts() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    assert_eq!(
+        plan(&mut session, "EXPLAIN INSERT INTO onek SELECT ten, ten, four FROM tenk1 ORDER BY ten"),
+        ["Insert on onek", "  ->  Sort", "        ->  Seq Scan on tenk1", "EXPLAIN"]
+    );
+    assert_eq!(
+        plan(
+            &mut session,
+            "EXPLAIN INSERT INTO onek WITH w AS (SELECT * FROM onek) SELECT * FROM w"
+        ),
+        [
+            "Insert on onek",
+            "  ->  CTE Scan on w",
+            "        CTE w",
+            "          ->  Seq Scan on onek",
+            "EXPLAIN",
+        ]
+    );
+    assert_eq!(
+        plan(&mut session, "EXPLAIN INSERT INTO onek SELECT * FROM onek UNION ALL SELECT * FROM onek"),
+        [
+            "Insert on onek",
+            "  ->  Append",
+            "        ->  Seq Scan on onek",
+            "        ->  Seq Scan on onek",
+            "EXPLAIN",
+        ]
+    );
+    assert_eq!(
+        plan(&mut session, "EXPLAIN INSERT INTO onek VALUES (1, 1, 1) ON CONFLICT DO NOTHING"),
+        ["Insert on onek", "  Conflict Resolution: NOTHING", "  ->  Result", "EXPLAIN"]
+    );
+    let upsert = plan(
+        &mut session,
+        "EXPLAIN INSERT INTO onek VALUES (1, 1, 1) ON CONFLICT (unique1) DO UPDATE SET ten = 2 WHERE onek.four = 1",
+    );
+    assert_eq!(
+        upsert[..3],
+        ["Insert on onek", "  Conflict Resolution: UPDATE", "  Conflict Arbiter Indexes: onek_pkey"]
+    );
+    assert!(upsert[3].starts_with("  Conflict Filter: ("), "{upsert:?}");
+    assert_eq!(upsert[4], "  ->  Result");
+    assert_eq!(last(&mut session, "SELECT count(*) FROM onek"), "count\n2\nSELECT 1");
+}
+
+#[test]
+fn explain_of_a_write_refuses_what_the_statement_itself_refuses() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    for (sql, state) in [
+        ("EXPLAIN INSERT INTO onek (nothing) VALUES (1)", "42703"),
+        ("EXPLAIN UPDATE onek SET nothing = 1", "42703"),
+        ("EXPLAIN UPDATE onek SET ten = nothing", "42703"),
+        ("EXPLAIN DELETE FROM nowhere", "42P01"),
+        ("EXPLAIN CREATE TABLE made (a integer)", "0A000"),
+        ("EXPLAIN EXECUTE unknown", "26000"),
+    ] {
+        let error = run(&mut session, sql).unwrap_err();
+        assert_eq!(error.state().code(), state, "{sql}: {error}");
+    }
+}
+
+#[test]
+fn explain_lists_every_partition_and_inheriting_table_a_write_reaches() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    for sql in [
+        "CREATE TABLE parts (k integer, v integer) PARTITION BY RANGE (k)",
+        "CREATE TABLE parts_low PARTITION OF parts FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE parts_high PARTITION OF parts FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE animals (legs integer)",
+        "CREATE TABLE birds (wings integer) INHERITS (animals)",
+    ] {
+        last(&mut session, sql);
+    }
+    assert_eq!(
+        plan(&mut session, "EXPLAIN DELETE FROM parts"),
+        [
+            "Delete on parts",
+            "  Delete on parts_low parts_1",
+            "  Delete on parts_high parts_2",
+            "  ->  Append",
+            "        ->  Seq Scan on parts_low parts_1",
+            "        ->  Seq Scan on parts_high parts_2",
+            "EXPLAIN",
+        ]
+    );
+    let pruned = plan(&mut session, "EXPLAIN UPDATE parts p SET v = 1 WHERE k = 12");
+    assert_eq!(pruned[..3], ["Update on parts p", "  Update on parts_high p_1", "  ->  Seq Scan on parts_high p_1"]);
+    let animals = plan(&mut session, "EXPLAIN UPDATE animals SET legs = 2");
+    assert_eq!(animals[..3], ["Update on animals", "  Update on animals animals_1", "  Update on birds animals_2"]);
+    assert_eq!(
+        plan(&mut session, "EXPLAIN DELETE FROM ONLY animals"),
+        ["Delete on animals", "  ->  Seq Scan on animals", "EXPLAIN"]
+    );
+}
+
+#[test]
+fn explain_shows_a_write_to_a_view_on_its_table_or_over_the_rows_its_triggers_get() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    for sql in [
+        "CREATE VIEW small AS SELECT unique1, ten FROM tenk1 WHERE ten < 3",
+        "CREATE VIEW per_four AS SELECT four, count(*) AS n FROM tenk1 GROUP BY four",
+        "CREATE TABLE changes (note text)",
+        "CREATE FUNCTION note_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+           INSERT INTO changes VALUES (TG_OP || ' ' || OLD.four); \
+           IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW; END $$",
+        "CREATE TRIGGER changed INSTEAD OF UPDATE OR DELETE ON per_four FOR EACH ROW EXECUTE FUNCTION note_change()",
+    ] {
+        last(&mut session, sql);
+    }
+    for sql in [
+        "EXPLAIN UPDATE small SET ten = 1",
+        "EXPLAIN DELETE FROM small",
+        "EXPLAIN INSERT INTO small VALUES (9, 1)",
+    ] {
+        let lines = plan(&mut session, sql);
+        assert!(lines[0].contains(" on tenk1"), "{sql}: {lines:?}");
+    }
+    for (sql, line) in [
+        ("EXPLAIN UPDATE per_four SET n = 5 WHERE four = 1", "Update on per_four"),
+        ("EXPLAIN DELETE FROM per_four", "Delete on per_four"),
+    ] {
+        let lines = plan(&mut session, sql);
+        assert_eq!(lines[..2], [line, "  ->  Subquery Scan on per_four"], "{sql}");
+        assert!(lines.iter().any(|line| line.contains("Seq Scan on tenk1")), "{lines:?}");
+    }
+    assert_eq!(last(&mut session, "SELECT count(*) FROM changes"), "count\n0\nSELECT 1");
+    assert_eq!(last(&mut session, "UPDATE per_four SET n = 5 WHERE four = 1"), "UPDATE 1");
+    assert_eq!(last(&mut session, "DELETE FROM per_four"), "DELETE 2");
+    assert_eq!(
+        last(&mut session, "SELECT note FROM changes ORDER BY note"),
+        "note\nDELETE 1\nDELETE 2\nUPDATE 1\nSELECT 3"
+    );
+}
+
+#[test]
+fn explain_merge_joins_the_source_with_the_target() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    let merge = "MERGE INTO tenk1 t USING onek o ON t.unique1 = o.unique1 \
+                 WHEN MATCHED THEN UPDATE SET ten = o.ten \
+                 WHEN NOT MATCHED THEN INSERT VALUES (o.unique1, o.ten, o.four, 0)";
+    let lines = plan(&mut session, &format!("EXPLAIN {merge}"));
+    assert_eq!(lines[0], "Merge on tenk1 t");
+    assert!(lines[1].contains("Join") || lines[1].contains("Nested Loop"), "{lines:?}");
+    assert!(lines.iter().any(|line| line.contains("on onek o")), "{lines:?}");
+    assert!(lines.iter().any(|line| line.contains("on tenk1 t")), "{lines:?}");
+    let json = last(&mut session, &format!("EXPLAIN (FORMAT JSON) {merge}"));
+    assert!(json.contains("ModifyTable") && json.contains("\"Merge\""), "{json}");
+    assert_eq!(last(&mut session, "SELECT ten FROM tenk1 WHERE unique1 = 1"), "ten\n1\nSELECT 1");
+}
+
+#[test]
+fn explain_shows_the_statements_of_a_with_that_changes_rows() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    assert_eq!(
+        plan(
+            &mut session,
+            "EXPLAIN WITH added AS (INSERT INTO onek VALUES (9, 9, 9) RETURNING unique1) SELECT * FROM added"
+        ),
+        [
+            "CTE Scan on added",
+            "  CTE added",
+            "    ->  Insert on onek",
+            "          ->  Result",
+            "EXPLAIN",
+        ]
+    );
+    let moved = plan(
+        &mut session,
+        "EXPLAIN WITH gone AS (DELETE FROM onek RETURNING *) INSERT INTO tenk1 SELECT unique1 + 100, ten, four, 0 FROM gone",
+    );
+    assert_eq!(
+        moved,
+        [
+            "Insert on tenk1",
+            "  CTE gone",
+            "    ->  Delete on onek",
+            "          ->  Seq Scan on onek",
+            "  ->  CTE Scan on gone",
+            "EXPLAIN",
+        ]
+    );
+    let within = plan(
+        &mut session,
+        "EXPLAIN WITH gone AS (DELETE FROM onek RETURNING ten) DELETE FROM tenk1 WHERE ten IN (SELECT ten FROM gone)",
+    );
+    assert!(within.iter().any(|line| line.ends_with("->  CTE Scan on gone")), "{within:?}");
+    assert_eq!(last(&mut session, "SELECT count(*) FROM onek"), "count\n2\nSELECT 1");
+}
+
+#[test]
+fn explain_plans_what_execute_declare_and_create_table_as_would_run() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    last(&mut session, "PREPARE gone (integer) AS DELETE FROM tenk1 WHERE hundred = $1");
+    last(&mut session, "PREPARE every_row AS SELECT * FROM onek");
+    assert_eq!(
+        plan(&mut session, "EXPLAIN EXECUTE gone(10)")[..2],
+        ["Delete on tenk1", "  ->  Seq Scan on tenk1"]
+    );
+    for sql in [
+        "EXPLAIN EXECUTE every_row",
+        "EXPLAIN DECLARE c CURSOR FOR SELECT * FROM onek",
+        "EXPLAIN CREATE TABLE copied AS SELECT * FROM onek",
+        "EXPLAIN CREATE TABLE copied AS EXECUTE every_row",
+    ] {
+        assert_eq!(plan(&mut session, sql), ["Seq Scan on onek", "EXPLAIN"], "{sql}");
+    }
+    assert!(run(&mut session, "SELECT * FROM copied").is_err());
+    assert_eq!(last(&mut session, "SELECT count(*) FROM tenk1"), "count\n3\nSELECT 1");
+}
+
+#[test]
+fn explain_shows_the_rows_functions_values_and_catalogs_make() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    for (sql, line) in [
+        ("EXPLAIN VALUES (1), (2)", "Values Scan on \"*VALUES*\""),
+        ("EXPLAIN SELECT * FROM (VALUES (1), (2)) AS v(a)", "Values Scan on \"*VALUES*\""),
+        ("EXPLAIN SELECT * FROM generate_series(1, 3) AS g", "Function Scan on generate_series g"),
+        ("EXPLAIN SELECT relname FROM pg_class c", "Seq Scan on pg_class c"),
+    ] {
+        let lines = plan(&mut session, sql);
+        assert!(lines.iter().any(|shown| shown.ends_with(line)), "{sql}: {lines:?}");
+    }
+}
+
+#[test]
+fn explain_plans_subqueries_with_their_own_with_tables_and_set_operations() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    let lines = plan(
+        &mut session,
+        "EXPLAIN SELECT * FROM tenk1 WHERE ten IN (SELECT ten FROM onek UNION ALL SELECT four FROM onek)",
+    );
+    assert_eq!(lines[0], "Seq Scan on tenk1");
+    assert!(lines.iter().any(|line| line.ends_with("->  Append")), "{lines:?}");
+    let error = run(
+        &mut session,
+        "EXPLAIN SELECT * FROM tenk1 t WHERE EXISTS (SELECT 1 FROM onek o WHERE o.ten = t.ten LIMIT 1)",
+    )
+    .unwrap_err();
+    assert_eq!(error.state().code(), "0A000");
+}
+
+#[test]
+fn explain_analyze_runs_the_write_and_costs_give_the_write_no_rows() {
+    let store = MemoryStore::default();
+    let mut session = postgresql_tables(&store);
+    let quiet = plan(&mut session, "EXPLAIN ANALYZE INSERT INTO onek VALUES (7, 7, 7)");
+    assert!(quiet[0].starts_with("Insert on onek (actual time=") && quiet[0].contains(" rows=0 "), "{quiet:?}");
+    let returning = plan(&mut session, "EXPLAIN ANALYZE UPDATE onek SET ten = 0 RETURNING unique1");
+    assert!(returning[0].contains(" rows=3 "), "{returning:?}");
+    assert_eq!(last(&mut session, "SELECT count(*) FROM onek WHERE ten = 0"), "count\n3\nSELECT 1");
+    let costs = plan(&mut session, "EXPLAIN (COSTS ON) DELETE FROM tenk1");
+    assert!(costs[0].contains("(cost=") && costs[0].ends_with("rows=0 width=0)"), "{costs:?}");
+    assert!(costs[1].contains("rows=3 "), "{costs:?}");
 }

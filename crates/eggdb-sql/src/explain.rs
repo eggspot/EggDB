@@ -9,6 +9,7 @@ mod postgres_formats;
 mod session_tests;
 mod showplan;
 mod subplans;
+mod writes;
 
 pub(crate) use oracle_plan::{
     DisplayedRow, MOST_DISPLAYED_ROWS, PLAN_DISPLAY_FUNCTION, PLAN_TABLE, PlanRow,
@@ -18,16 +19,17 @@ pub(crate) use oracle_plan::{
 pub(crate) use showplan::{showplan_all, showplan_text};
 pub(crate) use nested::SetOperationPlan;
 pub(crate) use subplans::{Subplan, explain_subplans};
+pub(crate) use writes::Modification;
 
 use crate::ast::{
-    ExplainStyle, Expr, ExprKind, JoinedTables, Select, SelectItem, Statement, TableReference,
-    Update,
+    ExplainStyle, Expr, ExprKind, JoinedTables, Select, SelectItem, Statement, TableReference, Update,
 };
 use crate::dialect::Dialect;
 use crate::encoding::TableDefinition;
 use crate::error::SqlResult;
 use crate::execute::{self, ExplainedQuery, ExplainedSource, TableCache};
 use crate::join::JoinMethod;
+use crate::name_resolution::Binding;
 use crate::plan::{KeyChoice, Use};
 use crate::session::{OutputColumn, QueryResult};
 use crate::step_times::{MeasuredSelect, MeasuredSubplan, RowTimes};
@@ -101,6 +103,7 @@ pub(crate) fn shows_subplans(style: ExplainStyle, dialect: Dialect) -> bool {
 }
 
 const MOST_AGGREGATE_DEPTH: usize = 32;
+const VALUES_SCAN: &str = "Values Scan on \"*VALUES*\"";
 
 /// What `EXPLAIN` knows of a `SELECT`'s aggregation: whether it has groups (`GROUP BY` or
 /// grouping sets), the aggregate calls of its select list, `HAVING` and `ORDER BY`, and its
@@ -157,14 +160,13 @@ pub(crate) struct PlannedWrite {
     pub(crate) joined: bool,
 }
 
-/// A statement planned for `EXPLAIN`: the planner's steps, the write on top of them for an
-/// `UPDATE` or `DELETE` in MySQL's dialect, and the row counts MySQL's tree and JSON forms
+/// A statement planned for `EXPLAIN`: the planner's steps, the tables an `UPDATE` or `DELETE`
+/// writes in MySQL's dialect, and the row counts MySQL's tree and JSON forms
 /// estimate from.
 pub(crate) struct Planned {
     pub(crate) query: ExplainedQuery,
     pub(crate) write: Option<PlannedWrite>,
     pub(crate) table_rows: TableRows,
-    pub(crate) modified: Option<ModifiedNode>,
     pub(crate) costs: bool,
 }
 
@@ -179,84 +181,6 @@ impl Planned {
     pub(crate) fn cost_rows(&self) -> Option<&TableRows> {
         self.costs.then_some(&self.table_rows)
     }
-}
-
-/// PostgreSQL's node on top of a write's plan (`Update on t`), and the line that stands for
-/// what an `INSERT` reads when it is not a query (`Result`, `Values Scan`).
-pub(crate) struct ModifiedNode {
-    line: String,
-    child: Option<String>,
-}
-
-fn modified_node(statement: &Statement, query: &ExplainedQuery, dialect: Dialect) -> Option<ModifiedNode> {
-    if dialect != Dialect::PostgreSql {
-        return None;
-    }
-    let verb = match statement {
-        Statement::Update(update) if update.from.is_none() => "Update",
-        Statement::Delete(delete) if delete.using.is_none() => "Delete",
-        _ => return None,
-    };
-    query.sources.first().map(|source| ModifiedNode {
-        line: format!("{verb} on {}", named_relation(source)),
-        child: None,
-    })
-}
-
-fn plain_select(query: &crate::ast::Query) -> Option<&Select> {
-    let plain = query.with.is_empty() && query.order_by.is_empty() && query.limit.is_none() && query.offset.is_none();
-    match &query.body {
-        crate::ast::SetExpr::Select(select) if plain => Some(select.as_ref()),
-        _ => None,
-    }
-}
-
-fn inserted_plan(
-    reader: &dyn KeyValueRead,
-    tables: &mut TableCache,
-    insert: &crate::ast::Insert,
-    with_subplans: bool,
-) -> SqlResult<(ExplainedQuery, ModifiedNode)> {
-    let line = written_line(reader, tables, "Insert", &insert.table)?;
-    let (query, child) = match &insert.source {
-        crate::ast::InsertSource::Values(rows) if rows.len() > 1 => {
-            (ExplainedQuery::default(), Some("Values Scan on \"*VALUES*\"".to_owned()))
-        }
-        crate::ast::InsertSource::Values(_) | crate::ast::InsertSource::DefaultValues => (ExplainedQuery::default(), None),
-        crate::ast::InsertSource::Query(query) => match plain_select(query) {
-            Some(select) => (explained(reader, tables, &Statement::Select(select.clone()), with_subplans)?, None),
-            None => {
-                return Err(crate::error::SqlError::not_supported(
-                    "EXPLAIN of INSERT from a query with WITH, set operations, ORDER BY or LIMIT",
-                ));
-            }
-        },
-    };
-    Ok((query, ModifiedNode { line, child }))
-}
-
-fn written_line(reader: &dyn KeyValueRead, tables: &mut TableCache, verb: &str, target: &TableReference) -> SqlResult<String> {
-    let table = tables.require(reader, &target.name)?;
-    Ok(match &target.alias {
-        Some(alias) => format!("{verb} on {} {alias}", table.name),
-        None => format!("{verb} on {}", table.name),
-    })
-}
-
-fn under_modified(modified: Option<&ModifiedNode>, lines: Vec<String>) -> Vec<String> {
-    let Some(modified) = modified else {
-        return lines;
-    };
-    let lines = match &modified.child {
-        Some(child) => vec![child.clone()],
-        None => lines,
-    };
-    let mut nested = Vec::with_capacity(lines.len() + 1);
-    nested.push(modified.line.clone());
-    for (at, line) in lines.into_iter().enumerate() {
-        nested.push(if at == 0 { format!("  ->  {line}") } else { format!("      {line}") });
-    }
-    nested
 }
 
 fn explained(
@@ -323,12 +247,14 @@ fn delete_targets(joined: &JoinedTables) -> Vec<usize> {
     targets
 }
 
-/// Plans `statement` for `EXPLAIN` in `style`: with subplans where the style draws them, a
-/// MySQL multi-table `UPDATE` or `DELETE` as the join it reads, and the tables' row counts
+/// Plans `statement`, which `binding` has bound (or, for a `WITH` that changes rows, will bind
+/// part by part), for `EXPLAIN` in `style`: with subplans where the style draws them, a MySQL
+/// multi-table `UPDATE` or `DELETE` as the join it reads, and the tables' row counts
 /// when MySQL's tree or JSON form will print estimates.
 pub(crate) fn plan(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
+    binding: &Binding<'_>,
     statement: &Statement,
     style: ExplainStyle,
     dialect: Dialect,
@@ -341,23 +267,8 @@ pub(crate) fn plan(
             style,
             ExplainStyle::Plan | ExplainStyle::PostgresJson | ExplainStyle::PostgresYaml | ExplainStyle::PostgresXml
         );
-    let mut inserted = None;
     let (query, write) = match statement {
-        Statement::Insert(insert) if postgresql_text => {
-            let (query, node) = inserted_plan(reader, tables, insert, with_subplans)?;
-            inserted = Some(node);
-            (query, None)
-        }
-        Statement::Update(Update { table, from: Some(joined), filter, .. }) if postgresql_text => {
-            let query = joined_write_plan(reader, tables, table, joined, filter.as_ref(), with_subplans)?;
-            inserted = Some(ModifiedNode { line: written_line(reader, tables, "Update", table)?, child: None });
-            (query, None)
-        }
-        Statement::Delete(crate::ast::Delete { table, using: Some(joined), filter, .. }) if postgresql_text => {
-            let query = joined_write_plan(reader, tables, table, joined, filter.as_ref(), with_subplans)?;
-            inserted = Some(ModifiedNode { line: written_line(reader, tables, "Delete", table)?, child: None });
-            (query, None)
-        }
+        _ if postgresql_text => (writes::explain_statement(reader, tables, binding, statement)?, None),
         Statement::Update(update) if mysql => {
             let (query, targets, joined) = match &update.from {
                 Some(joined) => (
@@ -411,12 +322,10 @@ pub(crate) fn plan(
     } else {
         TableRows::default()
     };
-    let modified = inserted.or_else(|| modified_node(statement, &query, dialect));
     Ok(Planned {
         query,
         write,
         table_rows,
-        modified,
         costs: false,
     })
 }
@@ -427,17 +336,17 @@ pub(crate) fn render(planned: &Planned, style: ExplainStyle, dialect: Dialect) -
         (ExplainStyle::Tree, _) => vec![vec![Value::Text(mysql_tree::tree_text(planned, None))]],
         (ExplainStyle::Json, _) => vec![vec![Value::Text(mysql_json::json_text(planned))]],
         (ExplainStyle::PostgresJson, _) => {
-            vec![vec![Value::Json(postgres_formats::json(&under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))))]]
+            vec![vec![Value::Json(postgres_formats::json(&postgresql_lines(query, planned.cost_rows())))]]
         }
         (ExplainStyle::PostgresYaml, _) => {
-            vec![vec![Value::Text(postgres_formats::yaml(&under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))))]]
+            vec![vec![Value::Text(postgres_formats::yaml(&postgresql_lines(query, planned.cost_rows())))]]
         }
         (ExplainStyle::PostgresXml, _) => {
-            vec![vec![Value::Text(postgres_formats::xml(&under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))))]]
+            vec![vec![Value::Text(postgres_formats::xml(&postgresql_lines(query, planned.cost_rows())))]]
         }
         (ExplainStyle::QueryPlan, _) | (_, Dialect::Sqlite) => sqlite_rows(query),
         (ExplainStyle::Plan, Dialect::MySql) => mysql_rows(query),
-        (ExplainStyle::Plan, _) => under_modified(planned.modified.as_ref(), postgresql_lines(query, planned.cost_rows()))
+        (ExplainStyle::Plan, _) => postgresql_lines(query, planned.cost_rows())
             .into_iter()
             .map(|line| vec![Value::Text(line)])
             .collect(),
@@ -456,6 +365,7 @@ pub(crate) struct Buffers {
 
 pub(crate) struct Analyzed {
     pub(crate) rows: u64,
+    pub(crate) returned_rows: u64,
     pub(crate) planning: Duration,
     pub(crate) execution: Duration,
     pub(crate) buffers: Option<Buffers>,
@@ -520,6 +430,7 @@ fn top_node_details_end(lines: &[String]) -> usize {
                     && !rest.starts_with("->")
                     && !rest.starts_with("SubPlan ")
                     && !rest.starts_with("InitPlan ")
+                    && !rest.starts_with("CTE ")
             })
         })
         .count();
@@ -701,13 +612,8 @@ fn buffers_line(indent: &str, lookups: PageLookups) -> Option<String> {
 /// `(never executed)` for a step it never read), the rows the statement returned or changed on
 /// the top line, under `BUFFERS` the page lookups of the whole statement under the top node and
 /// those of planning under `Planning:`, and the planning and execution times.
-pub(crate) fn render_analyzed(
-    query: &ExplainedQuery,
-    modified: Option<&ModifiedNode>,
-    analyzed: Analyzed,
-    costs: Option<&TableRows>,
-) -> QueryResult {
-    let mut lines = analyzed_lines_under(query, modified, &analyzed, costs);
+pub(crate) fn render_analyzed(query: &ExplainedQuery, analyzed: Analyzed, costs: Option<&TableRows>) -> QueryResult {
+    let mut lines = analyzed_plan_lines(query, &analyzed, costs);
     if let Some(buffers) = &analyzed.buffers
         && let Some(line) = buffers_line("  ", buffers.planning)
     {
@@ -736,12 +642,11 @@ pub(crate) fn render_analyzed(
 /// actual times, rows and loops, and the planning and execution times beside it.
 pub(crate) fn render_analyzed_formatted(
     query: &ExplainedQuery,
-    modified: Option<&ModifiedNode>,
     analyzed: Analyzed,
     style: ExplainStyle,
     costs: Option<&TableRows>,
 ) -> QueryResult {
-    let lines = analyzed_lines_under(query, modified, &analyzed, costs);
+    let lines = analyzed_plan_lines(query, &analyzed, costs);
     let (planning, execution) = (milliseconds(analyzed.planning), milliseconds(analyzed.execution));
     let value = match style {
         ExplainStyle::PostgresYaml => Value::Text(postgres_formats::yaml_analyzed(&lines, planning, execution)),
@@ -755,27 +660,38 @@ pub(crate) fn render_analyzed_formatted(
     )
 }
 
-fn analyzed_lines_under(
+fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed, costs: Option<&TableRows>) -> Vec<String> {
+    let mut lines = match &query.modification {
+        Some(modification) => {
+            let source = measured_lines(&modification.source, arrow_column(None, 1), analyzed, costs);
+            let mut lines = modification_lines(query, modification, None, costs, source);
+            if let Some(first) = lines.first_mut() {
+                first.push_str(&actual_group(Measured::Ran(RowTimes {
+                    first_row: analyzed.execution,
+                    last_row: analyzed.execution,
+                    rows: analyzed.returned_rows,
+                })));
+            }
+            lines
+        }
+        None => measured_lines(query, None, analyzed, costs),
+    };
+    if let Some(buffers) = &analyzed.buffers
+        && let Some(line) = buffers_line("  ", buffers.execution)
+    {
+        lines.insert(top_node_details_end(&lines), line);
+    }
+    lines
+}
+
+fn measured_lines(
     query: &ExplainedQuery,
-    modified: Option<&ModifiedNode>,
+    base: Option<usize>,
     analyzed: &Analyzed,
     costs: Option<&TableRows>,
 ) -> Vec<String> {
-    let lines = analyzed_plan_lines(query, analyzed, costs);
-    let Some(node) = modified else {
-        return lines;
-    };
-    let total = milliseconds(analyzed.execution);
-    let measured = ModifiedNode {
-        line: format!("{} (actual time={total:.3}..{total:.3} rows=0 loops=1)", node.line),
-        child: node.child.clone(),
-    };
-    under_modified(Some(&measured), lines)
-}
-
-fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed, costs: Option<&TableRows>) -> Vec<String> {
+    let mut lines = postgresql_step_lines(query, base, costs);
     if query.has_nested() {
-        let mut lines = postgresql_step_lines(query, None, costs);
         if let Some(first) = lines.first_mut() {
             first.push_str(&actual_group(Measured::Ran(RowTimes {
                 first_row: analyzed.execution,
@@ -783,34 +699,19 @@ fn analyzed_plan_lines(query: &ExplainedQuery, analyzed: &Analyzed, costs: Optio
                 rows: analyzed.rows,
             })));
         }
+        add_subplans(query, base, &mut lines, None, costs);
         return lines;
     }
-    let measured = measured_steps(query, analyzed);
-    let mut lines: Vec<String> = postgresql_step_lines(query, None, costs)
-        .into_iter()
-        .zip(measured)
-        .map(|(mut line, measured)| {
-            if let Some(measured) = measured {
-                line.push_str(&actual_group(measured));
-            }
-            line
-        })
-        .collect();
-    add_subplans(
-        query,
-        None,
-        &mut lines,
-        Some(SubplanMeasures {
-            subplans: &analyzed.subplans,
-            joins: &analyzed.subplan_joins,
-        }),
-        costs,
-    );
-    if let Some(buffers) = &analyzed.buffers
-        && let Some(line) = buffers_line("  ", buffers.execution)
-    {
-        lines.insert(top_node_details_end(&lines), line);
+    for (line, measured) in lines.iter_mut().zip(measured_steps(query, analyzed)) {
+        if let Some(measured) = measured {
+            line.push_str(&actual_group(measured));
+        }
     }
+    let measures = SubplanMeasures {
+        subplans: &analyzed.subplans,
+        joins: &analyzed.subplan_joins,
+    };
+    add_subplans(query, base, &mut lines, Some(measures), costs);
     lines
 }
 
@@ -823,10 +724,19 @@ fn key_name(table: &TableDefinition, key: KeyChoice, dialect: Dialect) -> String
 }
 
 fn named_relation(source: &ExplainedSource) -> String {
-    if source.label == source.table.name {
-        source.table.name.clone()
+    relation_text(&source.table.name, &source.label)
+}
+
+/// A relation as a plan's lines name it: its name, and `label` when the statement calls it by
+/// another one.
+fn relation_text(name: &str, label: &str) -> String {
+    let relation = crate::schemas::base_name(name);
+    if label == name || label == relation {
+        relation.to_owned()
+    } else if label.starts_with(crate::temp_tables::HIDDEN_COLUMN_MARKER) {
+        format!("{relation} {relation}_1")
     } else {
-        format!("{} {}", source.table.name, source.label)
+        format!("{relation} {label}")
     }
 }
 
@@ -1009,6 +919,19 @@ fn derived_plan<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Opti
     query.derived_plans.iter().find(|(label, _)| *label == source.label).map(|(_, plan)| plan)
 }
 
+fn scan_text(node: &str, name: &str, label: &str) -> String {
+    if name == label {
+        format!("{node} on {}", quoted_label(name))
+    } else {
+        format!("{node} on {} {}", quoted_label(name), quoted_label(label))
+    }
+}
+
+fn generated_scan<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Option<&'q str> {
+    let found = query.generated_scans.iter().find(|(label, _)| *label == source.label);
+    found.map(|(_, text)| text.as_str())
+}
+
 fn cte_scanned<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Option<(&'static str, &'q str)> {
     query
         .worktable_scans
@@ -1024,7 +947,50 @@ fn cte_scanned<'q>(query: &'q ExplainedQuery, source: &ExplainedSource) -> Optio
         })
 }
 
+/// The lines of a plan inside another one, with its subplans, its top node at `base`.
+fn inner_plan_lines(plan: &ExplainedQuery, base: Option<usize>, costs: Option<&TableRows>) -> Vec<String> {
+    let mut lines = postgresql_step_lines(plan, base, costs);
+    add_subplans(plan, base, &mut lines, None, costs);
+    lines
+}
+
+fn common_table_lines(query: &ExplainedQuery, base: Option<usize>, costs: Option<&TableRows>) -> Vec<String> {
+    let column = property_column(base, 0);
+    let indent = " ".repeat(column);
+    let mut lines = Vec::new();
+    for (name, plan) in &query.ctes {
+        lines.push(format!("{indent}CTE {}", quoted_label(name)));
+        lines.extend(inner_plan_lines(plan, Some(column + 2), costs));
+    }
+    lines
+}
+
+/// PostgreSQL's node for a statement that changes rows, over `source`, the lines of the plan that
+/// finds the rows.
+fn modification_lines(
+    query: &ExplainedQuery,
+    modification: &Modification,
+    base: Option<usize>,
+    costs: Option<&TableRows>,
+    source: Vec<String>,
+) -> Vec<String> {
+    let mut line = arrowed(base, 0, &modification.line);
+    if let Some(table_rows) = costs {
+        line.push_str(&root_cost(query, table_rows).group());
+    }
+    let mut lines = vec![line];
+    let indent = " ".repeat(property_column(base, 0));
+    lines.extend(modification.details.iter().map(|detail| format!("{indent}{detail}")));
+    lines.extend(common_table_lines(query, base, costs));
+    lines.extend(source);
+    lines
+}
+
 fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Option<&TableRows>) -> Vec<String> {
+    if let Some(modification) = &query.modification {
+        let source = inner_plan_lines(&modification.source, arrow_column(base, 1), costs);
+        return modification_lines(query, modification, base, costs, source);
+    }
     if let Some(set) = &query.set_operation {
         return set_operation_lines(query, set, base, costs);
     }
@@ -1045,10 +1011,7 @@ fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Opt
         }
         let mut lines = vec![line];
         for part in [non_recursive, recursive] {
-            let child = arrow_column(base, 1);
-            let mut child_lines = postgresql_step_lines(part, child, costs);
-            add_subplans(part, child, &mut child_lines, None, costs);
-            lines.extend(child_lines);
+            lines.extend(inner_plan_lines(part, arrow_column(base, 1), costs));
         }
         return lines;
     }
@@ -1063,11 +1026,12 @@ fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Opt
         let nested = source.and_then(|source| derived_plan(query, source));
         let text = match (source, nested) {
             (Some(source), Some(_)) => format!("Subquery Scan on {}", quoted_label(&source.label)),
-            (Some(source), None) => match cte_scanned(query, source) {
-                Some((node, name)) if name == source.label => format!("{node} on {}", quoted_label(name)),
-                Some((node, name)) => format!("{node} on {} {}", quoted_label(name), quoted_label(&source.label)),
-                None => postgresql_step(step),
+            (Some(source), None) => match (cte_scanned(query, source), generated_scan(query, source)) {
+                (Some((node, name)), _) => scan_text(node, name, &source.label),
+                (None, Some(text)) => text.to_owned(),
+                (None, None) => postgresql_step(step),
             },
+            _ if matches!(step, Step::Result) && query.value_rows > 1 => VALUES_SCAN.to_owned(),
             _ => postgresql_step(step),
         };
         let mut line = arrowed(base, *level, &text);
@@ -1076,25 +1040,12 @@ fn postgresql_step_lines(query: &ExplainedQuery, base: Option<usize>, costs: Opt
         }
         lines.push(line);
         if let Some(plan) = nested {
-            let child = arrow_column(base, level + 1);
-            let mut child_lines = postgresql_step_lines(plan, child, costs);
-            add_subplans(plan, child, &mut child_lines, None, costs);
-            lines.extend(child_lines);
+            lines.extend(inner_plan_lines(plan, arrow_column(base, level + 1), costs));
         }
     }
     if !query.ctes.is_empty() {
-        let column = property_column(base, 0);
-        let indent = " ".repeat(column);
-        let mut sections = Vec::new();
-        for (name, plan) in &query.ctes {
-            sections.push(format!("{indent}CTE {}", quoted_label(name)));
-            let child = Some(column + 2);
-            let mut child_lines = postgresql_step_lines(plan, child, costs);
-            add_subplans(plan, child, &mut child_lines, None, costs);
-            sections.extend(child_lines);
-        }
         let below = lines.split_off(1.min(lines.len()));
-        lines.extend(sections);
+        lines.extend(common_table_lines(query, base, costs));
         lines.extend(below);
     }
     lines
@@ -1143,6 +1094,13 @@ fn set_operation_costs(query: &ExplainedQuery, set: &SetOperationPlan, table_row
 }
 
 fn root_cost(query: &ExplainedQuery, table_rows: &TableRows) -> NodeCost {
+    if let Some(modification) = &query.modification {
+        return NodeCost {
+            rows: 0.0,
+            width: 0,
+            ..root_cost(&modification.source, table_rows)
+        };
+    }
     if let Some(parts) = &query.recursive_union {
         let (first, second) = (root_cost(&parts.0, table_rows), root_cost(&parts.1, table_rows));
         return NodeCost {
@@ -1196,10 +1154,7 @@ fn set_operation_lines(query: &ExplainedQuery, set: &SetOperationPlan, base: Opt
         } else {
             child_level
         };
-        let child = arrow_column(base, plan_level);
-        let mut child_lines = postgresql_step_lines(branch, child, costs);
-        add_subplans(branch, child, &mut child_lines, None, costs);
-        lines.extend(child_lines);
+        lines.extend(inner_plan_lines(branch, arrow_column(base, plan_level), costs));
     }
     lines
 }
@@ -1273,6 +1228,15 @@ fn step_costs(query: &ExplainedQuery, all: &[(usize, Step<'_>)], table_rows: &Ta
         let children: Vec<NodeCost> = child_positions_of(all, at).into_iter().map(|child| costs[child]).collect();
         let first = children.first().copied().unwrap_or_default();
         let estimated = match &all[at].1 {
+            Step::Result if query.value_rows > 1 => {
+                let rows = query.value_rows as f64;
+                NodeCost {
+                    startup: 0.0,
+                    total: estimates::VALUES_ROW_COST * rows,
+                    rows,
+                    width: 4,
+                }
+            }
             Step::Result => NodeCost {
                 startup: 0.0,
                 total: 0.01,
@@ -1480,9 +1444,7 @@ fn add_subplans(
 }
 
 fn postgresql_lines(query: &ExplainedQuery, costs: Option<&TableRows>) -> Vec<String> {
-    let mut lines = postgresql_step_lines(query, None, costs);
-    add_subplans(query, None, &mut lines, None, costs);
-    lines
+    inner_plan_lines(query, None, costs)
 }
 
 pub(crate) fn render_analyzed_tree(planned: &Planned, analyzed: Analyzed) -> QueryResult {
@@ -1752,6 +1714,7 @@ mod tests {
     fn analyzed(rows: u64, selects: Vec<MeasuredSelect>) -> Analyzed {
         Analyzed {
             rows,
+            returned_rows: rows,
             planning: Duration::from_micros(7),
             execution: Duration::from_micros(100),
             buffers: None,
@@ -1763,7 +1726,7 @@ mod tests {
     }
 
     fn plan_lines(query: &ExplainedQuery, analyzed: Analyzed) -> Vec<String> {
-        render_analyzed(query, None, analyzed, None)
+        render_analyzed(query, analyzed, None)
             .rows
             .into_iter()
             .filter_map(|row| match row.into_iter().next() {

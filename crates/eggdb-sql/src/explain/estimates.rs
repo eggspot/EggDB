@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 pub(crate) const SEEK_COST: f64 = 0.25;
 pub(crate) const ROW_COST: f64 = 0.1;
+pub(crate) const VALUES_ROW_COST: f64 = 0.0125;
 pub(crate) const EQUAL_SELECTIVITY: f64 = 0.1;
 pub(crate) const RANGE_SELECTIVITY: f64 = 1.0 / 3.0;
 pub(crate) const MOST_COUNTED_ROWS: u64 = 10_000;
@@ -55,8 +56,16 @@ fn equal_selectivity_of(distinct: f32, rows: f64) -> Option<f64> {
 
 fn collect_tables<'q>(query: &'q ExplainedQuery, out: &mut Vec<&'q TableDefinition>) {
     out.extend(query.sources.iter().map(|source| source.table.as_ref()));
-    for subplan in &query.subplans {
-        collect_tables(&subplan.plan, out);
+    let within = query
+        .subplans
+        .iter()
+        .map(|subplan| &subplan.plan)
+        .chain(query.set_operation.iter().flat_map(|set| &set.branches))
+        .chain(query.derived_plans.iter().chain(&query.ctes).map(|(_, plan)| plan))
+        .chain(query.recursive_union.iter().flat_map(|parts| [&parts.0, &parts.1]))
+        .chain(query.modification.iter().map(|modification| &modification.source));
+    for plan in within {
+        collect_tables(plan, out);
     }
 }
 

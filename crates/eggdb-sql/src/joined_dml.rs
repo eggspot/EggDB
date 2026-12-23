@@ -1,14 +1,14 @@
 use crate::assigned_rows::{AssignedRow, assigned_field};
 use crate::ast::{
-    Delete, Expr, ExprKind, FromClause, GeneratedTable, InsertValue, Join, JoinCondition, JoinKind, JoinedTables,
-    Name, Select, SelectItem, TableReference, Update,
+    Delete, DerivedTable, Expr, ExprKind, FromClause, GeneratedTable, InsertValue, Join, JoinCondition, JoinKind,
+    JoinedTables, Name, Query, Select, SelectItem, TableReference, TargetRowSecurity, Update,
 };
 use crate::encoding::TableDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{Evaluator, Scope, Source, Sources, check_columns, reject_aggregates};
 use crate::execute::{self, TableCache};
 use crate::memory::WorkMemory;
-use crate::merge::{PlannedUpdate, source_definition, store_updates_resolving};
+use crate::merge::{PlannedUpdate, check_updated_rows, source_definition, store_updates_resolving};
 use crate::partition_dml::{Members, MovedRow};
 use crate::session::{OutputColumn, QueryResult};
 use crate::row_versions;
@@ -54,6 +54,68 @@ impl Item {
             return None;
         }
         Some(execute::row_key(table, part))
+    }
+
+    /// `reference`, which reads this item, without the rows `visible` does not hold for: nothing
+    /// else in the statement reads the rows left out.
+    fn visible_rows(&self, reference: &TableReference, visible: &Expr) -> TableReference {
+        let position = reference.name.position;
+        let items = self
+            .definition
+            .columns
+            .iter()
+            .map(|column| SelectItem::Expr {
+                expr: Expr {
+                    kind: ExprKind::Column {
+                        qualifier: Some(self.label.clone()),
+                        name: column.name.clone(),
+                    },
+                    position,
+                },
+                alias: Some(column.name.clone()),
+            })
+            .collect();
+        let rows = every_column_select(
+            FromClause {
+                first: reference.clone(),
+                joins: Vec::new(),
+            },
+            items,
+            Some(visible.clone()),
+        );
+        let label = Name {
+            text: self.label.clone(),
+            position,
+        };
+        let mut derived = derived_table(rows, position);
+        derived.barrier = true;
+        TableReference {
+            derived: Some(Box::new(derived)),
+            ..TableReference::named(label, Some(self.label.clone()))
+        }
+    }
+}
+
+fn derived_table(rows: Select, position: usize) -> DerivedTable {
+    DerivedTable {
+        query: Query::of_select(rows, position),
+        column_names: Vec::new(),
+        dialect: crate::constraints::current_dialect(),
+        lateral: false,
+        hierarchy: None,
+        barrier: false,
+    }
+}
+
+/// `rows` as a table in `FROM`, named `label`.
+pub(crate) fn derived_from(rows: Select, label: &str, position: usize) -> TableReference {
+    let name = Name {
+        text: label.to_owned(),
+        position,
+    };
+    TableReference {
+        derived: Some(Box::new(derived_table(rows, position))),
+        ..TableReference::named(name, Some(label.to_owned()))
     }
 }
 
@@ -151,6 +213,13 @@ pub(crate) fn from_position(joined: &JoinedTables, listed_at: usize) -> usize {
 
 fn target_position(joined: &JoinedTables) -> usize {
     joined.target_at.unwrap_or(0)
+}
+
+fn secured_position(joined: &JoinedTables, secured: &TargetRowSecurity) -> usize {
+    match secured.listed_at {
+        Some(listed_at) => from_position(joined, listed_at),
+        None => target_position(joined),
+    }
 }
 
 fn references(from: &FromClause) -> impl Iterator<Item = &TableReference> {
@@ -293,6 +362,22 @@ fn joined_source(
 }
 
 impl JoinedSource {
+    /// Leaves out the rows of the written tables that the role's policies hide.
+    fn hide_secured_rows(&mut self, joined: &JoinedTables) {
+        for secured in &joined.row_security {
+            let at = secured_position(joined, secured);
+            let reference = match at.checked_sub(1) {
+                None => Some(&mut self.from.first),
+                Some(join) => self.from.joins.get_mut(join).map(|join| &mut join.table),
+            };
+            if let (Some(item), Some(reference), Some(visible)) =
+                (self.items.get(at), reference, &secured.conditions.visible)
+            {
+                *reference = item.visible_rows(reference, visible);
+            }
+        }
+    }
+
     fn width(&self) -> usize {
         self.items.last().map_or(0, |item| item.columns().end)
     }
@@ -584,7 +669,9 @@ pub(crate) fn update(
     );
     let source = {
         let image = BeforeStatement::of(&*writer);
-        joined_source(image.reader(rows_read), tables, from, &targets, names_system_columns)?
+        let mut source = joined_source(image.reader(rows_read), tables, from, &targets, names_system_columns)?;
+        source.hide_secured_rows(joined);
+        source
     };
     let mut written_tables = Vec::with_capacity(targets.len());
     for &at in &targets {
@@ -701,6 +788,22 @@ pub(crate) fn update(
             update.conflict_resolution,
             moved.as_deref_mut(),
         )?;
+        if let Some(secured) = joined
+            .row_security
+            .iter()
+            .find(|secured| secured_position(joined, secured) == target.at)
+        {
+            let image = BeforeStatement::of(&*writer);
+            let new_rows = stored.changes.iter().map(|(_, _, new_row)| new_row.as_slice());
+            check_updated_rows(
+                image.reader(rows_read),
+                tables,
+                secured,
+                table,
+                &target.item.label,
+                new_rows,
+            )?;
+        }
         affected += stored.changes.len();
         if target.at == main && update.returning.is_some() {
             for ((_, _, new_row), joined_row) in stored.changes.iter().zip(&stored.sources) {
@@ -806,7 +909,9 @@ pub(crate) fn delete(
     let source = {
         let image = BeforeStatement::of(&*writer);
         let from = full_from(&delete.table, joined);
-        joined_source(image.reader(rows_read), tables, from, &targets, names_system_columns)?
+        let mut source = joined_source(image.reader(rows_read), tables, from, &targets, names_system_columns)?;
+        source.hide_secured_rows(joined);
+        source
     };
     let mut written_tables = Vec::with_capacity(targets.len());
     for &at in &targets {

@@ -501,14 +501,14 @@ pub(crate) struct MergeStatement {
     pub(crate) by_source: Vec<MergeUpdate>,
     pub(crate) output: Option<Vec<SelectItem>>,
     pub(crate) top: Option<Expr>,
-    pub(crate) row_security: Option<Box<MergeRowSecurity>>,
+    pub(crate) row_security: Option<Box<RowSecurityConditions>>,
 }
 
-/// The conditions row security sets for a `MERGE`: which rows of the target it sees, which of
-/// them it may update or delete, and what the rows it writes must meet. A view with a check
+/// The conditions row security sets for a statement's target: which rows of it are seen, which of
+/// them a `MERGE` may update or delete, and what the rows written must meet. A view with a check
 /// option adds its name and what it asks of those rows.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct MergeRowSecurity {
+pub(crate) struct RowSecurityConditions {
     pub(crate) visible: Option<Expr>,
     pub(crate) updatable: Option<Expr>,
     pub(crate) deletable: Option<Expr>,
@@ -2293,6 +2293,16 @@ pub(crate) struct JoinedTables {
     pub(crate) more_targets_at: Vec<usize>,
     pub(crate) assigned_at: Vec<Option<usize>>,
     pub(crate) writes_any_table: bool,
+    pub(crate) row_security: Vec<TargetRowSecurity>,
+}
+
+/// The row security of a table a joined `UPDATE` or `DELETE` writes: the one listed at
+/// `listed_at`, or the statement's own target.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TargetRowSecurity {
+    pub(crate) listed_at: Option<usize>,
+    pub(crate) table: String,
+    pub(crate) conditions: RowSecurityConditions,
 }
 
 impl JoinedTables {
@@ -2303,6 +2313,7 @@ impl JoinedTables {
             more_targets_at: Vec::new(),
             assigned_at: Vec::new(),
             writes_any_table: false,
+            row_security: Vec::new(),
         }
     }
 

@@ -1553,6 +1553,26 @@ pub(crate) fn check_insert(
     insert_targets(&table, insert, crate::constraints::current_dialect()).map(drop)
 }
 
+/// Refuses an `INSERT` whose column list `table` lacks a column of, or whose rows don't fit it.
+pub(crate) fn check_insert_columns(table: &TableDefinition, insert: &Insert) -> SqlResult<()> {
+    insert_targets(table, insert, crate::constraints::current_dialect()).map(drop)
+}
+
+/// Refuses an `UPDATE` that sets a column `table` lacks, or whose values read one it lacks.
+pub(crate) fn check_assignments(table: &TableDefinition, update: &Update) -> SqlResult<()> {
+    updated_columns(table, &update.assignments)?;
+    let scope = scope_of(table, &update.table);
+    for (_, value) in &update.assignments {
+        if let InsertValue::Expr(expr) = value
+            && !crate::subquery::mentions_subquery(expr)
+        {
+            reject_aggregates(expr, "UPDATE")?;
+            check_columns(expr, scope)?;
+        }
+    }
+    Ok(())
+}
+
 fn insert_targets(
     table: &TableDefinition,
     insert: &Insert,
@@ -2306,6 +2326,15 @@ fn point_inserted_values(expr: &mut Expr, table: &TableDefinition) -> SqlResult<
     Ok(())
 }
 
+/// The index that finds the rows an `INSERT ... ON CONFLICT (target)` conflicts with.
+pub(crate) fn arbiter_index_name(
+    table: &TableDefinition,
+    target: &ConflictTarget,
+    alias: Option<&str>,
+) -> SqlResult<String> {
+    ConflictArbiter::of(table, target, alias).map(|arbiter| arbiter.index_name(table))
+}
+
 struct Conflict {
     index: Option<usize>,
     row_key: Vec<u8>,
@@ -2416,6 +2445,16 @@ impl ConflictArbiter {
         matching
             .map(Self::UniqueIndex)
             .ok_or_else(no_matching_arbiter)
+    }
+
+    fn index_name(self, table: &TableDefinition) -> String {
+        match self {
+            Self::PrimaryKey => table.primary_key_constraint_name(),
+            Self::UniqueIndex(position) => table
+                .indexes
+                .get(position)
+                .map_or_else(String::new, |index| index.name.clone()),
+        }
     }
 
     fn exclusion_of(self, table: &TableDefinition) -> Option<&crate::encoding::IndexDefinition> {
@@ -4209,12 +4248,17 @@ pub(crate) struct ExplainedQuery {
     pub(crate) worktable_scans: Vec<(String, String)>,
     pub(crate) ctes: Vec<(String, ExplainedQuery)>,
     pub(crate) recursive_union: Option<Box<(ExplainedQuery, ExplainedQuery)>>,
+    pub(crate) generated_scans: Vec<(String, String)>,
+    pub(crate) value_rows: usize,
+    pub(crate) modification: Option<Box<crate::explain::Modification>>,
 }
 
 impl ExplainedQuery {
-    /// Whether the plan holds plans of its own: a set operation, derived tables or WITH tables.
+    /// Whether the plan holds plans of its own: the rows a statement changes, a set operation,
+    /// derived tables or WITH tables.
     pub(crate) fn has_nested(&self) -> bool {
-        self.set_operation.is_some()
+        self.modification.is_some()
+            || self.set_operation.is_some()
             || self.recursive_union.is_some()
             || !self.derived_plans.is_empty()
             || !self.ctes.is_empty()

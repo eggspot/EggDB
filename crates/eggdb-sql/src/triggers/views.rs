@@ -156,12 +156,35 @@ fn value_expr(value: &InsertValue, position: usize) -> Expr {
     }
 }
 
-fn select_over(target: &TableReference, items: Vec<SelectItem>, filter: Option<Expr>) -> Select {
+/// The rows the view `target` shows, as a query on the view reads them.
+fn shown_rows(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    target: &TableReference,
+    items: Vec<SelectItem>,
+    filter: Option<Expr>,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let settings = super::current_settings();
+    let rows = crate::name_resolution::read_by_query(reader, tables, Some(&settings), target)?;
+    let select = select_over(rows, items, filter);
+    Ok(execute::select(reader, tables, &select, false)?.rows)
+}
+
+/// Every row the view `target` shows.
+pub(crate) fn every_shown_row(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    target: &TableReference,
+) -> SqlResult<Vec<Vec<Value>>> {
+    shown_rows(reader, tables, target, vec![wildcard(target.name.position)], None)
+}
+
+fn select_over(rows: TableReference, items: Vec<SelectItem>, filter: Option<Expr>) -> Select {
     Select {
         distinct: false,
         items,
         from: Some(FromClause {
-            first: target.clone(),
+            first: rows,
             joins: Vec::new(),
         }),
         filter,
@@ -177,7 +200,7 @@ fn select_over(target: &TableReference, items: Vec<SelectItem>, filter: Option<E
     }
 }
 
-fn constant_select(items: Vec<Expr>) -> Select {
+pub(crate) fn constant_select(items: Vec<Expr>) -> Select {
     Select {
         distinct: false,
         items: items
@@ -316,10 +339,9 @@ pub(crate) fn update_instead_of_view(
                 alias: None,
             }),
     );
-    let select = select_over(&update.table, items, update.filter.clone());
     let rows = {
         let image = BeforeStatement::of(&*writer);
-        execute::select(image.reader(rows_read), tables, &select, false)?.rows
+        shown_rows(image.reader(rows_read), tables, &update.table, items, update.filter.clone())?
     };
     let width = view.columns.len();
     let table = view_table(&view);
@@ -362,14 +384,10 @@ pub(crate) fn delete_instead_of_view(
         return Ok(None);
     };
     let position = delete.table.name.position;
-    let select = select_over(
-        &delete.table,
-        vec![wildcard(position)],
-        delete.filter.clone(),
-    );
     let rows = {
         let image = BeforeStatement::of(&*writer);
-        execute::select(image.reader(rows_read), tables, &select, false)?.rows
+        let every_column = vec![wildcard(position)];
+        shown_rows(image.reader(rows_read), tables, &delete.table, every_column, delete.filter.clone())?
     };
     let table = view_table(&view);
     let label = label_of(&view, &delete.table);

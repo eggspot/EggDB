@@ -189,6 +189,7 @@ impl Parser<'_> {
             more_targets_at: Vec::new(),
             assigned_at,
             writes_any_table: true,
+            row_security: Vec::new(),
         })
     }
 
@@ -288,6 +289,7 @@ impl Parser<'_> {
                 more_targets_at: positions.into_iter().skip(1).collect(),
                 assigned_at: Vec::new(),
                 writes_any_table: true,
+                row_security: Vec::new(),
             }),
         })))
     }

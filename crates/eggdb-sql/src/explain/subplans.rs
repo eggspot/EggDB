@@ -5,7 +5,7 @@ use crate::ast::{
 use crate::error::{SqlError, SqlResult};
 use crate::execute::{self, ExplainedQuery, TableCache};
 use crate::store::KeyValueRead;
-use crate::subquery::{self, PreparedForExplain};
+use crate::subquery::{self, PreparedForExplain, subplans_not_supported};
 use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +143,17 @@ fn missing_subplan() -> SqlError {
     SqlError::not_supported("EXPLAIN of this subquery")
 }
 
+fn stand_alone_plan(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    query: &crate::ast::Query,
+) -> SqlResult<ExplainedQuery> {
+    if crate::constraints::current_dialect() != crate::Dialect::PostgreSql {
+        return Err(subplans_not_supported());
+    }
+    super::nested::explain_query(reader, tables, query, &[])
+}
+
 fn subplan(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -151,9 +162,10 @@ fn subplan(
     place: SubplanPlace,
     numbering: &mut Numbering,
 ) -> SqlResult<Subplan> {
-    let original = subquery::lone_select(&found.query).ok_or_else(missing_subplan)?;
-    let (plan, correlated) = match &found.state {
-        SubqueryState::Correlated { template, .. } => {
+    let original = subquery::lone_select(&found.query).filter(|select| subquery::explains_as_subplans(select));
+    let (plan, correlated) = match (&found.state, original) {
+        (SubqueryState::Correlated { .. }, None) => return Err(subplans_not_supported()),
+        (SubqueryState::Correlated { template, .. }, Some(original)) => {
             let inner = prepared
                 .correlated
                 .get(*template)
@@ -170,7 +182,8 @@ fn subplan(
                 true,
             )
         }
-        _ => {
+        (_, None) => (stand_alone_plan(reader, tables, &found.query)?, false),
+        (_, Some(original)) => {
             let inner = subquery::prepare_for_explain(reader, tables, original)?;
             (
                 explain_prepared(
