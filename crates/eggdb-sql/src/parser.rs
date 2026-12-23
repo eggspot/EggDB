@@ -3886,7 +3886,7 @@ impl<'t> Parser<'t> {
                 None
             }
         };
-        let filter = self.filter()?;
+        let filter = self.changed_rows_filter()?;
         let (returning, output_into) = match output {
             Some(clause) => (
                 Some(sqlserver_functions::bound_output(
@@ -3949,7 +3949,7 @@ impl<'t> Parser<'t> {
             let tables = self.joined_tables()?;
             using = Some(self.joined_target(&mut table, tables, &[])?);
         }
-        let filter = self.filter()?;
+        let filter = self.changed_rows_filter()?;
         let (returning, output_into) = match output {
             Some(clause) => (
                 Some(sqlserver_functions::bound_output(
@@ -3974,6 +3974,21 @@ impl<'t> Parser<'t> {
             statement,
             output_into,
         ))
+    }
+
+    /// The `WHERE` of an `UPDATE` or `DELETE`, which may be `WHERE CURRENT OF cursor`.
+    fn changed_rows_filter(&mut self) -> SqlResult<Option<Expr>> {
+        let names_cursor = self.is_word("where")
+            && self.is_word_at(1, "current")
+            && self.is_word_at(2, "of")
+            && (self.postgresql() || self.oracle());
+        if !names_cursor {
+            return self.filter();
+        }
+        let position = self.position();
+        self.at += 3;
+        let cursor = self.name()?.text;
+        Ok(Some(crate::current_row::current_of(cursor, position)))
     }
 
     fn filter(&mut self) -> SqlResult<Option<Expr>> {

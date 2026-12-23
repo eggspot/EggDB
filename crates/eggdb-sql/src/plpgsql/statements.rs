@@ -73,11 +73,15 @@ fn run_statement(
     match statement {
         Statement::Select(mut select) => {
             binding.select(&*writer, tables, &mut select)?;
+            crate::current_row::identify(&*writer, tables, &mut select, &[])?;
+            crate::row_locks::lock_selected_rows(&*writer, tables, &mut select)?;
             routines::prepare_select(writer, tables, settings, &mut select, Prefetch::NonVolatile)?;
             execute::select(&*writer, tables, &select, false)
         }
         Statement::Query(mut query) => {
             binding.query(&*writer, tables, &mut query)?;
+            crate::current_row::identify_query(&*writer, tables, &mut query)?;
+            crate::row_locks::lock_query_rows(&*writer, tables, &mut query)?;
             routines::prepare_query(writer, tables, settings, &mut query, Prefetch::NonVolatile)?;
             execute::query(&*writer, tables, &query, false)
         }

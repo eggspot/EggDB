@@ -30,6 +30,7 @@ use super::{
 };
 use crate::arrays::{ArrayElement, ArrayValue, MAX_ARRAY_GROWTH};
 use crate::ast::Statement;
+use crate::current_row::{self, NamedRows, RowIdentities};
 use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{Relation, TableCache};
@@ -422,7 +423,15 @@ pub(crate) struct OpenCursor {
     scroll: Option<bool>,
     found: Option<bool>,
     holdable: bool,
+    held: bool,
+    identities: Option<RowIdentities>,
     opened_in: u64,
+}
+
+struct LoopedCursor {
+    name: String,
+    identities: Option<RowIdentities>,
+    position: usize,
 }
 
 impl OpenCursor {
@@ -434,6 +443,8 @@ impl OpenCursor {
             position: self.position,
             scroll: self.scroll,
             holdable: self.holdable,
+            held: self.held,
+            identities: self.identities,
         }
     }
 
@@ -452,6 +463,8 @@ impl OpenCursor {
             scroll: portal.scroll,
             found: None,
             holdable: portal.holdable,
+            held: portal.held,
+            identities: portal.identities,
             opened_in: crate::portals::transactions_ended(),
         }
     }
@@ -625,6 +638,7 @@ struct Run<'r> {
     result: Option<Value>,
     rows: Vec<Value>,
     cursors: Vec<OpenCursor>,
+    looped_cursors: Vec<LoopedCursor>,
     print_strict_params: bool,
     oracle: bool,
     unit: Option<Arc<plsql::UnitLines>>,
@@ -673,6 +687,7 @@ impl<'r> Run<'r> {
             result: None,
             rows: Vec::new(),
             cursors: Vec::new(),
+            looped_cursors: Vec::new(),
             print_strict_params: false,
             oracle: definition.dialect == Dialect::Oracle,
             unit: None,
@@ -1218,6 +1233,7 @@ impl<'r> Run<'r> {
         let dialect = self.dialect();
         let changes_catalog =
             dialect == Dialect::PostgreSql && super::statements::may_change_catalog(&statement);
+        let _current_rows = self.lend_current_rows(&statement);
         let mark = self.statement_mark();
         self.share_frame();
         let entered = self.settings.enter();
@@ -1233,6 +1249,37 @@ impl<'r> Run<'r> {
         let mut result = outcome?;
         push_statement_notices(std::mem::take(&mut result.notices));
         Ok(result)
+    }
+
+    fn lend_current_rows(&self, statement: &Statement) -> Option<current_row::Lent> {
+        let named = current_row::cursors_named(statement);
+        if named.is_empty() {
+            return None;
+        }
+        let rows = named
+            .into_iter()
+            .filter_map(|written| self.current_row(written).map(|row| (written.to_owned(), row)));
+        Some(current_row::lend(rows.collect()))
+    }
+
+    fn current_row(&self, written: &str) -> Option<current_row::CurrentRow> {
+        let variable = self.frame.index_of(written).map(|at| &self.frame.variables[at].value);
+        let name = match variable {
+            Some(Value::Text(portal)) => portal.as_str(),
+            _ => written,
+        };
+        let looped = self.looped_cursors.iter().rev().find(|cursor| cursor.name == name);
+        if let Some(cursor) = looped {
+            let identities = cursor.identities.as_ref();
+            return Some(current_row::CurrentRow::of(name, false, identities, cursor.position));
+        }
+        match self.cursors.iter().find(|cursor| cursor.name == name) {
+            Some(cursor) => {
+                let identities = cursor.identities.as_ref();
+                Some(current_row::CurrentRow::of(name, cursor.held, identities, cursor.position))
+            }
+            None => crate::portals::current_row(name),
+        }
     }
 
     fn call_step(&mut self, text: &str) -> SqlResult<Flow> {
@@ -1337,14 +1384,21 @@ impl<'r> Run<'r> {
     }
 
     fn query_text(&mut self, text: &str) -> SqlResult<QueryResult> {
+        self.query_text_naming(text, None)
+    }
+
+    fn query_text_naming(&mut self, text: &str, rows: Option<NamedRows>) -> SqlResult<QueryResult> {
         self.refresh_cursor_attributes();
-        let (statement, changes) = parsed_changing_settings(
+        let (mut statement, changes) = parsed_changing_settings(
             self.writer.read(),
             text,
             &self.settings,
             &self.frame,
             self.dialect(),
         )?;
+        if let Some(rows) = rows {
+            current_row::ask_for_rows(&mut statement, rows);
+        }
         self.execute_changing_settings(statement, changes)
     }
 
@@ -2156,7 +2210,7 @@ impl<'r> Run<'r> {
                     record.label = found.label.clone();
                     self.frame.variables.push(record);
                 }
-                self.rows_loop(found, targets, &names, rows)
+                self.rows_loop(found, targets, &names, rows, None)
             }
             LoopKind::Cursor {
                 record,
@@ -2229,10 +2283,14 @@ impl<'r> Run<'r> {
         targets: &[Target],
         names: &[String],
         rows: Vec<Vec<Value>>,
+        cursor: Option<usize>,
     ) -> SqlResult<Flow> {
         let mut iterated = false;
         for row in rows {
             iterated = true;
+            if let Some(cursor) = cursor.and_then(|at| self.looped_cursors.get_mut(at)) {
+                cursor.position += 1;
+            }
             self.assign_row(targets, Some(row), names)?;
             if let Some(flow) = self.iteration(found)? {
                 self.set_found_flag(true);
@@ -2261,12 +2319,21 @@ impl<'r> Run<'r> {
             path: Vec::new(),
             position: 0,
         };
-        self.rows_loop(
+        let looped = self.looped_cursors.len();
+        self.looped_cursors.push(LoopedCursor {
+            name: opened.name,
+            identities: opened.identities,
+            position: 0,
+        });
+        let outcome = self.rows_loop(
             found,
             std::slice::from_ref(&target),
             &opened.names,
             opened.rows,
-        )
+            Some(looped),
+        );
+        self.looped_cursors.truncate(looped);
+        outcome
     }
 
     fn foreach_loop(
@@ -2326,7 +2393,12 @@ impl<'r> Run<'r> {
         Ok(Flow::Next)
     }
 
-    fn dynamic(&mut self, command: &Fragment, using: &[Fragment]) -> SqlResult<QueryResult> {
+    fn dynamic(
+        &mut self,
+        command: &Fragment,
+        using: &[Fragment],
+        rows: Option<NamedRows>,
+    ) -> SqlResult<QueryResult> {
         let text = match self.value(command)? {
             Value::Null => {
                 return Err(SqlError::new(
@@ -2346,18 +2418,21 @@ impl<'r> Run<'r> {
             ));
             frame.positional.push(at);
         }
-        let (statement, changes) = parsed_changing_settings(
+        let (mut statement, changes) = parsed_changing_settings(
             self.writer.read(),
             &text,
             &self.settings,
             &frame,
             self.dialect(),
         )?;
+        if let Some(rows) = rows {
+            current_row::ask_for_rows(&mut statement, rows);
+        }
         self.execute_changing_settings(statement, changes)
     }
 
     fn execute_dynamic(&mut self, dynamic: &DynamicSql) -> SqlResult<Flow> {
-        let result = self.dynamic(&dynamic.command, &dynamic.using)?;
+        let result = self.dynamic(&dynamic.command, &dynamic.using, None)?;
         self.row_count = processed_rows(&result);
         self.note_implicit_rows(self.row_count);
         if let Some(into) = &dynamic.into {
@@ -2367,22 +2442,14 @@ impl<'r> Run<'r> {
     }
 
     fn source_rows(&mut self, source: &QuerySource) -> SqlResult<(Vec<String>, Vec<Vec<Value>>)> {
-        let result = self.source_result(source)?;
+        let result = self.source_result(source, None)?;
         Ok((column_names(&result), result.rows))
     }
 
-    fn source_columns(
-        &mut self,
-        source: &QuerySource,
-    ) -> SqlResult<(Vec<OutputColumn>, Vec<Vec<Value>>)> {
-        let result = self.source_result(source)?;
-        Ok((result.columns.unwrap_or_default(), result.rows))
-    }
-
-    fn source_result(&mut self, source: &QuerySource) -> SqlResult<QueryResult> {
+    fn source_result(&mut self, source: &QuerySource, rows: Option<NamedRows>) -> SqlResult<QueryResult> {
         match source {
-            QuerySource::Static(query) => self.query_text(&query.text),
-            QuerySource::Dynamic { command, using } => self.dynamic(command, using),
+            QuerySource::Static(query) => self.query_text_naming(&query.text, rows),
+            QuerySource::Dynamic { command, using } => self.dynamic(command, using, rows),
         }
     }
 
@@ -2592,8 +2659,9 @@ impl<'r> Run<'r> {
                 format!("a PL/pgSQL function keeps at most {MAX_OPEN_CURSORS} cursors open"),
             ));
         }
-        let (columns, rows) = match source {
-            OpenSource::Query(source) => self.source_columns(source)?,
+        let named = NamedRows::of_routine(&self.definition.body);
+        let mut result = match source {
+            OpenSource::Query(source) => self.source_result(source, Some(named))?,
             OpenSource::Bound(values) => {
                 let Some(declaration) = &declaration else {
                     return Err(SqlError::new(
@@ -2603,9 +2671,12 @@ impl<'r> Run<'r> {
                         ),
                     ));
                 };
-                self.bound_rows(variable, declaration, values)?
+                self.bound_result(variable, declaration, values, named)?
             }
         };
+        let identities = current_row::split_off(&mut result);
+        let columns = result.columns.unwrap_or_default();
+        let rows = result.rows;
         let scroll = scroll.or_else(|| declaration.as_ref().and_then(|declared| declared.scroll));
         let names = columns.iter().map(|column| column.name.clone()).collect();
         self.cursors.push(OpenCursor {
@@ -2617,18 +2688,21 @@ impl<'r> Run<'r> {
             scroll,
             found: None,
             holdable: false,
+            held: false,
+            identities,
             opened_in: crate::portals::transactions_ended(),
         });
         self.frame.variables[index].value = Value::Text(portal);
         Ok(Flow::Next)
     }
 
-    fn bound_rows(
+    fn bound_result(
         &mut self,
         variable: &str,
         declaration: &CursorDeclaration,
         values: &[CursorValue],
-    ) -> SqlResult<(Vec<OutputColumn>, Vec<Vec<Value>>)> {
+        named: NamedRows,
+    ) -> SqlResult<QueryResult> {
         if values.len() != declaration.arguments.len() {
             return Err(SqlError::new(
                 SqlState::SYNTAX_ERROR,
@@ -2660,10 +2734,9 @@ impl<'r> Run<'r> {
         }
         let scope = self.frame.variables.len();
         self.frame.variables.extend(arguments);
-        let outcome = self.query_text(&declaration.query.text);
+        let outcome = self.query_text_naming(&declaration.query.text, Some(named));
         self.frame.variables.truncate(scope);
-        let result = outcome?;
-        Ok((result.columns.unwrap_or_default(), result.rows))
+        outcome
     }
 
     fn open_cursor(&mut self, variable: &str) -> SqlResult<usize> {

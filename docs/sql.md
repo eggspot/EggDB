@@ -2019,11 +2019,16 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `WHERE`, `GROUP BY`, `HAVING`, `JOIN ... ON` or `LIMIT` they are `42P20`, nested ones are
   `42P20`, and one inside an aggregate is `42803`, as PostgreSQL reports them. MySQL, SQLite,
   Oracle and Transact-SQL take the same syntax.
-- `UPDATE name [[AS] alias] SET {column = expr | DEFAULT | (column, ...) = [ROW] (expr | DEFAULT, ...) | (column, ...) = (SELECT ...)}, ... [FROM from_list] [WHERE expr]
+- `UPDATE name [[AS] alias] SET {column = expr | DEFAULT | (column, ...) = [ROW] (expr | DEFAULT, ...) | (column, ...) = (SELECT ...)}, ... [FROM from_list] [WHERE expr | WHERE CURRENT OF cursor]
   [RETURNING items]`. Changing a primary key moves the row; the uniqueness check runs after every
   row moved, so `UPDATE t SET id = id + 1` succeeds (PostgreSQL may refuse it, depending on the
   order it visits rows).
-- `DELETE FROM name [[AS] alias] [USING from_list] [WHERE expr] [RETURNING items]`.
+- `DELETE FROM name [[AS] alias] [USING from_list] [WHERE expr | WHERE CURRENT OF cursor] [RETURNING items]`.
+- `WHERE CURRENT OF cursor` changes the row the cursor returned last, in SQL and in PL/pgSQL (a cursor variable, or
+  the cursor of a `FOR` loop). The cursor's query reads the table alone, without `GROUP BY`, `DISTINCT`, aggregates or
+  `UNION`, or in any join that ends with `FOR UPDATE` or `FOR SHARE`; a partition or a child table is found through its
+  parent. A row already deleted changes nothing. Another cursor is `24000` with PostgreSQL's message, one that is not
+  open `34000`, and changing a view this way `0A000`.
 - `MERGE INTO [ONLY] name [[AS] alias] USING from_item ON condition when_clause ... [RETURNING items]`,
   each `when_clause` one of `WHEN MATCHED [AND condition] THEN {UPDATE SET ... | DELETE | DO NOTHING}`,
   `WHEN NOT MATCHED [BY TARGET] [AND condition] THEN {INSERT [(columns)] [OVERRIDING {SYSTEM | USER}

@@ -1682,6 +1682,7 @@ impl<'s> Session<'s> {
         };
         let binding = &binding;
         let _describing = crate::materialized_views::describing();
+        crate::current_row::forget_cursors(&mut statement);
         let columns = match &mut statement {
             Statement::Select(select)
                 if self.sqlite()
@@ -3656,6 +3657,7 @@ impl<'s> Session<'s> {
             Statement::Select(select) if self.statement_uses_sequences => {
                 self.write("nextval()", |writer, tables| {
                     binding.select(writer, tables, select)?;
+                    crate::current_row::identify(&*writer, tables, select, &[])?;
                     crate::row_locks::lock_selected_rows(&*writer, tables, select)?;
                     execute::select(writer, tables, select, false)
                 })
@@ -3663,6 +3665,7 @@ impl<'s> Session<'s> {
             Statement::Query(query) if self.statement_uses_sequences => {
                 self.write("nextval()", |writer, tables| {
                     binding.query(writer, tables, query)?;
+                    crate::current_row::identify_query(&*writer, tables, query)?;
                     crate::row_locks::lock_query_rows(&*writer, tables, query)?;
                     execute::query(writer, tables, query, false)
                 })
@@ -3678,6 +3681,7 @@ impl<'s> Session<'s> {
             {
                 self.write("SELECT", |writer, tables| {
                     binding.select(&*writer, tables, select)?;
+                    crate::current_row::identify(&*writer, tables, select, &[])?;
                     crate::row_locks::lock_selected_rows(&*writer, tables, select)?;
                     crate::routines::prepare_select(
                         writer,
@@ -3691,6 +3695,7 @@ impl<'s> Session<'s> {
             }
             Statement::Select(select) => self.read(|reader, tables| {
                 binding.select(reader, tables, select)?;
+                crate::current_row::identify(reader, tables, select, &[])?;
                 crate::row_locks::lock_selected_rows(reader, tables, select)?;
                 if matches!(dialect, Dialect::PostgreSql | Dialect::MySql)
                     || (dialect == Dialect::SqlServer
@@ -3715,6 +3720,7 @@ impl<'s> Session<'s> {
             }),
             Statement::Query(query) => self.read(|reader, tables| {
                 binding.query(reader, tables, query)?;
+                crate::current_row::identify_query(reader, tables, query)?;
                 crate::row_locks::lock_query_rows(reader, tables, query)?;
                 if matches!(dialect, Dialect::PostgreSql | Dialect::MySql)
                     || (dialect == Dialect::SqlServer

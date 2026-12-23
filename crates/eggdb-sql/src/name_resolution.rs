@@ -2186,12 +2186,30 @@ impl Binding<'_> {
         )
     }
 
+    fn current_row(
+        &self,
+        reader: &dyn KeyValueRead,
+        tables: &mut TableCache,
+        target: &TableReference,
+        filter: &mut Option<Expr>,
+        joined: bool,
+    ) -> SqlResult<()> {
+        if !crate::current_row::names_cursor(filter.as_ref()) {
+            return Ok(());
+        }
+        let mut target = target.clone();
+        let mut resolver = self.resolver(reader, tables)?;
+        resolver.resolve_target(&mut target)?;
+        crate::current_row::resolve(resolver.reader, resolver.tables, &target, filter, joined)
+    }
+
     pub(crate) fn update(
         &self,
         reader: &dyn KeyValueRead,
         tables: &mut TableCache,
         update: &mut Update,
     ) -> SqlResult<()> {
+        self.current_row(reader, tables, &update.table, &mut update.filter, update.from.is_some())?;
         if update.from.is_some() {
             return self.joined_update(reader, tables, update);
         }
@@ -2307,6 +2325,7 @@ impl Binding<'_> {
         tables: &mut TableCache,
         delete: &mut Delete,
     ) -> SqlResult<()> {
+        self.current_row(reader, tables, &delete.table, &mut delete.filter, delete.using.is_some())?;
         if delete.using.is_some() {
             return self.joined_delete(reader, tables, delete);
         }

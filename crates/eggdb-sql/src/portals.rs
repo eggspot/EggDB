@@ -1,3 +1,4 @@
+use crate::current_row::{CurrentRow, RowIdentities};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::session::{OutputColumn, QueryResult};
 use crate::types::Value;
@@ -18,6 +19,8 @@ pub(crate) struct Portal {
     pub(crate) position: usize,
     pub(crate) scroll: Option<bool>,
     pub(crate) holdable: bool,
+    pub(crate) held: bool,
+    pub(crate) identities: Option<RowIdentities>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +46,9 @@ pub(crate) struct Portals {
 impl Portals {
     pub(crate) fn close_at_transaction_end(&mut self) {
         self.open.retain(|portal| portal.holdable);
+        for portal in &mut self.open {
+            portal.held = true;
+        }
     }
 
     pub(crate) fn close_all(&mut self) {
@@ -106,7 +112,21 @@ pub(crate) fn adopt(name: &str) -> Option<Portal> {
     })
 }
 
-fn missing(name: &str) -> SqlError {
+/// Where the cursor `name` stands, for `WHERE CURRENT OF`.
+pub(crate) fn current_row(name: &str) -> Option<CurrentRow> {
+    OPEN.with(|open| {
+        let open = open.borrow();
+        let portal = open.open.iter().find(|portal| portal.name == name)?;
+        Some(CurrentRow::of(
+            &portal.name,
+            portal.held,
+            portal.identities.as_ref(),
+            portal.position,
+        ))
+    })
+}
+
+pub(crate) fn missing(name: &str) -> SqlError {
     SqlError::new(
         SqlState::INVALID_CURSOR_NAME,
         format!("cursor \"{name}\" does not exist"),

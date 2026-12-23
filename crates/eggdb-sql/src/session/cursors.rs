@@ -1,6 +1,7 @@
 use super::{QueryResult, Session};
 use crate::ast::CursorCommand;
 use crate::copy::CopyIo;
+use crate::current_row::{NamedRows, ask_for_rows, split_off};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::portals::Portal;
 
@@ -35,7 +36,9 @@ impl Session<'_> {
                         format!("cursor \"{name}\" already exists"),
                     ));
                 }
-                let result = self.run(query, io)?;
+                ask_for_rows(query, NamedRows::ByKeyOrAddress);
+                let mut result = self.run(query, io)?;
+                let identities = split_off(&mut result);
                 crate::portals::declare(Portal {
                     name: name.clone(),
                     columns: result.columns.unwrap_or_default(),
@@ -43,6 +46,8 @@ impl Session<'_> {
                     position: 0,
                     scroll: *scroll,
                     holdable: *hold,
+                    held: false,
+                    identities,
                 })?;
                 Ok(QueryResult::command("DECLARE CURSOR"))
             }

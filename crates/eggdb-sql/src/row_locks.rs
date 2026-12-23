@@ -106,7 +106,10 @@ fn column(qualifier: &str, name: &str) -> Expr {
 
 fn constant(value: Value, sql_type: SqlType) -> Expr {
     Expr {
-        kind: ExprKind::Constant { sql_type, value },
+        kind: ExprKind::Constant {
+            sql_type: Some(sql_type),
+            value,
+        },
         position: 0,
     }
 }
@@ -151,12 +154,26 @@ struct TargetFinder<'r> {
     found_named: Vec<String>,
     hidden_columns: usize,
     named_inside: bool,
+    purpose: Purpose,
+}
+
+/// Why the rows a query reaches are looked for: to lock them, which leaves out temporary tables,
+/// or to tell where a cursor stands, whose tables without a primary key show the addresses of
+/// their rows only when `shows_addresses`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Lock,
+    Cursor { shows_addresses: bool },
 }
 
 impl TargetFinder<'_> {
     fn hidden_name(&mut self) -> String {
         self.hidden_columns += 1;
-        format!("{HIDDEN_COLUMN_MARKER}locked row {}", self.hidden_columns)
+        let purpose = match self.purpose {
+            Purpose::Lock => "locked",
+            Purpose::Cursor { .. } => "read",
+        };
+        format!("{HIDDEN_COLUMN_MARKER}{purpose} row {}", self.hidden_columns)
     }
 
     fn not_allowed_with(&self, what: &str) -> SqlError {
@@ -285,6 +302,9 @@ impl TargetFinder<'_> {
         }
         if crate::temp_tables::is_temp_table(&table.name) {
             return Ok(Vec::new());
+        }
+        if table.primary_key.is_empty() && self.purpose == (Purpose::Cursor { shows_addresses: false }) {
+            return Err(self.cannot_apply_to("a table without a primary key"));
         }
         if table.primary_key.is_empty() && reference.generated.is_none() {
             if !crate::system_columns::wanted_for(&table) {
@@ -505,6 +525,7 @@ fn lock_rows(
         found_named: Vec::new(),
         hidden_columns: 0,
         named_inside: false,
+        purpose: Purpose::Lock,
     };
     finder.check_shape(select, true)?;
     let targets = match select.from.as_mut() {
@@ -570,6 +591,55 @@ fn lock_rows(
         });
     }
     Ok(())
+}
+
+/// What names the rows of one table a cursor's query reads: the table's name and the values of its
+/// primary key, or the row's address when `by_address`.
+pub(crate) struct ReadRow {
+    pub(crate) table: Expr,
+    pub(crate) key: Vec<Expr>,
+    pub(crate) by_address: bool,
+}
+
+/// What names the table rows behind the rows of `select`, a cursor's query, which is changed so
+/// that its views and subqueries show it.
+pub(crate) fn rows_of_cursor(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    select: &mut Select,
+    ctes: &[String],
+    shows_addresses: bool,
+) -> SqlResult<Vec<ReadRow>> {
+    let mut finder = TargetFinder {
+        reader,
+        clause: "WHERE CURRENT OF",
+        named: select.locking.as_ref().map(|locking| locking.of.clone()).unwrap_or_default(),
+        found_named: Vec::new(),
+        hidden_columns: 0,
+        named_inside: false,
+        purpose: Purpose::Cursor { shows_addresses },
+    };
+    finder.check_shape(select, true)?;
+    let targets = match select.from.as_mut() {
+        Some(from) => finder.from_targets(tables, from, ctes, false, true)?,
+        None => Vec::new(),
+    };
+    Ok(targets
+        .into_iter()
+        .filter_map(|target| {
+            let table = match (&target.discriminator, target.tables.first()) {
+                (Some(shown), _) => column(&target.qualifier, shown),
+                (None, Some(table)) => constant(Value::Text(table.name.clone()), SqlType::Text),
+                (None, None) => return None,
+            };
+            let key = target.key_columns.iter().map(|name| column(&target.qualifier, name)).collect();
+            Some(ReadRow {
+                table,
+                key,
+                by_address: target.by_address,
+            })
+        })
+        .collect())
 }
 
 /// Locks the rows a `SELECT ... FOR UPDATE | FOR SHARE` returns, for the session's transaction

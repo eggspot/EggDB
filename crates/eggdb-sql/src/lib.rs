@@ -158,6 +158,7 @@ mod mysql_variables;
 mod name_resolution;
 mod wasm_routines;
 mod current_query;
+mod current_row;
 mod native_functions;
 mod image_metadata;
 mod netcdf;
@@ -407,6 +408,8 @@ mod index_expression_tests;
 mod view_option_tests;
 #[cfg(test)]
 mod changed_rows_tests;
+#[cfg(test)]
+mod current_row_tests;
 #[cfg(test)]
 mod column_list_tests;
 #[cfg(test)]
