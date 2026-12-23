@@ -1450,6 +1450,13 @@ impl<'s> Session<'s> {
                 return Err(error);
             }
         }
+        if let Err(error) = self.settings.transaction.remotes().commit() {
+            let _ = writer.rollback();
+            self.temporary.rollback();
+            self.notifications.rollback();
+            crate::activity::rolled_back();
+            return Err(error);
+        }
         if let Err(error) = writer.commit() {
             self.temporary.rollback();
             self.notifications.rollback();
@@ -3398,6 +3405,99 @@ impl<'s> Session<'s> {
         idle.into_iter().chain(whole).min_by_key(|limit| limit.after)
     }
 
+    /// Whether auto_explain logs the plans of slow statements.
+    pub fn logs_plans(&self) -> bool {
+        self.settings
+            .replaced_value("auto_explain.log_min_duration")
+            .and_then(milliseconds_setting)
+            .is_some()
+    }
+
+    /// The plan of `text`, which ran for `took`, when auto_explain asks for it: the planner's
+    /// plan, without what the run itself measured.
+    pub fn logged_plan(&mut self, text: &str, took: std::time::Duration) -> Option<String> {
+        let least = self
+            .settings
+            .replaced_value("auto_explain.log_min_duration")
+            .and_then(milliseconds_setting)?;
+        if took < std::time::Duration::from_millis(least.unsigned_abs()) {
+            return None;
+        }
+        let rate: f64 = self
+            .settings
+            .replaced_value("auto_explain.sample_rate")
+            .and_then(|rate| rate.parse().ok())
+            .unwrap_or(1.0);
+        if rate < 1.0 {
+            let mut random = [0u8; 4];
+            crate::random::fill(&mut random).ok()?;
+            if f64::from(u32::from_le_bytes(random)) / f64::from(u32::MAX) >= rate {
+                return None;
+            }
+        }
+        let style = match self.settings.replaced_value("auto_explain.log_format") {
+            Some("json") => crate::ast::ExplainStyle::PostgresJson,
+            Some("yaml") => crate::ast::ExplainStyle::PostgresYaml,
+            Some("xml") => crate::ast::ExplainStyle::PostgresXml,
+            _ => crate::ast::ExplainStyle::Plan,
+        };
+        self.plan_text(text, style).ok().flatten()
+    }
+
+    /// The plan of the one statement in `text`, without running it or touching an open
+    /// transaction; `None` when it has none.
+    fn plan_text(&mut self, text: &str, style: crate::ast::ExplainStyle) -> SqlResult<Option<String>> {
+        if self.dialect != Dialect::PostgreSql || matches!(self.block, Block::Failed) {
+            return Ok(None);
+        }
+        let tokens = tokenize_in(text, self.dialect)?;
+        let types = vec![None; highest_parameter(&tokens)];
+        let settings = Arc::clone(&self.settings);
+        let _path = self.enter_search_path(&settings);
+        let _catalog = crate::pg_catalog::enter_statement(false, &settings);
+        let _constraints = self.enter_constraints();
+        let _types = crate::user_types::enter(None);
+        let mut parser = Parser::new(text, &tokens)
+            .with_context(Parameters::Types(&types), &settings)
+            .in_dialect(self.dialect);
+        parser.skip_empty_statements();
+        let mut statement = parser.statement()?;
+        parser.skip_empty_statements();
+        let is_only = parser.at_end();
+        drop(parser);
+        let has_plan = matches!(
+            statement,
+            Statement::Select(_)
+                | Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Merge(_)
+                | Statement::With(_)
+        );
+        if !is_only || !has_plan {
+            return Ok(None);
+        }
+        let binding = Binding {
+            settings: &settings,
+            walk_expressions: true,
+            target_privilege: None,
+        };
+        let _describing = crate::materialized_views::describing();
+        let planned = self.read(|reader, tables| {
+            binding.statement(reader, tables, &mut statement)?;
+            let mut planned = crate::explain::plan(reader, tables, &binding, &statement, style, Dialect::PostgreSql)?;
+            planned.add_costs(reader)?;
+            Ok(planned)
+        })?;
+        let lines: Vec<String> = crate::explain::render(&planned, style, Dialect::PostgreSql)
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(Value::to_text))
+            .collect();
+        Ok(Some(lines.join("\n")))
+    }
+
     /// Whether `log_statement` asks for a line about `text` in the server's log.
     pub fn logs_statement(&self, text: &str) -> bool {
         let Some(level) = self.settings.replaced_value("log_statement") else {
@@ -4046,6 +4146,7 @@ impl<'s> Session<'s> {
                 Ok(QueryResult::command("RESET"))
             }
             Statement::Discard(target) => self.discard(target.clone()),
+            Statement::Load(library) => load_library(library),
             Statement::Cursor(command) => self.cursor_command(command, io),
             Statement::Show { name } => self.show(name.as_deref()),
             Statement::CreateTable(create) => {
@@ -4940,6 +5041,15 @@ impl<'s> Session<'s> {
                     !(keeps_failed_changes && conflict_resolution_applies(error))
                 })
         };
+        let transaction = std::sync::Arc::clone(&self.settings.transaction);
+        let remote_mark = transaction.remotes().mark();
+        let undoes = |result: &SqlResult<QueryResult>| {
+            let undone = undoes(result);
+            if undone {
+                transaction.remotes().undo_to(remote_mark);
+            }
+            undone
+        };
         let tables = &mut self.tables;
         let objects = &mut self.temporary;
         let undo = self
@@ -5198,6 +5308,11 @@ impl<'s> Session<'s> {
                 return Err(error);
             }
         }
+        if let Err(error) = self.settings.transaction.remotes().commit() {
+            let _ = writer.rollback();
+            self.temporary.rollback();
+            return Err(error);
+        }
         if let Err(error) = writer.commit() {
             self.temporary.rollback();
             return Err(error);
@@ -5431,6 +5546,11 @@ impl<'s> Session<'s> {
             )
             .with_vendor_code(1399));
         }
+        if self.settings.transaction.remotes().holds_transaction() {
+            return Err(SqlError::not_supported(
+                "cannot PREPARE a transaction that has operated on foreign tables of other servers",
+            ));
+        }
         self.writer_snapshot = None;
         self.save_points.clear();
         self.savepoints.clear();
@@ -5499,6 +5619,7 @@ impl<'s> Session<'s> {
                 Ok(self.committed(implicit))
             }
             Block::Reading(_) => {
+                self.settings.transaction.remotes().commit()?;
                 self.temporary.commit();
                 self.notifications.commit();
                 Ok(self.committed(implicit))
@@ -5580,6 +5701,24 @@ fn view_renamed_by(
         if_exists: alter.if_exists,
         action,
     }))
+}
+
+/// `LOAD`: the libraries PostgreSQL's own distribution has are part of EggDB, so loading one
+/// changes nothing; passwordcheck acts when a preload setting names it.
+fn load_library(written: &str) -> SqlResult<QueryResult> {
+    let file = written.rsplit('/').next().unwrap_or(written);
+    let name = file.strip_suffix(".so").unwrap_or(file);
+    if name == "passwordcheck" {
+        return Err(SqlError::not_supported("passwordcheck cannot be loaded into one session")
+            .with_hint("ALTER SYSTEM SET session_preload_libraries = 'passwordcheck' turns it on."));
+    }
+    if matches!(name, "auto_explain" | "plpgsql" | "auth_delay") || crate::extensions::is_built_in(name) {
+        return Ok(QueryResult::command("LOAD"));
+    }
+    Err(SqlError::new(
+        SqlState::UNDEFINED_FILE,
+        format!("could not access file \"{written}\": No such file or directory"),
+    ))
 }
 
 pub(crate) fn milliseconds_setting(value: &str) -> Option<i64> {

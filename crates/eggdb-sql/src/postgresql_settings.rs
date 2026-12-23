@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 const TABLE: &str = include_str!("postgresql_settings.txt");
 
-const CATEGORIES: [&str; 47] = [
+const CATEGORIES: [&str; 48] = [
     "Client Connection Defaults / Locale and Formatting",
     "Client Connection Defaults / Other Defaults",
     "Client Connection Defaults / Shared Library Preloading",
@@ -55,14 +55,19 @@ const CATEGORIES: [&str; 47] = [
     "Write-Ahead Log / Recovery Target",
     "Write-Ahead Log / Settings",
     "Write-Ahead Log / Summarization",
+    "Customized Options",
 ];
 
 /// What a setting that EggDB only remembers says about itself.
 const KEPT: &str = "Accepted and shown for the programs that set it; EggDB works without it.";
 
 /// The settings outside `settings::KNOWN` that change what EggDB does.
-const ACTING: [(&str, &str); 21] = [
+const ACTING: [(&str, &str); 26] = [
     ("array_nulls", "Reads an unquoted NULL in an array's text as a null element."),
+    ("auth_delay.milliseconds", "The least time a failed sign-in waits before it is answered."),
+    ("auto_explain.log_format", "The format of the plans auto_explain logs."),
+    ("auto_explain.log_min_duration", "Logs the plan of every statement that runs at least this long; -1 logs none."),
+    ("auto_explain.sample_rate", "The share of statements whose plans auto_explain may log."),
     ("default_transaction_deferrable", "The deferrable status new transactions show; every reader has its own snapshot, so none ever waits."),
     ("enable_bitmapscan", "Together with enable_indexscan: whether a table is read through its indexes."),
     ("enable_hashjoin", "Lets a join that could look rows up by a key build a hash table instead."),
@@ -77,6 +82,7 @@ const ACTING: [(&str, &str); 21] = [
     ("log_duration", "Writes the time of every statement to the server's log."),
     ("log_min_error_statement", "Writes the statements that fail to the server's log when it is error or lower."),
     ("log_statement", "Which statements the server's log gets as they start."),
+    ("passwordcheck.min_password_length", "The fewest characters passwordcheck accepts in a password, when a preload library setting names it."),
     ("quote_all_identifiers", "Quotes every name quote_ident and format's %I write."),
     ("session_replication_role", "With replica, triggers and foreign keys leave this session's changes alone, as when they come from another server."),
     ("transaction_deferrable", "The deferrable status of the running transaction; every reader has its own snapshot, so none ever waits."),

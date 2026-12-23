@@ -518,6 +518,19 @@ pub(crate) fn read_query(reader: &dyn KeyValueRead, text: &str) -> SqlResult<cra
     }
 }
 
+/// Runs the one statement `text` for a built-in trigger function.
+pub(crate) fn run_statement(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    settings: &Settings,
+    text: &str,
+) -> SqlResult<QueryResult> {
+    let dialect = crate::constraints::current_dialect();
+    let frame = RoutineFrame::default();
+    let (statement, _) = parsed_changing_settings(&*writer, text, settings, &frame, dialect)?;
+    run_sql(writer, tables, settings, statement, dialect)
+}
+
 /// Which columns of a statement's result an XML function makes; none when a wildcard hides them.
 fn columns_of_xml(statement: &Statement) -> Vec<bool> {
     let items = match statement {

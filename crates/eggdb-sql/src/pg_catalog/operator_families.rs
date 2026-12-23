@@ -43,6 +43,7 @@ pub(super) fn method_oid(name: &str) -> u32 {
         "gin" => 2742,
         "spgist" => 4000,
         "brin" => 3580,
+        "bloom" => 0x5E00_0000,
         _ => 0,
     }
 }

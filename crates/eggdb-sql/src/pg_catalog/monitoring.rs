@@ -4,6 +4,7 @@
 //! statement statistics (D286) for this database; the other statistics views are in
 //! `server_relations`.
 
+use crate::foreign_tables::kind;
 use super::snapshot::{self, CatalogSnapshot};
 use super::types::{RegKind, RegValue};
 use super::{CatalogColumn, CatalogRow, CatalogType, oids};
@@ -315,12 +316,15 @@ const CONVERSION: [CatalogColumn; 8] = [
 ];
 
 const TS_DEFAULT_PARSER: u32 = 3722;
-const TS_TEMPLATES: [(u32, &str); 5] = [
+const TS_TEMPLATES: [(u32, &str); 8] = [
     (3727, "simple"),
     (3730, "ispell"),
     (3733, "synonym"),
     (3740, "thesaurus"),
     (13_000, "snowball"),
+    (13_001, "unaccent"),
+    (13_002, "intdict_template"),
+    (13_003, "xsyn_template"),
 ];
 const TS_CONFIG_OIDS: (u32, u32) = (13_100, 0x5100_0000);
 const TS_DICT_OIDS: (u32, u32) = (13_200, 0x5200_0000);
@@ -676,8 +680,12 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
         MonitoringRelation::Locks => lock_rows(snapshot),
         MonitoringRelation::PreparedXacts => prepared_rows(snapshot),
         MonitoringRelation::ForeignDataWrapper => {
-            let mut wrappers: Vec<String> =
-                snapshot.foreign_servers.iter().map(|server| field(server, "wrapper")).collect();
+            let mut wrappers: Vec<String> = snapshot
+                .foreign_servers
+                .iter()
+                .map(|server| field(server, "wrapper"))
+                .chain(snapshot.foreign_objects(kind::WRAPPER).map(|(name, _)| name.to_owned()))
+                .collect();
             wrappers.sort_unstable();
             wrappers.dedup();
             wrappers
@@ -689,6 +697,7 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                         .set("fdwowner", Value::Oid(oids::SESSION_USER))
                         .set("fdwhandler", Value::Oid(0))
                         .set("fdwvalidator", Value::Oid(0))
+                        .set("fdwoptions", options_array(snapshot.foreign_options_of(kind::WRAPPER, name)))
                         .done()
                 })
                 .collect()
@@ -700,7 +709,8 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                 row()
                     .set("oid", Value::Oid(user_object_oid(FOREIGN_SERVER_OIDS, &field(server, "name"))))
                     .set("srvname", Value::Text(field(server, "name")))
-                    .set("srvowner", Value::Oid(oids::SESSION_USER))
+                    .set("srvowner", Value::Oid(server_owner_oid(snapshot, &field(server, "name"))))
+                    .set("srvoptions", options_array(snapshot.foreign_options_of(kind::SERVER, &field(server, "name"))))
                     .set("srvfdw", Value::Oid(user_object_oid(FOREIGN_WRAPPER_OIDS, &field(server, "wrapper"))))
                     .done()
             })
@@ -714,8 +724,20 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     row()
                         .set("ftrelid", Value::Oid(entry.oid))
                         .set("ftserver", Value::Oid(user_object_oid(FOREIGN_SERVER_OIDS, &field(table, "server"))))
+                        .set("ftoptions", options_array(snapshot.foreign_options_of(kind::TABLE, &field(table, "name"))))
                         .done(),
                 )
+            })
+            .collect(),
+        MonitoringRelation::UserMapping => user_mappings(snapshot)
+            .into_iter()
+            .map(|mapping| {
+                row()
+                    .set("oid", Value::Oid(mapping.oid))
+                    .set("umuser", Value::Oid(mapping.user_oid))
+                    .set("umserver", Value::Oid(mapping.server_oid))
+                    .set("umoptions", options_array(mapping.options))
+                    .done()
             })
             .collect(),
         MonitoringRelation::Opfamily => super::operator_families::family_rows(&snapshot.operator_classes),
@@ -1027,6 +1049,7 @@ const MORE_BUILT_IN_CASTS: [(u32, u32, CastContext, CastMethod); 6] = {
 const USER_CAST_OIDS: u32 = 0x3F00_0000;
 const USER_OPERATOR_OIDS: u32 = 0x4000_0000;
 const FOREIGN_WRAPPER_OIDS: u32 = 0x5A00_0000;
+const USER_MAPPING_OIDS: u32 = 0x5D00_0000;
 const FOREIGN_SERVER_OIDS: u32 = 0x5B00_0000;
 
 /// The object identifier of an operator a user made.
@@ -1084,6 +1107,53 @@ fn related_operator(
         .iter()
         .find(|other| other.symbol == symbol && other.left == *left && other.right == *right)
         .map_or(0, user_operator_oid)
+}
+
+/// A foreign object's options as the catalogs show them: `{name=value, ...}`.
+pub(super) fn options_array(options: &[(String, String)]) -> Value {
+    if options.is_empty() {
+        return Value::Null;
+    }
+    let shown: Vec<String> = options.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    super::text_array(shown.iter().map(String::as_str))
+}
+
+/// The role that owns the foreign server `name`, when `ALTER SERVER` named one.
+pub(crate) fn server_owner<'s>(snapshot: &'s CatalogSnapshot, name: &str) -> &'s str {
+    let owner = snapshot.foreign_options_of(kind::OWNER, &crate::foreign_tables::mapping_object("server", name));
+    crate::foreign_tables::option(owner, "role").unwrap_or(&snapshot.user)
+}
+
+fn server_owner_oid(snapshot: &CatalogSnapshot, name: &str) -> u32 {
+    super::server_relations::role_oid_of(snapshot, server_owner(snapshot, name))
+}
+
+/// A user mapping, as the catalogs show it.
+pub(crate) struct UserMappingRow<'s> {
+    pub(crate) oid: u32,
+    pub(crate) server: &'s str,
+    pub(crate) server_oid: u32,
+    /// The mapped role; empty for `PUBLIC`.
+    pub(crate) role: &'s str,
+    pub(crate) user_oid: u32,
+    pub(crate) options: &'s [(String, String)],
+}
+
+pub(crate) fn user_mappings(snapshot: &CatalogSnapshot) -> Vec<UserMappingRow<'_>> {
+    snapshot
+        .foreign_objects(kind::MAPPING)
+        .filter_map(|(object, options)| {
+            let (server, role) = object.split_once('\n')?;
+            Some(UserMappingRow {
+                oid: user_object_oid(USER_MAPPING_OIDS, object),
+                server,
+                server_oid: user_object_oid(FOREIGN_SERVER_OIDS, server),
+                role,
+                user_oid: if role.is_empty() { 0 } else { super::server_relations::role_oid_of(snapshot, role) },
+                options,
+            })
+        })
+        .collect()
 }
 
 fn user_object_oid(base: u32, text: &str) -> u32 {

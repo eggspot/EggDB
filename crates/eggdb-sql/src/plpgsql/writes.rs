@@ -5,6 +5,7 @@ use crate::store::{EntryVisitor, KeyValueRead, KeyValueWrite, ScanDirection};
 pub(crate) struct UndoLog {
     entries: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     open: usize,
+    remote_marks: Vec<u64>,
 }
 
 impl UndoLog {
@@ -14,11 +15,13 @@ impl UndoLog {
 
     pub(crate) fn begin(&mut self) -> usize {
         self.open += 1;
+        self.remote_marks.push(crate::remote_links::of_session().remotes().mark());
         self.entries.len()
     }
 
     pub(crate) fn release(&mut self) {
         self.open = self.open.saturating_sub(1);
+        self.remote_marks.pop();
         if self.open == 0 {
             self.entries.clear();
         }
@@ -29,6 +32,9 @@ impl UndoLog {
         writer: &mut dyn KeyValueWrite,
         mark: usize,
     ) -> SqlResult<()> {
+        if let Some(mark) = self.remote_marks.last() {
+            crate::remote_links::of_session().remotes().undo_to(*mark);
+        }
         while self.entries.len() > mark {
             let Some((key, previous)) = self.entries.pop() else {
                 break;

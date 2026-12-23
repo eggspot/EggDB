@@ -13,6 +13,7 @@ use crate::triggers::{
 use crate::types::{SqlType, Value};
 use std::collections::HashMap;
 
+mod foreign;
 mod privileges;
 #[cfg(test)]
 mod tests;
@@ -56,10 +57,19 @@ pub(crate) enum InformationRelation {
     ApplicableRoles,
     RoleRoutineGrants,
     RoleUdtGrants,
+    ForeignDataWrappers,
+    ForeignDataWrapperOptions,
+    ForeignServers,
+    ForeignServerOptions,
+    ForeignTables,
+    ForeignTableOptions,
+    UserMappings,
+    UserMappingOptions,
+    ColumnOptions,
 }
 
 impl InformationRelation {
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::Schemata,
         Self::Tables,
         Self::Columns,
@@ -84,6 +94,15 @@ impl InformationRelation {
         Self::ApplicableRoles,
         Self::RoleRoutineGrants,
         Self::RoleUdtGrants,
+        Self::ForeignDataWrappers,
+        Self::ForeignDataWrapperOptions,
+        Self::ForeignServers,
+        Self::ForeignServerOptions,
+        Self::ForeignTables,
+        Self::ForeignTableOptions,
+        Self::UserMappings,
+        Self::UserMappingOptions,
+        Self::ColumnOptions,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -112,6 +131,15 @@ impl InformationRelation {
             Self::ApplicableRoles => "applicable_roles",
             Self::RoleRoutineGrants => "role_routine_grants",
             Self::RoleUdtGrants => "role_udt_grants",
+            Self::ForeignDataWrappers => "foreign_data_wrappers",
+            Self::ForeignDataWrapperOptions => "foreign_data_wrapper_options",
+            Self::ForeignServers => "foreign_servers",
+            Self::ForeignServerOptions => "foreign_server_options",
+            Self::ForeignTables => "foreign_tables",
+            Self::ForeignTableOptions => "foreign_table_options",
+            Self::UserMappings => "user_mappings",
+            Self::UserMappingOptions => "user_mapping_options",
+            Self::ColumnOptions => "column_options",
         }
     }
 
@@ -149,6 +177,15 @@ impl InformationRelation {
             Self::UsagePrivileges => USAGE_PRIVILEGES_COLUMNS,
             Self::RoutinePrivileges | Self::RoleRoutineGrants => ROUTINE_PRIVILEGES_COLUMNS,
             Self::UdtPrivileges | Self::RoleUdtGrants => UDT_PRIVILEGES_COLUMNS,
+            Self::ForeignDataWrappers => foreign::FOREIGN_DATA_WRAPPERS,
+            Self::ForeignDataWrapperOptions => foreign::FOREIGN_DATA_WRAPPER_OPTIONS,
+            Self::ForeignServers => foreign::FOREIGN_SERVERS,
+            Self::ForeignServerOptions => foreign::FOREIGN_SERVER_OPTIONS,
+            Self::ForeignTables => foreign::FOREIGN_TABLES,
+            Self::ForeignTableOptions => foreign::FOREIGN_TABLE_OPTIONS,
+            Self::UserMappings => foreign::USER_MAPPINGS,
+            Self::UserMappingOptions => foreign::USER_MAPPING_OPTIONS,
+            Self::ColumnOptions => foreign::COLUMN_OPTIONS,
             Self::EnabledRoles => ENABLED_ROLES_COLUMNS,
             Self::ApplicableRoles => APPLICABLE_ROLES_COLUMNS,
         }
@@ -605,6 +642,15 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: InformationRelation) ->
         InformationRelation::RoleUdtGrants => {
             privileges::udt_privileges_rows(snapshot, privileges::Shown::RolesOnly)
         }
+        InformationRelation::ForeignDataWrappers
+        | InformationRelation::ForeignDataWrapperOptions
+        | InformationRelation::ForeignServers
+        | InformationRelation::ForeignServerOptions
+        | InformationRelation::ForeignTables
+        | InformationRelation::ForeignTableOptions
+        | InformationRelation::UserMappings
+        | InformationRelation::UserMappingOptions
+        | InformationRelation::ColumnOptions => foreign::rows(snapshot, relation),
         InformationRelation::EnabledRoles => privileges::enabled_roles_rows(snapshot),
         InformationRelation::ApplicableRoles => privileges::applicable_roles_rows(snapshot),
     }

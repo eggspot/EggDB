@@ -1142,6 +1142,7 @@ impl<'t> Parser<'t> {
                 self.alter_operator_family()
             }
             "alter" if self.postgresql() && self.is_word_at(1, "collation") => self.alter_collation(),
+            "alter" if self.postgresql() && self.at_alter_foreign_data() => self.alter_foreign_data(),
             "create" => self.create(),
             "drop" => self.drop(),
             "merge" if self.postgresql() => self.postgresql_merge(),
@@ -1256,6 +1257,10 @@ impl<'t> Parser<'t> {
             "comment" if self.postgresql() || self.oracle() => self.comment(),
             "copy" if self.postgresql() || self.oracle() => self.copy(),
             "discard" if self.postgresql() => self.discard(),
+            "load" if self.postgresql() => {
+                self.at += 1;
+                Ok(Statement::Load(self.string_literal()?))
+            }
             "deallocate" if self.postgresql() => self.deallocate(),
             "prepare" if self.postgresql() && !self.is_word_at(1, "transaction") => {
                 self.prepare_statement()
@@ -6148,7 +6153,13 @@ impl<'t> Parser<'t> {
 
     fn function(&mut self, name: Name) -> SqlResult<Expr> {
         let shown = name.text.clone();
-        let expr = self.function_call(name)?;
+        let mut expr = self.function_call(name)?;
+        if self.postgresql()
+            && let ExprKind::Function { name, arguments } = &mut expr.kind
+            && let Some(overload) = crate::server_functions::overload(name, arguments.len())
+        {
+            overload.clone_into(name);
+        }
         if self.keep_follows() {
             return self.oracle_keep(expr);
         }
@@ -6190,7 +6201,10 @@ impl<'t> Parser<'t> {
         })
     }
 
-    fn function_call(&mut self, name: Name) -> SqlResult<Expr> {
+    fn function_call(&mut self, mut name: Name) -> SqlResult<Expr> {
+        if self.postgresql() && name.text == "int_array_aggregate" {
+            "array_agg".clone_into(&mut name.text);
+        }
         if self.stored_conditions && name.text == crate::row_security::ORACLE_PREDICATE {
             return self.stored_oracle_predicate();
         }

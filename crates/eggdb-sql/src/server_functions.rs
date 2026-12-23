@@ -3,7 +3,9 @@
 //! object descriptions and server files. Each line names a function, its parameters and what
 //! it returns: a value, a set of values, one record or a set of records. A `?` marks a
 //! parameter that may be left out, a `*` one that takes the rest, a leading `@` a function
-//! that reads the catalog, and a leading `~` one that is called even for a NULL argument.
+//! that reads the catalog, a leading `!` one that reads the database or another server while
+//! the statement runs, and a leading `~` one that is called even for a NULL argument. A
+//! function that returns `given` has the columns its caller lists: `AS t(a int, b text)`.
 
 use crate::arrays::ArrayElement;
 use crate::dialect::Dialect;
@@ -32,6 +34,8 @@ pub(crate) enum Shape {
         columns: Vec<(&'static str, SqlType)>,
         many: bool,
     },
+    /// Records whose columns the caller lists.
+    Given,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +44,7 @@ pub(crate) struct ServerFunction {
     pub(crate) parameters: Vec<Parameter>,
     pub(crate) shape: Shape,
     reads_catalog: bool,
+    reads_store: bool,
     takes_nulls: bool,
 }
 
@@ -105,6 +110,10 @@ fn declaration(line: &'static str) -> Option<ServerFunction> {
         Some(rest) => (rest, true),
         None => (line, false),
     };
+    let (line, reads_store) = match line.strip_prefix('!') {
+        Some(rest) => (rest, true),
+        None => (line, false),
+    };
     let (line, reads_catalog) = match line.strip_prefix('@') {
         Some(rest) => (rest, true),
         None => (line, false),
@@ -129,6 +138,7 @@ fn declaration(line: &'static str) -> Option<ServerFunction> {
             columns: typed_columns(list),
             many,
         },
+        None if result == "given" => Shape::Given,
         None => {
             let sql_type = type_called(result).unwrap_or(SqlType::Text);
             if many { Shape::Set(sql_type) } else { Shape::Scalar(sql_type) }
@@ -139,6 +149,7 @@ fn declaration(line: &'static str) -> Option<ServerFunction> {
         parameters,
         shape,
         reads_catalog,
+        reads_store,
         takes_nulls,
     })
 }
@@ -161,8 +172,26 @@ pub(crate) fn every() -> impl Iterator<Item = &'static ServerFunction> {
 
 /// The declared functions whose names have no underscore; every other name without one is
 /// turned away before the list is searched.
-const WITHOUT_UNDERSCORE: [&str; 7] =
-    ["amvalidate", "btequalimage", "btvarstrequalimage", "oidvectortypes", "xmlconcat2", "xmltext", "xmlvalidate"];
+const WITHOUT_UNDERSCORE: [&str; 18] = [
+    "amvalidate",
+    "btequalimage",
+    "btvarstrequalimage",
+    "connectby",
+    "crosstab",
+    "crosstab2",
+    "crosstab3",
+    "crosstab4",
+    "dblink",
+    "oidvectortypes",
+    "pgrowlocks",
+    "pgstatginindex",
+    "pgstathashindex",
+    "pgstatindex",
+    "pgstattuple",
+    "xmlconcat2",
+    "xmltext",
+    "xmlvalidate",
+];
 
 fn may_be_declared(name: &str) -> bool {
     name.contains('_') || WITHOUT_UNDERSCORE.iter().any(|declared| name.eq_ignore_ascii_case(declared))
@@ -174,6 +203,27 @@ pub(crate) fn named(name: &str) -> Option<&'static ServerFunction> {
         return None;
     }
     declared().get(name)
+}
+
+/// Whether the function `name` reads the database, or another server, while a statement runs.
+pub(crate) fn reads_store(name: &str) -> bool {
+    named(name).is_some_and(|function| function.reads_store)
+}
+
+/// Whether the caller of the function `name` lists the columns of its records.
+pub(crate) fn takes_columns(name: &str) -> bool {
+    named(name).is_some_and(|function| matches!(function.shape, Shape::Given))
+}
+
+/// The function a call of `name` with `count` arguments means, for the names that return
+/// something else with one argument more.
+pub(crate) fn overload(name: &str, count: usize) -> Option<&'static str> {
+    match (name, count) {
+        ("pg_freespace", 2) => Some("pg_freespace_of_block"),
+        ("pg_visibility", 2) => Some("pg_visibility_of_block"),
+        ("pg_visibility_map", 2) => Some("pg_visibility_map_of_block"),
+        _ => None,
+    }
 }
 
 /// Whether a statement that names `word` needs the catalog loaded for this function.
@@ -233,7 +283,7 @@ impl ServerFunction {
         }
         Ok(match &self.shape {
             Shape::Scalar(sql_type) | Shape::Set(sql_type) => *sql_type,
-            Shape::Record { .. } => SqlType::Defined(DefinedType::RECORD),
+            Shape::Record { .. } | Shape::Given => SqlType::Defined(DefinedType::RECORD),
         })
     }
 
@@ -287,6 +337,10 @@ impl ServerFunction {
             .or_else(|| crate::xml_functions::declared_function(self.name, &values))
             .or_else(|| crate::server_files::function(self.name, &values))
             .or_else(|| crate::statistics_functions::function(self.name, &values))
+            .or_else(|| crate::ssl_information::function(self.name, &values))
+            .or_else(|| crate::xml2::function(self.name, &values))
+            .or_else(|| crate::text_search_catalog::function(self.name, &values))
+            .or_else(|| crate::large_objects::declared_function(self.name, &values))
             .or_else(|| crate::pg_catalog::object_function(self.name, &values))
             .unwrap_or_else(|| Err(self.missing()))
     }
@@ -298,6 +352,9 @@ impl ServerFunction {
                 _ => Vec::new(),
             });
         };
+        if self.reads_store {
+            return crate::extension_functions::rows(self.name, &values);
+        }
         crate::log_functions::rows(self.name, &values)
             .or_else(|| crate::replication_slots::rows(self.name, &values))
             .or_else(|| crate::replication_origins::rows(self.name, &values))
@@ -307,6 +364,8 @@ impl ServerFunction {
             .or_else(|| crate::type_functions::input_rows(self.name, &values))
             .or_else(|| crate::server_files::rows(self.name, &values))
             .or_else(|| crate::statistics_functions::rows(self.name, &values))
+            .or_else(|| crate::ssl_information::rows(self.name))
+            .or_else(|| crate::tablefunc::rows(self.name, &values))
             .or_else(|| crate::pg_catalog::server_relation_rows(self.name, &values))
             .unwrap_or_else(|| Err(self.missing()))
     }
@@ -325,7 +384,40 @@ pub(crate) fn rows_without_arguments(name: &str) -> SqlResult<Vec<Vec<Value>>> {
 /// The value of the declared function `name` that returns one.
 pub(crate) fn scalar(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
     let function = named(name)?;
-    matches!(function.shape, Shape::Scalar(_)).then(|| function.value(values))
+    (matches!(function.shape, Shape::Scalar(_)) && !function.reads_store).then(|| function.value(values))
+}
+
+/// The value of the declared function `name` that returns one and reads the database for it.
+pub(crate) fn scalar_from_store(
+    name: &str,
+    values: &[Value],
+    reader: Option<&dyn KeyValueRead>,
+) -> Option<SqlResult<Value>> {
+    let function = named(name).filter(|function| function.reads_store && matches!(function.shape, Shape::Scalar(_)))?;
+    Some(function.arguments(values).and_then(|values| match (values, reader) {
+        (None, _) => Ok(Value::Null),
+        (Some(values), Some(reader)) => crate::extension_functions::value(name, &values, reader),
+        (Some(_), None) => Err(SqlError::not_supported(format!(
+            "{name}() reads the database, which an expression here cannot do"
+        ))),
+    }))
+}
+
+/// The rows of the function `name` whose caller lists the columns, each value in the listed
+/// type.
+pub(crate) fn given_rows(
+    name: &str,
+    values: &[Value],
+    types: &[SqlType],
+    sink: &mut dyn FnMut(Vec<Value>) -> SqlResult<()>,
+) -> SqlResult<()> {
+    let Some(function) = named(name) else {
+        return Ok(());
+    };
+    let Some(values) = function.arguments(values)? else {
+        return Ok(());
+    };
+    crate::extension_functions::given_rows(name, &values, types, sink)
 }
 
 /// The rows of the declared function `name`, each with its fields.
@@ -362,6 +454,10 @@ pub(crate) fn value_rows(
 /// Reads what a declared function needs from the store before its rows are made.
 pub(crate) fn prepare(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> SqlResult<()> {
     match named(name) {
+        Some(function) if function.reads_store => match function.arguments(values)? {
+            Some(values) => crate::extension_functions::load(function.name, &values, reader),
+            None => Ok(()),
+        },
         Some(function) if crate::replication_slots::reads_changes(function.name) => {
             match function.arguments(values)? {
                 Some(values) => crate::replication_slots::load_changes(reader, function.name, &values),
@@ -382,7 +478,7 @@ mod tests {
         assert_eq!(every().count(), lines, "a line does not read, or two name one function");
         for line in DECLARATIONS.lines() {
             let types = line.split(['(', ')', ',', ' ']).filter(|word| word.starts_with('_') || word.starts_with("pg_lsn"));
-            assert!(may_be_declared(line.trim_start_matches(['~', '@']).split('(').next().unwrap()), "{line}");
+            assert!(may_be_declared(line.trim_start_matches(['~', '!', '@']).split('(').next().unwrap()), "{line}");
             for word in types {
                 let word = word.trim_end_matches(['?', '*']);
                 if word.starts_with('_') {

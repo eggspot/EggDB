@@ -1329,6 +1329,11 @@ fn generate_from(
                 .into_iter()
                 .try_for_each(store)
         }
+        GeneratedTable::Function(function) if crate::server_functions::reads_store(&function.name) => {
+            let bound = crate::set_returning::bind_function(function, evaluator)?;
+            bound.prepare(reader)?;
+            bound.generate(store)
+        }
         _ => crate::set_returning::generate_rows(generated, evaluator, store),
     }
 }
@@ -2488,6 +2493,7 @@ fn prepare_select(
             )
         });
     }
+    crate::foreign_tables::resolve_servers(env.reader, select)?;
     if select.filter.is_some() {
         crate::foreign_pushdown::push_filters_into_foreign_read(select);
     }

@@ -188,6 +188,12 @@ pub(crate) fn truncate(
     let mut result = QueryResult::command("TRUNCATE TABLE");
     let mut emptied = Emptied::default();
     for reference in &truncate.tables {
+        let name = &reference.name.text;
+        if crate::foreign_writes::truncate(&*writer, name, truncate.restart_identity, truncate.cascade)
+            .map_err(|error| error.at_if_unplaced(reference.name.position))?
+        {
+            continue;
+        }
         emptied.add_with_members(&*writer, tables, reference)?;
     }
     if truncate.cascade && dialect == Dialect::PostgreSql {

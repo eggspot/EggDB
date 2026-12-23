@@ -35,7 +35,12 @@ const fn script(name: &'static str, schema: &'static str, script: &'static str) 
     ScriptExtension { name, schema, script }
 }
 
-pub(crate) const BUILT_IN: [BuiltInExtension; 21] = [
+/// Whether EggDB has the extension `name` built in.
+pub(crate) fn is_built_in(name: &str) -> bool {
+    built_in_named(name).is_some()
+}
+
+pub(crate) const BUILT_IN: [BuiltInExtension; 45] = [
     built_in("citext", "1.6", "data type for case-insensitive character strings"),
     built_in("hstore", "1.8", "data type for storing sets of (key, value) pairs"),
     built_in("vector", "0.8.0", "vector data type and ivfflat and hnsw access methods"),
@@ -57,6 +62,30 @@ pub(crate) const BUILT_IN: [BuiltInExtension; 21] = [
     built_in("pg_prewarm", "1.2", "reads a relation into the page cache"),
     built_in("pg_buffercache", "1.5", "what the page cache holds"),
     built_in("pageinspect", "1.12", "the bytes of database pages"),
+    built_in("tablefunc", "1.0", "cross tabulations, trees and random numbers as tables"),
+    built_in("dblink", "1.2", "queries on other PostgreSQL-compatible servers"),
+    built_in("postgres_fdw", "1.1", "foreign tables on other PostgreSQL-compatible servers"),
+    built_in("file_fdw", "1.0", "foreign tables over files on the server"),
+    built_in("btree_gin", "1.3", "ordinary types in GIN indexes"),
+    built_in("btree_gist", "1.7", "ordinary types in GiST indexes"),
+    built_in("bloom", "1.0", "the bloom index method"),
+    built_in("dict_int", "1.0", "text search dictionary for integers"),
+    built_in("dict_xsyn", "1.0", "text search dictionary for lists of synonyms"),
+    built_in("intagg", "1.1", "integer arrays from rows and rows from integer arrays"),
+    built_in("lo", "1.1", "upkeep of the large objects a table names"),
+    built_in("seg", "1.4", "intervals of numbers with their precision"),
+    built_in("autoinc", "1.0", "a trigger that numbers rows"),
+    built_in("insert_username", "1.0", "a trigger that records who changed a row"),
+    built_in("moddatetime", "1.0", "a trigger that records when a row changed"),
+    built_in("refint", "1.0", "triggers that check references between tables"),
+    built_in("sslinfo", "1.2", "the TLS certificate of the session's client"),
+    built_in("tcn", "1.0", "a trigger that notifies listeners of changed rows"),
+    built_in("xml2", "1.1", "XPath queries and XSLT"),
+    built_in("pgrowlocks", "1.2", "the rows of a table that are locked"),
+    built_in("pgstattuple", "1.5", "how full a relation's pages are"),
+    built_in("pg_freespacemap", "1.2", "the free space in each page of a relation"),
+    built_in("pg_visibility", "1.2", "which pages hold only rows everyone sees"),
+    built_in("pg_walinspect", "1.1", "the records of the write-ahead log"),
 ];
 
 pub(crate) const SCRIPTS: [ScriptExtension; 36] = [

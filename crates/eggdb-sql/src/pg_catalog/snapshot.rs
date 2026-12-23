@@ -606,6 +606,7 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) transforms: Vec<crate::pg_objects::StoredTransform>,
     pub(crate) foreign_servers: Vec<Vec<(String, Value)>>,
     pub(crate) foreign_tables: Vec<Vec<(String, Value)>>,
+    foreign_options: Vec<(String, String, crate::foreign_tables::Options)>,
     /// The newest capture sequence, which log positions count from.
     pub(crate) log_sequence: u64,
 }
@@ -947,6 +948,14 @@ impl CatalogSnapshot {
         let event_triggers = internal_rows(reader, &relations, "pg_event_triggers")?;
         let foreign_servers = internal_rows(reader, &relations, "foreign_servers")?;
         let foreign_tables = internal_rows(reader, &relations, "foreign_tables")?;
+        let foreign_options = internal_rows(reader, &relations, "foreign_options")?
+            .into_iter()
+            .filter_map(|row| {
+                let mut texts = row.iter().map(|(_, value)| value.to_text());
+                let (kind, object, options) = (texts.next()??, texts.next()??, texts.next()??);
+                Some((kind, object, crate::foreign_tables::options_from(&options)))
+            })
+            .collect();
         let oracle_scheduler_jobs = internal_rows(reader, &relations, "oracle_scheduler_jobs")?;
         let mut snapshot = Self {
             user,
@@ -1022,6 +1031,7 @@ impl CatalogSnapshot {
             transforms: crate::pg_objects::every_transform(reader)?,
             foreign_servers,
             foreign_tables,
+            foreign_options,
             log_sequence: crate::logical_decoding::log_sequence(reader)?,
         };
         snapshot.index_relations();
@@ -1364,6 +1374,22 @@ impl CatalogSnapshot {
     /// Whether `CREATE EXTENSION` made `extension` part of this database, or it always is.
     pub(crate) fn has_extension(&self, extension: &crate::extensions::Described) -> bool {
         crate::extensions::is_installed(extension, &self.extensions, &|schema| self.schema_named(schema).is_some())
+    }
+
+    /// The foreign objects of `kind` (see [`crate::foreign_tables::kind`]) with their options.
+    pub(crate) fn foreign_objects<'s>(&'s self, kind: &'s str) -> impl Iterator<Item = (&'s str, &'s [(String, String)])> {
+        self.foreign_options
+            .iter()
+            .filter(move |(known, _, _)| known == kind)
+            .map(|(_, object, options)| (object.as_str(), options.as_slice()))
+    }
+
+    /// The options of the foreign object `object` of `kind`.
+    pub(crate) fn foreign_options_of(&self, kind: &str, object: &str) -> &[(String, String)] {
+        self.foreign_options
+            .iter()
+            .find(|(known, name, _)| known == kind && name == object)
+            .map_or(&[], |(_, _, options)| options.as_slice())
     }
 
     /// The server the foreign table `internal` reads from; `None` for every other relation.

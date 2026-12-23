@@ -653,7 +653,7 @@ pub(crate) fn debug_rows(values: &[Value], sink: &mut dyn FnMut(Vec<Value>) -> S
             } else {
                 "simple".to_owned()
             };
-            let lexemes = config.lexeme(token).map_or_else(Vec::new, |lexeme| vec![lexeme]);
+            let lexemes = config.alternatives(token);
             row.extend([
                 Value::Text(array_text(std::slice::from_ref(&dictionary))),
                 Value::Text(dictionary),

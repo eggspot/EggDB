@@ -174,14 +174,12 @@ fn tokens(document: &str) -> (Vec<Token<'_>>, Vec<usize>) {
 }
 
 fn matched(config: impl Lexer, word: &str, terms: &[(&str, bool)]) -> bool {
-    let Some(lexeme) = config.lexeme(word) else {
-        return false;
-    };
+    let lexemes = config.alternatives(word);
     terms.iter().any(|(term, prefix)| {
         if *prefix {
-            lexeme.starts_with(term)
+            lexemes.iter().any(|lexeme| lexeme.starts_with(term))
         } else {
-            lexeme == *term
+            lexemes.iter().any(|lexeme| lexeme == term)
         }
     })
 }

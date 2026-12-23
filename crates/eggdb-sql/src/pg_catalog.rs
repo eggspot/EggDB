@@ -48,13 +48,14 @@ pub(crate) use builtin_functions::{BuiltinFunction, named as builtin_functions_n
 pub(crate) use object_functions::{
     changed_by_triggers, function as object_function, updatable_and_insertable, updatable_columns,
 };
+pub(crate) use monitoring::{server_owner, user_mappings};
 pub(crate) use operators::{
     BuiltinOperator, every as builtin_operators, plain as operand_type_oid, with_symbol as builtin_operators_written,
 };
-pub(crate) use oids::{DATABASE as DATABASE_OID, SESSION_USER as SESSION_USER_OID};
+pub(crate) use oids::{DATABASE as DATABASE_OID, DEFAULT_TABLESPACE, SESSION_USER as SESSION_USER_OID};
 pub(crate) use oids::{OidRequest, Space as OidSpace, assign as assign_oids};
 pub(crate) use oids::{
-    PREDEFINED_ROLES, builtin_type, builtin_type_named, format_type, type_modifier, type_oid,
+    PREDEFINED_ROLES, builtin_type, builtin_type_named, format_type, type_modifier,
 };
 pub(crate) use privilege_inquiry::is_inquiry as is_privilege_inquiry;
 pub(crate) use relations::{generated_rows, hashed_oid, other_database_oid};

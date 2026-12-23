@@ -36,7 +36,7 @@ pub use query::TsQuery;
 pub use rank::{DEFAULT_RANK_WEIGHTS, bm25, ts_rank, ts_rank_weighted};
 pub use headline::{HeadlineOptions, headline};
 pub use segment::segmented_words;
-pub use analyzer::{
+pub use analyzer::{extended_synonyms,
     Analyzer, Dictionary, Recognition, StopWords, TOKEN_TYPES, is_token_type, synonym_list, token_type_of,
     word_list,
 };

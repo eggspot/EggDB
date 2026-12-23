@@ -240,7 +240,7 @@ fn method_property(method: &str, property: &str) -> Option<bool> {
     let any = |methods: &[&str]| Some(methods.contains(&method));
     match property.to_ascii_lowercase().as_str() {
         "can_order" | "can_unique" => any(&["btree"]),
-        "can_multi_col" => any(&["btree", "gist", "gin", "brin"]),
+        "can_multi_col" => any(&["btree", "gist", "gin", "brin", "bloom"]),
         "can_exclude" => any(&["btree", "hash", "gist", "spgist"]),
         "can_include" => any(&["btree", "gist", "spgist"]),
         _ => None,
@@ -252,7 +252,7 @@ fn index_property(method: &str, property: &str) -> Option<bool> {
     match property.to_ascii_lowercase().as_str() {
         "clusterable" => any(&["btree", "gist"]),
         "index_scan" => any(&["btree", "hash", "gist", "spgist"]),
-        "bitmap_scan" => any(&["btree", "hash", "gist", "gin", "spgist", "brin"]),
+        "bitmap_scan" => any(&["btree", "hash", "gist", "gin", "spgist", "brin", "bloom"]),
         "backward_scan" => any(&["btree", "hash"]),
         _ => None,
     }

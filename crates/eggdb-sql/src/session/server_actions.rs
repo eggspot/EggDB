@@ -63,6 +63,7 @@ thread_local! {
 pub(crate) fn clear() {
     QUEUED.with(|queued| queued.borrow_mut().clear());
     crate::replication_slots::forget_loaded();
+    crate::extension_functions::forget_loaded();
 }
 
 pub(crate) fn queue(action: ServerAction) -> SqlResult<()> {
@@ -97,6 +98,7 @@ impl Session<'_> {
         let actions = take();
         let applied = result.and_then(|result| self.apply_server_actions(&actions).map(|()| result));
         crate::replication_slots::forget_loaded();
+        crate::extension_functions::forget_loaded();
         applied
     }
 

@@ -742,7 +742,7 @@ fn index_lefts(
         return best;
     }
     for (position, index) in table.indexes.iter().enumerate() {
-        if index.building || !index.method.is_searched() || index.has_collations() || index.has_own_order() || !index.is_over_columns() {
+        if index.building || !index.answers_lookups(table) || index.has_collations() || index.has_own_order() || !index.is_over_columns() {
             continue;
         }
         let lefts: Vec<usize> = index

@@ -68,7 +68,7 @@ impl IndexColumns {
     }
 }
 
-const BTREE_STORAGE_PARAMETERS: [&str; 7] = [
+const BTREE_STORAGE_PARAMETERS: [&str; 8] = [
     "fillfactor",
     "deduplicate_items",
     "fastupdate",
@@ -76,6 +76,7 @@ const BTREE_STORAGE_PARAMETERS: [&str; 7] = [
     "buffering",
     "pages_per_range",
     "autosummarize",
+    "length",
 ];
 
 /// The expression in `text`, which stops before the name of its collation.
@@ -216,7 +217,7 @@ impl Parser<'_> {
             return Ok(Vec::new());
         }
         self.at += 1;
-        if matches!(method, IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Brin) {
+        if matches!(method, IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Brin | IndexMethod::Bloom) {
             return Err(SqlError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 format!("access method \"{}\" does not support included columns", method.name()),
@@ -433,7 +434,11 @@ impl Parser<'_> {
         self.expect(&TokenKind::LeftParen)?;
         loop {
             let parameter = self.label()?.to_ascii_lowercase();
-            if !BTREE_STORAGE_PARAMETERS.contains(&parameter.as_str()) {
+            let is_bloom_column = parameter
+                .strip_prefix("col")
+                .and_then(|number| number.parse::<u8>().ok())
+                .is_some_and(|number| (1..=32).contains(&number));
+            if !is_bloom_column && !BTREE_STORAGE_PARAMETERS.contains(&parameter.as_str()) {
                 return Err(self.not_supported(&format!("the index storage parameter {parameter}")));
             }
             if self.take_operator("=") {

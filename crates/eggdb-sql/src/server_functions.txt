@@ -326,3 +326,76 @@ pg_rotate_logfile() bool
 @pg_clear_attribute_stats(schemaname text, relname text, attname text, inherited bool) void
 @pg_mcv_list_items(mcv_list any) set record(index int4, values _text, nulls _bool, frequency float8, base_frequency float8)
 ~xmlconcat2(first text, second text) text
+~normal_rand(numvals int4, mean float8, stddev float8) set float8
+!@crosstab(source_sql text, categories any?) given
+!@crosstab2(source_sql text) set record(row_name text, category_1 text, category_2 text)
+!@crosstab3(source_sql text) set record(row_name text, category_1 text, category_2 text, category_3 text)
+!@crosstab4(source_sql text) set record(row_name text, category_1 text, category_2 text, category_3 text, category_4 text)
+!@connectby(relname text, keyid_fld text, parent_keyid_fld text, a any, b any, c any?, d any?) given
+!@pgstattuple(relname regclass) record(table_len int8, tuple_count int8, tuple_len int8, tuple_percent float8, dead_tuple_count int8, dead_tuple_len int8, dead_tuple_percent float8, free_space int8, free_percent float8)
+!@pgstattuple_approx(relname regclass) record(table_len int8, scanned_percent float8, approx_tuple_count int8, approx_tuple_len int8, approx_tuple_percent float8, dead_tuple_count int8, dead_tuple_len int8, dead_tuple_percent float8, approx_free_space int8, approx_free_percent float8)
+!@pgstatindex(relname regclass) record(version int4, tree_level int4, index_size int8, root_block_no int8, internal_pages int8, leaf_pages int8, empty_pages int8, deleted_pages int8, avg_leaf_density float8, leaf_fragmentation float8)
+!@pgstatginindex(relname regclass) record(version int4, pending_pages int4, pending_tuples int8)
+!@pgstathashindex(relname regclass) record(version int4, bucket_pages int8, overflow_pages int8, bitmap_pages int8, unused_pages int8, live_items int8, dead_items int8, free_percent float8)
+!@pg_relpages(relname regclass) int8
+!@pgrowlocks(relname regclass) set record(locked_row tid, locker xid, multi bool, xids _xid, modes _text, pids _int4)
+!@pg_freespace(rel regclass) set record(blkno int8, avail int2)
+!@pg_freespace_of_block(rel regclass, blkno int8) int2
+!@pg_visibility(rel regclass) set record(blkno int8, all_visible bool, all_frozen bool, pd_all_visible bool)
+!@pg_visibility_of_block(rel regclass, blkno int8) record(all_visible bool, all_frozen bool, pd_all_visible bool)
+!@pg_visibility_map(rel regclass) set record(blkno int8, all_visible bool, all_frozen bool)
+!@pg_visibility_map_of_block(rel regclass, blkno int8) record(all_visible bool, all_frozen bool)
+!@pg_visibility_map_summary(rel regclass) record(all_visible int8, all_frozen int8)
+!@pg_check_frozen(rel regclass) set tid
+!@pg_check_visible(rel regclass) set tid
+!@pg_truncate_visibility_map(rel regclass) void
+!@pg_get_wal_record_info(in_lsn pg_lsn) record(start_lsn pg_lsn, end_lsn pg_lsn, prev_lsn pg_lsn, xid xid, resource_manager text, record_type text, record_length int4, main_data_length int4, fpi_length int4, description text, block_ref text)
+!@pg_get_wal_records_info(start_lsn pg_lsn, end_lsn pg_lsn) set record(start_lsn pg_lsn, end_lsn pg_lsn, prev_lsn pg_lsn, xid xid, resource_manager text, record_type text, record_length int4, main_data_length int4, fpi_length int4, description text, block_ref text)
+!@pg_get_wal_block_info(start_lsn pg_lsn, end_lsn pg_lsn, show_data bool?) set record(start_lsn pg_lsn, end_lsn pg_lsn, prev_lsn pg_lsn, block_id int2, reltablespace oid, reldatabase oid, relfilenode oid, relforknumber int2, relblocknumber int8, xid xid, resource_manager text, record_type text, record_length int4, main_data_length int4, block_data_length int4, block_fpi_length int4, block_fpi_info _text, description text, block_data bytea, block_fpi_data bytea)
+!@pg_get_wal_stats(start_lsn pg_lsn, end_lsn pg_lsn, per_record bool?) set record(resource_manager/record_type text, count int8, count_percentage float8, record_size int8, record_size_percentage float8, fpi_size int8, fpi_size_percentage float8, combined_size int8, combined_size_percentage float8)
+ssl_is_used() bool
+ssl_version() text
+ssl_cipher() text
+ssl_client_cert_present() bool
+ssl_client_serial() numeric
+ssl_client_dn() text
+ssl_issuer_dn() text
+ssl_client_dn_field(fieldname text) text
+ssl_issuer_field(fieldname text) text
+ssl_extension_info() set record(name text, value text, critical bool)
+int_array_enum(elements _int4) set int4
+lo_oid(object oid) oid
+!@dblink_connect(a text, b text?) text
+!@dblink_connect_u(a text, b text?) text
+!@dblink_disconnect(connname text?) text
+!@dblink(a text, b any?, c any?) given
+!@dblink_exec(a text, b any?, c any?) text
+!@dblink_open(a text, b text, c any?, d any?) text
+!@dblink_fetch(a text, b any, c any?, d any?) given
+!@dblink_close(a text, b any?, c any?) text
+!@dblink_get_connections() _text
+!@dblink_error_message(connname text) text
+!@dblink_send_query(connname text, sql text) int4
+!@dblink_is_busy(connname text) int4
+!@dblink_get_notify(connname text?) set record(notify_name text, be_pid int4, extra text)
+!@dblink_get_result(connname text, fail bool?) given
+!@dblink_cancel_query(connname text) text
+!@dblink_get_pkey(relname text) set record(position int4, colname text)
+!@dblink_build_sql_insert(relname text, primary_key_attnums any, num_primary_key_atts int4, src_pk_att_vals_array _text, tgt_pk_att_vals_array _text) text
+!@dblink_build_sql_delete(relname text, primary_key_attnums any, num_primary_key_atts int4, tgt_pk_att_vals_array _text) text
+!@dblink_build_sql_update(relname text, primary_key_attnums any, num_primary_key_atts int4, src_pk_att_vals_array _text, tgt_pk_att_vals_array _text) text
+!@dblink_current_query() text
+!@postgres_fdw_get_connections(check_conn bool?) set record(server_name text, user_name text, valid bool, used_in_xact bool, closed bool, remote_backend_pid int4)
+!@postgres_fdw_disconnect(server_name text) bool
+!@postgres_fdw_disconnect_all() bool
+!@xpath_table(keyfield text, xmlfield text, relname text, xpathlist text, condition text) given
+~xpath_nodeset(document text, xpath text, toptag text?, septag text?) text
+xpath_string(document text, xpath text) text
+xpath_number(document text, xpath text) float4
+xpath_bool(document text, xpath text) bool
+xpath_list(document text, xpath text, separator text?) text
+xml_valid(document text) bool
+xml_encode_special_chars(content text) text
+xslt_process(document text, stylesheet text, parameters text?) text
+ts_lexize(dict any, token text) _text
+lo_oid(object oid) oid

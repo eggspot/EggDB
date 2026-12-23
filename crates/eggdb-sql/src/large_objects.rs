@@ -379,6 +379,14 @@ pub(crate) fn result_type(name: &str) -> Option<SqlType> {
     })
 }
 
+/// `lo_oid`, which gives the OID a value of the `lo` extension's type holds.
+pub(crate) fn declared_function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
+    match (name, values) {
+        ("lo_oid", [object]) => Some(Ok(object.clone())),
+        _ => None,
+    }
+}
+
 /// Runs a large object function with write access, as a statement is prepared.
 pub(crate) fn call(writer: &mut dyn KeyValueWrite, name: &str, values: &[Value]) -> SqlResult<Value> {
     let name = function_named(name).ok_or_else(|| SqlError::new(SqlState::UNDEFINED_FUNCTION, format!("function {name} does not exist")))?;

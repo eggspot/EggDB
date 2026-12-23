@@ -8,7 +8,7 @@ use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpListener};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const FAILURE_WINDOW: Duration = Duration::from_secs(60);
@@ -62,12 +62,18 @@ pub fn listen(address: SocketAddr, tls_configured: bool) -> Result<TcpListener, 
 #[derive(Debug, Default)]
 pub struct AuthenticationThrottle {
     recent_failures: Mutex<VecDeque<Instant>>,
+    least_delay_ms: AtomicU64,
 }
 
 impl AuthenticationThrottle {
     /// A throttle that has seen no failures.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Makes every failed login wait at least `delay`.
+    pub fn wait_at_least(&self, delay: Duration) {
+        self.least_delay_ms.store(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
     }
 
     /// Counts one more failed login and returns how long its connection waits before it answers.
@@ -90,6 +96,7 @@ impl AuthenticationThrottle {
         DELAY_PER_RECENT_FAILURE
             .saturating_mul(count)
             .min(LONGEST_FAILURE_DELAY)
+            .max(Duration::from_millis(self.least_delay_ms.load(Ordering::Relaxed)))
     }
 }
 

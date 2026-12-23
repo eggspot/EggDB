@@ -330,6 +330,14 @@ fn new_session<'s, S: KeyValueStore + 's>(
 const MYSQL_CLEAR_PASSWORD: &str = "mysql_clear_password";
 const PERFORM_FULL_AUTHENTICATION: [u8; 2] = [0x01, 0x04];
 
+fn failed_sign_in_delay<D: DatabaseDirectory>(directory: &D, database: &str) -> std::time::Duration {
+    directory
+        .matching_name(database)
+        .and_then(|name| directory.attach(&name))
+        .and_then(|attached| attached.begin_read().ok().map(|reader| eggdb_sql::failed_sign_in_delay(&reader)))
+        .unwrap_or_default()
+}
+
 fn stored_role_verifier<D: DatabaseDirectory>(
     directory: &D,
     database: &str,
@@ -393,6 +401,7 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
     };
     match &method {
         eggdb_auth::AuthMethod::ScramSha256 => {
+            shared.throttle.wait_at_least(failed_sign_in_delay(directory, database));
             let verifier = stored_role_verifier(directory, database, &response.user);
             authenticate_stored_role(wire, shared, response, verifier.as_ref(), None)
         }

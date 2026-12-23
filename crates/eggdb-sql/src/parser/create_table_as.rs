@@ -401,7 +401,7 @@ impl Parser<'_> {
     }
 }
 
-const INDEX_ACCESS_METHODS: [&str; 6] = ["btree", "hash", "gist", "gin", "spgist", "brin"];
+const INDEX_ACCESS_METHODS: [&str; 7] = ["btree", "hash", "gist", "gin", "spgist", "brin", "bloom"];
 const MAX_INT_OPTION: i64 = i32::MAX as i64;
 
 #[derive(Clone, Copy)]

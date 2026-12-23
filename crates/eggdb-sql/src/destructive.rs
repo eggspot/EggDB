@@ -398,6 +398,7 @@ pub(crate) fn classify(
         | Statement::Ignored { .. }
         | Statement::AlterSession(_)
         | Statement::Discard(_)
+        | Statement::Load(_)
         | Statement::Cursor(_)
         | Statement::CreateType(_)
         | Statement::CreateDomain(_)

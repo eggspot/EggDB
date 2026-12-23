@@ -1203,6 +1203,9 @@ impl Evaluator<'_> {
                 if let Some(result) = crate::cube::containment(contains, &left, &right) {
                     return result;
                 }
+                if let Some(result) = crate::seg::containment(contains, &left, &right) {
+                    return result;
+                }
                 if let Some(result) = crate::ranges::multiranges::containment(
                     operator == BinaryOperator::JsonContains,
                     &left,
@@ -1965,6 +1968,13 @@ impl Evaluator<'_> {
             return crate::transaction_ids::age(*xid);
         }
         if let Some(result) = crate::server_functions::scalar(name, &values) {
+            return result;
+        }
+        if let Some(result) = crate::server_functions::scalar_from_store(
+            name,
+            &values,
+            self.correlation.map(crate::subquery::Correlation::reader),
+        ) {
             return result;
         }
         if let Some(result) = self.datetime_function(name, &values) {

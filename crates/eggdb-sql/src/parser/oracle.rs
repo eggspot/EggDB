@@ -2216,6 +2216,7 @@ impl Parser<'_> {
                     arguments: vec![collection],
                     ordinality: false,
                     column_names: Vec::new(),
+                    column_types: Vec::new(),
                     position,
                 }))),
                 only: false,
@@ -2258,6 +2259,7 @@ impl Parser<'_> {
                 arguments,
                 ordinality: false,
                 column_names: Vec::new(),
+                column_types: Vec::new(),
                 position,
             }))),
             only: false,
@@ -2394,11 +2396,11 @@ impl Parser<'_> {
         }
         name.text = name.text.to_ascii_lowercase();
         if !creating {
-            return Ok(Statement::ForeignData(crate::foreign_tables::ForeignDataCommand::DropServer {
+            return Ok(Statement::ForeignData(Box::new(crate::foreign_tables::ForeignDataCommand::DropServer {
                 names: vec![name],
                 if_exists: false,
                 cascade: true,
-            }));
+            })));
         }
         let mut user = None;
         if self.take_word("connect") {
@@ -2416,12 +2418,12 @@ impl Parser<'_> {
         };
         let source = database_link_source(using, user.as_deref())?;
         self.at += 1;
-        Ok(Statement::ForeignData(crate::foreign_tables::ForeignDataCommand::CreateServer {
+        Ok(Statement::ForeignData(Box::new(crate::foreign_tables::ForeignDataCommand::CreateServer {
             name,
             wrapper: "oracle_dblink".to_owned(),
             options: vec![("source".to_owned(), source)],
             if_not_exists: false,
-        }))
+        })))
     }
 
     pub(super) fn database_link_table(&mut self, table: Name) -> SqlResult<Name> {

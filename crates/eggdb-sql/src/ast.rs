@@ -109,6 +109,8 @@ pub(crate) enum Statement {
     MultitableInsert(Box<MultitableInsert>),
     AlterSession(Vec<(String, String)>),
     Discard(DiscardTarget),
+    /// PostgreSQL's `LOAD`: a library by its name or its path.
+    Load(String),
     Prepared(PreparedCommand),
     Cursor(CursorCommand),
     With(Box<WithStatement>),
@@ -1928,6 +1930,8 @@ pub(crate) struct TableFunction {
     pub(crate) arguments: Vec<Expr>,
     pub(crate) ordinality: bool,
     pub(crate) column_names: Vec<Name>,
+    /// The types of `column_names`, when the caller gave them: `AS t(a int, b text)`.
+    pub(crate) column_types: Vec<SqlType>,
     pub(crate) position: usize,
 }
 

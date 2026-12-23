@@ -260,6 +260,10 @@ pub trait Lexer: Copy {
     fn words<'t>(self, text: &'t str) -> Vec<&'t str>;
     /// The lexeme `word` becomes, or `None` when it is dropped.
     fn lexeme(self, word: &str) -> Option<String>;
+    /// Every lexeme `word` stands for: more than one when a dictionary gives it synonyms.
+    fn alternatives(self, word: &str) -> Vec<String> {
+        self.lexeme(word).into_iter().collect()
+    }
     /// The lexemes of `words` in order, each with the index of the word it stands at; a
     /// phrase replaced as a whole puts its lexemes at the indexes from its first word on.
     fn lexemes(self, words: &[&str]) -> Vec<(usize, String)> {

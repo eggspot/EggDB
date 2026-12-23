@@ -89,6 +89,8 @@ impl StopWords {
 pub enum Recognition {
     /// The word becomes this lexeme.
     Lexeme(String),
+    /// The word stands for each of these lexemes, all at its place.
+    Several(Vec<String>),
     /// The word is a stop word and is dropped.
     Stop,
     /// The dictionary does not know the word; the next one in the mapping is asked.
@@ -138,6 +140,21 @@ pub enum Dictionary {
         /// The rules and the subdictionary normalizing them.
         thesaurus: Box<Thesaurus>,
     },
+    /// dict_int's `intdict_template`: a number cut to its first `longest` digits, or dropped
+    /// when it is longer.
+    Integer {
+        /// The most digits a number keeps.
+        longest: usize,
+        /// Whether a longer number is a stop word instead of being cut.
+        rejects_long: bool,
+        /// Whether a leading sign is dropped.
+        drops_sign: bool,
+    },
+    /// dict_xsyn's `xsyn_template`: a listed word stands for its synonyms.
+    ExtendedSynonym {
+        /// What each word (lower case) stands for.
+        synonyms: BTreeMap<String, Vec<String>>,
+    },
     /// The `unaccent` template, a filtering dictionary: the word without its accents goes on
     /// to the next dictionary.
     Unaccent,
@@ -182,6 +199,20 @@ impl Dictionary {
                 }
             }
             Self::Thesaurus { thesaurus } => thesaurus.recognize(word),
+            Self::Integer { longest, rejects_long, drops_sign } => {
+                let digits = if *drops_sign { word.trim_start_matches(['+', '-']) } else { word };
+                if digits.chars().count() <= *longest {
+                    Recognition::Lexeme(digits.to_owned())
+                } else if *rejects_long {
+                    Recognition::Stop
+                } else {
+                    Recognition::Lexeme(digits.chars().take(*longest).collect())
+                }
+            }
+            Self::ExtendedSynonym { synonyms } => match synonyms.get(&lower) {
+                Some(lexemes) => Recognition::Several(lexemes.clone()),
+                None => Recognition::Unknown,
+            },
             Self::Unaccent => Recognition::Filtered(eggdb_text::unaccent(word)),
         }
     }
@@ -208,6 +239,36 @@ pub fn synonym_list(text: &str, case_sensitive: bool) -> BTreeMap<String, String
             Some((word, synonym.to_owned()))
         })
         .collect()
+}
+
+/// What each word of an extended synonym list stands for, the list written as dict_xsyn's
+/// `.rules` files are: a word and its synonyms on each line, `#` before a comment.
+pub fn extended_synonyms(
+    rules: &str,
+    matches_word: bool,
+    matches_synonyms: bool,
+    keeps_word: bool,
+    keeps_synonyms: bool,
+) -> BTreeMap<String, Vec<String>> {
+    let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in rules.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let words: Vec<String> = line.split_whitespace().map(str::to_lowercase).collect();
+        let Some((word, synonyms)) = words.split_first() else {
+            continue;
+        };
+        let kept: Vec<String> = keeps_word
+            .then_some(word)
+            .into_iter()
+            .chain(synonyms.iter().filter(|_| keeps_synonyms))
+            .cloned()
+            .collect();
+        let matched = matches_word.then_some(word).into_iter().chain(synonyms.iter().filter(|_| matches_synonyms));
+        for key in matched {
+            found.entry(key.clone()).or_insert_with(|| kept.clone());
+        }
+    }
+    found
 }
 
 /// A text search configuration built from dictionaries, as `CREATE TEXT SEARCH
@@ -269,13 +330,20 @@ impl Lexer for &Analyzer {
     }
 
     fn lexeme(self, word: &str) -> Option<String> {
-        let dictionaries = self.mappings.get(token_type_of(word))?;
+        self.alternatives(word).into_iter().next()
+    }
+
+    fn alternatives(self, word: &str) -> Vec<String> {
+        let Some(dictionaries) = self.mappings.get(token_type_of(word)) else {
+            return Vec::new();
+        };
         let mut current = word.to_owned();
         let mut filtered = false;
         for dictionary in dictionaries {
             match dictionary.recognize(&current) {
-                Recognition::Lexeme(lexeme) => return Some(lexeme),
-                Recognition::Stop => return None,
+                Recognition::Lexeme(lexeme) => return vec![lexeme],
+                Recognition::Several(lexemes) => return lexemes,
+                Recognition::Stop => return Vec::new(),
                 Recognition::Unknown => {}
                 Recognition::Filtered(changed) => {
                     current = changed;
@@ -283,7 +351,7 @@ impl Lexer for &Analyzer {
                 }
             }
         }
-        filtered.then(|| current.to_lowercase())
+        filtered.then(|| current.to_lowercase()).into_iter().collect()
     }
 
     fn lexemes(self, words: &[&str]) -> Vec<(usize, String)> {
@@ -301,9 +369,7 @@ impl Lexer for &Analyzer {
                     index += covered.max(1);
                 }
                 None => {
-                    if let Some(lexeme) = self.lexeme(words[index]) {
-                        found.push((index, lexeme));
-                    }
+                    found.extend(self.alternatives(words[index]).into_iter().map(|lexeme| (index, lexeme)));
                     index += 1;
                 }
             }

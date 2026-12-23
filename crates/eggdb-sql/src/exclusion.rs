@@ -49,7 +49,7 @@ pub(crate) fn check_part(operator: &str, method: IndexMethod, sql_type: SqlType,
         .with_detail("The exclusion operator must be related to the index operator class for the constraint.")
         .at(position));
     }
-    if matches!(method, IndexMethod::Gin | IndexMethod::Brin) {
+    if matches!(method, IndexMethod::Gin | IndexMethod::Brin | IndexMethod::Bloom) {
         return Err(SqlError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("access method \"{}\" does not support exclusion constraints", method.name()),

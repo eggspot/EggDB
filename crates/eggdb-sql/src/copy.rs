@@ -3,7 +3,7 @@ mod dialect_encodings;
 mod encodings;
 mod multi_byte;
 mod single_byte;
-mod format;
+pub(crate) mod format;
 
 pub use encodings::ClientEncoding;
 pub use dialect_encodings::MySqlCharacterSet;
@@ -375,6 +375,38 @@ fn refuse_binary_type(column: &str, sql_type: SqlType) -> SqlError {
 fn transcoding(options: &CopyOptions) -> Option<CopyEncoding> {
     (options.format != CopyFormat::Binary && options.encoding != CopyEncoding::Utf8)
         .then_some(options.encoding)
+}
+
+/// `channel` with its data in UTF-8, whatever encoding `options` name.
+pub(crate) fn transcoded_channel<'c>(channel: &'c mut dyn CopyChannel, options: &CopyOptions) -> Box<dyn CopyChannel + 'c> {
+    match transcoding(options) {
+        Some(encoding) => Box::new(Transcoded::new(channel, encoding)),
+        None => Box::new(Untouched(channel)),
+    }
+}
+
+struct Untouched<'c>(&'c mut dyn CopyChannel);
+
+impl CopyChannel for Untouched<'_> {
+    fn start_copy_in(&mut self, start: &CopyStart) -> SqlResult<()> {
+        self.0.start_copy_in(start)
+    }
+
+    fn read_copy_data(&mut self, data: &mut Vec<u8>) -> SqlResult<bool> {
+        self.0.read_copy_data(data)
+    }
+
+    fn start_copy_out(&mut self, start: &CopyStart) -> SqlResult<()> {
+        self.0.start_copy_out(start)
+    }
+
+    fn write_copy_data(&mut self, data: &[u8]) -> SqlResult<()> {
+        self.0.write_copy_data(data)
+    }
+
+    fn finish_copy_out(&mut self) -> SqlResult<()> {
+        self.0.finish_copy_out()
+    }
 }
 
 fn text_value(bytes: &[u8], column: &Column) -> SqlResult<Value> {

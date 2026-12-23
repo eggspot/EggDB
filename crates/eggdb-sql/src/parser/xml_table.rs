@@ -26,7 +26,7 @@ impl Parser<'_> {
         self.is_word("xmltable") && self.peek_kind_at(1) == &TokenKind::LeftParen
     }
 
-    fn string_literal(&mut self) -> SqlResult<String> {
+    pub(super) fn string_literal(&mut self) -> SqlResult<String> {
         let TokenKind::String(text) = self.peek_kind() else {
             return Err(self.unexpected());
         };
@@ -116,6 +116,7 @@ impl Parser<'_> {
                 arguments,
                 ordinality: false,
                 column_names: names,
+                column_types: Vec::new(),
                 position,
             }))),
             only: false,

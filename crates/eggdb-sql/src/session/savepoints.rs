@@ -92,6 +92,7 @@ impl UndoEntry {
 struct Mark {
     name: String,
     undo_at: usize,
+    remote_mark: u64,
     settings: Option<SavedSettings>,
     deferral: DeferralModes,
     deferred_count: usize,
@@ -545,6 +546,7 @@ impl Session<'_> {
         self.savepoints.marks.push(Mark {
             name: name.text.clone(),
             undo_at,
+            remote_mark: self.settings.transaction.remotes().mark(),
             settings,
             deferral: self.deferred.modes.clone(),
             deferred_count: self.deferred.pending.len(),
@@ -568,6 +570,7 @@ impl Session<'_> {
             return Err(missing(name, self.dialect));
         };
         let undo_at = mark.undo_at;
+        self.settings.transaction.remotes().undo_to(mark.remote_mark);
         if let Some(saved) = mark.settings.clone() {
             let settings = std::sync::Arc::make_mut(&mut self.settings);
             self.transaction_settings.restore(settings, saved);

@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod body;
+mod built_in;
 mod errors;
 mod functions;
 mod oracle;

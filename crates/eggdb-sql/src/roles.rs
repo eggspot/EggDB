@@ -612,7 +612,56 @@ fn missing_role(name: &str) -> SqlError {
     )
 }
 
-fn apply_options(role: &mut StoredRole, options: &RoleOptions) -> SqlResult<()> {
+/// What passwordcheck asks of a new password, when a preload library setting names it.
+fn check_password(settings: &Settings, role: &str, password: &str) -> SqlResult<()> {
+    let is_loaded = ["shared_preload_libraries", "session_preload_libraries", "local_preload_libraries"].iter().any(|list| {
+        settings.replaced_value(list).is_some_and(|names| {
+            names
+                .split(',')
+                .any(|name| name.trim().trim_matches('"').rsplit('/').next() == Some("passwordcheck"))
+        })
+    });
+    if !is_loaded {
+        return Ok(());
+    }
+    let refused = |message: &str| Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, message));
+    if password.starts_with("SCRAM-SHA-256$") {
+        let is_role_name = eggdb_auth::scram::ScramVerifier::from_stored(password)
+            .is_some_and(|verifier| verifier.matches_password(role.as_bytes()));
+        return if is_role_name { refused("password must not equal user name") } else { Ok(()) };
+    }
+    let least = settings
+        .replaced_value("passwordcheck.min_password_length")
+        .and_then(|text| text.parse().ok())
+        .unwrap_or(LEAST_CHECKED_PASSWORD);
+    if password.chars().count() < least {
+        return refused("password is too short");
+    }
+    if password.contains(role) {
+        return refused("password must not contain user name");
+    }
+    let has_letter = password.chars().any(char::is_alphabetic);
+    let has_other = password.chars().any(|character| !character.is_alphabetic());
+    if !has_letter || !has_other {
+        return refused("password must contain both letters and nonletters");
+    }
+    Ok(())
+}
+
+/// The least time a failed sign-in waits before it is answered: `auth_delay.milliseconds`, as
+/// `ALTER SYSTEM` set it.
+pub fn failed_sign_in_delay(reader: &dyn KeyValueRead) -> std::time::Duration {
+    let millis = role_settings::server_settings(reader)
+        .ok()
+        .and_then(|settings| settings.into_iter().find(|(name, _)| name == "auth_delay.milliseconds"))
+        .and_then(|(_, value)| crate::session::milliseconds_setting(&value))
+        .unwrap_or(0);
+    std::time::Duration::from_millis(millis.unsigned_abs())
+}
+
+const LEAST_CHECKED_PASSWORD: usize = 8;
+
+fn apply_options(settings: &Settings, role: &mut StoredRole, options: &RoleOptions) -> SqlResult<()> {
     if let Some(login) = options.login {
         role.login = login;
     }
@@ -626,6 +675,9 @@ fn apply_options(role: &mut StoredRole, options: &RoleOptions) -> SqlResult<()> 
         role.bypass_row_security = bypass;
     }
     if let Some(password) = &options.password {
+        if let Some(password) = password {
+            check_password(settings, &role.name, password)?;
+        }
         role.scram_verifier = password.as_deref().map(scram_verifier_text).transpose()?;
     }
     Ok(())
@@ -731,7 +783,7 @@ pub(crate) fn run(
                 scram_verifier: None,
                 member_of: Vec::new(),
             };
-            apply_options(&mut role, options)?;
+            apply_options(settings, &mut role, options)?;
             for parent in &options.member_of {
                 if stored_role(writer, parent)?.is_none() {
                     return Err(missing_role(parent));
@@ -746,7 +798,7 @@ pub(crate) fn run(
         RoleStatement::Alter { name, options } => {
             let mut role = stored_role(writer, &name.text)?
                 .ok_or_else(|| missing_role(&name.text).at(name.position))?;
-            apply_options(&mut role, options)?;
+            apply_options(settings, &mut role, options)?;
             writer.put(&role_key(&role.name), &encode_role(&role))?;
             change_role_limits(writer, &role.name, options.limits)?;
         }

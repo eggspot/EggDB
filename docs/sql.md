@@ -3800,8 +3800,11 @@ files on the server, which EggDB never does: they answer `42501`, and the client
 
 `CREATE EXTENSION` accepts PostgreSQL's contrib extensions `pgcrypto`, `"uuid-ossp"`,
 `unaccent`, `fuzzystrmatch`, `pg_trgm`, `tsm_system_rows`, `tsm_system_time`, `ltree`,
-`intarray`, `isn`, `cube`, `earthdistance`, `amcheck`, `pageinspect`, `pg_prewarm` and
-`pg_buffercache`; their functions and types are built in and work with or without it. Arrays of
+`intarray`, `isn`, `cube`, `earthdistance`, `seg`, `lo`, `tablefunc`, `intagg`, `dict_int`,
+`dict_xsyn`, `btree_gin`, `btree_gist`, `bloom`, `autoinc`, `insert_username`, `moddatetime`,
+`refint`, `tcn`, `xml2`, `sslinfo`, `amcheck`, `pageinspect`, `pg_prewarm`, `pg_buffercache`,
+`pgstattuple`, `pgrowlocks`, `pg_freespacemap`, `pg_visibility`, `pg_walinspect`, `dblink`,
+`postgres_fdw` and `file_fdw`; their functions and types are built in and work with or without it. Arrays of
 their types, such as `ltree[]`, work like other arrays.
 
 - **pgcrypto**: `digest(data, type)` and `hmac(data, key, type)` for `md5`, `sha1`, `sha224`,
@@ -3847,6 +3850,52 @@ their types, such as `ltree[]`, work like other arrays.
   `&&`, `@>`, `<@`, `->`, `~>`, `<->`, `<#>` and `<=>`; and `earth()`, `ll_to_earth`, `latitude`,
   `longitude`, `earth_distance`, `earth_box`, `sec_to_gc`, `gc_to_sec` and `point <@> point`
   (statute miles).
+- **seg**: `seg` values `x`, `x .. y`, `x ..`, `.. y` and `x(+-)d`, whose ends keep up to six
+  significant digits and a mark `~`, `<` or `>`; `&&`, `@>`, `<@`, `<<`, `>>`, `&<`, `&>`,
+  `seg_size`, `seg_lower`, `seg_upper`, `seg_center`, `seg_union`, `seg_inter` and `seg_cmp`.
+- **tablefunc**: `crosstab(query)`, `crosstab2` to `crosstab4`, `crosstab(query, categories)`,
+  `connectby(...)` and `normal_rand(count, mean, deviation)`. A function whose columns depend on
+  its arguments takes them from the call: `FROM crosstab('...') AS c(hen text, jan int, feb int)`.
+- **intagg**: `int_array_aggregate(int)` and `int_array_enum(int[])`.
+- **lo**: the type `lo`, `lo_oid(lo)` and the trigger function `lo_manage(column)`, which unlinks
+  the large object a changed or deleted row named.
+- **dict_int** and **dict_xsyn**: the text search templates `intdict_template` (`MAXLEN`,
+  `REJECTLONG`, `ABSVAL`) and `xsyn_template` (`MATCHORIG`, `MATCHSYNONYMS`, `KEEPORIG`,
+  `KEEPSYNONYMS`). A synonym list goes in the option `RULELIST`, a word and its synonyms per line,
+  since EggDB reads no files of the server's own; `RULES = 'xsyn_sample'` is the manual's example.
+  `ts_lexize(dictionary, word)` shows what a dictionary makes of a word.
+- **btree_gin**, **btree_gist** and **bloom**: `USING gin`, `gist`, `spgist`, `brin` or `bloom`
+  over columns with an order keeps one ordered entry per row, so equality and ranges use the index
+  as they use a B-tree. Bloom's `length` and `col1` to `col32` are accepted; the index is exact, so
+  they change nothing.
+- **autoinc**, **insert_username**, **moddatetime**, **refint** and **tcn**: their trigger
+  functions, next to PostgreSQL's own `suppress_redundant_updates_trigger`,
+  `tsvector_update_trigger` and `tsvector_update_trigger_column`.
+- **xml2**: `xml_valid`, `xpath_string`, `xpath_number`, `xpath_bool`, `xpath_nodeset`,
+  `xpath_list`, `xpath_table` and `xslt_process(document, stylesheet [, parameters])` with XSLT
+  1.0. A stylesheet reads nothing outside itself: `xsl:import`, `xsl:include` and `document()`
+  are refused.
+- **sslinfo**: `ssl_is_used`, `ssl_version`, `ssl_cipher`, `ssl_client_cert_present`,
+  `ssl_client_serial`, `ssl_client_dn`, `ssl_issuer_dn`, `ssl_client_dn_field`,
+  `ssl_issuer_field` and `ssl_extension_info` about the session's own connection.
+- **pgstattuple**, **pg_freespacemap** and **pg_visibility**: how full a table's or index's pages
+  are. Every relation lives in one B-tree, so the first and last page of a relation can also hold
+  rows of its neighbours, and block numbers count the relation's own pages.
+- **pgrowlocks**: `pgrowlocks(table)`, the rows other transactions have locked.
+- **pg_walinspect**: `pg_get_wal_record_info`, `pg_get_wal_records_info`,
+  `pg_get_wal_block_info` and `pg_get_wal_stats` over the changes EggDB's log keeps for
+  replication.
+- **dblink**, **postgres_fdw** and **file_fdw**: see "Foreign tables".
+
+Three modules PostgreSQL loads as libraries are settings here. `auto_explain.log_min_duration`
+(milliseconds, or -1) makes the server log the plan of every slower statement, in
+`auto_explain.log_format`, for the share of statements in `auto_explain.sample_rate`; the plan is
+the planner's and has no measured times. `ALTER SYSTEM SET session_preload_libraries =
+'passwordcheck'` refuses new passwords shorter than `passwordcheck.min_password_length` (8),
+without both letters and other characters, or holding the role's name.
+`ALTER SYSTEM SET auth_delay.milliseconds` makes every failed sign-in wait at least that long.
+`LOAD` accepts the libraries EggDB has and changes nothing.
+
 - **amcheck**: `bt_index_check(index)` and `bt_index_parent_check(index)` verify every index
   entry against its row and every unique index against duplicates, and fail with the damage
   they find. `verify_heapam(table)` reads every row and lists the ones that do not decode, hold a
@@ -4933,6 +4982,48 @@ Passwords can be kept per source in the file `EGGDB_FOREIGN_PASSFILE` names, in 
 (`host:port:database:user:password`, `*` matching anything, `\:` and `\\` escaping), for PostgreSQL and SQL Server
 sources alike; the first matching line wins, before `PGPASSWORD` or `SQLCMDPASSWORD`. `EGGDB_FOREIGN_ROW_LIMIT` stops a
 call that reads more rows and `EGGDB_FOREIGN_TIMEOUT_SECONDS` one that reads for longer (both `HV000`).
+
+## Foreign tables
+
+`CREATE SERVER` names a source and `CREATE FOREIGN TABLE` gives a table there a name and columns
+here. The wrappers are `postgres_fdw` (another EggDB or PostgreSQL server) and `file_fdw` (files on
+the server); every source must be allowed in `EGGDB_FOREIGN_SOURCES` first:
+
+```sql
+CREATE SERVER sales FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host '10.0.0.7', dbname 'sales');
+CREATE USER MAPPING FOR analyst SERVER sales OPTIONS (user 'reports');
+CREATE FOREIGN TABLE orders (id bigint OPTIONS (key 'true'), total numeric OPTIONS (column_name 'amount'))
+    SERVER sales OPTIONS (schema_name 'public', table_name 'orders');
+IMPORT FOREIGN SCHEMA public LIMIT TO (customers) FROM SERVER sales INTO public;
+UPDATE orders SET total = 0 WHERE id = 7;
+```
+
+- **Who connects.** `CREATE`, `ALTER` and `DROP USER MAPPING` say as which user a role connects,
+  `PUBLIC` for everyone without a mapping of their own. A password in a mapping is refused, because
+  the catalog would keep it: put it in the file `EGGDB_FOREIGN_PASSFILE` names.
+- **Changing them.** `ALTER SERVER`, `ALTER FOREIGN DATA WRAPPER` and `ALTER FOREIGN TABLE` take
+  `OPTIONS (ADD | SET | DROP ...)`, owners, new names, and a table's columns. `pg_foreign_server`,
+  `pg_foreign_table`, `pg_user_mappings` and `information_schema`'s foreign views show all of it.
+- **Writes.** `INSERT`, `UPDATE`, `DELETE`, `COPY` and `TRUNCATE` change a `postgres_fdw` table on
+  its server, unless the server or table has `updatable 'false'` or `truncatable 'false'`. All
+  writes of a transaction run in one transaction there, which commits or rolls back with the local
+  one, savepoints included; once it has written, a transaction reads that server through the same
+  connection. The two commits are separate steps, so a crash between them can keep the remote one
+  only. An `INSERT` sends every column, so a remote default is not used. A row is found again by
+  the columns marked `key`, or by all of them.
+- **Connections** stay open for the session (`keep_connections 'false'` closes them after each
+  transaction); `postgres_fdw_get_connections()`, `postgres_fdw_disconnect(server)` and
+  `postgres_fdw_disconnect_all()` list and close them.
+- **Files.** A `file_fdw` table takes `filename` and `COPY`'s options (`format`, `header`,
+  `delimiter`, `quote`, `escape`, `null`, `encoding`, `force_not_null`, `force_null`, `on_error`,
+  `reject_limit`). `program` is refused: EggDB runs no commands.
+
+`dblink(connection, query)` asks another server one query without a foreign table, and
+`dblink_connect`, `dblink_exec`, `dblink_open`, `dblink_fetch`, `dblink_close`,
+`dblink_send_query`, `dblink_get_result`, `dblink_is_busy`, `dblink_cancel_query`,
+`dblink_get_notify` and the `dblink_build_sql_*` functions work as in PostgreSQL. A connection is a
+connection string, a `postgresql://` URL or a foreign server's name, under the same allow-list. What
+`dblink_exec` changes commits there at once, whatever the local transaction does later.
 
 ## Scheduled copies (eggdb_etl)
 

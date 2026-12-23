@@ -353,6 +353,30 @@ pub struct PgClient {
     options: ConnectOptions,
     backend_key: Option<(i32, Vec<u8>)>,
     ready_status: u8,
+    notifications: Vec<Notification>,
+}
+
+/// A `NOTIFY` the server sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notification {
+    /// The channel.
+    pub channel: String,
+    /// The process id of the backend that sent it.
+    pub process_id: i32,
+    /// Its payload.
+    pub payload: String,
+}
+
+const MOST_KEPT_NOTIFICATIONS: usize = 10_000;
+
+fn notification(body: &[u8]) -> Option<Notification> {
+    let (process_id, rest) = body.split_first_chunk::<4>()?;
+    let mut texts = rest.split(|byte| *byte == 0).map(|text| String::from_utf8_lossy(text).into_owned());
+    Some(Notification {
+        process_id: i32::from_be_bytes(*process_id),
+        channel: texts.next()?,
+        payload: texts.next()?,
+    })
 }
 
 impl std::fmt::Debug for PgClient {
@@ -433,6 +457,7 @@ impl PgClient {
                 ..options.clone()
             },
             backend_key: None,
+            notifications: Vec::new(),
             ready_status: b'I',
         };
         if let Transport::Tls(stream) = &client.transport {
@@ -533,6 +558,28 @@ impl PgClient {
 
     /// The next backend message's tag and body. A timeout keeps what was read so far.
     pub fn read_message(&mut self) -> Result<(u8, Vec<u8>), ClientError> {
+        loop {
+            let (tag, body) = self.next_message()?;
+            if tag != b'A' {
+                return Ok((tag, body));
+            }
+            if self.notifications.len() < MOST_KEPT_NOTIFICATIONS {
+                self.notifications.extend(notification(&body));
+            }
+        }
+    }
+
+    /// Takes the notifications the server has sent among its answers so far.
+    pub fn take_notifications(&mut self) -> Vec<Notification> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    /// The process id of the server's backend, when it told one.
+    pub fn backend_process_id(&self) -> Option<i32> {
+        self.backend_key.as_ref().map(|(process_id, _)| *process_id)
+    }
+
+    fn next_message(&mut self) -> Result<(u8, Vec<u8>), ClientError> {
         self.fill(5)?;
         let length = u32::from_be_bytes([
             self.incoming[1],

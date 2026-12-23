@@ -197,7 +197,7 @@ impl CatalogType {
 
 pub(crate) fn cast_type_named(word: &str) -> Option<SqlType> {
     Some(match word {
-        "oid" => SqlType::Catalog(CatalogType::Oid),
+        "oid" | "lo" => SqlType::Catalog(CatalogType::Oid),
         "name" => SqlType::Catalog(CatalogType::Name),
         "pg_node_tree" => SqlType::Catalog(CatalogType::NodeTree),
         "xid" => SqlType::Catalog(CatalogType::Xid),

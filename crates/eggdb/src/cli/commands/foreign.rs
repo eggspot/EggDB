@@ -134,6 +134,9 @@ pub(super) fn allow_from_environment() {
     }
     let prefixes: Vec<String> = entries.iter().map(|entry| entry.prefix.clone()).collect();
     let limits = Limits::from_environment();
+    let entries = std::sync::Arc::new(entries);
+    let connectable = std::sync::Arc::clone(&entries);
+    eggdb_sql::set_remote_connector(Box::new(move |request| connect(&connectable, request)));
     eggdb_sql::set_foreign_source(Box::new(move |request, row| {
         if let Some(role) = request.role
             && !role_may_read(&entries, role, request.source)
@@ -144,6 +147,89 @@ pub(super) fn allow_from_environment() {
             .read(&prefixes, request.source, request.query, row)
             .map_err(eggdb_sql::ForeignFailure::Failed)
     }));
+}
+
+/// A connection `dblink` and writable foreign tables keep, over EggDB's PostgreSQL client.
+struct PostgresConnection {
+    client: eggdb_pgwire::client::PgClient,
+}
+
+fn remote_failure(error: eggdb_pgwire::client::ClientError) -> eggdb_sql::RemoteFailure {
+    match error {
+        eggdb_pgwire::client::ClientError::Server { code, message } => eggdb_sql::RemoteFailure::Server { code, message },
+        other => eggdb_sql::RemoteFailure::Lost(other.to_string()),
+    }
+}
+
+impl eggdb_sql::RemoteConnection for PostgresConnection {
+    fn run(&mut self, sql: &str) -> Result<Vec<eggdb_sql::RemoteResult>, eggdb_sql::RemoteFailure> {
+        let results = self.client.simple_query(sql).map_err(remote_failure)?;
+        Ok(results.into_iter().map(remote_result).collect())
+    }
+
+    fn canceller(&self) -> Option<eggdb_sql::RemoteCanceller> {
+        let request = self.client.cancel_request()?;
+        Some(Box::new(move || request.send().map_err(|error| error.to_string())))
+    }
+
+    fn notifications(&mut self) -> Vec<eggdb_sql::RemoteNotification> {
+        self.client
+            .take_notifications()
+            .into_iter()
+            .map(|sent| eggdb_sql::RemoteNotification {
+                channel: sent.channel,
+                process_id: sent.process_id,
+                payload: sent.payload,
+            })
+            .collect()
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.client.ready_status() != b'I'
+    }
+
+    fn backend_pid(&self) -> Option<i32> {
+        self.client.backend_process_id()
+    }
+}
+
+fn remote_result(rows: eggdb_pgwire::client::QueryRows) -> eggdb_sql::RemoteResult {
+    eggdb_sql::RemoteResult {
+        columns: rows.columns,
+        column_types: rows.column_types,
+        rows: rows.rows,
+        tag: rows.tag,
+    }
+}
+
+fn connect(
+    entries: &[Entry],
+    request: &eggdb_sql::RemoteRequest<'_>,
+) -> Result<Box<dyn eggdb_sql::RemoteConnection>, eggdb_sql::RemoteFailure> {
+    let refused = || eggdb_sql::RemoteFailure::Denied(shown_source(request.source));
+    let is_allowed = is_postgresql(request.source)
+        && match request.role {
+            Some(role) => role_may_read(entries, role, request.source),
+            None => entries.iter().any(|entry| allows(&entry.prefix, request.source)),
+        };
+    if !is_allowed {
+        return Err(refused());
+    }
+    let mut options =
+        eggdb_pgwire::client::parse_postgres_url(request.source).map_err(eggdb_sql::RemoteFailure::Lost)?;
+    if let Some(password) = request.password {
+        options.password = Some(password.to_owned());
+    }
+    if options.password.is_none() {
+        options.password = configured_password(&options);
+    }
+    let client = eggdb_pgwire::client::PgClient::connect(&options).map_err(remote_failure)?;
+    Ok(Box::new(PostgresConnection { client }))
+}
+
+fn configured_password(options: &eggdb_pgwire::client::ConnectOptions) -> Option<String> {
+    password_from_file(&options.host, options.port, &options.database, &options.user)
+        .or_else(|| std::env::var("PGPASSWORD").ok())
 }
 
 fn role_may_read(entries: &[Entry], role: &str, source: &str) -> bool {
@@ -242,8 +328,7 @@ fn read_postgresql(
 ) -> Result<(), String> {
     let mut options = eggdb_pgwire::client::parse_postgres_url(url)?;
     if options.password.is_none() {
-        options.password = password_from_file(&options.host, options.port, &options.database, &options.user)
-            .or_else(|| std::env::var("PGPASSWORD").ok());
+        options.password = configured_password(&options);
     }
     let mut client =
         eggdb_pgwire::client::PgClient::connect(&options).map_err(|error| error.to_string())?;
@@ -257,17 +342,7 @@ fn read_postgresql(
     else {
         return Ok(());
     };
-    for values in &answer.rows {
-        row(object(
-            &answer.columns,
-            values.iter().map(|value| {
-                value
-                    .as_deref()
-                    .map_or_else(|| "null".to_owned(), json_string)
-            }),
-        ))?;
-    }
-    Ok(())
+    eggdb_sql::rows_as_objects(&remote_result(answer)).into_iter().try_for_each(row)
 }
 
 fn read_sql_server(
@@ -512,6 +587,16 @@ fn read(
     }
     if is_object(source) && (source.ends_with(".csv") || source.ends_with(".parquet")) {
         return read_object(source, query, row);
+    }
+    if file_path(source).is_some() && query.trim_start().starts_with('{') {
+        let checked = prefixes
+            .iter()
+            .find_map(|allowed| allowed_file(allowed, source))
+            .ok_or_else(|| format!("{} is not among the sources {VARIABLE} allows", shown_source(source)))?;
+        let mut file = std::io::BufReader::new(
+            std::fs::File::open(&checked).map_err(|error| format!("cannot read {}: {error}", checked.display()))?,
+        );
+        return eggdb_sql::read_delimited_rows(&mut file, query, row);
     }
     if let Some(path) = file_path(source)
         && path.ends_with(".csv")

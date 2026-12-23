@@ -67,6 +67,7 @@ impl Thesaurus {
         }
         match subdictionary.recognize(word) {
             Recognition::Lexeme(lexeme) | Recognition::Filtered(lexeme) => Ok(Some(lexeme)),
+            Recognition::Several(lexemes) => Ok(lexemes.into_iter().next()),
             Recognition::Stop => Err(rule_error("sample", word, "is a stop word; use \"?\" to stand for one", rule)),
             Recognition::Unknown => Err(rule_error("sample", word, "isn't recognized by subdictionary", rule)),
         }
@@ -78,6 +79,7 @@ impl Thesaurus {
         }
         match subdictionary.recognize(word) {
             Recognition::Lexeme(lexeme) | Recognition::Filtered(lexeme) => Ok(Some(lexeme)),
+            Recognition::Several(lexemes) => Ok(lexemes.into_iter().next()),
             Recognition::Stop => Ok(None),
             Recognition::Unknown => Err(rule_error("substitute", word, "isn't recognized by subdictionary", rule)),
         }
@@ -98,6 +100,7 @@ impl Thesaurus {
             }
             let matches = rule.sample.iter().zip(&normalized).all(|(wanted, found)| match (wanted, found) {
                 (Some(lexeme), Recognition::Lexeme(seen)) => lexeme == seen,
+                (Some(lexeme), Recognition::Several(seen)) => seen.contains(lexeme),
                 (None, Recognition::Stop) => true,
                 _ => false,
             });

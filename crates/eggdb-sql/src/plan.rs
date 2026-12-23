@@ -998,7 +998,7 @@ fn plan_over(
         ));
     }
     for (position, index) in table.indexes.iter().enumerate() {
-        if index.building || !index.method.is_searched() || index.is_exclusion() {
+        if index.building || !index.answers_lookups(table) || index.is_exclusion() {
             continue;
         }
         let columns: Vec<KeyColumn> = index

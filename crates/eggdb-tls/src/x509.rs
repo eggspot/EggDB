@@ -86,7 +86,7 @@ pub enum SubjectAlternativeName {
 
 /// The basic constraints extension: whether the key may sign certificates and how many
 /// intermediate certificates may follow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BasicConstraints {
     /// Whether the certificate belongs to a certificate authority.
     pub certificate_authority: bool,
@@ -121,12 +121,66 @@ impl KeyUsage {
 pub struct DistinguishedName {
     encoded: Vec<u8>,
     common_names: Vec<String>,
+    attributes: Vec<(String, String)>,
+}
+
+/// The short name of a name attribute, or its object identifier's digits.
+fn attribute_label(identifier: &[u8]) -> String {
+    match identifier {
+        [0x55, 0x04, 0x03] => "CN".to_owned(),
+        [0x55, 0x04, 0x04] => "SN".to_owned(),
+        [0x55, 0x04, 0x05] => "serialNumber".to_owned(),
+        [0x55, 0x04, 0x06] => "C".to_owned(),
+        [0x55, 0x04, 0x07] => "L".to_owned(),
+        [0x55, 0x04, 0x08] => "ST".to_owned(),
+        [0x55, 0x04, 0x09] => "street".to_owned(),
+        [0x55, 0x04, 0x0a] => "O".to_owned(),
+        [0x55, 0x04, 0x0b] => "OU".to_owned(),
+        [0x55, 0x04, 0x0c] => "title".to_owned(),
+        [0x55, 0x04, 0x2a] => "GN".to_owned(),
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x01] => "emailAddress".to_owned(),
+        [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x01] => "UID".to_owned(),
+        [0x09, 0x92, 0x26, 0x89, 0x93, 0xf2, 0x2c, 0x64, 0x01, 0x19] => "DC".to_owned(),
+        other => dotted_identifier(other),
+    }
+}
+
+/// An object identifier as its numbers with dots between them.
+fn dotted_identifier(identifier: &[u8]) -> String {
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut number: u64 = 0;
+    for byte in identifier {
+        number = number.saturating_mul(128).saturating_add(u64::from(byte & 0x7f));
+        if byte & 0x80 == 0 {
+            if numbers.is_empty() {
+                let first = (number / 40).min(2);
+                numbers.push(first);
+                numbers.push(number - first * 40);
+            } else {
+                numbers.push(number);
+            }
+            number = 0;
+        }
+    }
+    numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(".")
+}
+
+/// An extension of a certificate, written for people.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribedExtension {
+    /// Its short name, or its object identifier's digits.
+    pub name: String,
+    /// What it says; the bytes in hexadecimal for an extension this crate does not read.
+    pub value: String,
+    /// Whether a reader that does not know it must refuse the certificate.
+    pub critical: bool,
 }
 
 impl DistinguishedName {
     fn parse(element: DerElement<'_>) -> Result<Self, CertificateError> {
         let mut relative_names = DerReader::new(element.contents);
         let mut common_names = Vec::new();
+        let mut attributes_read = Vec::new();
         while !relative_names.is_empty() {
             let mut attributes = relative_names.read_constructed(tag::SET)?;
             if attributes.is_empty() {
@@ -137,6 +191,9 @@ impl DistinguishedName {
                 let attribute_type = attribute.read_object_identifier()?;
                 let value = attribute.read_element()?;
                 attribute.finish()?;
+                if let Some(text) = decode_directory_string(value.tag, value.contents) {
+                    attributes_read.push((attribute_label(attribute_type), text));
+                }
                 if attribute_type == oid::COMMON_NAME {
                     let text = decode_directory_string(value.tag, value.contents)
                         .ok_or(CertificateError::Name)?;
@@ -147,12 +204,18 @@ impl DistinguishedName {
         Ok(Self {
             encoded: element.encoded.to_vec(),
             common_names,
+            attributes: attributes_read,
         })
     }
 
     /// The name's DER encoding.
     pub fn encoded(&self) -> &[u8] {
         &self.encoded
+    }
+
+    /// The whole name on one line, `/C=VN/O=Farm/CN=ada`, in the order the certificate has.
+    pub fn one_line(&self) -> String {
+        self.attributes.iter().map(|(label, value)| format!("/{label}={value}")).collect()
     }
 
     /// The text of every common name (`CN`) attribute, in order.
@@ -193,7 +256,36 @@ struct Extensions {
     key_usage: Option<KeyUsage>,
     extended_key_usage: Option<Vec<Vec<u8>>>,
     unhandled_critical_extension: bool,
+    described: Vec<DescribedExtension>,
 }
+
+fn colon_pairs(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":")
+}
+
+fn purpose_label(identifier: &[u8]) -> String {
+    if identifier == oid::SERVER_AUTH {
+        "TLS Web Server Authentication".to_owned()
+    } else if identifier == oid::CLIENT_AUTH {
+        "TLS Web Client Authentication".to_owned()
+    } else if identifier == oid::ANY_EXTENDED_KEY_USAGE {
+        "Any Extended Key Usage".to_owned()
+    } else {
+        dotted_identifier(identifier)
+    }
+}
+
+const KEY_USAGE_LABELS: [&str; 9] = [
+    "Digital Signature",
+    "Non Repudiation",
+    "Key Encipherment",
+    "Data Encipherment",
+    "Key Agreement",
+    "Certificate Sign",
+    "CRL Sign",
+    "Encipher Only",
+    "Decipher Only",
+];
 
 impl Extensions {
     fn parse(explicit: &[u8]) -> Result<Self, CertificateError> {
@@ -220,8 +312,55 @@ impl Extensions {
             }
             seen.push(identifier);
             extensions.read_extension(identifier, critical, value)?;
+            let (name, value) = extensions.description(identifier, value);
+            extensions.described.push(DescribedExtension { name, value, critical });
         }
         Ok(extensions)
+    }
+
+    fn description(&self, identifier: &[u8], value: &[u8]) -> (String, String) {
+        if identifier == oid::SUBJECT_ALT_NAME {
+            let names = self.subject_alternative_names.iter().map(|name| match name {
+                SubjectAlternativeName::DnsName(name) => format!("DNS:{name}"),
+                SubjectAlternativeName::IpAddress(address) => format!("IP Address:{address}"),
+            });
+            return ("subjectAltName".to_owned(), names.collect::<Vec<_>>().join(", "));
+        }
+        if identifier == oid::BASIC_CONSTRAINTS {
+            let constraints = self.basic_constraints.unwrap_or_default();
+            let mut text = if constraints.certificate_authority { "CA:TRUE" } else { "CA:FALSE" }.to_owned();
+            if let Some(length) = constraints.path_length {
+                text.push_str(&format!(", pathlen:{length}"));
+            }
+            return ("basicConstraints".to_owned(), text);
+        }
+        if identifier == oid::KEY_USAGE {
+            let flags = self.key_usage.map_or(0, |usage| usage.0);
+            let labels = KEY_USAGE_LABELS
+                .iter()
+                .enumerate()
+                .filter(|(at, _)| flags & (0x8000 >> at) != 0)
+                .map(|(_, label)| *label);
+            return ("keyUsage".to_owned(), labels.collect::<Vec<_>>().join(", "));
+        }
+        if identifier == oid::EXTENDED_KEY_USAGE {
+            let purposes = self.extended_key_usage.iter().flatten().map(|purpose| purpose_label(purpose));
+            return ("extendedKeyUsage".to_owned(), purposes.collect::<Vec<_>>().join(", "));
+        }
+        let mut contents = DerReader::new(value);
+        if identifier == oid::SUBJECT_KEY_IDENTIFIER {
+            let key = contents.read_octet_string().unwrap_or(value);
+            return ("subjectKeyIdentifier".to_owned(), colon_pairs(key));
+        }
+        if identifier == oid::AUTHORITY_KEY_IDENTIFIER {
+            let key = contents
+                .read_sequence()
+                .ok()
+                .and_then(|mut parts| parts.read_element().ok())
+                .map_or(value, |part| part.contents);
+            return ("authorityKeyIdentifier".to_owned(), format!("keyid:{}", colon_pairs(key)));
+        }
+        (dotted_identifier(identifier), colon_pairs(value))
     }
 
     fn read_extension(
@@ -466,6 +605,11 @@ impl Certificate {
     /// The certificate's DER encoding, as it was read.
     pub fn der(&self) -> &[u8] {
         &self.der
+    }
+
+    /// Every extension of the certificate, in order, written for people.
+    pub fn described_extensions(&self) -> Vec<DescribedExtension> {
+        self.extensions.described.clone()
     }
 
     /// The certificate as PEM text.

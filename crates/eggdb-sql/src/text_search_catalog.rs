@@ -152,6 +152,8 @@ enum Template {
     Ispell,
     Thesaurus,
     Unaccent,
+    Integer,
+    ExtendedSynonym,
 }
 
 impl Template {
@@ -163,6 +165,8 @@ impl Template {
             "ispell" => Some(Self::Ispell),
             "thesaurus" => Some(Self::Thesaurus),
             "unaccent" => Some(Self::Unaccent),
+            "intdict_template" => Some(Self::Integer),
+            "xsyn_template" => Some(Self::ExtendedSynonym),
             _ => None,
         }
     }
@@ -175,6 +179,8 @@ impl Template {
             Self::Ispell => "ispell",
             Self::Thesaurus => "thesaurus",
             Self::Unaccent => "unaccent",
+            Self::Integer => "intdict_template",
+            Self::ExtendedSynonym => "xsyn_template",
         }
     }
 }
@@ -334,6 +340,7 @@ fn missing_file(name: &str, extension: &str) -> SqlError {
                 "dict" => "DictList",
                 "affix" => "AffixList",
                 "ths" => "DictList",
+                "rules" => "RuleList",
                 _ => "SynonymList",
             }
         ),
@@ -346,9 +353,20 @@ fn boolean_option(value: Option<&String>, default: bool) -> bool {
     })
 }
 
+const MOST_INTEGER_DIGITS: usize = 6;
+/// What `RULES = 'xsyn_sample'` stands for: the example of dict_xsyn's manual.
+const SAMPLE_SYNONYM_RULES: &str = "supernova sn sne 1987a";
+
 fn built_in_dictionary(name: &str) -> Option<Dictionary> {
-    if base(name) == "unaccent" {
-        return Some(Dictionary::Unaccent);
+    match base(name) {
+        "unaccent" => return Some(Dictionary::Unaccent),
+        "intdict" => return Some(Dictionary::Integer { longest: MOST_INTEGER_DIGITS, rejects_long: false, drops_sign: false }),
+        "xsyn" => {
+            return Some(Dictionary::ExtendedSynonym {
+                synonyms: eggdb_search::extended_synonyms(SAMPLE_SYNONYM_RULES, true, false, true, true),
+            });
+        }
+        _ => {}
     }
     if base(name) == SIMPLE_DICTIONARY {
         return Some(Dictionary::Simple {
@@ -445,6 +463,35 @@ impl StoredDictionary {
                 }
             }
             Template::Unaccent => Dictionary::Unaccent,
+            Template::Integer => {
+                let longest = option("maxlen").map_or(Ok(MOST_INTEGER_DIGITS), |text| {
+                    text.trim().parse::<usize>().ok().filter(|longest| *longest > 0).ok_or_else(|| {
+                        SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "maxlen value has to be >= 1")
+                    })
+                })?;
+                Dictionary::Integer {
+                    longest,
+                    rejects_long: boolean_option(option("rejectlong"), false),
+                    drops_sign: boolean_option(option("absval"), false),
+                }
+            }
+            Template::ExtendedSynonym => {
+                let rules = match (option("rulelist"), option("rules")) {
+                    (Some(listed), _) => listed.as_str(),
+                    (None, Some(file)) if base(file) == "xsyn_sample" => SAMPLE_SYNONYM_RULES,
+                    (None, Some(file)) => return Err(missing_file(file, "rules")),
+                    (None, None) => "",
+                };
+                Dictionary::ExtendedSynonym {
+                    synonyms: eggdb_search::extended_synonyms(
+                        rules,
+                        boolean_option(option("matchorig"), true),
+                        boolean_option(option("matchsynonyms"), false),
+                        boolean_option(option("keeporig"), true),
+                        boolean_option(option("keepsynonyms"), true),
+                    ),
+                }
+            }
             Template::Thesaurus => {
                 let rules = match (option("dictlist"), option("dictfile")) {
                     (Some(listed), _) => listed,
@@ -733,7 +780,7 @@ fn create_dictionary(writer: &mut dyn KeyValueWrite, name: &Name, options: &[(Na
     let template = Template::named(&template_name).ok_or_else(|| {
         SqlError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
-            format!("text search template \"{template_name}\" is not supported yet: EggDB has the simple, snowball, synonym, ispell, thesaurus and unaccent templates"),
+            format!("text search template \"{template_name}\" is not supported yet: EggDB has the simple, snowball, synonym, ispell, thesaurus, unaccent, intdict_template and xsyn_template templates"),
         )
         .at(name.position)
     })?;
@@ -1167,6 +1214,31 @@ pub(crate) fn analyzer(name: &str) -> Option<SqlResult<Arc<Analyzer>>> {
             analyzer
         }))
     })
+}
+
+/// `ts_lexize(dictionary, word)`: what the dictionary makes of a word, an empty array for a
+/// stop word and NULL for a word it doesn't know.
+pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
+    let ("ts_lexize", [dictionary, word]) = (name, values) else {
+        return None;
+    };
+    let named = dictionary.to_text().unwrap_or_default().replace('"', "");
+    let found = FRAMES.with(|frames| {
+        let frames = frames.try_borrow().ok()?;
+        let frame = frames.iter().rev().find(|frame| frame.catalog.is_some())?;
+        frame.catalog.as_ref().map(|catalog| catalog.dictionary(&named))
+    });
+    let dictionary = match found.unwrap_or_else(|| Catalog::default().dictionary(&named)) {
+        Ok(dictionary) => dictionary,
+        Err(error) => return Some(Err(error)),
+    };
+    let lexemes = match dictionary.recognize(&word.to_text().unwrap_or_default()) {
+        Recognition::Lexeme(lexeme) | Recognition::Filtered(lexeme) => vec![lexeme],
+        Recognition::Several(lexemes) => lexemes,
+        Recognition::Stop => Vec::new(),
+        Recognition::Unknown => return Some(Ok(Value::Null)),
+    };
+    Some(Ok(crate::pg_catalog::text_array(lexemes.iter().map(String::as_str))))
 }
 
 #[cfg(test)]

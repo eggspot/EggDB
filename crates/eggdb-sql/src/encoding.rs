@@ -520,6 +520,22 @@ impl IndexDefinition {
     fn has_computed(&self) -> bool {
         self.computed != crate::index_expressions::Computed::default()
     }
+
+    /// Whether queries look values up in this index of `table`: a B-tree or hash index, or one
+    /// of another method whose columns all have an order, as btree_gin's, btree_gist's and
+    /// bloom's operator classes let PostgreSQL do.
+    pub(crate) fn answers_lookups(&self, table: &TableDefinition) -> bool {
+        self.method.is_searched()
+            || (self.inverted.is_empty()
+                && !self.is_exclusion()
+                && self.is_over_columns()
+                && self.columns.iter().all(|&column| {
+                    table
+                        .columns
+                        .get(column)
+                        .is_some_and(|column| crate::indexes::check_orderable(column.sql_type, 0).is_ok())
+                }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -531,10 +547,12 @@ pub(crate) enum IndexMethod {
     Gin,
     SpGist,
     Brin,
+    Bloom,
 }
 
 impl IndexMethod {
-    const ALL: [Self; 6] = [Self::BTree, Self::Hash, Self::Gist, Self::Gin, Self::SpGist, Self::Brin];
+    const ALL: [Self; 7] =
+        [Self::BTree, Self::Hash, Self::Gist, Self::Gin, Self::SpGist, Self::Brin, Self::Bloom];
 
     pub(crate) fn named(name: &str) -> Option<Self> {
         Self::ALL
@@ -550,6 +568,7 @@ impl IndexMethod {
             Self::Gin => "gin",
             Self::SpGist => "spgist",
             Self::Brin => "brin",
+            Self::Bloom => "bloom",
         }
     }
 
@@ -561,6 +580,7 @@ impl IndexMethod {
             Self::Gin => 3,
             Self::SpGist => 4,
             Self::Brin => 5,
+            Self::Bloom => 6,
         }
     }
 
@@ -568,9 +588,9 @@ impl IndexMethod {
         Self::ALL.into_iter().find(|method| method.code() == code)
     }
 
-    /// Whether queries look values up in the index's one entry per row (D1343). GIN and GiST
-    /// indexes are searched through their inverted entries; the other GiST indexes, SP-GiST
-    /// and BRIN are kept up to date but not searched until their own structures are built.
+    /// Whether every index of this method is one ordered entry per row (D1343). The others are
+    /// too when their columns can be ordered ([`IndexDefinition::answers_lookups`]), or are
+    /// searched through their inverted entries.
     pub(crate) fn is_searched(self) -> bool {
         matches!(self, Self::BTree | Self::Hash)
     }

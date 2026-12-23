@@ -53,6 +53,9 @@ pub(super) fn check_trigger_function(
     if routines::resolve_trigger_function(reader, tables, written)?.is_some() {
         return Ok(());
     }
+    if super::built_in::named(written).is_some() {
+        return Ok(());
+    }
     let without_arguments = routines::resolve(reader, tables, &internal_name(written))?
         .is_some_and(|named| {
             named.routines.iter().any(|routine| {
@@ -80,6 +83,24 @@ fn trigger_function(
         Some(definition) => Ok((definition, arguments.clone())),
         None => Err(errors::missing_function(name)),
     }
+}
+
+/// The built-in function a trigger runs, when no function of a user has its name.
+fn built_in_function<'t>(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    trigger: &'t TriggerDefinition,
+) -> SqlResult<Option<(&'static str, &'t [String])>> {
+    let TriggerAction::Function { name, arguments } = &trigger.action else {
+        return Ok(None);
+    };
+    let Some(built_in) = super::built_in::named(name) else {
+        return Ok(None);
+    };
+    Ok(match routines::resolve_trigger_function(reader, tables, name)? {
+        Some(_) => None,
+        None => Some((built_in, arguments.as_slice())),
+    })
 }
 
 fn relation_oid(reader: &dyn KeyValueRead, table: &str) -> SqlResult<u32> {
@@ -142,6 +163,9 @@ pub(super) fn run_row_function(
     fired: FiredRow<'_>,
     new: Option<&mut Vec<Value>>,
 ) -> SqlResult<BodyEnd> {
+    if let Some((name, arguments)) = built_in_function(&*writer, tables, fired.trigger)? {
+        return super::built_in::run_row(writer, tables, settings, name, &fired, arguments, new);
+    }
     let (definition, arguments) = trigger_function(&*writer, tables, fired.trigger)?;
     let names: Vec<String> = fired
         .columns
@@ -224,6 +248,9 @@ pub(super) fn run_statement_function(
     }
     if !body::condition_holds(writer, tables, settings, trigger, &call.columns, None, None)? {
         return Ok(());
+    }
+    if let Some((name, _)) = built_in_function(&*writer, tables, trigger)? {
+        return Err(super::built_in::needs_rows(name));
     }
     let (definition, arguments) = trigger_function(&*writer, tables, trigger)?;
     let fired = TriggerCall {

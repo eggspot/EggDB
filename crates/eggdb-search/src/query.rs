@@ -82,11 +82,8 @@ fn tokens<L: Lexer>(text: &str, config: Option<L>) -> Option<Vec<Token>> {
                     Some(after) => (true, after),
                     None => (false, after),
                 };
-                let lexeme = match config {
-                    Some(config) => config.lexeme(&word),
-                    None => Some(word),
-                };
-                out.push(Token::Term(lexeme.unwrap_or_default(), prefix));
+                let lexemes = config.map_or_else(|| vec![word.clone()], |config| config.alternatives(&word));
+                push_alternatives(&mut out, lexemes, prefix);
                 rest = after;
             }
             _ => {
@@ -124,17 +121,36 @@ fn push_word<L: Lexer>(out: &mut Vec<Token>, config: Option<L>, word: &str, pref
             if index > 0 {
                 out.push(Token::Follows(1));
             }
-            let lexeme = config.and_then(|config| config.lexeme(piece)).unwrap_or_default();
-            out.push(Token::Term(lexeme, prefix && index + 1 == pieces.len()));
+            let lexemes = config.map_or_else(Vec::new, |config| config.alternatives(piece));
+            push_alternatives(out, lexemes, prefix && index + 1 == pieces.len());
         }
         out.push(Token::Close);
         return;
     }
-    let lexeme = match config {
-        Some(config) => config.lexeme(word),
-        None => Some(word.to_lowercase()),
-    };
-    out.push(Token::Term(lexeme.unwrap_or_default(), prefix));
+    let lexemes = config.map_or_else(|| vec![word.to_lowercase()], |config| config.alternatives(word));
+    push_alternatives(out, lexemes, prefix);
+}
+
+/// A word's term, or any of the terms when a dictionary gives it several; an empty term stands
+/// for a dropped word.
+fn push_alternatives(out: &mut Vec<Token>, lexemes: Vec<String>, prefix: bool) {
+    let is_group = lexemes.len() > 1;
+    if lexemes.is_empty() {
+        out.push(Token::Term(String::new(), prefix));
+        return;
+    }
+    if is_group {
+        out.push(Token::Open);
+    }
+    for (index, lexeme) in lexemes.into_iter().enumerate() {
+        if index > 0 {
+            out.push(Token::Or);
+        }
+        out.push(Token::Term(lexeme, prefix));
+    }
+    if is_group {
+        out.push(Token::Close);
+    }
 }
 
 struct Parser {

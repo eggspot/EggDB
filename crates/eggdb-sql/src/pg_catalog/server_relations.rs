@@ -269,6 +269,25 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
         "pg_statistic" => statistic_rows(snapshot, columns),
         "pg_publication_tables" => publication_table_rows(snapshot),
         "pg_available_extensions" | "pg_available_extension_versions" => extension_rows(snapshot, columns),
+        "pg_user_mappings" => super::monitoring::user_mappings(snapshot)
+            .into_iter()
+            .map(|mapping| {
+                columns
+                    .iter()
+                    .map(|column| match column.name {
+                        "umid" => oid(mapping.oid),
+                        "srvid" => oid(mapping.server_oid),
+                        "srvname" => text(mapping.server),
+                        "umuser" => oid(mapping.user_oid),
+                        "usename" => text(if mapping.role.is_empty() { "public" } else { mapping.role }),
+                        _ if mapping.role == snapshot.user || snapshot.settings.checked_role.is_none() => {
+                            super::monitoring::options_array(mapping.options)
+                        }
+                        _ => Value::Null,
+                    })
+                    .collect()
+            })
+            .collect(),
         "pg_amop" => amop_rows(),
         "pg_amproc" => amproc_rows(),
         "pg_replication_origin" => each(columns, &snapshot.replication_origins, |origin, column| match column {

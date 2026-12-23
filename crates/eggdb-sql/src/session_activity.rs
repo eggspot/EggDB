@@ -22,6 +22,15 @@ pub(crate) struct TlsFacts {
     pub(crate) client_subject: Option<String>,
     pub(crate) client_issuer: Option<String>,
     pub(crate) client_serial: Option<String>,
+    pub(crate) client_extensions: Vec<CertificateExtension>,
+}
+
+/// One extension of a client's certificate, as `ssl_extension_info()` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CertificateExtension {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) critical: bool,
 }
 
 /// How far a session that sends the database's changes is, in log positions.
@@ -195,15 +204,26 @@ fn decimal(bytes: &[u8]) -> String {
 }
 
 fn tls_facts(session: &eggdb_auth::TlsSession) -> TlsFacts {
-    let named = |names: &[String]| names.first().map(|name| format!("/CN={name}"));
+    let named = |name: &str| (!name.is_empty()).then(|| name.to_owned());
     let client = session.peer_certificates.first();
     TlsFacts {
         version: if session.cipher_suite.is_tls13() { "TLSv1.3" } else { "TLSv1.2" }.to_owned(),
         cipher: session.cipher_suite.name().to_owned(),
         bits: session.cipher_suite.key_bits(),
-        client_subject: client.and_then(|client| named(client.subject().common_names())),
-        client_issuer: client.and_then(|client| named(client.issuer().common_names())),
+        client_subject: client.and_then(|client| named(&client.subject().one_line())),
+        client_issuer: client.and_then(|client| named(&client.issuer().one_line())),
         client_serial: client.map(|client| decimal(client.serial_number())),
+        client_extensions: client.map_or_else(Vec::new, |client| {
+            client
+                .described_extensions()
+                .into_iter()
+                .map(|extension| CertificateExtension {
+                    name: extension.name,
+                    value: extension.value,
+                    critical: extension.critical,
+                })
+                .collect()
+        }),
     }
 }
 

@@ -90,6 +90,10 @@ impl NonatomicWrite<'_, '_> {
         }
         self.save_sequences()?;
         let writer = self.writer.take().ok_or_else(no_transaction)?;
+        if let Err(error) = self.settings.transaction.remotes().commit() {
+            self.discard(writer);
+            return Err(error);
+        }
         if let Err(error) = writer.commit() {
             self.objects.rollback();
             self.notifications.rollback();

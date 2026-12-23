@@ -181,7 +181,12 @@ pub(crate) fn is_routine_call(name: &str) -> bool {
         || name == crate::user_expressions::OPERATOR_CHOICE
         || name == crate::user_expressions::BUILT_IN_CHOICE
         || name == crate::operator_classes::ORDER_LABEL
-        || crate::query_functions::is_function(name)
+        || runs_with_reader(name)
+}
+
+/// Whether `name` is one of EggDB's own functions that read the database for each row.
+fn runs_with_reader(name: &str) -> bool {
+    crate::query_functions::is_function(name) || crate::server_functions::reads_store(name)
 }
 
 pub(crate) fn mentions_routine_call(expr: &Expr) -> bool {
@@ -260,6 +265,17 @@ pub(crate) fn correlated_table_function_columns(
                 sql_type: Some(*sql_type),
             })
             .collect()
+    } else if !function.column_types.is_empty() {
+        check_listed_columns(&definition, function)?;
+        function
+            .column_names
+            .iter()
+            .zip(&function.column_types)
+            .map(|(name, sql_type)| OutputColumn {
+                name: name.text.clone(),
+                sql_type: Some(*sql_type),
+            })
+            .collect()
     } else {
         return Ok(None);
     };
@@ -314,7 +330,10 @@ pub(crate) fn correlated_table_function_rows(
             row.push(Value::BigInt(i64::try_from(number + 1).unwrap_or(i64::MAX)));
         }
     }
-    Ok(rows)
+    if function.column_types.is_empty() {
+        return Ok(rows);
+    }
+    in_listed_types(rows, function).map_err(|error| error.at_if_unplaced(function.position))
 }
 
 pub(crate) fn call_procedure(
@@ -747,7 +766,7 @@ fn prepare_exprs(
 }
 
 fn is_prepared(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Function { name, .. } if name != ROUTINE_CALL && is_routine_call(name) && !crate::query_functions::is_function(name))
+    matches!(&expr.kind, ExprKind::Function { name, .. } if name != ROUTINE_CALL && is_routine_call(name) && !runs_with_reader(name))
 }
 
 fn is_operator_call(expr: &Expr) -> bool {
@@ -1374,6 +1393,19 @@ impl Preparing<'_> {
                 row.push(Value::BigInt(i64::try_from(number + 1).unwrap_or(i64::MAX)));
             }
         }
+        if !function.column_types.is_empty() {
+            check_listed_columns(&definition, function)?;
+            rows = in_listed_types(rows, function).map_err(|error| error.at_if_unplaced(position))?;
+            let listed = function.column_types.len();
+            for (at, sql_type) in function.column_types.iter().enumerate() {
+                match types.get_mut(at) {
+                    Some(known) => *known = Some(*sql_type),
+                    None => types.push(Some(*sql_type)),
+                }
+            }
+            columns.truncate(listed + usize::from(function.ordinality));
+            types.truncate(listed + usize::from(function.ordinality));
+        }
         let mut renamed: Vec<String> = function
             .column_names
             .iter()
@@ -1980,6 +2012,52 @@ fn output_columns(
             }
         });
     (vec![name], vec![declared_type(definition)])
+}
+
+/// Refuses `AS t(a int)` after a function whose own declaration names its columns.
+fn check_listed_columns(definition: &RoutineDefinition, function: &TableFunction) -> SqlResult<()> {
+    let outputs = definition.parameters.iter().filter(|parameter| parameter.mode.is_output()).count();
+    let returns_record = outputs == 0
+        && matches!(
+            &definition.returns,
+            RoutineReturns::One(ReturnType::Record) | RoutineReturns::Set(ReturnType::Record)
+        );
+    if returns_record {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        SqlState::SYNTAX_ERROR,
+        "a column definition list is only allowed for functions returning \"record\"",
+    )
+    .at(function.position))
+}
+
+/// The rows of a function that returns `record`, in the types its caller listed; a row number
+/// after them stays as it is.
+fn in_listed_types(rows: Vec<Vec<Value>>, function: &TableFunction) -> SqlResult<Vec<Vec<Value>>> {
+    let listed = function.column_types.len();
+    rows.into_iter()
+        .map(|mut row| {
+            let number = if function.ordinality { row.pop() } else { None };
+            if row.len() != listed {
+                return Err(SqlError::new(
+                    SqlState::DATATYPE_MISMATCH,
+                    "function return row and query-specified return row do not match",
+                )
+                .with_detail(format!(
+                    "Returned row contains {} attributes, but query expects {listed}.",
+                    row.len()
+                )));
+            }
+            let mut converted = row
+                .into_iter()
+                .zip(&function.column_types)
+                .map(|(value, sql_type)| convert(value, *sql_type, Conversion::Assignment))
+                .collect::<SqlResult<Vec<Value>>>()?;
+            converted.extend(number);
+            Ok(converted)
+        })
+        .collect()
 }
 
 fn is_inline_tsql_table(definition: &RoutineDefinition) -> bool {

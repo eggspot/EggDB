@@ -1002,6 +1002,7 @@ pub(crate) fn table_function(call: TableCall) -> TableFunction {
         arguments,
         ordinality: false,
         column_names: call.names,
+        column_types: Vec::new(),
         position,
     }
 }

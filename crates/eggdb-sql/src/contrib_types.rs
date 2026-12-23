@@ -1,6 +1,6 @@
 //! The types PostgreSQL's contrib extensions add (#360): ltree's `ltree`, `lquery` and
 //! `ltxtquery`, intarray's `query_int`, isn's `ean13`, `isbn13`, `ismn13`, `issn13`, `isbn`,
-//! `ismn`, `issn` and `upc`, and cube's `cube`. Each value is checked when it is made and kept
+//! `ismn`, `issn` and `upc`, cube's `cube`, and seg's `seg`. Each value is checked when it is made and kept
 //! in its canonical text form, so it prints, stores and travels as PostgreSQL's would; each
 //! kind compares in its own order. PostgreSQL's own `xid8`, `pg_lsn`, `pg_snapshot` and
 //! `txid_snapshot` are kept the same way. The operators they share with other types are dispatched
@@ -47,11 +47,13 @@ pub enum ContribKind {
     PgSnapshot,
     /// `txid_snapshot`: the same with ids held to 63 bits.
     TxidSnapshot,
+    /// `seg`: an interval of floating-point numbers with their precision.
+    Seg,
 }
 
 impl ContribKind {
     /// Every kind.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Ltree,
         Self::Lquery,
         Self::Ltxtquery,
@@ -69,6 +71,7 @@ impl ContribKind {
         Self::PgLsn,
         Self::PgSnapshot,
         Self::TxidSnapshot,
+        Self::Seg,
     ];
 
     /// Its SQL name.
@@ -91,6 +94,7 @@ impl ContribKind {
             Self::PgLsn => "pg_lsn",
             Self::PgSnapshot => "pg_snapshot",
             Self::TxidSnapshot => "txid_snapshot",
+            Self::Seg => "seg",
         }
     }
 
@@ -216,6 +220,7 @@ pub(crate) fn canonical(text: &str, kind: ContribKind) -> SqlResult<String> {
         ContribKind::Ltxtquery => crate::ltree::parse_ltxtquery(text).map(|_| text.trim().to_owned()),
         ContribKind::QueryInt => crate::intarray::parse_query(text).map(|_| text.trim().to_owned()),
         ContribKind::Cube => crate::cube::parse(text).map(|cube| crate::cube::format(&cube)),
+        ContribKind::Seg => crate::seg::parse(text).map(|seg| crate::seg::format(&seg)),
         ContribKind::Xid8 => parse_xid8(text).map(|id| id.to_string()),
         ContribKind::PgLsn => crate::log_positions::parse(text)
             .map(crate::log_positions::text_of)
@@ -255,6 +260,7 @@ pub(crate) fn compare(left: &ContribValue, right: &ContribValue) -> Ordering {
     match (left.kind, right.kind) {
         (ContribKind::Ltree, ContribKind::Ltree) => crate::ltree::compare_paths(&left.text, &right.text),
         (ContribKind::Cube, ContribKind::Cube) => crate::cube::compare_text(&left.text, &right.text),
+        (ContribKind::Seg, ContribKind::Seg) => crate::seg::compare_text(&left.text, &right.text),
         (a, b) if a.is_isn() && b.is_isn() => crate::isn::compare(left, right),
         (ContribKind::Xid8, ContribKind::Xid8) | (ContribKind::PgLsn, ContribKind::PgLsn) => {
             ordering_number(left).cmp(&ordering_number(right))
@@ -319,7 +325,7 @@ pub(crate) fn result_type(name: &str, first: Option<SqlType>, second: Option<Sql
     if let Some(sql_type) = crate::isn::result_type(name, first) {
         return Some(sql_type);
     }
-    crate::cube::result_type(name)
+    crate::cube::result_type(name).or_else(|| crate::seg::result_type(name))
 }
 
 /// The value of a contrib function or operator, if `name` is one and the arguments are of
@@ -337,5 +343,8 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
     if let Some(result) = crate::isn::function(name, values) {
         return Some(result);
     }
-    crate::cube::function(name, values)
+    if let Some(result) = crate::cube::function(name, values) {
+        return Some(result);
+    }
+    crate::seg::function(name, values)
 }

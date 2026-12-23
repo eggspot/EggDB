@@ -53,6 +53,7 @@ const INDEX_HANDLERS: [(&str, &str); 6] = [
     ("ginhandler", "gin"),
     ("spghandler", "spgist"),
     ("brinhandler", "brin"),
+    ("blhandler", "bloom"),
 ];
 
 /// What an access method serves.
@@ -621,7 +622,7 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 )
                 .with_hint("An access method's handler is one of the built-in ones: heap_tableam_handler, bthandler, hashhandler, gisthandler, ginhandler, spghandler or brinhandler."));
             }
-            let builtin = ["heap", "btree", "hash", "gist", "gin", "spgist", "brin"];
+            let builtin = ["heap", "btree", "hash", "gist", "gin", "spgist", "brin", "bloom"];
             let stored_key = key(ACCESS_METHOD, &name.text);
             if builtin.contains(&name.text.as_str()) || writer.get(&stored_key)?.is_some() {
                 return Err(duplicate("access method", &name.text).at(name.position));

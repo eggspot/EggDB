@@ -1087,6 +1087,9 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
     let method_name = method.name();
     let outcome = match method {
         eggdb_auth::AuthMethod::ScramSha256 => {
+            if let Ok(reader) = roles_store.begin_read() {
+                shared.throttle.wait_at_least(eggdb_sql::failed_sign_in_delay(&reader));
+            }
             let stored_role = (!own_user)
                 .then(|| stored_role_verifier(roles_store, &startup.user))
                 .flatten();
@@ -1442,6 +1445,7 @@ impl<'a, 's> Connection<'a, 's> {
                         self.extended(|connection| connection.execute(&portal, max_rows));
                     if let Some(text) = &logged {
                         self.log_if_slow(started, text);
+                        self.log_plan_if_slow(started, text);
                     }
                     keeps_going
                 }
@@ -1662,6 +1666,7 @@ impl<'a, 's> Connection<'a, 's> {
     fn logs_statements(&self) -> bool {
         self.session.slow_statement_threshold().is_some()
             || self.session.is_turned_on("log_duration")
+            || self.session.logs_plans()
             || self.session.logs_statement("")
             || self.session.logs_statement("create")
     }
@@ -1685,6 +1690,23 @@ impl<'a, 's> Connection<'a, 's> {
             printable(error.message()),
             printable(&shown)
         ));
+    }
+
+    fn log_plan_if_slow(&mut self, started: Instant, text: &str) {
+        let took = started.elapsed();
+        let Some(plan) = self.session.logged_plan(text, took) else {
+            return;
+        };
+        let shown: String = text.chars().take(LOGGED_STATEMENT_CHARS).collect();
+        (self.shared.log)(&format!(
+            "{}  duration: {:.3} ms  plan: Query Text: {}",
+            self.wire.peer(),
+            took.as_secs_f64() * 1000.0,
+            printable(&shown)
+        ));
+        for line in plan.lines() {
+            (self.shared.log)(&format!("{}    {}", self.wire.peer(), printable(line)));
+        }
     }
 
     fn log_if_slow(&self, started: Instant, text: &str) {
@@ -1816,6 +1838,7 @@ impl<'a, 's> Connection<'a, 's> {
         let keep_going = self.simple_query_timed(text);
         self.report_idle();
         self.log_if_slow(started, text);
+        self.log_plan_if_slow(started, text);
         keep_going
     }
 

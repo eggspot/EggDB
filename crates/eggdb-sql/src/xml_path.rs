@@ -1,10 +1,16 @@
 use crate::arrays::{ArrayElement, ArrayValue};
+mod xslt;
+
+pub(crate) use xslt::transformed;
+
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::types::{Conversion, SqlType, Value, convert};
 
 const MOST_DEPTH: usize = 512;
 const MOST_NODES: usize = 1_000_000;
 const MOST_EXPRESSION_DEPTH: usize = 200;
+/// The name the node XSLT's `current()` returns is kept under, which no variable can have.
+const CURRENT: &str = "current()";
 
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
@@ -432,6 +438,7 @@ impl Target {
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Name(String),
+    Variable(String),
     Text(String),
     Number(f64),
     Symbol(&'static str),
@@ -473,6 +480,18 @@ fn tokens(text: &str) -> SqlResult<Vec<Token>> {
             }
             let number: String = characters[start..at].iter().collect();
             found.push(Token::Number(number.parse().map_err(|_| invalid_path("a number is malformed"))?));
+            continue;
+        }
+        if character == '$' {
+            let start = at + 1;
+            at = start;
+            while at < characters.len() && is_name_part(characters[at]) {
+                at += 1;
+            }
+            if at == start {
+                return Err(invalid_path("a variable has no name"));
+            }
+            found.push(Token::Variable(characters[start..at].iter().collect()));
             continue;
         }
         if character == '*' {
@@ -567,6 +586,7 @@ enum Expr {
     Text(String),
     Number(f64),
     Call(String, Vec<Expr>),
+    Variable(String),
     Negate(Box<Expr>),
     Binary(Box<Expr>, &'static str, Box<Expr>),
     Union(Box<Expr>, Box<Expr>),
@@ -734,6 +754,10 @@ impl Parser {
                 self.at += 1;
                 Ok(Expr::Number(number))
             }
+            Some(Token::Variable(name)) => {
+                self.at += 1;
+                Ok(Expr::Variable(name))
+            }
             Some(Token::Symbol("(")) => {
                 self.at += 1;
                 let inner = self.expression()?;
@@ -857,17 +881,33 @@ impl XPath {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Outcome {
+    /// What an XSLT template made: its text and its markup.
+    Fragment(String, String),
     Nodes(Vec<Target>),
     Text(String),
     Number(f64),
     Boolean(bool),
 }
 
+type Variable = (String, Outcome);
+
 #[derive(Clone, Copy)]
-struct Context {
+struct Context<'v> {
     target: Target,
     position: usize,
     size: usize,
+    variables: &'v [Variable],
+}
+
+impl Context<'_> {
+    fn variable(&self, name: &str) -> SqlResult<Outcome> {
+        self.variables
+            .iter()
+            .rev()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| invalid_path(format!("variable ${name} is not defined")))
+    }
 }
 
 fn number_text(number: f64) -> String {
@@ -979,7 +1019,7 @@ impl Document {
     fn string_of(&self, outcome: &Outcome) -> String {
         match outcome {
             Outcome::Nodes(nodes) => nodes.first().map(|node| self.string_value(*node)).unwrap_or_default(),
-            Outcome::Text(text) => text.clone(),
+            Outcome::Text(text) | Outcome::Fragment(text, _) => text.clone(),
             Outcome::Number(number) => number_text(*number),
             Outcome::Boolean(flag) => flag.to_string(),
         }
@@ -996,6 +1036,7 @@ impl Document {
     fn boolean_of(outcome: &Outcome) -> bool {
         match outcome {
             Outcome::Nodes(nodes) => !nodes.is_empty(),
+            Outcome::Fragment(..) => true,
             Outcome::Text(text) => !text.is_empty(),
             Outcome::Number(number) => *number != 0.0 && !number.is_nan(),
             Outcome::Boolean(flag) => *flag,
@@ -1047,7 +1088,7 @@ impl Document {
         numbers(self.number_of(left), self.number_of(right))
     }
 
-    fn evaluate(&self, expr: &Expr, context: Context) -> SqlResult<Outcome> {
+    fn evaluate(&self, expr: &Expr, context: Context<'_>) -> SqlResult<Outcome> {
         Ok(match expr {
             Expr::Text(text) => Outcome::Text(text.clone()),
             Expr::Number(number) => Outcome::Number(*number),
@@ -1084,7 +1125,7 @@ impl Document {
                 let Outcome::Nodes(nodes) = self.evaluate(primary, context)? else {
                     return Err(invalid_path("a predicate filters node sets only"));
                 };
-                Outcome::Nodes(self.filtered(nodes, predicates)?)
+                Outcome::Nodes(self.filtered(nodes, predicates, context.variables)?)
             }
             Expr::Path { absolute, start, steps } => {
                 let mut current = if *absolute {
@@ -1109,9 +1150,9 @@ impl Document {
                         let candidates = if reverse {
                             let mut reversed = candidates;
                             reversed.reverse();
-                            self.filtered(reversed, &step.predicates)?
+                            self.filtered(reversed, &step.predicates, context.variables)?
                         } else {
-                            self.filtered(candidates, &step.predicates)?
+                            self.filtered(candidates, &step.predicates, context.variables)?
                         };
                         next.extend(candidates);
                     }
@@ -1119,17 +1160,18 @@ impl Document {
                 }
                 Outcome::Nodes(current)
             }
+            Expr::Variable(name) => context.variable(name)?,
             Expr::Call(name, arguments) => self.call(name, arguments, context)?,
         })
     }
 
-    fn filtered(&self, nodes: Vec<Target>, predicates: &[Expr]) -> SqlResult<Vec<Target>> {
+    fn filtered(&self, nodes: Vec<Target>, predicates: &[Expr], variables: &[Variable]) -> SqlResult<Vec<Target>> {
         let mut current = nodes;
         for predicate in predicates {
             let size = current.len();
             let mut kept = Vec::new();
             for (index, node) in current.iter().enumerate() {
-                let context = Context { target: *node, position: index + 1, size };
+                let context = Context { target: *node, position: index + 1, size, variables };
                 let keep = match self.evaluate(predicate, context)? {
                     Outcome::Number(number) => number == (index + 1) as f64,
                     other => Self::boolean_of(&other),
@@ -1143,13 +1185,27 @@ impl Document {
         Ok(current)
     }
 
-    fn call(&self, name: &str, arguments: &[Expr], context: Context) -> SqlResult<Outcome> {
+    fn call(&self, name: &str, arguments: &[Expr], context: Context<'_>) -> SqlResult<Outcome> {
         let values: Vec<Outcome> = arguments.iter().map(|argument| self.evaluate(argument, context)).collect::<SqlResult<_>>()?;
         let text = |at: usize| -> String {
             values.get(at).map_or_else(|| self.string_value(context.target), |value| self.string_of(value))
         };
         let number = |at: usize| values.get(at).map_or(f64::NAN, |value| self.number_of(value));
         Ok(match (name, values.len()) {
+            ("current", 0) => context.variable(CURRENT)?,
+            ("generate-id", 0 | 1) => {
+                let target = match values.first() {
+                    Some(Outcome::Nodes(nodes)) => nodes.first().copied(),
+                    Some(_) => return Err(invalid_path("generate-id() takes a node set")),
+                    None => Some(context.target),
+                };
+                Outcome::Text(target.map_or_else(String::new, |target| {
+                    let (node, attribute) = target.order();
+                    format!("id{node}a{attribute}")
+                }))
+            }
+            ("format-number", 2 | 3) => Outcome::Text(xslt::formatted_number(number(0), &text(1))),
+            ("system-property", 1) => Outcome::Text(xslt::system_property(&text(0)).to_owned()),
             ("last", 0) => Outcome::Number(context.size as f64),
             ("position", 0) => Outcome::Number(context.position as f64),
             ("count", 1) => match &values[0] {
@@ -1235,7 +1291,7 @@ impl Document {
     }
 
     fn run(&self, path: &XPath) -> SqlResult<Outcome> {
-        let context = Context { target: Target::Node(0), position: 1, size: 1 };
+        let context = Context { target: Target::Node(0), position: 1, size: 1, variables: &[] };
         self.evaluate(&path.expr, context)
     }
 }
@@ -1308,8 +1364,72 @@ fn evaluated_from_node(xml: &str, path: &str) -> SqlResult<(Document, Outcome)> 
         return Ok((document, outcome));
     };
     let compiled = XPath::compile(path)?;
-    let retried = document.evaluate(&compiled.expr, Context { target: Target::Node(*only), position: 1, size: 1 })?;
+    let retried = document.evaluate(&compiled.expr, Context { target: Target::Node(*only), position: 1, size: 1, variables: &[] })?;
     Ok((document, retried))
+}
+
+/// What an XPath expression selects or computes, for functions outside this module.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Selected {
+    /// The nodes, each with its text and its markup.
+    Nodes(Vec<(String, String)>),
+    Text(String),
+    Number(f64),
+    Boolean(bool),
+}
+
+impl Selected {
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Nodes(nodes) => nodes.first().map(|(text, _)| text.clone()).unwrap_or_default(),
+            Self::Text(text) => text.clone(),
+            Self::Number(number) => number_text(*number),
+            Self::Boolean(flag) => flag.to_string(),
+        }
+    }
+
+    pub(crate) fn number(&self) -> f64 {
+        match self {
+            Self::Number(number) => *number,
+            Self::Boolean(flag) => f64::from(u8::from(*flag)),
+            other => text_number(&other.text()),
+        }
+    }
+
+    pub(crate) fn is_true(&self) -> bool {
+        match self {
+            Self::Nodes(nodes) => !nodes.is_empty(),
+            Self::Text(text) => !text.is_empty(),
+            Self::Number(number) => *number != 0.0 && !number.is_nan(),
+            Self::Boolean(flag) => *flag,
+        }
+    }
+}
+
+impl Document {
+    /// What `path` selects from this document's root.
+    pub(crate) fn selected(&self, path: &str) -> SqlResult<Selected> {
+        Ok(match self.run(&XPath::compile(path)?)? {
+            Outcome::Nodes(nodes) => Selected::Nodes(
+                nodes
+                    .into_iter()
+                    .map(|node| {
+                        let mut markup = String::new();
+                        self.serialize(node, &mut markup);
+                        (self.string_value(node), markup)
+                    })
+                    .collect(),
+            ),
+            Outcome::Text(text) | Outcome::Fragment(text, _) => Selected::Text(text),
+            Outcome::Number(number) => Selected::Number(number),
+            Outcome::Boolean(flag) => Selected::Boolean(flag),
+        })
+    }
+}
+
+/// `text` with `<`, `>`, `&` and `"` written as entities.
+pub(crate) fn escaped(text: &str) -> String {
+    escape(text, true)
 }
 
 fn evaluated(xml: &str, path: &str) -> SqlResult<(Document, Outcome)> {
@@ -1561,7 +1681,7 @@ pub(crate) fn rows(
                     Value::Text(out)
                 }
                 ColumnPlan::Path(path) => {
-                    let context = Context { target: *node, position: index + 1, size };
+                    let context = Context { target: *node, position: index + 1, size, variables: &[] };
                     match parsed.evaluate(&path.expr, context)? {
                         Outcome::Nodes(found) if found.is_empty() => rest[width + column].clone(),
                         Outcome::Nodes(found) if found.len() == 1 => Value::Text(parsed.string_value(found[0])),

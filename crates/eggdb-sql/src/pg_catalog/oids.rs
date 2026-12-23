@@ -73,7 +73,7 @@ pub(crate) const REFCURSOR_TYPE: u32 = 1790;
 
 const REFCURSOR_ARRAY_TYPE: u32 = 2201;
 
-pub(crate) const BUILTIN_TYPES: [BuiltinType; 166] = [
+pub(crate) const BUILTIN_TYPES: [BuiltinType; 168] = [
     BuiltinType {
         oid: 16,
         typname: "bool",
@@ -2559,6 +2559,36 @@ pub(crate) const BUILTIN_TYPES: [BuiltinType; 166] = [
         category: 'A',
         preferred: false,
         element: 9034,
+        array: 0,
+        align: 'd',
+        storage: 'x',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 9044,
+        typname: "seg",
+        shown: "seg",
+        length: -1,
+        by_value: false,
+        kind: 'b',
+        category: 'U',
+        preferred: false,
+        element: 0,
+        array: 9045,
+        align: 'd',
+        storage: 'x',
+        collation: 0,
+    },
+    BuiltinType {
+        oid: 9045,
+        typname: "_seg",
+        shown: "seg[]",
+        length: -1,
+        by_value: false,
+        kind: 'b',
+        category: 'A',
+        preferred: false,
+        element: 9044,
         array: 0,
         align: 'd',
         storage: 'x',

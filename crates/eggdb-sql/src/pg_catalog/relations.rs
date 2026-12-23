@@ -28,6 +28,7 @@ const GIST: u32 = 783;
 const GIN: u32 = 2742;
 const SPGIST: u32 = 4000;
 const BRIN: u32 = 3580;
+const BLOOM: u32 = 0x5E00_0000;
 const INDOPTION_DESC: i64 = 1;
 const INDOPTION_NULLS_FIRST: i64 = 2;
 
@@ -337,6 +338,7 @@ fn access_method_oid(method: IndexMethod) -> u32 {
         IndexMethod::Gin => GIN,
         IndexMethod::SpGist => SPGIST,
         IndexMethod::Brin => BRIN,
+        IndexMethod::Bloom => BLOOM,
     }
 }
 
@@ -2631,6 +2633,7 @@ fn am_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         (GIN, "gin", "i"),
         (SPGIST, "spgist", "i"),
         (BRIN, "brin", "i"),
+        (BLOOM, "bloom", "i"),
     ]
     .into_iter()
     .map(|(id, name, kind)| (id, name.to_owned(), kind))
@@ -2805,6 +2808,7 @@ fn operator_class_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 "gin" => GIN,
                 "spgist" => SPGIST,
                 "brin" => BRIN,
+                "bloom" => BLOOM,
                 _ => 0,
             };
             Row::new(CatalogRelation::Opclass)

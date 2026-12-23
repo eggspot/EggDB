@@ -211,6 +211,7 @@ mod tests {
             arguments: vec![at(ExprKind::Literal(Literal::String(source.to_owned()))), at(ExprKind::Literal(Literal::String("SELECT * FROM \"people\"".to_owned())))],
             ordinality: false,
             column_names: vec![Name { text: "o".to_owned(), position: 0 }],
+            column_types: Vec::new(),
             position: 0,
         })));
         Select {

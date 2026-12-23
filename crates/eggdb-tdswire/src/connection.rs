@@ -403,6 +403,14 @@ fn login_refusal(shared: &Shared<'_>, wire: &mut Wire<'_>, user: &str, reason: &
     refuse(wire, &[(LOGIN_FAILED, 14, &login_failed(user))]);
 }
 
+fn failed_sign_in_delay<D: DatabaseDirectory>(directory: &D, database: &str) -> std::time::Duration {
+    directory
+        .matching_name(database)
+        .and_then(|name| directory.attach(&name))
+        .and_then(|attached| attached.begin_read().ok().map(|reader| eggdb_sql::failed_sign_in_delay(&reader)))
+        .unwrap_or_default()
+}
+
 fn stored_role_verifier<D: DatabaseDirectory>(
     directory: &D,
     database: &str,
@@ -526,6 +534,7 @@ fn check_login<D: DatabaseDirectory>(
                 })
                 .is_some_and(|role| role.login)
         };
+        shared.throttle.wait_at_least(failed_sign_in_delay(served, wanted));
         match (&method, &login.password) {
             (eggdb_auth::AuthMethod::ScramSha256, Some(password)) => stored_role_verifier(served, wanted, &user)
                 .is_some_and(|verifier| verifier.matches_password(password.bytes())),

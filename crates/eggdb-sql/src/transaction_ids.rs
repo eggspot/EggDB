@@ -196,11 +196,16 @@ pub(crate) struct SessionOrigin {
 
 /// A session's place among the running transactions, shared by every copy of its settings.
 #[derive(Debug, Default)]
-pub(crate) struct TransactionIdentity(Mutex<Current>);
+pub(crate) struct TransactionIdentity(Mutex<Current>, crate::remote_links::RemoteLinks);
 
 impl TransactionIdentity {
     fn current(&self) -> std::sync::MutexGuard<'_, Current> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session's connections to other servers.
+    pub(crate) fn remotes(&self) -> &crate::remote_links::RemoteLinks {
+        &self.1
     }
 
     /// Notes that what the next statement reads is fixed from here on.
@@ -215,6 +220,7 @@ impl TransactionIdentity {
 
     /// The transaction ended: its id, if it has one, and what it used are settled.
     pub(crate) fn ended(&self, committed: bool) {
+        self.1.transaction_ended();
         let store = self.current().store;
         if let Some(store) = store {
             crate::usage_counters::transaction_ended(store, committed);

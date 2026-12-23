@@ -727,7 +727,10 @@ fn server_functions() -> &'static [SetReturningFunction] {
                 name: function.name,
                 result_type: record_type,
                 rows: no_rows,
-                fields: matches!(function.shape, crate::server_functions::Shape::Record { .. }),
+                fields: matches!(
+                    function.shape,
+                    crate::server_functions::Shape::Record { .. } | crate::server_functions::Shape::Given
+                ),
             })
             .collect()
     })
@@ -1659,6 +1662,16 @@ fn function_columns(
 ) -> Vec<OutputColumn> {
     let mut columns: Vec<OutputColumn> = if crate::json_to_record::is_to_record(found.name) {
         crate::json_to_record::columns(&defined_names(function), types)
+    } else if !function.column_types.is_empty() {
+        function
+            .column_names
+            .iter()
+            .zip(&function.column_types)
+            .map(|(name, sql_type)| OutputColumn {
+                name: name.text.clone(),
+                sql_type: Some(*sql_type),
+            })
+            .collect()
     } else if crate::sql_json::defines_columns(found.name) {
         crate::sql_json::columns(found.name, &defined_names(function), types)
     } else if found.name == crate::xml_path::TABLE {
@@ -1699,6 +1712,7 @@ pub(crate) fn table_function_columns(
     scope: Scope<'_>,
 ) -> SqlResult<Vec<OutputColumn>> {
     let found = function_of(function);
+    check_given_columns(function, found)?;
     let types = argument_types(&function.arguments, scope);
     let sql_type = if is_scalar(found) {
         crate::typing::static_type(&scalar_call(function), scope).unwrap_or(SqlType::Text)
@@ -1715,6 +1729,17 @@ pub(crate) fn table_function_columns(
     ))
 }
 
+fn check_given_columns(function: &TableFunction, found: &SetReturningFunction) -> SqlResult<()> {
+    if function.column_types.is_empty() || crate::server_functions::takes_columns(found.name) {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        SqlState::SYNTAX_ERROR,
+        "a column definition list is only allowed for functions returning \"record\"",
+    )
+    .at(function.position))
+}
+
 fn defined_names(function: &TableFunction) -> Vec<String> {
     function
         .column_names
@@ -1728,6 +1753,7 @@ pub(crate) struct BoundFunction {
     values: Vec<Value>,
     types: Vec<Option<SqlType>>,
     defined_names: Vec<String>,
+    defined_types: Vec<SqlType>,
     sql_type: SqlType,
     ordinality: bool,
     position: usize,
@@ -1744,6 +1770,7 @@ fn bind_scalar(function: &TableFunction, evaluator: &Evaluator<'_>) -> SqlResult
         values: vec![value],
         types: vec![Some(sql_type)],
         defined_names: defined_names(function),
+        defined_types: Vec::new(),
         sql_type,
         ordinality: function.ordinality,
         position: function.position,
@@ -1755,6 +1782,7 @@ pub(crate) fn bind_function(
     evaluator: &Evaluator<'_>,
 ) -> SqlResult<BoundFunction> {
     let found = function_of(function);
+    check_given_columns(function, found)?;
     if is_scalar(found) {
         return bind_scalar(function, evaluator);
     }
@@ -1791,6 +1819,7 @@ pub(crate) fn bind_function(
         values,
         types,
         defined_names: defined_names(function),
+        defined_types: function.column_types.clone(),
         sql_type,
         ordinality: function.ordinality,
         position: function.position,
@@ -1904,6 +1933,8 @@ impl BoundFunction {
                     &self.types,
                     &mut numbered,
                 )
+            } else if !self.defined_types.is_empty() {
+                crate::server_functions::given_rows(self.found.name, &self.values, &self.defined_types, &mut numbered)
             } else if crate::sql_json::defines_columns(self.found.name) {
                 crate::sql_json::rows(
                     self.found.name,

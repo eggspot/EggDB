@@ -75,7 +75,10 @@ mod expression_walk;
 mod execute;
 mod explain;
 mod foreign;
+mod delimited_files;
 mod foreign_tables;
+mod foreign_writes;
+mod remote_links;
 mod foreign_pushdown;
 mod collations;
 mod column_lineage;
@@ -332,7 +335,15 @@ mod step_times;
 mod store;
 mod stored_expressions;
 mod exported_snapshots;
+mod extension_functions;
 mod extensions;
+mod remote_queries;
+mod ssl_information;
+mod storage_statistics;
+mod tablefunc;
+mod wal_inspection;
+mod seg;
+mod xml2;
 mod synonyms;
 mod undo_marks;
 mod sqlite_math;
@@ -382,6 +393,8 @@ mod with_statement;
 mod arrays_tests;
 #[cfg(test)]
 mod contrib_extension_tests;
+#[cfg(test)]
+mod extension_tests;
 #[cfg(test)]
 mod large_object_tests;
 #[cfg(test)]
@@ -565,7 +578,11 @@ pub use eggdb_auth::scram::{ScramParts, parse_scram_verifier};
 pub use enums::EnumValue;
 pub use error::{SqlError, SqlResult, SqlState};
 pub use commit_signal::{commit_generation, wait_for_commit};
-pub use foreign::{ForeignFailure, ForeignRequest, ForeignSource, set_foreign_source};
+pub use delimited_files::read_delimited_rows;
+pub use foreign::{
+    ForeignFailure, ForeignRequest, ForeignSource, RemoteCanceller, RemoteConnection, RemoteConnector, RemoteFailure,
+    RemoteNotification, RemoteRequest, RemoteResult, rows_as_objects, set_foreign_source, set_remote_connector,
+};
 pub use remote_models::{ModelProvider, ModelRequest, set_model_provider};
 pub use hstore::HstoreValue;
 pub use indexes::IndexCheck;
@@ -598,7 +615,7 @@ pub use restore::{
     ServerOutputSetting, SkippedObject, SqlPlusCommand, SqlPlusScript, SqlPlusStep, SqlServerBatch,
     TableRows, restore_dump, sqlserver_batches, starts_plsql_unit,
 };
-pub use roles::{ProtocolAccess, StoredRole, login_verifier, protocol_access, stored_role, stored_roles};
+pub use roles::{ProtocolAccess, StoredRole, failed_sign_in_delay, login_verifier, protocol_access, stored_role, stored_roles};
 pub use schema::{
     ColumnGeneration, ColumnSchema, IndexColumnOrder, IndexSchema, TableSchema, ViewColumnSchema,
     ViewSchema, quoted,

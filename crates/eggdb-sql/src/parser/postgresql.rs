@@ -5,6 +5,7 @@ use crate::ast::{
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
+use crate::types::SqlType;
 
 const ACCEPTED_COLLATIONS: [&str; 4] = ["default", "C", "POSIX", "ucs_basic"];
 
@@ -499,9 +500,13 @@ impl Parser<'_> {
         if ordinality {
             self.at += 2;
         }
+        if let Some(overload) = crate::server_functions::overload(&name.text, arguments.len()) {
+            name.text = overload.to_owned();
+        }
         let to_record = crate::json_to_record::is_to_record(&name.text);
+        let mut column_types = Vec::new();
         let alias = if self.take_word("as") || self.at_bare_alias() {
-            if to_record && self.peek_kind() == &TokenKind::LeftParen {
+            if self.peek_kind() == &TokenKind::LeftParen {
                 None
             } else {
                 Some(self.name()?.text)
@@ -534,11 +539,18 @@ impl Parser<'_> {
                 names.push(Name { text: column, position });
             }
             names
+        } else if self.at_column_definition_list() {
+            let (names, types) = self.column_definitions()?;
+            column_types = types;
+            names
         } else if alias.is_some() && self.peek_kind() == &TokenKind::LeftParen {
             self.name_list()?
         } else {
             Vec::new()
         };
+        if column_types.is_empty() && crate::server_functions::takes_columns(&name.text) {
+            return Err(crate::json_to_record::definition_list_required().at(position));
+        }
         Ok(TableReference {
             name: Name {
                 text: alias
@@ -553,12 +565,34 @@ impl Parser<'_> {
                 arguments,
                 ordinality,
                 column_names,
+                column_types,
                 position,
             }))),
             only: false,
             partition_selection: None,
             system_time: None,
         })
+    }
+
+    /// Whether a parenthesis with a name and its type comes next, not only names.
+    fn at_column_definition_list(&self) -> bool {
+        self.peek_kind() == &TokenKind::LeftParen
+            && !matches!(self.peek_kind_at(2), TokenKind::Comma | TokenKind::RightParen)
+    }
+
+    fn column_definitions(&mut self) -> SqlResult<(Vec<Name>, Vec<SqlType>)> {
+        self.expect(&TokenKind::LeftParen)?;
+        let mut names = Vec::new();
+        let mut types = Vec::new();
+        loop {
+            names.push(self.name()?);
+            types.push(self.cast_type()?);
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok((names, types))
     }
 
     fn column_definition_list(&mut self) -> SqlResult<(Vec<Name>, Vec<Expr>)> {
