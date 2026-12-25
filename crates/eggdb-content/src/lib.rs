@@ -4,7 +4,7 @@
 //! entries, CRC-checked), and [`extract_text`] returns the text of Office Open XML (ECMA-376:
 //! `.docx`, `.xlsx`, `.pptx`), OpenDocument (OASIS ODF: `.odt`, `.ods`, `.odp`) and PDF files, [`read_sheet`]
 //! and [`write_sheet`] read and write an `.xlsx` worksheet as rows of cells (D506), and
-//! [`write_stored`] writes a ZIP archive of uncompressed entries, and [`deflate`] and [`gzip`] compress. Every
+//! [`write_stored`] writes a ZIP archive of uncompressed entries, and [`deflate`], [`zlib_deflate`] and [`gzip`] compress. Every
 //! reader bounds what it produces, so a hostile file cannot exhaust memory.
 
 mod deflate;
@@ -15,7 +15,7 @@ mod sheet;
 mod text;
 mod zip;
 
-pub use deflate::{deflate, gzip};
+pub use deflate::{deflate, gzip, zlib_deflate};
 pub use image::{
     Crop, Fit, Image, RenditionFormat, Transform, crop, decode_image, encode_image, fit, rendition,
     source_format, transform, transformed,

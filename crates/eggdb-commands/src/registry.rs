@@ -16,6 +16,7 @@ mod rdf;
 mod resp;
 mod search;
 mod sql;
+mod sqlite;
 
 /// The core verbs, each with a fixed meaning and the effect it usually has.
 pub const CORE_VERBS: &[Verb] = &[
@@ -37,6 +38,7 @@ pub const CORE_VERBS: &[Verb] = &[
         "what a statement would do, without doing it",
         Effect::Read,
     ),
+    verb("diff", "what turns one item into another", Effect::Read),
     verb(
         "export",
         "items written out to a file or stdout",
@@ -85,13 +87,25 @@ const fn verb(name: &'static str, means: &'static str, usual_effect: Effect) -> 
 /// rule: `eggdb`'s top-level commands act on its implied noun, the database file.
 pub const KEPT_NAMES: &[&str] = &[
     "create", "put", "get", "del", "scan", "ttl", "expire", "persist", "incr", "decr", "cas",
-    "check", "stats", "backup", "compact", "ui", "gui", "export", "import", "sql", "serve", "shell",
-    "restore", "follow", "mcp", "audit", "help", "version",
+    "check", "stats", "backup", "compact", "ui", "gui", "export", "import", "sql", "serve",
+    "shell", "restore", "follow", "mcp", "audit", "help", "version",
 ];
 
 /// The nouns of `eggdb`'s `<noun> <verb>` commands: `collection` (D139), `table` and `row`
 /// (D145).
-pub const NOUNS: &[&str] = &["collection", "table", "row", "memory", "rdf", "graph", "document", "search", "resp", "question"];
+pub const NOUNS: &[&str] = &[
+    "collection",
+    "table",
+    "row",
+    "memory",
+    "rdf",
+    "graph",
+    "document",
+    "search",
+    "resp",
+    "question",
+    "sqlite",
+];
 
 /// The MCP tools that shipped before the command model, which keep their names (D119, D121).
 pub const SHIPPED_TOOL_NAMES: &[&str] = &[
@@ -642,6 +656,10 @@ pub const COMMANDS: &[CommandDefinition] = &[
     search::SEARCH_GET,
     resp::RESP_GET,
     question::QUESTION_GET,
+    sqlite::SQLITE_DIFF,
+    sqlite::SQLITE_SHOW,
+    sqlite::SQLITE_RESTORE,
+    sqlite::SQLITE_COPY,
 ];
 
 const SQL_ARGUMENT: ArgumentDefinition = ArgumentDefinition {

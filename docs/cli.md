@@ -52,6 +52,7 @@ eggdb <command> <file> [arguments] [options]
 | `check <file>` | read-only | reads every page and reports the file's health |
 | `stats <file>` | read-only | the page size, pages, file size, last commit and log, without reading a page |
 | `backup <file> <copy>` | read-only | writes a copy of the last commit to the new file `<copy>`, while other readers keep working (below); given a directory, archives a timestamped, verified copy into it and records it in its `manifest.jsonl`, and `eggdb restore <new> <directory> [--at <time>]` restores the newest copy taken at or before the time (or before a restore point named with `pg_create_restore_point`), then replays the change archive kept in `<directory>/changes` (written by `--archive-changes`, below) up to the last commit at or before the time, so the restore reaches any commit, not only a copy (D1019; from a bucket too, when `--archive-changes` ships there, #316), while `eggdb sql <directory> --at <time> -c ...` queries that copy read-only, in place (D208); given `s3://bucket[/prefix]`, archives the same verified copy into an S3-compatible bucket (the endpoint in `AWS_ENDPOINT_URL`, `http://` or `https://` (D920), the keys in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, the region in `AWS_REGION`) with its `manifest.jsonl` beside it (a copy of a database up to 1 GiB is built and checked in memory and uploaded with no staging file on disk, a larger one beside the file, D1100), and `eggdb restore <new> s3://... [--at <time>]` restores from there (D226), while `eggdb sql s3://... [--at <time>] -c ...` queries a read-only edge copy kept in a local cache under its SHA-256 (`EGGDB_EDGE_CACHE`, or `eggdb-edge` in the temporary directory), downloaded once (D227); with `--lock-days <n>`, each copy archived into the bucket is stored under S3 Object Lock in compliance mode for `n` days (1 to 36,500), so nobody can delete or overwrite it until then (the bucket needs Object Lock enabled; D919), and its manifest line too, in `manifest.d/`, which restores trust over `manifest.jsonl` (D1022); into a directory, `--lock-days <n>` makes each archived file read-only and, where the file system and the user's privileges allow, immutable (`chflags uchg`, `chattr +i`), records `locked_until` in the manifest, and `--keep` never removes a locked file before then (D1022); into a directory, `--differential` archives only the keys changed since the newest full copy there (a `.eggdelta` file restored on top of that copy), `--backup-key-file <file>` (64 hexadecimal digits) seals each archived file with AES-256-GCM (`.enc`; `restore` needs the same option), and `--keep <n>` keeps the newest `n` full copies and their differentials and removes the rest, `--keep-days <n>` those of the last `n` days (with both, a copy either keeps stays; the newest always does), each also removing the change archive segments no kept copy needs, in a directory and in a bucket (there also the whole archive of a machine that was replaced, once every kept copy is from the one restored after it), where a copy still under Object Lock is never removed (#316); given a served directory of `<name>.eggdb` databases as the file, archives each into its own subdirectory, several at once (D1020); a terminal shows the copy's progress on standard error (D1023); clients of `eggdb serve` back up with `BACKUP TO '<path>' [CLONE]` or T-SQL's `BACKUP DATABASE <name> TO DISK = '<path>'`, as a superuser (D1023); `--clone` makes the copy a copy-on-write clone where the file system can (APFS, Btrfs, XFS): instant and sharing the file's blocks until either side changes, so a clone serves as a branch of the database for development, tests and trial migrations; elsewhere, and for encrypted files, it is an ordinary copy, and the output says which (D1021); `--for-release <major.minor>` checks first that the copy opens in that earlier release and refuses with what it lacks otherwise, the downgrade path to the previous minor version: a copy always holds plain values and keeps LSM tables as B-tree tables (D1121) |
+| `sqlite diff\|show\|restore\|copy <file> [other]` | read-only, `restore` and `copy` write the other file | SQLite's own tools on SQLite files (below) |
 | `compact <file>` | read-only | rewrites the file without free or leaked pages and swaps it in atomically, while readers in other programs keep working (below) |
 | `ui <file>` | yes (`--read-only`: no) | browse and edit keys and values full screen in the terminal (below) |
 | `export <file> [<out> \| -]` | read-only | writes every entry to `<out>`, or stdout, as JSON lines (below); with `--table <name> --parquet <out>`, the table's rows as a Parquet file (D202), its pages compressed with `--parquet-compression gzip` or `zstd` (D734); with `--table <name> --arrow <out>`, as an Apache Arrow IPC stream that pyarrow, Polars and DuckDB read (D240), or as an Arrow IPC file when `<out>` ends in `.arrow` or `.feather` (D573); with `--table <name> --ndjson <out>`, one JSON object per line (D505); with `--table <name> --xlsx <out>`, an Excel workbook with a heading row (D506); with `--table <name> --avro <out>`, an Avro object container file (D509); with `--sql postgresql\|mysql\|sqlserver\|oracle\|sqlite`, the database as plain SQL in that dialect that the dialect's own client or `eggdb restore` loads: with `postgresql`, every object from one snapshot, in an order that loads (roles, schemas, types and domains, routines, operators, tables with their partitions, identity and generated columns, rows, indexes and constraints by name, views and materialized views, rules, triggers, policies, publications, comments, owners and grants), what another dialect made as `DO LANGUAGE <dialect>` scripts of its own statements ([sql.md](sql.md#scripts-of-another-dialect-in-postgresqls)), and the few things no statement can make as `-- not written:` lines the summary counts; with the other dialects every table (`CREATE TABLE`, multi-row `INSERT`, `CREATE INDEX`), with the views counted, not written; with `--dump`, one logical file of the whole database that `eggdb restore` loads: a first line `-- eggdb-dump 1, sql <n> bytes`, the PostgreSQL SQL dump of `--sql postgresql` in the next `<n>` bytes, then eggdb-jsonl version 2 lines of every collection and of the default key space's entries that are not SQL's (D899); `--with-statistics` adds to `--sql postgresql` and `--dump` what `ANALYZE` found about each table, so the restored database plans its queries as well at once; with `--table <name> --iceberg <directory>`, a new Apache Iceberg table (format version 1, unpartitioned, one Parquet data file, `file://` paths, a name mapping for readers) (D1003) |
@@ -1097,6 +1098,41 @@ with `EXPLAIN`) and any problem. It never runs the query. The endpoint must be a
 (D777) and the database needs `CREATE EXTENSION eggdb_ai`. The same command is the MCP tool `question_get` of
 `eggdb mcp`, for every agent; give the server a `--time-limit` long enough for the model to answer (D1356).
 
+## SQLite files: `eggdb sqlite`
+
+```
+eggdb sqlite diff <file> <other> [--table <table>] [--summary]
+eggdb sqlite show <file>
+eggdb sqlite restore <file> [new]
+eggdb sqlite copy <file> <copy>
+```
+
+The work of SQLite's own tools. `diff` prints the SQL that turns the first database into the second (`sqldiff`): rows
+are matched by their primary key, or by `rowid` in a table without one, columns added at the end become `ALTER TABLE
+… ADD COLUMN`, and a table whose columns differ in another way is made again. Both may be SQLite files or EggDB's.
+`--summary` prints a line of counts for each table instead. When two rows swap a value of a `UNIQUE` column the
+script needs that index dropped first, as `sqldiff`'s does.
+
+`show` reports how every table and index of an SQLite file uses its pages (`sqlite3_analyzer`): entries, payload,
+unused bytes, depth, fan-out and overflow, with the figures again as SQL at the end. `--json` gives an object.
+
+`restore` (also `recover`) reads a damaged SQLite file page by page and brings back the rows it still holds, as SQL on
+stdout or in a new SQLite file; the damaged file is only read. Rows of pages that no known table leads to go into
+the table `lost_and_found` with the page they were found on. A file that lost its header is read too. Rows of
+`WITHOUT ROWID` tables are kept in index pages, and are not brought back.
+
+`copy` (also `rsync`) makes the second file the same as the first while programs use either, as `sqlite3_rsync` does:
+it compares hashes of the pages and sends only those that differ, and the copy changes in one transaction. One of
+the two may be `[user@]host:path`: `ssh` starts `eggdb` there (`EGGDB_SSH` names another program than `ssh`,
+`EGGDB_REMOTE_PROGRAM` where `eggdb` is on that machine). `-` speaks the copy's protocol on stdin and stdout, which is
+what runs at the other end. The protocol is EggDB's own, so both ends need `eggdb`.
+
+```sh
+eggdb sqlite diff old.db new.db > upgrade.sql
+eggdb sqlite restore damaged.db rescued.db
+eggdb sqlite copy app.db backup@vault:/srv/app.db
+```
+
 ## `eggdb shell`
 
 ```
@@ -1201,6 +1237,29 @@ COMMIT
 | `.quit`, `.exit` | leave (so does `Ctrl-D` on an empty line) |
 | `\copy t from 'file' [options]` | psql's `\copy`: load a file on this machine into a table, as `COPY t FROM STDIN [options]` (`from stdin` reads the lines that follow, up to `\.`) |
 | `\copy {t \| (query)} to 'file' [options]` | unload into a file on this machine (replacing it), or `to stdout` |
+
+**The `sqlite3` shell's commands.** Every dot command of the `sqlite3` shell works here too, and `.help .` lists
+them; a name may be shortened while it stays clear (`.tab`, `.q`). In every dialect:
+
+| Command | Does |
+|---------|------|
+| `.mode MODE [TABLE]` | results as `list`, `csv`, `tabs`, `ascii`, `column`, `table`, `box`, `markdown`, `line`, `json`, `insert`, `quote`, `html` or `tcl`, with `--wrap N`, `--wordwrap on`, `--quote` and `--escape ascii\|symbol\|off`; outside SQLite's dialect `table` and `csv` stay psql's |
+| `.headers on\|off`, `.separator COL [ROW]`, `.nullvalue TEXT`, `.width N …` | how those modes print |
+| `.output [FILE]`, `.once FILE`, `.excel`, `.www` | send the output, or the next result, to a file, a program (`\|cmd`), the spreadsheet or the browser |
+| `.read FILE` | run the lines of a file, or of a program's output (`.read '\|cmd'`) |
+| `.import FILE TABLE` | load a file into a table, made from the first line when it is new; `--csv`, `--ascii`, `--skip N`, `-v` |
+| `.dump [PATTERN …]` | the database as SQL (`--data-only`, `--nosys`, `--preserve-rowids` in SQLite's dialect) |
+| `.open [--new] [--readonly] FILE` | close this file and go on with another |
+| `.bail`, `.echo`, `.stats`, `.trace FILE`, `.log FILE`, `.show`, `.print`, `.prompt`, `.cd`, `.shell`, `.exit CODE` | as in `sqlite3` |
+
+With `--dialect sqlite` also `.backup`, `.save`, `.clone` and `.restore` (SQLite's format), `.schema PATTERN --indent`,
+`.fullschema`, `.tables PATTERN`, `.indexes`, `.databases`, `.dbinfo`, `.dbtotxt`, `.dbconfig`, `.limit`, `.eqp on|full`,
+`.expert` (indexes the next statement would use, tried on an empty copy of the schema), `.lint fkey-indexes`,
+`.parameter set :name value`, `.changes`, `.sha3sum` (the hashes `sqlite3` prints), `.archive` (files in the table `sqlar`),
+`.recover`, `.selftest`, `.testcase` and `.check`, `.timeout`, `.progress` and `.auth`. `.schema` and `.tables` then print
+as `sqlite3` does. Not there: `.session` and `.load`, which programs reach through EggDB's `libsqlite3`
+([c-api.md](c-api.md)), a second `.connection`, and `.backup --append`. Results print in psql's table until `.mode`,
+`.headers`, `.separator` or `.nullvalue` asks for `sqlite3`'s own.
 
 | Key | Does |
 |-----|------|

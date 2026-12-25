@@ -7,14 +7,20 @@ const END_OF_BLOCK: u16 = 256;
 const NO_POSITION: u32 = u32::MAX;
 
 const LENGTH_BASE: [u16; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
-const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
 const DISTANCE_BASE: [u16; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
-    8193, 12289, 16385, 24577,
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
-const DISTANCE_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+const DISTANCE_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
 
 struct Bits {
     out: Vec<u8>,
@@ -57,23 +63,48 @@ fn literal(bits: &mut Bits, symbol: u16) {
 }
 
 fn copy(bits: &mut Bits, length: usize, distance: usize) {
-    let length_index = LENGTH_BASE.iter().rposition(|base| usize::from(*base) <= length).unwrap_or(0);
+    let length_index = LENGTH_BASE
+        .iter()
+        .rposition(|base| usize::from(*base) <= length)
+        .unwrap_or(0);
     literal(bits, 257 + length_index as u16);
-    bits.put((length - usize::from(LENGTH_BASE[length_index])) as u32, u32::from(LENGTH_EXTRA[length_index]));
-    let distance_index = DISTANCE_BASE.iter().rposition(|base| usize::from(*base) <= distance).unwrap_or(0);
+    bits.put(
+        (length - usize::from(LENGTH_BASE[length_index])) as u32,
+        u32::from(LENGTH_EXTRA[length_index]),
+    );
+    let distance_index = DISTANCE_BASE
+        .iter()
+        .rposition(|base| usize::from(*base) <= distance)
+        .unwrap_or(0);
     bits.put_code(distance_index as u32, 5);
-    bits.put((distance - usize::from(DISTANCE_BASE[distance_index])) as u32, u32::from(DISTANCE_EXTRA[distance_index]));
+    bits.put(
+        (distance - usize::from(DISTANCE_BASE[distance_index])) as u32,
+        u32::from(DISTANCE_EXTRA[distance_index]),
+    );
 }
 
 fn hash(input: &[u8], at: usize) -> usize {
-    let value = u32::from(input[at]) << 16 | u32::from(input[at + 1]) << 8 | u32::from(input[at + 2]);
+    let value =
+        u32::from(input[at]) << 16 | u32::from(input[at + 1]) << 8 | u32::from(input[at + 2]);
     (value.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+}
+
+/// `input` in the zlib format (RFC 1950): [`deflate`]'s block between its header and checksum.
+pub fn zlib_deflate(input: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x9c];
+    out.extend_from_slice(&deflate(input));
+    out.extend_from_slice(&crate::inflate::adler32(input).to_be_bytes());
+    out
 }
 
 /// `input` as one raw DEFLATE block (RFC 1951) with the fixed Huffman codes and greedy LZ77
 /// matches over a 32 KiB window.
 pub fn deflate(input: &[u8]) -> Vec<u8> {
-    let mut bits = Bits { out: Vec::with_capacity(input.len() / 2 + 16), held: 0, count: 0 };
+    let mut bits = Bits {
+        out: Vec::with_capacity(input.len() / 2 + 16),
+        held: 0,
+        count: 0,
+    };
     bits.put(1, 1);
     bits.put(1, 2);
     let mut head = vec![NO_POSITION; 1 << HASH_BITS];
@@ -97,7 +128,9 @@ pub fn deflate(input: &[u8]) -> Vec<u8> {
                     break;
                 }
                 let most = LONGEST_MATCH.min(input.len() - at);
-                let length = (0..most).take_while(|offset| input[start + offset] == input[at + offset]).count();
+                let length = (0..most)
+                    .take_while(|offset| input[start + offset] == input[at + offset])
+                    .count();
                 if length > best.0 {
                     best = (length, at - start);
                     if length == most {
@@ -141,7 +174,12 @@ mod tests {
     #[test]
     fn gzip_output_inflates_back_to_the_input() {
         let text = "the quick brown fox jumps over the lazy dog; ".repeat(50);
-        for input in [Vec::new(), b"a".to_vec(), text.into_bytes(), (0..=255u8).cycle().take(70_000).collect()] {
+        for input in [
+            Vec::new(),
+            b"a".to_vec(),
+            text.into_bytes(),
+            (0..=255u8).cycle().take(70_000).collect(),
+        ] {
             let packed = gzip(&input);
             assert_eq!(crate::gunzip(&packed, input.len() + 1).unwrap(), input);
         }

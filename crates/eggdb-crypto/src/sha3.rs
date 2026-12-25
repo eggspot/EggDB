@@ -2,12 +2,18 @@
 pub const SHA3_256_DIGEST_BYTES: usize = 32;
 /// The bytes of a SHA3-512 digest.
 pub const SHA3_512_DIGEST_BYTES: usize = 64;
+/// The bytes of a SHA3-224 digest.
+pub const SHA3_224_DIGEST_BYTES: usize = 28;
+/// The bytes of a SHA3-384 digest.
+pub const SHA3_384_DIGEST_BYTES: usize = 48;
 
 const ROUNDS: usize = 24;
 const SHA3_SUFFIX: u8 = 0x06;
 const SHAKE_SUFFIX: u8 = 0x1f;
 const SHA3_256_RATE: usize = 136;
 const SHA3_512_RATE: usize = 72;
+const SHA3_224_RATE: usize = 144;
+const SHA3_384_RATE: usize = 104;
 const SHAKE128_RATE: usize = 168;
 const SHAKE256_RATE: usize = 136;
 
@@ -165,6 +171,16 @@ fn digest<const N: usize>(rate: usize, data: &[&[u8]]) -> [u8; N] {
     out
 }
 
+/// SHA3-224 of the concatenation of `data`.
+pub fn sha3_224(data: &[&[u8]]) -> [u8; SHA3_224_DIGEST_BYTES] {
+    digest(SHA3_224_RATE, data)
+}
+
+/// SHA3-384 of the concatenation of `data`.
+pub fn sha3_384(data: &[&[u8]]) -> [u8; SHA3_384_DIGEST_BYTES] {
+    digest(SHA3_384_RATE, data)
+}
+
 /// SHA3-256 of the concatenation of `data`.
 pub fn sha3_256(data: &[&[u8]]) -> [u8; SHA3_256_DIGEST_BYTES] {
     digest(SHA3_256_RATE, data)
@@ -199,6 +215,14 @@ mod tests {
         assert_eq!(
             hex(&sha3_256(&[])),
             "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            hex(&sha3_224(&[])),
+            "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7"
+        );
+        assert_eq!(
+            hex(&sha3_384(&[])),
+            "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004"
         );
         assert_eq!(
             hex(&sha3_512(&[])),

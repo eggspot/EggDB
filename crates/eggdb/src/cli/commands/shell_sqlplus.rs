@@ -38,10 +38,24 @@ pub(super) fn declared_variable(text: &str) -> Result<BindVariable, String> {
         .map(|(name, declared)| (name, declared.trim()))
         .ok_or_else(|| "SP2-0552: Bind variable is missing a type.".to_owned())?;
     let upper = declared.to_ascii_uppercase();
-    let known = ["NUMBER", "BINARY_FLOAT", "BINARY_DOUBLE", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "CLOB", "NCLOB"]
-        .iter()
-        .any(|kind| upper == *kind || upper.starts_with(&format!("{kind}(")));
-    if !known || !name.chars().all(|character| character.is_alphanumeric() || character == '_') {
+    let known = [
+        "NUMBER",
+        "BINARY_FLOAT",
+        "BINARY_DOUBLE",
+        "VARCHAR2",
+        "NVARCHAR2",
+        "CHAR",
+        "NCHAR",
+        "CLOB",
+        "NCLOB",
+    ]
+    .iter()
+    .any(|kind| upper == *kind || upper.starts_with(&format!("{kind}(")));
+    if !known
+        || !name
+            .chars()
+            .all(|character| character.is_alphanumeric() || character == '_')
+    {
         return Err(format!("SP2-0553: Illegal variable name \"{name}\"."));
     }
     Ok(BindVariable {
@@ -57,7 +71,7 @@ pub(super) fn bound_value(value: &Value, declared: &str) -> (Option<String>, Opt
     if value.is_null() {
         return (None, None);
     }
-    let text = value.to_text();
+    let text = value.to_text().unwrap_or_default();
     let numeric = declared.starts_with("NUMBER") || declared.starts_with("BINARY_");
     let literal = if numeric && text.parse::<f64>().is_ok() {
         text.clone()
@@ -70,7 +84,10 @@ pub(super) fn bound_value(value: &Value, declared: &str) -> (Option<String>, Opt
 /// `text` with each `:name` of a declared bind variable, outside quotes and comments, replaced
 /// by the variable's literal (`NULL` before it is set); `:=` and unknown names stay.
 pub(super) fn with_binds(text: &str, binds: &[BindVariable]) -> String {
-    replaced_binds(text, binds, |bind| bind.literal.clone().unwrap_or_else(|| "NULL".to_owned())).0
+    replaced_binds(text, binds, |bind| {
+        bind.literal.clone().unwrap_or_else(|| "NULL".to_owned())
+    })
+    .0
 }
 
 /// The start of a server output line that carries an output bind's value back to the shell.
@@ -85,7 +102,9 @@ const LOCAL_PREFIX: &str = "eggdb_bind_";
 pub(super) fn block_with_output_binds(text: &str, binds: &[BindVariable]) -> Option<String> {
     let trimmed = text.trim().trim_end_matches('/').trim_end();
     let lower = trimmed.to_ascii_lowercase();
-    let returning_into = ["insert", "update", "delete"].iter().any(|verb| lower.starts_with(verb))
+    let returning_into = ["insert", "update", "delete"]
+        .iter()
+        .any(|verb| lower.starts_with(verb))
         && returns_into_binds(&lower);
     let statement_block;
     let trimmed = if returning_into {
@@ -96,7 +115,9 @@ pub(super) fn block_with_output_binds(text: &str, binds: &[BindVariable]) -> Opt
     } else {
         return None;
     };
-    let (renamed, used) = replaced_binds(trimmed, binds, |bind| format!("{LOCAL_PREFIX}{}", bind.name));
+    let (renamed, used) = replaced_binds(trimmed, binds, |bind| {
+        format!("{LOCAL_PREFIX}{}", bind.name)
+    });
     if used.is_empty() {
         return None;
     }
@@ -127,9 +148,11 @@ pub(super) fn block_with_output_binds(text: &str, binds: &[BindVariable]) -> Opt
 
 fn returns_into_binds(lower: &str) -> bool {
     lower.find(" returning ").is_some_and(|at| {
-        lower[at..]
-            .find(" into ")
-            .is_some_and(|into| lower[at + into + " into ".len()..].trim_start().starts_with(':'))
+        lower[at..].find(" into ").is_some_and(|into| {
+            lower[at + into + " into ".len()..]
+                .trim_start()
+                .starts_with(':')
+        })
     })
 }
 
@@ -170,7 +193,10 @@ fn replaced_binds<'b>(
             .last()
             .map_or(0, |(end, next)| end + next.len_utf8());
         let name = &rest[..length];
-        match binds.iter().find(|bind| !name.is_empty() && bind.name.eq_ignore_ascii_case(name)) {
+        match binds
+            .iter()
+            .find(|bind| !name.is_empty() && bind.name.eq_ignore_ascii_case(name))
+        {
             Some(bind) => {
                 out.push_str(&replacement(bind));
                 if !used.iter().any(|known| std::ptr::eq(*known, bind)) {
@@ -253,7 +279,10 @@ fn dictionary_names(name: &str) -> Option<Vec<String>> {
                     text.push(character);
                     continue;
                 }
-                if quoted.get(at + 1..).is_some_and(|after| after.starts_with('"')) {
+                if quoted
+                    .get(at + 1..)
+                    .is_some_and(|after| after.starts_with('"'))
+                {
                     text.push('"');
                     chars.next();
                     continue;
@@ -266,7 +295,9 @@ fn dictionary_names(name: &str) -> Option<Vec<String>> {
         } else {
             let end = rest.find('.').unwrap_or(rest.len());
             let word = rest.get(..end).unwrap_or_default();
-            if word.is_empty() || word.contains(|character: char| character.is_whitespace() || character == '"') {
+            if word.is_empty()
+                || word.contains(|character: char| character.is_whitespace() || character == '"')
+            {
                 return None;
             }
             (word.to_uppercase(), rest.get(end..).unwrap_or_default())
@@ -321,7 +352,9 @@ pub(super) fn describe_text(rows: &[Vec<Value>]) -> String {
     ));
     for (name, not_null, sql_type) in described {
         let null = if not_null { "NOT NULL" } else { "" };
-        text.push_str(&format!(" {name:<name_width$} {null:<NULL_WIDTH$} {sql_type}\n"));
+        text.push_str(&format!(
+            " {name:<name_width$} {null:<NULL_WIDTH$} {sql_type}\n"
+        ));
     }
     text
 }
@@ -340,7 +373,10 @@ fn type_text(
             (None, Some(0)) => "NUMBER(38)".to_owned(),
             (None, _) => "NUMBER".to_owned(),
         },
-        "FLOAT" => precision.map_or_else(|| "FLOAT".to_owned(), |precision| format!("FLOAT({precision})")),
+        "FLOAT" => precision.map_or_else(
+            || "FLOAT".to_owned(),
+            |precision| format!("FLOAT({precision})"),
+        ),
         "VARCHAR2" | "CHAR" => match characters.filter(|characters| *characters > 0) {
             Some(characters) => format!("{data_type}({characters} CHAR)"),
             None => data_type.to_owned(),
@@ -452,7 +488,9 @@ impl Spool {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(format!(
                 "SP2-0771: File \"{path}\" already exists. Use another name or \"SPOOL filename[.ext] REPLACE\""
             )),
-            Err(error) => Err(format!("SP2-0606: Cannot create SPOOL file \"{path}\": {error}")),
+            Err(error) => Err(format!(
+                "SP2-0606: Cannot create SPOOL file \"{path}\": {error}"
+            )),
         }
     }
 }
@@ -481,8 +519,14 @@ mod tests {
 
     #[test]
     fn commands_are_recognised_by_their_sqlplus_abbreviations() {
-        assert_eq!(SqlPlusCommand::named("desc"), Some(SqlPlusCommand::Describe));
-        assert_eq!(SqlPlusCommand::named("describe"), Some(SqlPlusCommand::Describe));
+        assert_eq!(
+            SqlPlusCommand::named("desc"),
+            Some(SqlPlusCommand::Describe)
+        );
+        assert_eq!(
+            SqlPlusCommand::named("describe"),
+            Some(SqlPlusCommand::Describe)
+        );
         assert_eq!(SqlPlusCommand::named("des"), None);
         assert_eq!(SqlPlusCommand::named("pro"), Some(SqlPlusCommand::Prompt));
         assert_eq!(SqlPlusCommand::named("spool"), Some(SqlPlusCommand::Spool));
@@ -492,7 +536,10 @@ mod tests {
     #[test]
     fn describe_names_are_folded_to_upper_case_unless_quoted() {
         let query = describe_query("emp").unwrap_or_default();
-        assert!(query.contains("user_tab_columns WHERE table_name = 'EMP'"), "{query}");
+        assert!(
+            query.contains("user_tab_columns WHERE table_name = 'EMP'"),
+            "{query}"
+        );
         let query = describe_query("scott.\"Emp\"\"s\"").unwrap_or_default();
         assert!(
             query.contains("owner = 'SCOTT' AND table_name = 'Emp\"s'"),
@@ -506,7 +553,12 @@ mod tests {
 
     #[test]
     fn describe_lays_out_names_nullability_and_types_like_sqlplus() {
-        let row = |name: &str, nullable: &str, data_type: &str, precision: Option<i64>, scale: Option<i64>, characters: i64| {
+        let row = |name: &str,
+                   nullable: &str,
+                   data_type: &str,
+                   precision: Option<i64>,
+                   scale: Option<i64>,
+                   characters: i64| {
             vec![
                 Value::Text(name.to_owned()),
                 Value::Text(nullable.to_owned()),
@@ -527,7 +579,10 @@ mod tests {
         assert_eq!(lines.len(), 6);
         assert!(lines[0].starts_with(" Name"), "{text}");
         assert!(lines[0].ends_with("Null?    Type"), "{text}");
-        assert!(lines[2].starts_with(" EMPNO ") && lines[2].ends_with("NOT NULL NUMBER(4)"), "{text}");
+        assert!(
+            lines[2].starts_with(" EMPNO ") && lines[2].ends_with("NOT NULL NUMBER(4)"),
+            "{text}"
+        );
         assert!(lines[3].ends_with(" NUMBER(7,2)"), "{text}");
         assert!(lines[4].ends_with(" VARCHAR2(10 CHAR)"), "{text}");
         assert!(lines[5].ends_with(" DATE"), "{text}");
@@ -579,10 +634,16 @@ mod tests {
         label.shown = shown;
         let binds = vec![total.clone(), label];
         assert_eq!(
-            with_binds("SELECT :total + 1, ':total', :label, :other FROM dual", &binds),
+            with_binds(
+                "SELECT :total + 1, ':total', :label, :other FROM dual",
+                &binds
+            ),
             "SELECT 42 + 1, ':total', 'it''s', :other FROM dual"
         );
-        assert_eq!(with_binds("BEGIN x := :TOTAL; END;", &binds), "BEGIN x := 42; END;");
+        assert_eq!(
+            with_binds("BEGIN x := :TOTAL; END;", &binds),
+            "BEGIN x := 42; END;"
+        );
         assert!(printed_variable(&total).contains("TOTAL"));
         assert!(printed_variable(&total).contains("42"));
     }
@@ -597,11 +658,26 @@ mod tests {
         assert!(block.contains("DBMS_OUTPUT.PUT_LINE"));
         assert!(block_with_output_binds("SELECT :total FROM dual", &binds).is_none());
         assert!(block_with_output_binds("BEGIN NULL; END;", &binds).is_none());
-        assert_eq!(output_bind(&format!("{OUTPUT_BIND_MARKER}TOTAL=2")), Some(("TOTAL".to_owned(), Some("2".to_owned()))));
-        assert_eq!(output_bind(&format!("{OUTPUT_BIND_MARKER}TOTAL~")), Some(("TOTAL".to_owned(), None)));
+        assert_eq!(
+            output_bind(&format!("{OUTPUT_BIND_MARKER}TOTAL=2")),
+            Some(("TOTAL".to_owned(), Some("2".to_owned())))
+        );
+        assert_eq!(
+            output_bind(&format!("{OUTPUT_BIND_MARKER}TOTAL~")),
+            Some(("TOTAL".to_owned(), None))
+        );
         assert_eq!(output_bind("plain output"), None);
-        let insert = block_with_output_binds("INSERT INTO t (a) VALUES (1) RETURNING id INTO :total;", &binds).unwrap();
-        assert!(insert.contains("BEGIN INSERT INTO t (a) VALUES (1) RETURNING id INTO eggdb_bind_TOTAL; END;"), "{insert}");
+        let insert = block_with_output_binds(
+            "INSERT INTO t (a) VALUES (1) RETURNING id INTO :total;",
+            &binds,
+        )
+        .unwrap();
+        assert!(
+            insert.contains(
+                "BEGIN INSERT INTO t (a) VALUES (1) RETURNING id INTO eggdb_bind_TOTAL; END;"
+            ),
+            "{insert}"
+        );
         assert!(block_with_output_binds("INSERT INTO t (a) VALUES (:total)", &binds).is_none());
     }
 }

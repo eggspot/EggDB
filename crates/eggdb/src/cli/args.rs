@@ -56,6 +56,7 @@ pub(crate) enum CommandName {
     Search,
     Resp,
     Question,
+    Sqlite,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +81,16 @@ pub(crate) enum MemoryVerb {
 pub(crate) enum GraphVerb {
     Get,
     Run,
+}
+
+/// What `eggdb sqlite` does: compare two databases, report how a file uses its pages, bring back
+/// what a damaged file still holds, or copy a file by its differing pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqliteVerb {
+    Diff,
+    Show,
+    Restore,
+    Copy,
 }
 
 /// What `eggdb rdf` does: run a SPARQL query (`get`) or a SPARQL update (`run`).
@@ -108,7 +119,7 @@ impl TableAction {
 
 impl CommandName {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 36] = [
+    pub(crate) const ALL: [Self; 38] = [
         Self::Create,
         Self::Put,
         Self::Get,
@@ -139,6 +150,7 @@ impl CommandName {
         Self::Search,
         Self::Resp,
         Self::Question,
+        Self::Sqlite,
         Self::Serve,
         Self::Shell,
         Self::Restore,
@@ -191,6 +203,7 @@ impl CommandName {
             b"search" => Self::Search,
             b"resp" => Self::Resp,
             b"question" => Self::Question,
+            b"sqlite" => Self::Sqlite,
             _ => return None,
         })
     }
@@ -234,6 +247,7 @@ impl CommandName {
             Self::Search => "search",
             Self::Resp => "resp",
             Self::Question => "question",
+            Self::Sqlite => "sqlite",
         }
     }
 
@@ -250,6 +264,7 @@ impl CommandName {
                 | Self::Search
                 | Self::Resp
                 | Self::Question
+                | Self::Sqlite
         )
     }
 
@@ -460,6 +475,7 @@ impl CommandName {
             OptionName::Define => matches!(self, Self::Restore | Self::Sql),
             OptionName::KeepGoing => matches!(self, Self::Shell | Self::Restore),
             OptionName::Roles => self == Self::Restore,
+            OptionName::Summary => self == Self::Sqlite,
             OptionName::Report => self == Self::Restore,
             OptionName::At => matches!(self, Self::Restore | Self::Sql),
             OptionName::Mode => self == Self::Shell,
@@ -470,6 +486,7 @@ impl CommandName {
             | OptionName::Xlsx
             | OptionName::Avro => {
                 matches!(self, Self::Import | Self::Export)
+                    || (self == Self::Sqlite && option == OptionName::Table)
             }
             OptionName::Arrow => matches!(self, Self::Export | Self::Import),
             OptionName::ParquetCompression => self == Self::Export,
@@ -730,6 +747,7 @@ enum OptionName {
     Changes,
     KeepGoing,
     Roles,
+    Summary,
     Mode,
     Csv,
     Parquet,
@@ -945,6 +963,7 @@ impl OptionName {
             b"changes" => Self::Changes,
             b"keep-going" => Self::KeepGoing,
             b"roles" => Self::Roles,
+            b"summary" => Self::Summary,
             b"mode" => Self::Mode,
             b"csv" => Self::Csv,
             b"parquet" => Self::Parquet,
@@ -1021,6 +1040,7 @@ impl OptionName {
                 | Self::DryRun
                 | Self::KeepGoing
                 | Self::Roles
+                | Self::Summary
                 | Self::Header
                 | Self::WholeDump
                 | Self::WithStatistics
@@ -1126,6 +1146,8 @@ pub(crate) struct Request {
     pub(crate) memory: Option<(MemoryVerb, String, String)>,
     pub(crate) rdf: Option<(RdfVerb, String)>,
     pub(crate) graph: Option<(GraphVerb, String)>,
+    pub(crate) sqlite: Option<(SqliteVerb, Option<PathBuf>)>,
+    pub(crate) sqlite_summary: bool,
     pub(crate) document: Option<(String, Option<String>)>,
     pub(crate) search: Option<(String, Option<String>)>,
     pub(crate) resp: Option<String>,
@@ -1619,6 +1641,7 @@ fn noun_needs_a_verb(noun: CommandName) -> Failure {
         CommandName::Search => SEARCH_NEEDS_A_VERB,
         CommandName::Resp => RESP_NEEDS_A_VERB,
         CommandName::Question => QUESTION_NEEDS_A_VERB,
+        CommandName::Sqlite => SQLITE_NEEDS_A_VERB,
         _ => COLLECTION_NEEDS_A_VERB,
     };
     Failure::usage(message, Some(noun))
@@ -1678,6 +1701,8 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
         memory: None,
         rdf: None,
         graph: None,
+        sqlite: None,
+        sqlite_summary: false,
         document: None,
         search: None,
         resp: None,
@@ -1847,6 +1872,7 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             }
             OptionName::KeepGoing => request.shell.keep_going = true,
             OptionName::Roles => request.restore.roles = true,
+            OptionName::Summary => request.sqlite_summary = true,
             OptionName::Report => request.restore.report = Some(PathBuf::from(value)),
             OptionName::At => request.restore.at = Some(value.to_string_lossy().into_owned()),
             OptionName::Dialect if command == CommandName::Restore => {
@@ -2901,6 +2927,9 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
     if command == CommandName::Question {
         return question_request(request, arguments);
     }
+    if command == CommandName::Sqlite {
+        return sqlite_request(request, arguments);
+    }
     if request.swap.if_absent && request.swap.delete {
         return Err(usage(
             "--if-absent with --delete would change nothing: an absent key cannot be deleted"
@@ -2931,7 +2960,8 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
         | CommandName::Document
         | CommandName::Search
         | CommandName::Resp
-        | CommandName::Question => (1, 1),
+        | CommandName::Question
+        | CommandName::Sqlite => (1, 1),
         CommandName::Export | CommandName::Import | CommandName::Sql | CommandName::Restore => {
             (1, 2)
         }
@@ -3293,6 +3323,37 @@ const DOCUMENT_NEEDS_A_VERB: &str = "document needs get";
 const SEARCH_NEEDS_A_VERB: &str = "search needs get";
 const RESP_NEEDS_A_VERB: &str = "resp needs get";
 const QUESTION_NEEDS_A_VERB: &str = "question needs get";
+const SQLITE_NEEDS_A_VERB: &str = "sqlite needs diff, show, restore or copy";
+
+fn sqlite_request(mut request: Request, arguments: &[&OsStr]) -> Result<Request, Failure> {
+    let command = CommandName::Sqlite;
+    let usage = |message: &str| Failure::usage(message, Some(command));
+    let verb = match arguments.first().and_then(|verb| verb_of(command, verb)) {
+        Some("diff") => SqliteVerb::Diff,
+        Some("show") => SqliteVerb::Show,
+        Some("restore") => SqliteVerb::Restore,
+        Some("copy") => SqliteVerb::Copy,
+        _ => return Err(usage(SQLITE_NEEDS_A_VERB)),
+    };
+    let (least, most, missing) = match verb {
+        SqliteVerb::Diff => (3, 3, "eggdb sqlite diff needs two database files"),
+        SqliteVerb::Show => (2, 2, "eggdb sqlite show needs an SQLite file"),
+        SqliteVerb::Restore => (2, 3, "eggdb sqlite restore needs the damaged file"),
+        SqliteVerb::Copy => (3, 3, "eggdb sqlite copy needs the file and its copy"),
+    };
+    if arguments.len() < least {
+        return Err(usage(missing));
+    }
+    if arguments.len() > most {
+        return Err(too_many_arguments(&arguments[most..], Some(command)));
+    }
+    if verb != SqliteVerb::Diff && (request.csv.table.is_some() || request.sqlite_summary) {
+        return Err(usage("--table and --summary go with eggdb sqlite diff"));
+    }
+    request.file = PathBuf::from(arguments[1]);
+    request.sqlite = Some((verb, arguments.get(2).map(PathBuf::from)));
+    Ok(request)
+}
 
 fn question_request(mut request: Request, arguments: &[&OsStr]) -> Result<Request, Failure> {
     let command = CommandName::Question;

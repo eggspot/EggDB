@@ -57,6 +57,8 @@ Commands:
   question get <file> <endpoint> <model> <question>
                                 the SQL a language model writes for a question, not run; see --dialect
   resp   get <file> <command>   one Redis-compatible command that reads, such as \"HGETALL user:1\"
+  sqlite diff|show|restore|copy <file> [other]
+                                SQLite files: compare, page use, recover, copy; see eggdb help sqlite
   mcp    <file>                 serve the file to an AI agent over MCP; read-only unless --allow-write
   audit  <file>                 list the calls AI agents made through eggdb mcp
   help   [command]              this text, or one command's help

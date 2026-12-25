@@ -1,11 +1,17 @@
+mod archive;
+mod redirect;
+mod sqlite_commands;
+mod sqlite_text;
+
+use self::sqlite_commands::SqliteShell;
 use super::collection::collections_count;
 use super::compact::shell_holds_the_file;
 use super::shell_block::{InBlock, key_value_in_block};
-use super::shell_sqlplus::{
-    Spool, SpoolCommand, SqlPlusCommand, Tee, describe_query, describe_text, parse_spool,
-};
 use super::shell_copy::{
     CopyEnd, CopyLines, ShellCopy, backslash_copy_arguments, parse_backslash_copy,
+};
+use super::shell_sqlplus::{
+    Spool, SpoolCommand, SqlPlusCommand, Tee, describe_query, describe_text, parse_spool,
 };
 use super::sql::{exit_for, result_text};
 use super::{Access, execute_on, session_for, uses_color};
@@ -16,6 +22,7 @@ use crate::cli::{Console, Terminal, help, report};
 use eggdb::Database;
 use eggdb::sql::SharedWriteStore;
 use eggdb::sql::error_lines;
+use eggdb_platform::time::Instant;
 use eggdb_platform::user_files;
 use eggdb_sql::{
     Dialect, QueryResult, ServerOutputSetting, TableSchema, TransactionStatus, starts_plsql_unit,
@@ -27,7 +34,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use eggdb_platform::time::Instant;
 use std::time::Duration;
 
 const SERVEROUTPUT_SHORTEST: usize = "serverout".len();
@@ -160,9 +166,49 @@ struct Pending {
     open: Open,
 }
 
+/// What a shell keeps when `.open` moves it to another file.
+struct Carried {
+    sqlite: SqliteShell,
+    mode: ResultMode,
+    timer: bool,
+    pending: VecDeque<String>,
+    scripts: Option<VecDeque<String>>,
+    first_failure: Option<Exit>,
+}
+
 pub(super) fn run(request: Request, console: &mut Console<'_>) -> Result<Exit, Failure> {
     let interactive =
         request.shell.commands.is_empty() && console.terminal.stdin && console.terminal.stdout;
+    let mut request = request;
+    let mut carried = None;
+    loop {
+        let (exit, mut kept) = run_on_one_file(request, console, interactive, carried)?;
+        match kept.sqlite.reopen.take() {
+            Some(next) => {
+                request = *next;
+                carried = Some(kept);
+            }
+            None => {
+                return match kept.sqlite.exit_code {
+                    Some(0) => Ok(Exit::Done),
+                    Some(code) => {
+                        let _ = console.stdout.flush();
+                        drop(kept);
+                        std::process::exit(code)
+                    }
+                    None => Ok(exit),
+                };
+            }
+        }
+    }
+}
+
+fn run_on_one_file(
+    request: Request,
+    console: &mut Console<'_>,
+    interactive: bool,
+    carried: Option<Carried>,
+) -> Result<(Exit, Carried), Failure> {
     let access = if request.read_only {
         Access::ReadOnly
     } else {
@@ -176,9 +222,12 @@ pub(super) fn run(request: Request, console: &mut Console<'_>) -> Result<Exit, F
             .open_owned(access, None)
             .map_err(|error| session.open_failure(&error, access))?
     };
-    let (exit, left_open, color_err, file) = {
+    let (exit, left_open, color_err, file, kept) = {
         let store = SharedWriteStore::new(&db);
         let mut shell = Shell::new(request, &db, &store, console.terminal, interactive);
+        if let Some(carried) = carried {
+            shell.take_over(carried);
+        }
         let exit = if interactive {
             shell.interactive(console)
         } else {
@@ -187,11 +236,20 @@ pub(super) fn run(request: Request, console: &mut Console<'_>) -> Result<Exit, F
         let color_err = shell.color_err;
         let file = shell.file.clone();
         let committed = super::sql::commit_on_exit(&mut shell.sql);
+        let kept = Carried {
+            sqlite: std::mem::take(&mut shell.sqlite),
+            mode: shell.mode,
+            timer: shell.timer,
+            pending: std::mem::take(&mut shell.pending),
+            scripts: shell.scripts.take(),
+            first_failure: shell.first_failure,
+        };
         (
             exit,
             committed.and_then(|()| shell.sql.close()),
             color_err,
             file,
+            kept,
         )
     };
     let mut exit = exit?;
@@ -213,7 +271,7 @@ pub(super) fn run(request: Request, console: &mut Console<'_>) -> Result<Exit, F
             Exit::for_error(error.kind()),
         )
     })?;
-    Ok(exit)
+    Ok((exit, kept))
 }
 
 struct Shell<'s, 'db: 's> {
@@ -244,6 +302,10 @@ struct Shell<'s, 'db: 's> {
     server_output_on: bool,
     bind_lines: Vec<String>,
     column_formats: super::shell_columns::ColumnFormats,
+    sqlite: SqliteShell,
+    interactive: bool,
+    scripts: Option<VecDeque<String>>,
+    first_failure: Option<Exit>,
 }
 
 struct CopyFiles {
@@ -301,6 +363,10 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             column_formats: super::shell_columns::ColumnFormats::new(),
             spool_replaced: false,
             spooling_to: None,
+            sqlite: SqliteShell::default(),
+            interactive,
+            scripts: None,
+            first_failure: None,
         };
         if dialect == Dialect::Oracle {
             shell.sql.enable_server_output(None);
@@ -308,8 +374,57 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
         shell
     }
 
+    fn take_over(&mut self, carried: Carried) {
+        self.sqlite = carried.sqlite;
+        self.mode = carried.mode;
+        self.timer = carried.timer;
+        self.pending = carried.pending;
+        self.scripts = carried.scripts;
+        self.first_failure = carried.first_failure;
+    }
+
     fn batch(&mut self, console: &mut Console<'_>) -> Result<Exit, Failure> {
-        let texts = if self.request.shell.commands.is_empty() {
+        if self.scripts.is_none() {
+            self.scripts = Some(self.script_texts(console)?.into());
+        }
+        loop {
+            while let Some(line) = self.pending.pop_front() {
+                let step = self.line(console, &line);
+                if let Some(exit) = self.stops_the_batch(&step) {
+                    return Ok(exit);
+                }
+            }
+            let step = self.flush(console);
+            if let Some(exit) = self.stops_the_batch(&step) {
+                return Ok(exit);
+            }
+            let Some(text) = self.scripts.as_mut().and_then(VecDeque::pop_front) else {
+                return Ok(self.first_failure.unwrap_or(Exit::Done));
+            };
+            let lines: Vec<&str> = text.split('\n').collect();
+            let count = lines.len();
+            self.pending = lines
+                .into_iter()
+                .enumerate()
+                .filter(|(index, line)| index + 1 != count || !line.is_empty())
+                .map(|(_, line)| line.strip_suffix('\r').unwrap_or(line).to_owned())
+                .collect();
+        }
+    }
+
+    fn stops_the_batch(&mut self, step: &Step) -> Option<Exit> {
+        match step {
+            Step::Quit => Some(self.first_failure.unwrap_or(Exit::Done)),
+            Step::Continue(Exit::Done) => None,
+            Step::Continue(exit) => {
+                let first = *self.first_failure.get_or_insert(*exit);
+                (!self.request.shell.keep_going).then_some(first)
+            }
+        }
+    }
+
+    fn script_texts(&self, console: &mut Console<'_>) -> Result<Vec<String>, Failure> {
+        Ok(if self.request.shell.commands.is_empty() {
             let mut bytes = Vec::new();
             console.stdin.read_to_end(&mut bytes).map_err(|error| {
                 Failure::usage(
@@ -329,46 +444,16 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             vec![text]
         } else {
             self.request.shell.commands.clone()
-        };
-        let keep_going = self.request.shell.keep_going;
-        let mut first_failure = None;
-        for text in texts {
-            let lines: Vec<&str> = text.split('\n').collect();
-            let count = lines.len();
-            self.pending = lines
-                .into_iter()
-                .enumerate()
-                .filter(|(index, line)| index + 1 != count || !line.is_empty())
-                .map(|(_, line)| line.strip_suffix('\r').unwrap_or(line).to_owned())
-                .collect();
-            while let Some(line) = self.pending.pop_front() {
-                match self.line(console, &line) {
-                    Step::Quit => return Ok(first_failure.unwrap_or(Exit::Done)),
-                    Step::Continue(Exit::Done) => {}
-                    Step::Continue(exit) => {
-                        first_failure.get_or_insert(exit);
-                        if !keep_going {
-                            return Ok(exit);
-                        }
-                    }
-                }
-            }
-            match self.flush(console) {
-                Step::Quit => return Ok(first_failure.unwrap_or(Exit::Done)),
-                Step::Continue(Exit::Done) => {}
-                Step::Continue(exit) => {
-                    first_failure.get_or_insert(exit);
-                    if !keep_going {
-                        return Ok(exit);
-                    }
-                }
-            }
-        }
-        Ok(first_failure.unwrap_or(Exit::Done))
+        })
     }
 
     fn interactive(&mut self, console: &mut Console<'_>) -> Result<Exit, Failure> {
         self.banner(console);
+        while let Some(line) = self.pending.pop_front() {
+            if matches!(self.line(console, &line), Step::Quit) {
+                return Ok(Exit::Done);
+            }
+        }
         let history = self
             .history_path
             .as_deref()
@@ -468,6 +553,9 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
     }
 
     fn prompt(&self) -> String {
+        if let Some(prompt) = self.sqlite.prompt(!self.buffer.trim().is_empty()) {
+            return prompt.to_owned();
+        }
         let state = match self.pending().open {
             Open::Single => '\'',
             Open::Double => '"',
@@ -491,11 +579,18 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
     }
 
     fn pending(&self) -> Pending {
+        if self.sql.dialect() == Dialect::Sqlite {
+            return sqlite_text::pending(&self.buffer);
+        }
         scan_sql(&self.buffer)
     }
 
     fn line(&mut self, console: &mut Console<'_>, line: &str) -> Step {
-        self.spooling(console, |shell, console| shell.unspooled_line(console, line))
+        self.redirecting(console, |shell, console| {
+            shell.spooling(console, |shell, console| {
+                shell.unspooled_line(console, line)
+            })
+        })
     }
 
     fn spooling(
@@ -672,7 +767,14 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
                 .map(|bind| format!("variable   {}\ndatatype   {}\n\n", bind.name, bind.declared))
                 .collect();
             if shown.is_empty() && !text.is_empty() {
-                return self.fail(console, &format!("SP2-0552: Bind variable \"{}\" not declared.", text.to_uppercase()), Exit::NotFound);
+                return self.fail(
+                    console,
+                    &format!(
+                        "SP2-0552: Bind variable \"{}\" not declared.",
+                        text.to_uppercase()
+                    ),
+                    Exit::NotFound,
+                );
             }
             self.print(console, &shown);
             return Step::Continue(Exit::Done);
@@ -688,10 +790,17 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
     }
 
     fn assign_bind(&mut self, console: &mut Console<'_>, name: &str, expression: &str) -> Step {
-        let Some(at) = self.binds.iter().position(|bind| bind.name.eq_ignore_ascii_case(name)) else {
+        let Some(at) = self
+            .binds
+            .iter()
+            .position(|bind| bind.name.eq_ignore_ascii_case(name))
+        else {
             return self.fail(
                 console,
-                &format!("SP2-0552: Bind variable \"{}\" not declared.", name.to_uppercase()),
+                &format!(
+                    "SP2-0552: Bind variable \"{}\" not declared.",
+                    name.to_uppercase()
+                ),
                 Exit::NotFound,
             );
         };
@@ -701,7 +810,12 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
         );
         let mut found = None;
         let outcome = self.sql.execute(&query, &mut |result: QueryResult| {
-            if let Some(value) = result.rows.into_iter().next().and_then(|row| row.into_iter().next()) {
+            if let Some(value) = result
+                .rows
+                .into_iter()
+                .next()
+                .and_then(|row| row.into_iter().next())
+            {
                 found = Some(value);
             }
         });
@@ -727,7 +841,11 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             .iter()
             .find(|name| !self.binds.iter().any(|bind| &bind.name == *name))
         {
-            return self.fail(console, &format!("SP2-0552: Bind variable \"{missing}\" not declared."), Exit::NotFound);
+            return self.fail(
+                console,
+                &format!("SP2-0552: Bind variable \"{missing}\" not declared."),
+                Exit::NotFound,
+            );
         }
         let shown: String = self
             .binds
@@ -825,7 +943,11 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
         if statements.trim().is_empty() {
             return Step::Continue(Exit::Done);
         }
-        self.spooling(console, |shell, console| shell.run_sql(console, &statements))
+        self.redirecting(console, |shell, console| {
+            shell.spooling(console, |shell, console| {
+                shell.run_sql(console, &statements)
+            })
+        })
     }
 
     fn run_sql(&mut self, console: &mut Console<'_>, text: &str) -> Step {
@@ -841,10 +963,18 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             let bound = super::shell_sqlplus::with_binds(text, &self.binds);
             return self.run_with_copy(console, &bound, files);
         }
+        if let Some(step) = self.run_each_statement(console, text) {
+            return step;
+        }
         self.run_with_copy(console, text, files)
     }
 
-    fn run_block_with_output_binds(&mut self, console: &mut Console<'_>, block: &str, files: CopyFiles) -> Step {
+    fn run_block_with_output_binds(
+        &mut self,
+        console: &mut Console<'_>,
+        block: &str,
+        files: CopyFiles,
+    ) -> Step {
         let enabled_here = !self.server_output_on;
         if enabled_here {
             self.sql.enable_server_output(None);
@@ -871,6 +1001,7 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
         let started = Instant::now();
         let (width, mode, color_err) = (self.width, self.mode, self.color_err);
         let dialect = self.sql.dialect();
+        let style = self.sqlite.chosen_style();
         let server_output = (dialect == Dialect::Oracle).then(|| self.sql.server_output_reader());
         let show_server_output = self.server_output_on;
         let captured_binds: RefCell<Vec<String>> = RefCell::new(Vec::new());
@@ -907,7 +1038,12 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
                     print_notice(&mut *stderr, color_err, notice);
                 }
                 if let Some(reader) = &server_output {
-                    route_server_output(&mut stdout.borrow_mut(), reader.take_lines(), show_server_output, &captured_binds);
+                    route_server_output(
+                        &mut stdout.borrow_mut(),
+                        reader.take_lines(),
+                        show_server_output,
+                        &captured_binds,
+                    );
                 }
                 if copied_out.replace(false)
                     && result.tag.starts_with("COPY ")
@@ -916,7 +1052,9 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
                     return true;
                 }
                 let mut out = stdout.borrow_mut();
-                if column_formats.is_empty() {
+                if let Some(style) = &style {
+                    out.text(&style.text_of(&result, dialect));
+                } else if column_formats.is_empty() {
                     out.text(&result_text(&result, mode, width, dialect));
                 } else {
                     let shown = super::shell_columns::formatted(&result, &column_formats);
@@ -929,7 +1067,12 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
         );
         drop(copy);
         if let Some(reader) = &server_output {
-            route_server_output(&mut stdout.borrow_mut(), reader.take_lines(), show_server_output, &captured_binds);
+            route_server_output(
+                &mut stdout.borrow_mut(),
+                reader.take_lines(),
+                show_server_output,
+                &captured_binds,
+            );
         }
         self.bind_lines = captured_binds.into_inner();
         if stdout.into_inner().finish().is_err() || closed {
@@ -939,6 +1082,7 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             Ok(()) => Exit::Done,
             Err(error) => {
                 self.print_sql_error(console, &error, text);
+                self.log_error(console, &error);
                 exit_for(&error)
             }
         };
@@ -1012,6 +1156,9 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
     }
 
     fn meta(&mut self, console: &mut Console<'_>, line: &str) -> Step {
+        if let Some(step) = self.sqlite_dot_command(console, line) {
+            return step;
+        }
         let mut words = line.split_whitespace();
         let command = words.next().unwrap_or_default();
         let argument = words.next();
@@ -1073,6 +1220,7 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             (".mode", Some(name)) => match ResultMode::parse(name) {
                 Some(mode) => {
                     self.mode = mode;
+                    self.sqlite.leave_style();
                     self.print(console, &format!("mode: {}\n", mode.name()));
                     Step::Continue(Exit::Done)
                 }
@@ -1098,7 +1246,10 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
                 Exit::Usage,
             ),
             (".scanstats", None) => {
-                let text = format!("scanstats: {}\n", if self.scan_stats { "on" } else { "off" });
+                let text = format!(
+                    "scanstats: {}\n",
+                    if self.scan_stats { "on" } else { "off" }
+                );
                 self.print(console, &text);
                 Step::Continue(Exit::Done)
             }
@@ -1106,7 +1257,11 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
                 self.scan_stats = state == "on";
                 self.sql.set_scan_stats(self.scan_stats);
                 if self.scan_stats && self.sql.dialect() != Dialect::Sqlite {
-                    self.print_err_styled(console, Style::Dim, "scanstats applies to the SQLite dialect (--dialect sqlite)\n");
+                    self.print_err_styled(
+                        console,
+                        Style::Dim,
+                        "scanstats applies to the SQLite dialect (--dialect sqlite)\n",
+                    );
                 }
                 self.print(console, &format!("scanstats: {state}\n"));
                 Step::Continue(Exit::Done)
@@ -1155,9 +1310,6 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             }
         };
         let dialect = self.sql.dialect();
-        if dialect == eggdb_sql::Dialect::Sqlite {
-            return self.sqlite_schema(console, &chosen);
-        }
         let text: String = chosen
             .iter()
             .map(|table| {
@@ -1171,35 +1323,6 @@ impl<'s, 'db: 's> Shell<'s, 'db> {
             .collect();
         self.print(console, &text);
         Step::Continue(Exit::Done)
-    }
-
-    fn sqlite_schema(&mut self, console: &mut Console<'_>, chosen: &[&TableSchema]) -> Step {
-        let names: Vec<&str> = chosen.iter().map(|table| table.name.as_str()).collect();
-        let mut text = String::new();
-        let outcome = self.sql.execute(
-            "SELECT tbl_name, sql FROM sqlite_schema WHERE sql IS NOT NULL",
-            &mut |result: QueryResult| {
-                for row in &result.rows {
-                    if let [eggdb_sql::Value::Text(table), eggdb_sql::Value::Text(sql)] =
-                        row.as_slice()
-                        && names.contains(&table.as_str())
-                    {
-                        text.push_str(sql);
-                        text.push_str(";\n");
-                    }
-                }
-            },
-        );
-        match outcome {
-            Ok(()) => {
-                self.print(console, &text);
-                Step::Continue(Exit::Done)
-            }
-            Err(error) => {
-                self.print_sql_error(console, &error, "");
-                Step::Continue(exit_for(&error))
-            }
-        }
     }
 
     fn collection_names(&self) -> Vec<String> {
@@ -1314,7 +1437,9 @@ Shell commands:
   .scanstats [on|off]          after each SELECT, its QUERY PLAN with rows read (SQLite dialect)
   \\copy t from 'file' [options]  load a file into a table, read here (also: from stdin)
   \\copy t to 'file' [options]    unload a table or a (query) into a file here (or: to stdout)
-  .help                        this text
+  .read FILE  .import FILE TABLE  .output [FILE]  .once FILE  .dump  .open FILE  .mode box|json|...
+                               the sqlite3 shell's commands; .help . lists every one
+  .help [PATTERN]              this text, or the commands PATTERN starts
   .quit  .exit                 leave (so does Ctrl-D on an empty line)
 Keys: Tab completes, Up/Down and Ctrl-R recall, Ctrl-C clears the line, Ctrl-L the screen.
 {history}
@@ -1515,9 +1640,9 @@ Keys: Tab completes, Up/Down and Ctrl-R recall, Ctrl-C clears the line, Ctrl-L t
         };
         if !continuing && previous.is_empty() {
             let mut words: Vec<String> = KEY_VALUE_COMMANDS
-                .iter()
-                .chain(META_COMMANDS.iter())
-                .map(|word| (*word).to_owned())
+                .into_iter()
+                .chain(sqlite_commands::names())
+                .map(str::to_owned)
                 .filter(|candidate| candidate.starts_with(word))
                 .collect();
             words.extend(keywords_matching(&STATEMENT_KEYWORDS, word));
@@ -1555,14 +1680,20 @@ Keys: Tab completes, Up/Down and Ctrl-R recall, Ctrl-C clears the line, Ctrl-L t
             }
             if first.starts_with('.') {
                 completion.candidates = match (first, previous.len()) {
-                    (".schema", 1) => self.table_names(word),
+                    (".schema" | ".tables" | ".indexes" | ".dump", 1) | (".import", 2) => {
+                        self.table_names(word)
+                    }
                     (".collection", 1) => self.collections_starting_with(word, true),
                     (".mode", 1) => ["table", "expanded", "csv"]
                         .iter()
                         .filter(|mode| mode.starts_with(word))
                         .map(|mode| (*mode).to_owned())
                         .collect(),
-                    (".timer" | ".scanstats", 1) => ["on", "off"]
+                    (
+                        ".timer" | ".scanstats" | ".headers" | ".echo" | ".bail" | ".changes"
+                        | ".stats" | ".eqp",
+                        1,
+                    ) => ["on", "off"]
                         .iter()
                         .filter(|state| state.starts_with(word))
                         .map(|state| (*state).to_owned())
@@ -1733,7 +1864,12 @@ fn print_sql_error(
     let _ = messages.finish();
 }
 
-fn route_server_output(stdout: &mut Output<'_>, lines: Vec<String>, shown: bool, binds: &RefCell<Vec<String>>) {
+fn route_server_output(
+    stdout: &mut Output<'_>,
+    lines: Vec<String>,
+    shown: bool,
+    binds: &RefCell<Vec<String>>,
+) {
     for line in lines {
         if line.starts_with(super::shell_sqlplus::OUTPUT_BIND_MARKER) {
             binds.borrow_mut().push(line);

@@ -30,7 +30,7 @@
 //! - [`pbkdf2_hmac_sha256`]: PBKDF2 with HMAC-SHA-256 (RFC 8018, vectors from RFC 7914);
 //! - [`base64_encode`] and [`base64_decode`]: Base64 with padding, the standard alphabet
 //!   (RFC 4648), decoded strictly;
-//! - [`sha3_256`], [`sha3_512`] and [`shake256`]: SHA-3 and SHAKE (FIPS 202);
+//! - [`sha3_224`], [`sha3_256`], [`sha3_384`], [`sha3_512`] and [`shake256`]: SHA-3 and SHAKE (FIPS 202);
 //! - [`mlkem768_key_pair`], [`mlkem768_encapsulate`] and [`mlkem768_decapsulate`]: the ML-KEM-768
 //!   key encapsulation mechanism (FIPS 203), for post-quantum key exchange in TLS;
 //! - [`constant_time_eq`]: comparing secrets in time that depends only on their lengths.
@@ -40,9 +40,9 @@
 mod aead;
 mod aes;
 mod base64;
+mod bignum;
 mod blowfish;
 mod cbc;
-mod bignum;
 mod chacha20;
 mod constant_time;
 mod ed25519;
@@ -67,7 +67,9 @@ mod x25519;
 pub use aead::{AEAD_NONCE_BYTES, AEAD_TAG_BYTES, AeadError, ChaCha20Poly1305};
 pub use aes::{AES_BLOCK_BYTES, Aes, AesKeyLengthError};
 pub use base64::{Base64Error, base64_decode, base64_encode};
-pub use blowfish::{BCRYPT_COSTS, BLOWFISH_BLOCK_BYTES, Blowfish, bcrypt, bcrypt_salt, md5_crypt, md5_crypt_salt};
+pub use blowfish::{
+    BCRYPT_COSTS, BLOWFISH_BLOCK_BYTES, Blowfish, bcrypt, bcrypt_salt, md5_crypt, md5_crypt_salt,
+};
 pub use cbc::{
     CbcError, aes_cbc_pkcs7_decrypt, aes_cbc_pkcs7_encrypt, cbc_decrypt, cbc_encrypt, pkcs7_padded,
     pkcs7_unpadded_length,
@@ -75,8 +77,8 @@ pub use cbc::{
 pub use chacha20::{CHACHA20_BLOCK_BYTES, CHACHA20_KEY_BYTES, CHACHA20_NONCE_BYTES, ChaCha20};
 pub use constant_time::constant_time_eq;
 pub use ed25519::{
-    ED25519_PUBLIC_KEY_BYTES, ED25519_SEED_BYTES, ED25519_SIGNATURE_BYTES, ed25519_public_key, ed25519_sign,
-    ed25519_verify,
+    ED25519_PUBLIC_KEY_BYTES, ED25519_SEED_BYTES, ED25519_SIGNATURE_BYTES, ed25519_public_key,
+    ed25519_sign, ed25519_verify,
 };
 pub use ff1::{Ff1, Ff1Error};
 pub use gcm::AesGcm;
@@ -96,15 +98,22 @@ pub use p256::{
 };
 pub use pbkdf2::pbkdf2_hmac_sha256;
 pub use poly1305::{POLY1305_KEY_BYTES, POLY1305_TAG_BYTES, Poly1305, poly1305};
-pub use psi::{PSI_ELEMENT_BYTES, PSI_MAX_KEY_BYTES, PSI_MIN_KEY_BYTES, PsiError, psi_blind, psi_reblind};
+pub use psi::{
+    PSI_ELEMENT_BYTES, PSI_MAX_KEY_BYTES, PSI_MIN_KEY_BYTES, PsiError, psi_blind, psi_reblind,
+};
 pub use rsa::{
     RSA_MAX_MODULUS_BITS, RSA_MAX_PUBLIC_EXPONENT_BITS, RSA_MIN_PRIVATE_MODULUS_BITS,
     RSA_MIN_PUBLIC_MODULUS_BITS, RsaError, RsaPkcs1Hash, RsaPrivateKey, RsaPublicKey,
     rsa_pkcs1v15_sign, rsa_pkcs1v15_verify, rsa_pss_sign, rsa_pss_verify,
 };
 pub use sha1::{SHA1_BLOCK_BYTES, SHA1_DIGEST_BYTES, Sha1, sha1};
-pub use sha256::{SHA224_DIGEST_BYTES, SHA256_BLOCK_BYTES, SHA256_DIGEST_BYTES, Sha256, sha224, sha256};
-pub use sha3::{SHA3_256_DIGEST_BYTES, SHA3_512_DIGEST_BYTES, sha3_256, sha3_512, shake256};
+pub use sha3::{
+    SHA3_224_DIGEST_BYTES, SHA3_256_DIGEST_BYTES, SHA3_384_DIGEST_BYTES, SHA3_512_DIGEST_BYTES,
+    sha3_224, sha3_256, sha3_384, sha3_512, shake256,
+};
+pub use sha256::{
+    SHA224_DIGEST_BYTES, SHA256_BLOCK_BYTES, SHA256_DIGEST_BYTES, Sha256, sha224, sha256,
+};
 pub use sha512::{
     SHA384_DIGEST_BYTES, SHA512_BLOCK_BYTES, SHA512_DIGEST_BYTES, Sha384, Sha512, sha384, sha512,
 };

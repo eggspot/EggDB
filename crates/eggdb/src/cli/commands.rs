@@ -95,9 +95,11 @@ mod shell;
 mod shell_block;
 mod shell_columns;
 mod shell_copy;
+mod shell_modes;
 mod shell_sqlplus;
 mod sparql;
 pub(super) mod sql;
+mod sqlite_tools;
 mod table;
 mod transfer;
 mod whole_dump;
@@ -265,6 +267,7 @@ fn execute_on(
         CommandName::Search => session.search_command(),
         CommandName::Resp => session.resp_command(),
         CommandName::Question => session.question_command(),
+        CommandName::Sqlite => session.sqlite_command(),
     };
     let flushed = session.out.finish();
     let _ = session.messages.finish();
