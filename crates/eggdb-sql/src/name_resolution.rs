@@ -1171,6 +1171,7 @@ impl<'a> Resolver<'a> {
             }
             return Ok(self.opaque_item(reference));
         }
+        crate::native_tables::narrow(reference, filter)?;
         if let Some(generated) = &mut reference.generated {
             self.populate_row_type(generated)?;
             if self.walk_expressions || self.columns.has_unreadable() {
@@ -1265,6 +1266,18 @@ impl<'a> Resolver<'a> {
             }
             Some(Relation::Table(table)) => {
                 self.stored_table_reference(reference, &table, filter)?;
+            }
+            None if crate::constraints::current_dialect() == Dialect::Sqlite => {
+                let name = reference.name.text.clone();
+                if let Some(table) = crate::native_tables::opened(Some(self.reader), &name)? {
+                    crate::native_tables::read_through(
+                        reference,
+                        &name,
+                        table.as_ref(),
+                        Vec::new(),
+                        filter,
+                    );
+                }
             }
             None => self.sequence_reference(reference)?,
         }

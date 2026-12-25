@@ -1,9 +1,10 @@
 use crate::node::Node;
 use crate::pager::{AutoVacuum, LARGEST_ROOT, OpenSettings, SqliteDatabase};
+use crate::storage::{FileRole, FileSystemAccess, OperatingSystemFiles};
 use crate::writer::{FileShape, empty_database};
 use crate::{Result, SchemaEntry, SqliteFormatError, SqliteValue, TABLE_LEAF, TextEncoding};
-use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 /// The columns of a `sqlite_schema` row.
 fn schema_values(entry: &SchemaEntry) -> Vec<SqliteValue> {
@@ -49,6 +50,26 @@ impl SqliteDatabase {
         auto_vacuum: AutoVacuum,
         settings: OpenSettings,
     ) -> Result<Self> {
+        Self::create_in(
+            Arc::new(OperatingSystemFiles),
+            path,
+            shape,
+            auto_vacuum,
+            settings,
+        )
+    }
+
+    /// Creates an SQLite file without tables at `path` of `system` and opens it.
+    ///
+    /// # Errors
+    /// The file holds something, or writing fails.
+    pub fn create_in(
+        system: Arc<dyn FileSystemAccess>,
+        path: &Path,
+        shape: FileShape,
+        auto_vacuum: AutoVacuum,
+        settings: OpenSettings,
+    ) -> Result<Self> {
         let io = |error: std::io::Error| SqliteFormatError::Io(error.to_string());
         let mut bytes = empty_database(shape)?;
         if auto_vacuum != AutoVacuum::None {
@@ -56,23 +77,21 @@ impl SqliteDatabase {
             bytes[64..68]
                 .copy_from_slice(&u32::from(auto_vacuum == AutoVacuum::Incremental).to_be_bytes());
         }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .map_err(io)?;
-        if file.metadata().map_err(io)?.len() > 0 {
+        let mut file = system
+            .open(path, FileRole::Main, false, true)
+            .map_err(io)?
+            .ok_or_else(|| SqliteFormatError::Io(format!("{} cannot be made", path.display())))?;
+        if file.length().map_err(io)? > 0 {
             return Err(SqliteFormatError::Io(format!(
                 "{} is not empty",
                 path.display()
             )));
         }
-        file.write_all(&bytes)
-            .and_then(|()| file.sync_all())
+        file.write_all_at(0, &bytes)
+            .and_then(|()| file.sync())
             .map_err(io)?;
         drop(file);
-        Self::open(path, settings)
+        Self::open_in(system, path, settings)
     }
 
     /// Drops every table and page inside the open write transaction, keeping the file's page

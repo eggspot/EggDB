@@ -2,6 +2,7 @@
 
 use eggdb_sqlite_format::{SqliteFile, SqliteValue};
 use rusqlite::Connection;
+use std::path::Path;
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let directory = std::env::temp_dir().join(format!("eggdb-sqlite-files-{}", std::process::id()));

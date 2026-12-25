@@ -160,7 +160,7 @@ pub(crate) fn is_schema_space(space: u8) -> bool {
     matches!(
         space,
         TABLE_SPACE | triggers::TRIGGER_SPACE | crate::sqlite_schema_text::SQLITE_TEXT_SPACE
-    )
+    ) || crate::native_tables::is_record_space(space)
 }
 
 const TYPICAL_KEY_BYTES: usize = 48;
@@ -933,6 +933,16 @@ impl TableDefinition {
                     .position(|column| column.name == hidden)
                     .or_else(|| self.sqlite_rowid_column())
             })
+            .or_else(|| self.hidden_column(name))
+    }
+
+    /// A hidden column of a table the program supplies, which `*` leaves out.
+    fn hidden_column(&self, name: &str) -> Option<usize> {
+        if crate::constraints::current_dialect() != crate::Dialect::Sqlite {
+            return None;
+        }
+        let hidden = crate::native_tables::hidden_name(name);
+        self.columns.iter().position(|column| column.name == hidden)
     }
 
     /// The `INTEGER PRIMARY KEY` column that `rowid` is another name of, in SQLite's dialect.

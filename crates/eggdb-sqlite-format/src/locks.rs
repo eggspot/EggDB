@@ -40,10 +40,6 @@ impl FileLocks {
         }
     }
 
-    pub(crate) fn level(&self) -> LockLevel {
-        self.level
-    }
-
     /// Raises the lock to `level`, one step after another.
     pub(crate) fn raise(&mut self, file: &File, level: LockLevel) -> Result<()> {
         if self.level == LockLevel::Unlocked && level > LockLevel::Unlocked {

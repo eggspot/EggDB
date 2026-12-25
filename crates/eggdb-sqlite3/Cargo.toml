@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 eggdb = { path = "../eggdb" }
+eggdb-platform = { path = "../eggdb-platform" }
 
 [[test]]
 name = "all"

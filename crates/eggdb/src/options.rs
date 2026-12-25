@@ -65,6 +65,7 @@ impl Durability {
 pub struct Options {
     pub(crate) create_if_missing: bool,
     pub(crate) sqlite_file: bool,
+    pub(crate) sqlite_files: SqliteFiles,
     pub(crate) read_only: bool,
     pub(crate) durability: Durability,
     pub(crate) cache_bytes: usize,
@@ -158,6 +159,22 @@ impl std::fmt::Debug for ClockChoice {
     }
 }
 
+/// The file system an SQLite file is in: the operating system's unless the program gives one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SqliteFiles(pub(crate) Option<Arc<dyn crate::sqlite_files::FileSystemAccess>>);
+
+impl PartialEq for SqliteFiles {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(one), Some(other)) => Arc::ptr_eq(one, other),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SqliteFiles {}
+
 impl Options {
     /// The defaults: create the file if it is missing, open it for writing, [`Durability::Full`],
     /// a 16 MiB page cache, snapshot memory as large as the cache, a checkpoint after every
@@ -168,6 +185,7 @@ impl Options {
         Self {
             create_if_missing: true,
             sqlite_file: false,
+            sqlite_files: SqliteFiles::default(),
             read_only: false,
             durability: Durability::Full,
             cache_bytes: DEFAULT_CACHE_BYTES,
@@ -202,6 +220,18 @@ impl Options {
     /// default is `false`.
     pub fn sqlite_file(mut self, sqlite_file: bool) -> Self {
         self.sqlite_file = sqlite_file;
+        self
+    }
+
+    /// Keeps the database in a file of `system` instead of the operating system's, such as one
+    /// in memory or behind a program's own file functions. Such a file is always in SQLite's
+    /// format.
+    pub fn sqlite_file_system(
+        mut self,
+        system: Arc<dyn crate::sqlite_files::FileSystemAccess>,
+    ) -> Self {
+        self.sqlite_file = true;
+        self.sqlite_files = SqliteFiles(Some(system));
         self
     }
 

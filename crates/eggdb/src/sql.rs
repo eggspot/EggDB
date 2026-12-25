@@ -29,13 +29,15 @@
 use crate::{Database, Error, ErrorKind, ReadTransaction, WriteTransaction};
 use eggdb_sql::StoreFailure;
 pub use eggdb_sql::{
-    CancelSignal, ColumnSchema, CopyChannel, CopyFormat, CopyStart, Dialect, FileFacts, FileReader,
-    IndexCheck, IndexColumnOrder, IndexSchema, Interval, IntervalFields, NativeAggregate,
-    NativeAggregateState, NativeFunction, NativeFunctions, NewFileWriter, Numeric, NumericModifier,
-    OneStatementError, OneStatementRefusal, OutputColumn, Parameter, QueryResult,
-    RESERVED_KEY_PREFIX, Session, SqlError, SqlResult, SqlState, SqlType, TableSchema,
-    TransactionStatus, Value, ViewColumnSchema, ViewSchema, sqlite_result_code_name,
-    with_native_functions,
+    AuthorizedAction, CancelSignal, ColumnOrigin, ColumnSchema, CopyChannel, CopyFormat, CopyStart,
+    Dialect, FileFacts, FileReader, IndexCheck, IndexColumnOrder, IndexSchema, Interval,
+    IntervalFields, NativeAggregate, NativeAggregateState, NativeChange, NativeCollation,
+    NativeColumn, NativeConflict, NativeConstraint, NativeFunction, NativeFunctions, NativeModule,
+    NativeOperator, NativeRowSink, NativeTable, NativeTransactionStep, NewFileWriter, Numeric,
+    NumericModifier, ObservedChange, OneStatementError, OneStatementRefusal, OutputColumn,
+    Parameter, QueryResult, RESERVED_KEY_PREFIX, Session, SessionObserver, SqlError, SqlResult,
+    SqlState, SqlType, StatementFacts, TableSchema, TransactionStatus, Value, ViewColumnSchema,
+    ViewSchema, sqlite_result_code_name, with_native_functions, with_progress_check,
 };
 use eggdb_sql::{EntryVisitor, KeyValueRead, KeyValueStore, KeyValueWrite, ScanDirection};
 use std::ops::Bound;
@@ -1181,10 +1183,24 @@ impl<'t, 'db> KeyValueStore for TransactionStore<'t, 'db> {
 /// # std::fs::remove_file(&path)?;
 /// # Ok(()) }
 /// ```
-#[derive(Debug)]
 pub struct SharedWriteStore<'db> {
     db: &'db Database,
     open: std::cell::RefCell<Option<WriteTransaction<'db>>>,
+    busy_handler: std::cell::RefCell<Option<BusyHandler>>,
+}
+
+/// Asked each time a write transaction cannot begin because another writer is open, with how
+/// often it was asked before for this one; `false` gives up.
+pub type BusyHandler = std::rc::Rc<dyn Fn(u32) -> bool>;
+
+impl std::fmt::Debug for SharedWriteStore<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SharedWriteStore")
+            .field("db", &self.db)
+            .field("open", &self.open)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'db> SharedWriteStore<'db> {
@@ -1194,6 +1210,39 @@ impl<'db> SharedWriteStore<'db> {
         Self {
             db,
             open: std::cell::RefCell::new(None),
+            busy_handler: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Has `handler` decide how long a statement waits for another writer, instead of the
+    /// database's [`write_timeout`](crate::Options::write_timeout), which `None` brings back.
+    pub fn set_busy_handler(&self, handler: Option<BusyHandler>) {
+        self.busy_handler.replace(handler);
+    }
+
+    /// A store for SQL that runs while a statement of a session on this store does, such as a
+    /// query a program's own function makes. It sees what the open write transaction changed so
+    /// far and changes it too; a change fails as busy while the outer statement is reading.
+    pub fn nested(&self) -> NestedStore<'_, 'db> {
+        NestedStore { shared: self }
+    }
+
+    fn write_transaction(&self) -> SqlResult<WriteTransaction<'db>> {
+        let handler = self.busy_handler.borrow().clone();
+        let Some(handler) = handler else {
+            return self.db.begin_write().map_err(store_error);
+        };
+        let mut asked = 0;
+        loop {
+            match self.db.try_begin_write() {
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WriterActive | ErrorKind::Locked)
+                        && handler(asked) =>
+                {
+                    asked = asked.saturating_add(1);
+                }
+                other => return other.map_err(store_error),
+            }
         }
     }
 
@@ -1467,7 +1516,7 @@ impl<'db> KeyValueStore for SharedWriteStore<'db> {
         if open.is_some() {
             return Err(SqlError::store(StoreFailure::Busy, WRITER_BUSY));
         }
-        *open = Some(self.db.begin_write().map_err(store_error)?);
+        *open = Some(self.write_transaction()?);
         Ok(SharedWriter { open: &self.open })
     }
 
@@ -1475,6 +1524,227 @@ impl<'db> KeyValueStore for SharedWriteStore<'db> {
         self.db
             .sqlite_link()
             .map(|link| link as &dyn eggdb_sql::SqliteFileControl)
+    }
+}
+
+/// The store [`SharedWriteStore::nested`] gives.
+#[derive(Debug, Clone, Copy)]
+pub struct NestedStore<'s, 'db> {
+    shared: &'s SharedWriteStore<'db>,
+}
+
+impl NestedStore<'_, '_> {
+    /// A SQL session on this store that reads `dialect`.
+    pub fn session(&self, dialect: Dialect) -> Session<'_> {
+        Session::with_dialect(self, dialect)
+    }
+}
+
+type OpenTransaction<'db> = std::cell::RefCell<Option<WriteTransaction<'db>>>;
+
+/// What a session on a [`NestedStore`] reads: the open write transaction, or the last commit.
+#[derive(Debug)]
+pub enum NestedReader<'s, 'db> {
+    /// The write transaction the outer statement writes into.
+    Open(&'s OpenTransaction<'db>),
+    /// The last commit.
+    Committed(SqlSnapshot<'s>),
+}
+
+fn read_open<'db, T>(
+    open: &OpenTransaction<'db>,
+    work: impl FnOnce(&WriteTransaction<'db>) -> SqlResult<T>,
+) -> SqlResult<T> {
+    let open = open.try_borrow().map_err(|_| in_use())?;
+    work(open.as_ref().ok_or_else(shared_transaction_ended)?)
+}
+
+fn write_open<'db, T>(
+    open: &OpenTransaction<'db>,
+    work: impl FnOnce(&mut WriteTransaction<'db>) -> SqlResult<T>,
+) -> SqlResult<T> {
+    let mut open = open.try_borrow_mut().map_err(|_| in_use())?;
+    work(open.as_mut().ok_or_else(shared_transaction_ended)?)
+}
+
+fn get_open(open: &OpenTransaction<'_>, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+    read_open(open, |transaction| {
+        transaction.get(key).map_err(store_error)
+    })
+}
+
+fn scan_open(
+    open: &OpenTransaction<'_>,
+    start: &[u8],
+    end: &[u8],
+    direction: ScanDirection,
+    visit: &mut EntryVisitor<'_>,
+) -> SqlResult<()> {
+    let range = (Bound::Included(start), Bound::Excluded(end));
+    read_open(open, |transaction| {
+        scan_through(transaction.scan(range), direction, visit)
+    })
+}
+
+impl KeyValueRead for NestedReader<'_, '_> {
+    fn get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        match self {
+            Self::Open(open) => get_open(open, key),
+            Self::Committed(snapshot) => snapshot.get(key),
+        }
+    }
+
+    fn scan(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        direction: ScanDirection,
+        visit: &mut EntryVisitor<'_>,
+    ) -> SqlResult<()> {
+        match self {
+            Self::Open(open) => scan_open(open, start, end, direction, visit),
+            Self::Committed(snapshot) => snapshot.scan(start, end, direction, visit),
+        }
+    }
+}
+
+/// A nested statement's writes: into the open write transaction, with what they replaced so a
+/// failed statement undoes them alone, or into one of its own.
+#[derive(Debug)]
+pub enum NestedWriter<'s, 'db> {
+    /// Into the write transaction the outer statement writes into.
+    Open {
+        /// The transaction.
+        open: &'s OpenTransaction<'db>,
+        /// The changed keys and their values before.
+        undo: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    },
+    /// Into a transaction of its own.
+    Own(SqlWriter<'db>),
+}
+
+impl KeyValueRead for NestedWriter<'_, '_> {
+    fn get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        match self {
+            Self::Open { open, .. } => get_open(open, key),
+            Self::Own(writer) => writer.get(key),
+        }
+    }
+
+    fn scan(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        direction: ScanDirection,
+        visit: &mut EntryVisitor<'_>,
+    ) -> SqlResult<()> {
+        match self {
+            Self::Open { open, .. } => scan_open(open, start, end, direction, visit),
+            Self::Own(writer) => writer.scan(start, end, direction, visit),
+        }
+    }
+}
+
+impl KeyValueWrite for NestedWriter<'_, '_> {
+    fn put(&mut self, key: &[u8], value: &[u8]) -> SqlResult<()> {
+        match self {
+            Self::Open { open, undo } => {
+                let previous = get_open(open, key)?;
+                write_open(open, |transaction| {
+                    transaction.put(key, value).map_err(store_error)
+                })?;
+                undo.push((key.to_vec(), previous));
+                Ok(())
+            }
+            Self::Own(writer) => writer.put(key, value),
+        }
+    }
+
+    fn put_if_absent(&mut self, key: &[u8], value: &[u8]) -> SqlResult<bool> {
+        match self {
+            Self::Open { open, undo } => {
+                let inserted = write_open(open, |transaction| {
+                    transaction.put_if_absent(key, value).map_err(store_error)
+                })?;
+                if inserted {
+                    undo.push((key.to_vec(), None));
+                }
+                Ok(inserted)
+            }
+            Self::Own(writer) => writer.put_if_absent(key, value),
+        }
+    }
+
+    fn delete(&mut self, key: &[u8]) -> SqlResult<bool> {
+        match self {
+            Self::Open { open, undo } => {
+                let previous = get_open(open, key)?;
+                let deleted = write_open(open, |transaction| {
+                    transaction.delete(key).map_err(store_error)
+                })?;
+                if deleted {
+                    undo.push((key.to_vec(), previous));
+                }
+                Ok(deleted)
+            }
+            Self::Own(writer) => writer.delete(key),
+        }
+    }
+
+    fn commit(self) -> SqlResult<()> {
+        match self {
+            Self::Open { .. } => Ok(()),
+            Self::Own(writer) => writer.commit(),
+        }
+    }
+
+    fn rollback(self) -> SqlResult<()> {
+        let (open, mut undo) = match self {
+            Self::Open { open, undo } => (open, undo),
+            Self::Own(writer) => return writer.rollback(),
+        };
+        write_open(open, |transaction| {
+            while let Some((key, previous)) = undo.pop() {
+                match previous {
+                    Some(value) => transaction.put(&key, &value),
+                    None => transaction.delete(&key).map(drop),
+                }
+                .map_err(store_error)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl<'db> KeyValueStore for NestedStore<'_, 'db> {
+    type Read<'r>
+        = NestedReader<'r, 'db>
+    where
+        Self: 'r;
+    type Write<'w>
+        = NestedWriter<'w, 'db>
+    where
+        Self: 'w;
+
+    fn begin_read(&self) -> SqlResult<NestedReader<'_, 'db>> {
+        let shared = self.shared;
+        if shared.open.try_borrow().map_or(true, |open| open.is_some()) {
+            return Ok(NestedReader::Open(&shared.open));
+        }
+        let snapshot = shared.db.begin_read().map_err(store_error)?;
+        Ok(NestedReader::Committed(SqlSnapshot(snapshot)))
+    }
+
+    fn begin_write(&self) -> SqlResult<NestedWriter<'_, 'db>> {
+        let shared = self.shared;
+        if shared.open.try_borrow().map_or(true, |open| open.is_some()) {
+            return Ok(NestedWriter::Open {
+                open: &shared.open,
+                undo: Vec::new(),
+            });
+        }
+        let writer = shared.write_transaction()?;
+        Ok(NestedWriter::Own(SqlWriter(writer)))
     }
 }
 

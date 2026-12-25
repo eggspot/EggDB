@@ -1,8 +1,8 @@
 use crate::error::{SqlError, SqlResult, SqlState};
+use eggdb_platform_core::time::Instant;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use eggdb_platform_core::time::Instant;
 use std::time::Duration;
 
 const SLEEP_SLICE: Duration = Duration::from_millis(10);
@@ -109,7 +109,66 @@ fn cancelled_by_user() -> SqlError {
     )
 }
 
+type ProgressCheck = std::rc::Rc<dyn Fn() -> bool>;
+
+struct Progress {
+    every: u32,
+    left: u32,
+    check: ProgressCheck,
+}
+
+thread_local! {
+    static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
+}
+
+struct EnteredProgress {
+    previous: Option<Progress>,
+}
+
+impl Drop for EnteredProgress {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PROGRESS.with(|progress| *progress.borrow_mut() = previous);
+    }
+}
+
+/// Runs `body`, calling `check` after every `every` steps the statements it runs on this thread
+/// take; when `check` answers `true` the running statement stops with SQLSTATE `57014`.
+pub fn with_progress_check<T>(
+    every: u32,
+    check: std::rc::Rc<dyn Fn() -> bool>,
+    body: impl FnOnce() -> T,
+) -> T {
+    let every = every.max(1);
+    let entered = Progress {
+        every,
+        left: every,
+        check,
+    };
+    let _entered = EnteredProgress {
+        previous: PROGRESS.with(|progress| progress.borrow_mut().replace(entered)),
+    };
+    body()
+}
+
+fn stopped_by_progress_check() -> bool {
+    let due = PROGRESS.with(|progress| {
+        let mut progress = progress.borrow_mut();
+        let progress = progress.as_mut()?;
+        progress.left -= 1;
+        if progress.left > 0 {
+            return None;
+        }
+        progress.left = progress.every;
+        Some(std::rc::Rc::clone(&progress.check))
+    });
+    due.is_some_and(|check| check())
+}
+
 pub(crate) fn check() -> SqlResult<()> {
+    if stopped_by_progress_check() {
+        return Err(cancelled_by_user());
+    }
     let cancelled_now = ACTIVE.with(|active| {
         active
             .borrow()
@@ -128,15 +187,21 @@ pub(crate) fn check() -> SqlResult<()> {
 const MICROS_PER_SECOND: f64 = 1_000_000.0;
 
 /// `pg_sleep_for` and `pg_sleep_until`.
-pub(crate) fn function(name: &str, values: &[crate::types::Value]) -> Option<SqlResult<crate::types::Value>> {
+pub(crate) fn function(
+    name: &str,
+    values: &[crate::types::Value],
+) -> Option<SqlResult<crate::types::Value>> {
     use crate::types::Value;
     let micros = match (name, values) {
         ("pg_sleep_for", [Value::Interval(length)]) => {
             const MICROS_PER_DAY: f64 = 86_400.0 * MICROS_PER_SECOND;
             const DAYS_PER_MONTH: f64 = 30.0;
-            (f64::from(length.months) * DAYS_PER_MONTH + f64::from(length.days)) * MICROS_PER_DAY + length.micros as f64
+            (f64::from(length.months) * DAYS_PER_MONTH + f64::from(length.days)) * MICROS_PER_DAY
+                + length.micros as f64
         }
-        ("pg_sleep_until", [Value::TimestampTz(until)]) => *until as f64 - crate::datetime::system_now() as f64,
+        ("pg_sleep_until", [Value::TimestampTz(until)]) => {
+            *until as f64 - crate::datetime::system_now() as f64
+        }
         _ => return None,
     };
     Some(sleep(micros / MICROS_PER_SECOND).map(|()| Value::Text(String::new())))

@@ -306,6 +306,17 @@ enum Affinity {
     Numeric,
 }
 
+/// The affinity SQLite gives a column declared with this type.
+pub(crate) fn affinity_of(declared: &str) -> TypeAffinity {
+    match affinity(&declared.to_ascii_lowercase()) {
+        Affinity::Integer => TypeAffinity::Integer,
+        Affinity::Text => TypeAffinity::Text,
+        Affinity::Real => TypeAffinity::Real,
+        Affinity::Blob => TypeAffinity::Blob,
+        Affinity::Numeric => TypeAffinity::Numeric,
+    }
+}
+
 fn column_type(declared: &str) -> SqlType {
     match affinity(declared) {
         Affinity::Integer => SqlType::BigInt,
@@ -937,13 +948,51 @@ impl<'t> Parser<'t> {
         crate::server_functions::sqlite_columns(&name).map(|_| name)
     }
 
+    fn native_table_function_name(&self) -> Option<String> {
+        if self.peek_kind_at(1) != &TokenKind::LeftParen {
+            return None;
+        }
+        let name = match self.peek_kind() {
+            TokenKind::Word(word) => word.to_ascii_lowercase(),
+            TokenKind::QuotedIdentifier(name) => name.to_ascii_lowercase(),
+            _ => return None,
+        };
+        crate::native_functions::module(&name).map(|_| name)
+    }
+
     pub(super) fn at_sqlite_table_function(&self) -> bool {
-        self.sqlite_table_function_name().is_some()
+        self.sqlite_table_function_name().is_some() || self.native_table_function_name().is_some()
+    }
+
+    fn native_table_function(&mut self, name: &str) -> SqlResult<TableReference> {
+        let position = self.position();
+        self.at += 1;
+        let arguments = self.call_arguments()?;
+        let alias = if self.take_word("as") || self.at_bare_alias() {
+            Some(self.name()?.text)
+        } else {
+            None
+        };
+        let table = crate::native_tables::opened(None, name)?
+            .ok_or_else(|| crate::native_tables::no_such_module(name).at(position))?;
+        let mut reference = TableReference::named(
+            Name {
+                text: name.to_owned(),
+                position,
+            },
+            None,
+        );
+        reference.alias = alias;
+        crate::native_tables::read_through(&mut reference, name, table.as_ref(), arguments, None);
+        Ok(reference)
     }
 
     /// A table-valued function in `FROM`, whose parentheses may be left out when it has no
     /// arguments.
     pub(super) fn sqlite_table_function(&mut self) -> SqlResult<TableReference> {
+        if let Some(name) = self.native_table_function_name() {
+            return self.native_table_function(&name);
+        }
         if self.peek_kind_at(1) == &TokenKind::LeftParen {
             return self.table_function();
         }
@@ -1213,6 +1262,23 @@ pub(crate) fn is_schema_table(table: &TableReference) -> bool {
 }
 
 impl Parser<'_> {
+    fn skip_module_arguments(&mut self) -> SqlResult<()> {
+        if !self.take(&TokenKind::LeftParen) {
+            return Ok(());
+        }
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.peek_kind() {
+                TokenKind::LeftParen => depth += 1,
+                TokenKind::RightParen => depth -= 1,
+                TokenKind::End => return Err(self.unexpected()),
+                _ => {}
+            }
+            self.at += 1;
+        }
+        Ok(())
+    }
+
     /// SQLite's `CREATE VIRTUAL TABLE [IF NOT EXISTS] name USING fts5(columns and options)`:
     /// an ordinary table of text columns that `MATCH`, `bm25()`, `highlight()` and `snippet()`
     /// search (D800). Column options (`UNINDEXED`) and table options (`tokenize = ...`,
@@ -1230,6 +1296,15 @@ impl Parser<'_> {
         self.expect_word("using")?;
         let module = self.name()?;
         if !module.text.eq_ignore_ascii_case("fts5") {
+            if crate::native_functions::module(&module.text.to_ascii_lowercase()).is_some() {
+                self.skip_module_arguments()?;
+                let written = self.slice(statement_start, self.previous_end());
+                return Ok(Statement::CreateVirtualTable {
+                    name,
+                    text: written.to_owned(),
+                    if_not_exists,
+                });
+            }
             return Err(SqlError::new(
                 SqlState::UNDEFINED_OBJECT,
                 format!("no such module: {}", module.text),

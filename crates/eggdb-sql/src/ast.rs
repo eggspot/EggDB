@@ -7,6 +7,12 @@ use std::sync::Arc;
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Statement {
     CreateTable(CreateTable),
+    /// SQLite's `CREATE VIRTUAL TABLE` with a module the program supplies.
+    CreateVirtualTable {
+        name: Name,
+        text: String,
+        if_not_exists: bool,
+    },
     DropTable {
         names: Vec<Name>,
         if_exists: bool,

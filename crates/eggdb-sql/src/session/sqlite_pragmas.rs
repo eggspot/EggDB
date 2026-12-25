@@ -439,6 +439,7 @@ impl Session<'_> {
 
     fn wal_checkpoint(&mut self, mode: Option<&str>) -> SqlResult<QueryResult> {
         let mode = match mode.map(str::to_ascii_lowercase).as_deref() {
+            Some("noop") => CheckpointMode::Noop,
             Some("full") => CheckpointMode::Full,
             Some("restart") => CheckpointMode::Restart,
             Some("truncate") => CheckpointMode::Truncate,

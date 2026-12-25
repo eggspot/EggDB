@@ -11,11 +11,12 @@ use crate::transaction::WriteTransaction;
 use eggdb_platform::FileIdentity;
 use eggdb_sql::{ChangedEntries, SqlError, SqlResult, SqlState};
 use eggdb_sqlite_format::{
-    AutoVacuum, FileShape, FileVersion, OpenSettings, SqliteDatabase, SqliteFormatError,
+    AutoVacuum, FileShape, FileVersion, OpenSettings, OperatingSystemFiles, SqliteDatabase,
+    SqliteFormatError,
 };
 use std::io::Read;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 const FIRST_PAUSE: Duration = Duration::from_millis(1);
@@ -33,7 +34,7 @@ pub(crate) struct SqliteLink {
     file: Mutex<Option<LinkedFile>>,
     warnings: Mutex<Vec<String>>,
     timeout: Duration,
-    identity: FileIdentity,
+    identity: Option<FileIdentity>,
 }
 
 /// The SQLite files this program has open: a second handle on one would drop the first one's
@@ -62,7 +63,10 @@ impl Drop for SqliteLink {
     fn drop(&mut self) {
         *self.slot() = None;
         let mut open = open_here();
-        if let Some(at) = open.iter().position(|identity| *identity == self.identity) {
+        if let Some(at) = open
+            .iter()
+            .position(|identity| Some(*identity) == self.identity)
+        {
             open.swap_remove(at);
         }
     }
@@ -129,6 +133,20 @@ impl SqliteLink {
     fn give_back(&self, mut file: LinkedFile) {
         let _ = file.database.end();
         *self.slot() = Some(file);
+    }
+
+    /// The bytes of the whole file as its last commit left it.
+    pub(crate) fn serialized(&self) -> Result<Vec<u8>> {
+        let Some(mut file) = self.take() else {
+            return Err(Error::new(
+                ErrorKind::Locked,
+                "a transaction is using the SQLite file",
+            ));
+        };
+        let bytes = while_busy(self.timeout, || file.database.begin_read())
+            .and_then(|_| file.database.serialized().map_err(format_error));
+        self.give_back(file);
+        bytes
     }
 
     /// What of the file EggDB left out when it last read it, a line for each statement or row.
@@ -296,15 +314,21 @@ pub(crate) fn open(path: &Path, options: &Options, create: bool) -> Result<Datab
         read_only: options.read_only,
         durable: options.durability == Durability::Full,
     };
+    let of_the_program = options.sqlite_files.0.clone();
+    let is_on_disk = of_the_program.is_none();
+    let system = of_the_program.unwrap_or_else(|| Arc::new(OperatingSystemFiles));
     let file = if create {
-        SqliteDatabase::create(path, FileShape::default(), AutoVacuum::None, settings)
+        let shape = FileShape::default();
+        SqliteDatabase::create_in(system, path, shape, AutoVacuum::None, settings)
     } else {
-        SqliteDatabase::open(path, settings)
+        SqliteDatabase::open_in(system, path, settings)
     }
     .map_err(format_error)?;
-    let identity =
-        eggdb_platform::file_identity_at(path).map_err(|error| Error::storage(error.into()))?;
-    open_here().push(identity);
+    let identity = is_on_disk
+        .then(|| eggdb_platform::file_identity_at(path))
+        .transpose()
+        .map_err(|error| Error::storage(error.into()))?;
+    open_here().extend(identity);
     let link = SqliteLink {
         file: Mutex::new(Some(LinkedFile {
             database: file,
@@ -316,7 +340,10 @@ pub(crate) fn open(path: &Path, options: &Options, create: bool) -> Result<Datab
     };
     let mut database = Database::in_memory_with(options.clone().read_only(false))?;
     link.refresh(&database)?;
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let path = match std::fs::canonicalize(path) {
+        Ok(whole) if is_on_disk => whole,
+        _ => path.to_owned(),
+    };
     database.link_sqlite_file(link, path, options.read_only);
     Ok(database)
 }

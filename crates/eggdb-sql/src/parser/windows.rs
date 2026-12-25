@@ -243,10 +243,20 @@ impl Parser<'_> {
             return Err(self.unexpected());
         };
         if function == AggregateFunction::Native {
-            return Err(SqlError::not_supported(
-                "OVER is not supported yet for aggregates the program defines",
-            )
-            .at(position));
+            let called = argument
+                .as_deref()
+                .and_then(crate::native_functions::aggregate_parts)
+                .map(|(name, inputs)| (name.to_owned(), inputs.to_vec()));
+            let Some((name, inputs)) = called.filter(|_| !distinct) else {
+                return Err(SqlError::not_supported(
+                    "DISTINCT is not implemented for window functions",
+                )
+                .at(position));
+            };
+            let window = self.window_reference()?;
+            return Ok(crate::window::native_aggregate_call(
+                name, inputs, filter, window, position,
+            ));
         }
         if function.is_ordered_set() || function.is_hypothetical() {
             return Err(SqlError::not_supported(format!(

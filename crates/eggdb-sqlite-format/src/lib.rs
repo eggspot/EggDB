@@ -715,6 +715,7 @@ mod node;
 mod pager;
 mod pointers;
 mod rsync;
+mod storage;
 mod tree;
 mod wal;
 mod writer;
@@ -723,6 +724,9 @@ pub use check::{CheckedTree, LostRow, PageUse, RecoveredRows, guess_page_size, r
 pub use journal::change_counter;
 pub use pager::{AutoVacuum, FileVersion, JournalMode, OpenSettings, SqliteDatabase};
 pub use rsync::{CopySide, PageCopy, serve_page_copy, take_page_copy};
+pub use storage::{
+    FileAccess, FileHold, FileRole, FileSystemAccess, MemoryFiles, OperatingSystemFiles,
+};
 pub use tree::TreeKind;
 pub use wal::{Checkpoint, CheckpointMode};
 pub use writer::{

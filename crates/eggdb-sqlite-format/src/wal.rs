@@ -2,6 +2,7 @@
 //! out, so frames written here are read by SQLite's own connections and the other way round.
 
 use crate::locks::set;
+use crate::storage::FileAccess;
 use crate::{
     Result, SqliteFormatError, WAL_FRAME_HEADER_BYTES, WAL_HEADER_BYTES, WAL_MAGIC_BIG,
     WAL_MAGIC_LITTLE, damaged, u32_at, wal_checksum,
@@ -587,7 +588,7 @@ impl WriteAheadLog {
     /// starts over once everything is copied.
     pub(crate) fn checkpoint(
         &mut self,
-        database: &mut File,
+        database: &mut dyn FileAccess,
         mode: CheckpointMode,
     ) -> Result<Checkpoint> {
         if !set(&self.index, CHECKPOINT_LOCK, 1, RangeLock::Exclusive)? {
@@ -600,7 +601,7 @@ impl WriteAheadLog {
 
     fn checkpoint_locked(
         &mut self,
-        database: &mut File,
+        database: &mut dyn FileAccess,
         mode: CheckpointMode,
     ) -> Result<Checkpoint> {
         let last = self.state.last_frame;
@@ -677,7 +678,7 @@ impl WriteAheadLog {
         })
     }
 
-    fn copy_frames(&mut self, database: &mut File, copied: u32, safe: u32) -> Result<()> {
+    fn copy_frames(&mut self, database: &mut dyn FileAccess, copied: u32, safe: u32) -> Result<()> {
         if let Some(log) = self.log_file()? {
             log.sync_data().map_err(|error| io(&error))?;
         }
@@ -695,18 +696,16 @@ impl WriteAheadLog {
                 continue;
             }
             let content = self.frame_content(frame)?;
-            write_at(
-                database,
-                u64::from(page - 1) * self.page_size as u64,
-                &content,
-            )?;
+            database
+                .write_all_at(u64::from(page - 1) * self.page_size as u64, &content)
+                .map_err(|error| io(&error))?;
         }
         if safe == self.state.last_frame {
             database
-                .set_len(u64::from(self.state.page_count) * self.page_size as u64)
+                .set_length(u64::from(self.state.page_count) * self.page_size as u64)
                 .map_err(|error| io(&error))?;
         }
-        database.sync_data().map_err(|error| io(&error))?;
+        database.sync().map_err(|error| io(&error))?;
         write_at(&mut self.index, CHECKPOINT_INFO as u64, &safe.to_ne_bytes())
     }
 
@@ -755,6 +754,8 @@ impl WriteAheadLog {
 /// How far a checkpoint goes, as SQLite's `PRAGMA wal_checkpoint` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CheckpointMode {
+    /// Copies nothing and tells how the log stands.
+    Noop,
     /// Copies what it can without waiting for anyone.
     Passive,
     /// Waits for writers, then copies everything readers allow.
@@ -850,6 +851,7 @@ fn scan_log(bytes: &[u8], page_size: usize) -> LogScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::FileSystemAccess;
 
     fn scratch(name: &str) -> PathBuf {
         let directory =
@@ -904,10 +906,9 @@ mod tests {
     #[test]
     fn a_checkpoint_copies_the_newest_pages_and_the_next_write_starts_the_log_over() {
         let path = scratch("checkpoint");
-        let mut database = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
+        let mut database = crate::storage::OperatingSystemFiles
+            .open(&path, crate::storage::FileRole::Main, false, false)
+            .unwrap()
             .unwrap();
         let mut log = WriteAheadLog::open(&path, 512, false).unwrap();
         log.begin(true).unwrap();
@@ -915,7 +916,7 @@ mod tests {
         log.commit(&pages(&[(2, 3), (3, 4)]), 3, false).unwrap();
         let salts = log.state().salts;
         let done = log
-            .checkpoint(&mut database, CheckpointMode::Passive)
+            .checkpoint(database.as_mut(), CheckpointMode::Passive)
             .unwrap();
         assert_eq!(
             done,
@@ -932,7 +933,7 @@ mod tests {
         assert_eq!(log.state().last_frame, 1);
         assert_ne!(log.state().salts, salts);
         let done = log
-            .checkpoint(&mut database, CheckpointMode::Truncate)
+            .checkpoint(database.as_mut(), CheckpointMode::Truncate)
             .unwrap();
         assert_eq!(done, Checkpoint::default());
         assert_eq!(

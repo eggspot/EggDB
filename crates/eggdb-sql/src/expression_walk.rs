@@ -17,7 +17,10 @@ pub(crate) fn replace(expr: &mut Expr, replacement: &mut dyn FnMut(&Expr) -> Opt
 }
 
 /// [`replace`] in every expression of `query`.
-pub(crate) fn replace_in_query(query: &mut Query, replacement: &mut dyn FnMut(&Expr) -> Option<Expr>) {
+pub(crate) fn replace_in_query(
+    query: &mut Query,
+    replacement: &mut dyn FnMut(&Expr) -> Option<Expr>,
+) {
     for table in &mut query.with {
         replace_in_query(&mut table.query, replacement);
     }
@@ -45,8 +48,12 @@ fn replace_in_body(body: &mut SetExpr, replacement: &mut dyn FnMut(&Expr) -> Opt
 }
 
 /// [`replace`] in the subqueries, functions and join conditions of `from`.
-pub(crate) fn replace_in_from(from: &mut FromClause, replacement: &mut dyn FnMut(&Expr) -> Option<Expr>) {
-    let references = std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
+pub(crate) fn replace_in_from(
+    from: &mut FromClause,
+    replacement: &mut dyn FnMut(&Expr) -> Option<Expr>,
+) {
+    let references =
+        std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
     for reference in references {
         if let Some(derived) = &mut reference.derived {
             replace_in_query(&mut derived.query, replacement);
@@ -64,7 +71,10 @@ pub(crate) fn replace_in_from(from: &mut FromClause, replacement: &mut dyn FnMut
     }
 }
 
-fn replace_in_select(select: &mut Select, replacement: &mut dyn FnMut(&Expr) -> Option<Expr>) {
+pub(crate) fn replace_in_select(
+    select: &mut Select,
+    replacement: &mut dyn FnMut(&Expr) -> Option<Expr>,
+) {
     if let Some(from) = &mut select.from {
         replace_in_from(from, replacement);
     }

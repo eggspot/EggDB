@@ -1,13 +1,13 @@
 use crate::journal::{HotJournal, JournalWriter};
-use crate::locks::{FileLocks, LockLevel, PENDING_BYTE, is_reserved};
+use crate::locks::PENDING_BYTE;
 use crate::node::{Node, PageLayout};
-use crate::wal::{Checkpoint, CheckpointMode, WriteAheadLog, read_at, write_at};
+use crate::storage::{FileAccess, FileHold, FileRole, FileSystemAccess, OperatingSystemFiles};
+use crate::wal::{Checkpoint, CheckpointMode, WriteAheadLog};
 use crate::{
     HEADER_BYTES, Result, SqliteFile, SqliteFormatError, TextEncoding, damaged, is_sqlite, u16_at,
     u32_at,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -88,12 +88,13 @@ impl Default for OpenSettings {
 /// list and auto-vacuum pointers as they are.
 #[derive(Debug)]
 pub struct SqliteDatabase {
-    pub(crate) file: File,
+    pub(crate) file: Box<dyn FileAccess>,
+    system: Arc<dyn FileSystemAccess>,
     path: PathBuf,
     settings: OpenSettings,
     pub(crate) layout: PageLayout,
     pub(crate) encoding: TextEncoding,
-    locks: FileLocks,
+    hold: FileHold,
     log: Option<WriteAheadLog>,
     journal_mode: JournalMode,
     cache: HashMap<u32, Arc<Vec<u8>>>,
@@ -138,21 +139,34 @@ impl SqliteDatabase {
     /// # Errors
     /// The file cannot be opened, or is not an SQLite file.
     pub fn open(path: &Path, settings: OpenSettings) -> Result<Self> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(!settings.read_only)
-            .open(path)
-            .map_err(|error| io(&error))?;
+        Self::open_in(Arc::new(OperatingSystemFiles), path, settings)
+    }
+
+    /// Opens the SQLite file at `path` of `system`.
+    ///
+    /// # Errors
+    /// The file cannot be opened, or is not an SQLite file.
+    pub fn open_in(
+        system: Arc<dyn FileSystemAccess>,
+        path: &Path,
+        settings: OpenSettings,
+    ) -> Result<Self> {
+        let mut file = system
+            .open(path, FileRole::Main, settings.read_only, false)
+            .map_err(|error| io(&error))?
+            .ok_or_else(|| SqliteFormatError::Io(format!("{} is not there", path.display())))?;
         let mut header = [0u8; HEADER_BYTES];
-        read_at(&mut file, 0, &mut header).map_err(|_| SqliteFormatError::NotSqlite)?;
+        file.read_exact_at(0, &mut header)
+            .map_err(|_| SqliteFormatError::NotSqlite)?;
         let (layout, encoding) = header_layout(&header)?;
         Ok(Self {
             file,
+            system,
             path: path.to_owned(),
             settings,
             layout,
             encoding,
-            locks: FileLocks::new(),
+            hold: FileHold::None,
             log: None,
             journal_mode: JournalMode::Delete,
             cache: HashMap::new(),
@@ -164,6 +178,29 @@ impl SqliteDatabase {
             writing: false,
             moved_roots: Vec::new(),
         })
+    }
+
+    fn raise(&mut self, hold: FileHold) -> Result<()> {
+        if self.hold >= hold {
+            return Ok(());
+        }
+        if !self.file.raise_hold(hold).map_err(|error| io(&error))? {
+            return Err(SqliteFormatError::Busy);
+        }
+        self.hold = hold;
+        Ok(())
+    }
+
+    fn lower(&mut self, hold: FileHold) -> Result<()> {
+        self.file.lower_hold(hold).map_err(|error| io(&error))?;
+        self.hold = self.hold.min(hold);
+        Ok(())
+    }
+
+    fn read_file(&mut self, at: u64, bytes: &mut [u8]) -> Result<()> {
+        self.file
+            .read_exact_at(at, bytes)
+            .map_err(|error| io(&error))
     }
 
     /// The file's path.
@@ -203,7 +240,7 @@ impl SqliteDatabase {
     /// [`SqliteFormatError::Busy`] while another program commits; reading fails.
     pub fn begin_read(&mut self) -> Result<FileVersion> {
         if !self.reading {
-            self.locks.raise(&self.file, LockLevel::Shared)?;
+            self.raise(FileHold::Shared)?;
             self.reading = true;
             if let Err(error) = self.settle() {
                 let _ = self.end();
@@ -216,11 +253,17 @@ impl SqliteDatabase {
     fn settle(&mut self) -> Result<()> {
         self.roll_back_hot_journal()?;
         let mut header = [0u8; HEADER_BYTES];
-        read_at(&mut self.file, 0, &mut header)?;
+        self.read_file(0, &mut header)?;
         let (layout, encoding) = header_layout(&header)?;
         self.layout = layout;
         self.encoding = encoding;
         if header[READ_FORMAT] == WAL_FORMAT {
+            if !self.file.has_shared_memory() {
+                return Err(SqliteFormatError::Unsupported(
+                    "a file in write-ahead log mode in a file system without shared memory"
+                        .to_owned(),
+                ));
+            }
             if self.log.is_none() {
                 let read_only = self.settings.read_only;
                 self.log = Some(WriteAheadLog::open(
@@ -252,7 +295,7 @@ impl SqliteDatabase {
         self.page_count = match logged {
             Some(state) => state.page_count,
             None => {
-                let bytes = self.file.metadata().map_err(|error| io(&error))?.len();
+                let bytes = self.file.length().map_err(|error| io(&error))?;
                 let in_file = u32::try_from(bytes / layout.page_size as u64)
                     .map_err(|_| damaged("the file has more pages than SQLite allows"))?;
                 let declared = u32_at(&header, PAGE_COUNT)?;
@@ -270,10 +313,10 @@ impl SqliteDatabase {
     }
 
     fn roll_back_hot_journal(&mut self) -> Result<()> {
-        let Some(journal) = HotJournal::beside(&self.path)? else {
+        let Some(journal) = HotJournal::beside(self.system.as_ref(), &self.path)? else {
             return Ok(());
         };
-        if is_reserved(&self.file)? {
+        if self.file.is_reserved().map_err(|error| io(&error))? {
             return Ok(());
         }
         if self.settings.read_only {
@@ -281,9 +324,9 @@ impl SqliteDatabase {
                 "a file with a journal to roll back, opened read-only,".to_owned(),
             ));
         }
-        self.locks.raise(&self.file, LockLevel::Exclusive)?;
-        let restored = journal.restore(&mut self.file);
-        self.locks.lower(&self.file, LockLevel::Shared)?;
+        self.raise(FileHold::Exclusive)?;
+        let restored = journal.restore(self.system.as_ref(), self.file.as_mut());
+        self.lower(FileHold::Shared)?;
         self.cache.clear();
         self.cached_at = None;
         restored
@@ -298,7 +341,7 @@ impl SqliteDatabase {
             Some(page) => u32_at(&page, CHANGE_COUNTER)?,
             None => {
                 let mut counter = [0u8; 4];
-                read_at(&mut self.file, CHANGE_COUNTER as u64, &mut counter)?;
+                self.read_file(CHANGE_COUNTER as u64, &mut counter)?;
                 u32::from_be_bytes(counter)
             }
         };
@@ -324,7 +367,7 @@ impl SqliteDatabase {
         let before = self.begin_read()?;
         let raised = match &mut self.log {
             Some(log) => log.begin(true),
-            None => self.locks.raise(&self.file, LockLevel::Reserved),
+            None => self.raise(FileHold::Reserved),
         };
         if let Err(error) = raised {
             if !begun {
@@ -359,9 +402,9 @@ impl SqliteDatabase {
         self.reading = false;
         if let Some(log) = &mut self.log {
             log.end()?;
-            return self.locks.lower(&self.file, LockLevel::Shared);
+            return self.lower(FileHold::Shared);
         }
-        self.locks.lower(&self.file, LockLevel::Unlocked)
+        self.lower(FileHold::None)
     }
 
     /// Commits the write transaction, crash-safely, and ends it. Answers the file's new
@@ -383,7 +426,7 @@ impl SqliteDatabase {
         if let Some(log) = &mut self.log {
             log.commit(&self.dirty, self.page_count, self.settings.durable)?;
         } else {
-            self.locks.raise(&self.file, LockLevel::Exclusive)?;
+            self.raise(FileHold::Exclusive)?;
             self.commit_with_journal()?;
         }
         self.pages_before = self.page_count;
@@ -395,7 +438,7 @@ impl SqliteDatabase {
         if let Some(log) = &mut self.log
             && log.state().last_frame >= FRAMES_BEFORE_CHECKPOINT
         {
-            match log.checkpoint(&mut self.file, CheckpointMode::Passive) {
+            match log.checkpoint(self.file.as_mut(), CheckpointMode::Passive) {
                 Ok(_) | Err(SqliteFormatError::Busy) => {}
                 Err(error) => return Err(error),
             }
@@ -416,6 +459,7 @@ impl SqliteDatabase {
     fn commit_with_journal(&mut self) -> Result<()> {
         let page_size = self.layout.page_size;
         let mut journal = JournalWriter::create(
+            self.system.as_ref(),
             &self.path,
             page_size,
             self.pages_before,
@@ -430,39 +474,37 @@ impl SqliteDatabase {
             .collect();
         for number in touched {
             if number <= self.pages_before {
-                read_at(
-                    &mut self.file,
-                    u64::from(number - 1) * page_size as u64,
-                    &mut old,
-                )?;
+                self.read_file(u64::from(number - 1) * page_size as u64, &mut old)?;
                 journal.keep(number, &old)?;
             }
         }
         journal.finish()?;
         let written = self.write_pages();
         if let Err(error) = written {
-            if let Some(hot) = HotJournal::beside(&self.path)? {
-                hot.restore(&mut self.file)?;
+            if let Some(hot) = HotJournal::beside(self.system.as_ref(), &self.path)? {
+                hot.restore(self.system.as_ref(), self.file.as_mut())?;
             }
             self.cache.clear();
             self.cached_at = None;
             return Err(error);
         }
-        journal.commit(self.journal_mode)
+        journal.commit(self.system.as_ref(), self.journal_mode)
     }
 
     fn write_pages(&mut self) -> Result<()> {
         let page_size = self.layout.page_size as u64;
         for (number, page) in &self.dirty {
             if *number <= self.page_count {
-                write_at(&mut self.file, u64::from(*number - 1) * page_size, page)?;
+                self.file
+                    .write_all_at(u64::from(*number - 1) * page_size, page)
+                    .map_err(|error| io(&error))?;
             }
         }
         self.file
-            .set_len(u64::from(self.page_count) * page_size)
+            .set_length(u64::from(self.page_count) * page_size)
             .map_err(|error| io(&error))?;
         if self.settings.durable {
-            self.file.sync_data().map_err(|error| io(&error))?;
+            self.file.sync().map_err(|error| io(&error))?;
         }
         Ok(())
     }
@@ -490,7 +532,7 @@ impl SqliteDatabase {
             None => {
                 let mut page = vec![0u8; self.layout.page_size];
                 let at = u64::from(number - 1) * self.layout.page_size as u64;
-                read_at(&mut self.file, at, &mut page)
+                self.read_file(at, &mut page)
                     .map_err(|_| damaged(format!("page {number} lies past the end of the file")))?;
                 page
             }
@@ -612,6 +654,9 @@ impl SqliteDatabase {
         if self.reading {
             return Ok(false);
         }
+        if mode == JournalMode::Wal && !self.file.has_shared_memory() {
+            return Ok(false);
+        }
         self.begin_read()?;
         let was_wal = self.log.is_some();
         self.end()?;
@@ -654,7 +699,7 @@ impl SqliteDatabase {
             .and_then(|alone| Ok(alone && log.begin(true).is_ok()))
             .and_then(|ready| {
                 Ok(ready && {
-                    let done = log.checkpoint(&mut self.file, CheckpointMode::Truncate)?;
+                    let done = log.checkpoint(self.file.as_mut(), CheckpointMode::Truncate)?;
                     !done.busy
                 })
             });
@@ -662,17 +707,19 @@ impl SqliteDatabase {
         if !matches!(copied, Ok(true)) {
             log.end()?;
             self.log = Some(log);
-            self.locks.lower(&self.file, LockLevel::Shared)?;
+            self.lower(FileHold::Shared)?;
             return copied;
         }
         log.end()?;
         log.remove()?;
         self.cache.clear();
         self.cached_at = None;
-        self.locks.raise(&self.file, LockLevel::Exclusive)?;
-        write_at(&mut self.file, WRITE_FORMAT as u64, &[1, 1])?;
-        self.file.sync_data().map_err(|error| io(&error))?;
-        self.locks.lower(&self.file, LockLevel::Unlocked)?;
+        self.raise(FileHold::Exclusive)?;
+        self.file
+            .write_all_at(WRITE_FORMAT as u64, &[1, 1])
+            .map_err(|error| io(&error))?;
+        self.file.sync().map_err(|error| io(&error))?;
+        self.lower(FileHold::None)?;
         Ok(true)
     }
 
@@ -688,6 +735,13 @@ impl SqliteDatabase {
         self.begin_read()?;
         let done = match &mut self.log {
             None => Ok(None),
+            Some(log) if mode == CheckpointMode::Noop => log.progress().map(|(frames, copied)| {
+                Some(Checkpoint {
+                    busy: false,
+                    frames,
+                    copied,
+                })
+            }),
             Some(log) => {
                 let mut mode = mode;
                 let mut busy = false;
@@ -704,7 +758,7 @@ impl SqliteDatabase {
                         }
                     }
                 }
-                match log.checkpoint(&mut self.file, mode) {
+                match log.checkpoint(self.file.as_mut(), mode) {
                     Ok(done) => Ok(Some(Checkpoint {
                         busy: done.busy || busy,
                         ..done
@@ -885,19 +939,19 @@ impl Drop for SqliteDatabase {
             return;
         }
         if self.log.is_some()
-            && self.locks.raise(&self.file, LockLevel::Reserved).is_ok()
-            && self.locks.raise(&self.file, LockLevel::Exclusive).is_ok()
+            && self.raise(FileHold::Reserved).is_ok()
+            && self.raise(FileHold::Exclusive).is_ok()
             && let Some(mut log) = self.log.take()
         {
             let copied = log.begin(true).is_ok()
                 && log
-                    .checkpoint(&mut self.file, CheckpointMode::Truncate)
+                    .checkpoint(self.file.as_mut(), CheckpointMode::Truncate)
                     .is_ok_and(|done| !done.busy);
             let _ = log.end();
             if copied {
                 let _ = log.remove();
             }
         }
-        let _ = self.locks.lower(&self.file, LockLevel::Unlocked);
+        let _ = self.lower(FileHold::None);
     }
 }

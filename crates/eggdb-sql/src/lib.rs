@@ -186,6 +186,7 @@ mod mysql_strings;
 mod mysql_variables;
 mod name_resolution;
 mod native_functions;
+mod native_tables;
 mod netcdf;
 mod network_types;
 mod new_files;
@@ -292,6 +293,7 @@ mod server_files;
 mod server_functions;
 mod session;
 pub mod session_activity;
+mod session_observer;
 pub mod session_views;
 mod set_constraints;
 mod set_operations;
@@ -335,6 +337,7 @@ mod ssl_information;
 mod stack_depth;
 mod standards;
 mod standards_build;
+mod statement_facts;
 mod statement_image;
 pub mod statement_statistics;
 mod statistical_aggregates;
@@ -585,7 +588,7 @@ pub use bulk_load::{
     BcpCharacterReader, BcpFileFormat, BcpFileReader, BcpFileWriter, BcpFormat, BcpTableWritten,
     BcpTerminators, BcpUnicodeInput, BulkColumn, BulkRows, write_bcp_table,
 };
-pub use cancel::CancelSignal;
+pub use cancel::{CancelSignal, with_progress_check};
 pub use commit_signal::{commit_generation, wait_for_commit};
 pub use copy::{ClientEncoding, MySqlCharacterSet};
 pub use copy::{CopyChannel, CopyFormat, CopyStart};
@@ -616,6 +619,10 @@ pub use mysql_variables::MYSQL_COMPATIBLE_VERSION;
 pub use native_functions::{
     NativeAggregate, NativeAggregateState, NativeCollation, NativeFunction, NativeFunctions,
     with_native_functions,
+};
+pub use native_tables::{
+    NativeChange, NativeColumn, NativeConflict, NativeConstraint, NativeModule, NativeOperator,
+    NativeRowSink, NativeTable, NativeTransactionStep,
 };
 pub use new_files::{FileFacts, FileReader, NewFileWriter};
 pub use notifications::Notification;
@@ -667,6 +674,7 @@ pub use session::{
     PreparedStatement, QueryResult, Session, StatementDescription, StoredProcedure,
     TransactionStatus, take_notices_before_error,
 };
+pub use session_observer::{ObservedChange, SessionObserver};
 pub use settings::POSTGRESQL_COMPATIBLE_VERSION;
 pub use sqlite_errors::sqlite_result_code_name;
 pub use sqlite_files::{
@@ -674,6 +682,7 @@ pub use sqlite_files::{
 };
 pub use sqlserver_catalog::is_catalog_procedure;
 pub use stack_depth::{SESSION_STACK_BYTES, set_thread_stack_size};
+pub use statement_facts::{AuthorizedAction, ColumnOrigin, StatementFacts};
 pub use store::{
     CacheSummary, ChangedKeys, ConcurrentIsolation, ConcurrentWrite, EntryVisitor, KeyValueRead,
     KeyValueStore, KeyValueWrite, PageLookups, PreparedTransactionInfo, ScanDirection,

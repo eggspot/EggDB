@@ -473,6 +473,9 @@ pub(crate) fn described_schema(
             other("view", view.name.clone(), view.name, sql);
         }
     }
+    for (name, sql) in crate::native_tables::every(reader)? {
+        other("table", name.clone(), name, sql);
+    }
     for listed in crate::triggers::every_trigger(reader)? {
         for trigger in &listed.triggers {
             let sql = if trigger.dialect == crate::Dialect::Sqlite {

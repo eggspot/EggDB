@@ -1,10 +1,11 @@
 use crate::ast::{Expr, ExprKind, Literal};
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::native_tables::{NativeModule, NativeTable};
 use crate::types::Value;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A scalar function the embedding program supplies: it gets the call's argument values and
 /// answers a value, or a message that fails the statement.
@@ -19,6 +20,28 @@ pub trait NativeAggregateState {
     /// # Errors
     /// A message that fails the statement.
     fn step(&mut self, arguments: &[Value]) -> Result<(), String>;
+
+    /// Whether [`NativeAggregateState::current`] and [`NativeAggregateState::remove`] work, so a
+    /// window's frame can move without starting over.
+    fn moves(&self) -> bool {
+        false
+    }
+
+    /// Takes a row stepped before out again, the oldest first.
+    ///
+    /// # Errors
+    /// A message that fails the statement.
+    fn remove(&mut self, _arguments: &[Value]) -> Result<(), String> {
+        Err("the aggregate cannot take rows out".to_owned())
+    }
+
+    /// The value of the rows stepped so far, with more to come.
+    ///
+    /// # Errors
+    /// A message that fails the statement.
+    fn current(&mut self) -> Result<Value, String> {
+        Err("the aggregate has no value before its end".to_owned())
+    }
 
     /// Answers the group's value once every row has been stepped.
     ///
@@ -45,6 +68,8 @@ pub struct NativeFunctions {
     functions: Overloads<NativeFunction>,
     aggregates: Overloads<NativeAggregate>,
     collations: Vec<(String, Option<NativeCollation>)>,
+    modules: HashMap<String, Arc<dyn NativeModule>>,
+    tables: Arc<Mutex<HashMap<String, Arc<dyn NativeTable>>>>,
 }
 
 pub(crate) const AGGREGATE_ARGUMENTS: &str = "native_aggregate_arguments";
@@ -139,6 +164,23 @@ impl NativeFunctions {
             .is_some_and(|(_, slot)| slot.take().is_some())
     }
 
+    /// Defines the module `name`, whose tables `CREATE VIRTUAL TABLE ... USING name` makes.
+    pub fn define_module(&mut self, name: &str, module: Arc<dyn NativeModule>) {
+        self.modules.insert(name.to_ascii_lowercase(), module);
+    }
+
+    /// Removes the module `name`; whether there was one. Tables open already stay so.
+    pub fn remove_module(&mut self, name: &str) -> bool {
+        self.modules.remove(&name.to_ascii_lowercase()).is_some()
+    }
+
+    /// The names of the modules.
+    pub fn module_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.modules.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     /// The names of the collating sequences, in the order they were defined.
     pub fn collation_names(&self) -> impl Iterator<Item = &str> {
         self.collations
@@ -162,7 +204,10 @@ impl NativeFunctions {
 
     /// Whether nothing is defined.
     pub fn is_empty(&self) -> bool {
-        self.functions.is_empty() && self.aggregates.is_empty() && self.collations.is_empty()
+        self.functions.is_empty()
+            && self.aggregates.is_empty()
+            && self.collations.is_empty()
+            && self.modules.is_empty()
     }
 }
 
@@ -209,6 +254,55 @@ pub(crate) fn collation_place(name: &str) -> Option<u16> {
             .position(|(known, slot)| known == name && slot.is_some())?;
         u16::try_from(place).ok()
     })
+}
+
+/// Whether the program supplies tables for the running statement.
+pub(crate) fn has_modules() -> bool {
+    ACTIVE.with(|active| {
+        active
+            .borrow()
+            .last()
+            .is_some_and(|functions| !functions.modules.is_empty())
+    })
+}
+
+/// The module `name` (in lower case): the program's, or one every connection has.
+pub(crate) fn module(name: &str) -> Option<Arc<dyn NativeModule>> {
+    ACTIVE
+        .with(|active| active.borrow().last()?.modules.get(name).cloned())
+        .or_else(|| crate::native_tables::built_in(name))
+}
+
+fn active_tables() -> Option<Arc<Mutex<HashMap<String, Arc<dyn NativeTable>>>>> {
+    ACTIVE.with(|active| {
+        active
+            .borrow()
+            .last()
+            .map(|functions| Arc::clone(&functions.tables))
+    })
+}
+
+/// The program's table `name`, when this connection opened it already.
+pub(crate) fn opened_table(name: &str) -> Option<Arc<dyn NativeTable>> {
+    let tables = active_tables()?;
+    let tables = tables.lock().unwrap_or_else(PoisonError::into_inner);
+    tables.get(name).cloned()
+}
+
+pub(crate) fn keep_table(name: &str, table: &Arc<dyn NativeTable>) {
+    if let Some(tables) = active_tables() {
+        let mut tables = tables.lock().unwrap_or_else(PoisonError::into_inner);
+        tables.insert(name.to_owned(), Arc::clone(table));
+    }
+}
+
+pub(crate) fn forget_table(name: &str) {
+    if let Some(tables) = active_tables() {
+        tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+    }
 }
 
 /// The names of the collating sequences the program defined for the running statement.
@@ -326,6 +420,51 @@ pub(crate) fn aggregate_parts(argument: &Expr) -> Option<(&str, &[Expr])> {
         return None;
     };
     Some((called.as_str(), inputs))
+}
+
+/// A program's aggregate over the frames of a window.
+pub(crate) struct NativeFrames {
+    aggregate: NativeAggregate,
+    state: Box<dyn NativeAggregateState>,
+}
+
+impl NativeFrames {
+    pub(crate) fn of(name: &str, width: usize) -> SqlResult<Self> {
+        let aggregate = active_aggregate(name, width).ok_or_else(|| {
+            SqlError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                format!("wrong number of arguments to function {name}()"),
+            )
+            .with_sqlite_code(1)
+        })?;
+        let state = aggregate();
+        Ok(Self { aggregate, state })
+    }
+
+    pub(crate) fn moves(&self) -> bool {
+        self.state.moves()
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.state = (self.aggregate)();
+    }
+
+    pub(crate) fn add(&mut self, inputs: &[Value]) -> SqlResult<()> {
+        self.state.step(inputs).map_err(failed)
+    }
+
+    pub(crate) fn remove(&mut self, inputs: &[Value]) -> SqlResult<()> {
+        self.state.remove(inputs).map_err(failed)
+    }
+
+    /// The frame's value; an aggregate that only has one at its end is ended and starts over.
+    pub(crate) fn value(&mut self) -> SqlResult<Value> {
+        if self.state.moves() {
+            return self.state.current().map_err(failed);
+        }
+        let ended = std::mem::replace(&mut self.state, (self.aggregate)());
+        ended.finish().map_err(failed)
+    }
 }
 
 pub(crate) fn finish_aggregate(name: &str, width: usize, rows: &[Vec<Value>]) -> SqlResult<Value> {

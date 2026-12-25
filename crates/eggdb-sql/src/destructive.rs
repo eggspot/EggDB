@@ -297,7 +297,9 @@ pub(crate) fn classify(
             package_changed(&create.package.name, create.package.body, keys)
         }
         Statement::DropPackage(drop) => package_changed(&drop.name, false, keys),
-        Statement::InstallExtension { .. } | Statement::ModuleExtension(_) => None,
+        Statement::InstallExtension { .. }
+        | Statement::ModuleExtension(_)
+        | Statement::CreateVirtualTable { .. } => None,
         Statement::Database(crate::served_databases::DatabaseStatement::Drop { names, .. }) => {
             dropped(DestructiveKind::DropDatabase, names, false)
         }

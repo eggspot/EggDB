@@ -22,6 +22,7 @@ mod mysql;
 pub(crate) mod mysql_events;
 mod mysql_load;
 mod mysql_set_order;
+mod native_tables;
 mod nonatomic;
 mod oracle;
 pub(crate) mod oracle_contexts;
@@ -60,11 +61,12 @@ pub(crate) use oracle::identifier as oracle_identifier;
 
 pub(crate) use sqlite::create_text as sqlite_create_text;
 pub(crate) use sqlite::{
-    index_text as sqlite_index_text, sqlite_type_name, view_text as sqlite_view_text,
+    index_text as sqlite_index_text, kept_create_text, sqlite_type_name,
+    view_text as sqlite_view_text,
 };
 pub(crate) use sqlite_copy::{
-    DescribedIndex, DescribedKey, DescribedTable, SEQUENCE_TABLE, SEQUENCE_TABLE_SQL,
-    described_schema, sequence_rows, sqlite_value,
+    DescribedIndex, DescribedKey, DescribedSchema, DescribedTable, SEQUENCE_TABLE,
+    SEQUENCE_TABLE_SQL, described_schema, sequence_rows, sqlite_value,
 };
 
 use crate::ast::{
@@ -585,6 +587,9 @@ pub struct Session<'s> {
     tables: TableCache,
     settings: Arc<Settings>,
     dialect: Dialect,
+    observation: Option<crate::session_observer::Observation>,
+    native_tables: Vec<Arc<dyn crate::native_tables::NativeTable>>,
+    columns_read_as_null: Vec<(String, String)>,
     connection_dialect: Dialect,
     warnings: Vec<Warning>,
     sequence_values: SessionSequences,
@@ -682,6 +687,9 @@ impl<'s> Session<'s> {
             tables: TableCache::default(),
             settings: Arc::new(Settings::default()),
             dialect,
+            observation: None,
+            native_tables: Vec::new(),
+            columns_read_as_null: Vec::new(),
             connection_dialect: dialect,
             warnings: Vec::new(),
             sequence_values: SessionSequences::default(),
@@ -1834,6 +1842,64 @@ impl<'s> Session<'s> {
         }
     }
 
+    /// Has `observer` watch the rows this session changes and its commits and rollbacks, from the
+    /// next transaction on; `None` ends it.
+    pub fn set_observer(&mut self, observer: Option<Arc<dyn crate::SessionObserver>>) {
+        self.observation = observer.map(crate::session_observer::Observation::of);
+    }
+
+    fn without_undone_changes<T>(&self, result: SqlResult<T>) -> SqlResult<T> {
+        if result.is_err()
+            && let Some(observation) = &self.observation
+        {
+            observation.forget();
+        }
+        result
+    }
+
+    fn report_observed_changes(&mut self) -> SqlResult<()> {
+        match self.observation.clone() {
+            Some(observation) if observation.has_pending() => {
+                self.read(|reader, _| observation.report(reader))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes the statements that follow read NULL for these columns, each a table's name and a
+    /// column's, until it is called again.
+    pub fn set_columns_read_as_null(&mut self, columns: Vec<(String, String)>) {
+        self.columns_read_as_null = columns;
+    }
+
+    /// What the one statement in `text` would do and where its columns come from, without
+    /// running it.
+    ///
+    /// # Errors
+    /// The text is no statement, or names what does not exist.
+    pub fn statement_facts(
+        &mut self,
+        text: &str,
+        declared_types: &[Option<SqlType>],
+    ) -> SqlResult<crate::StatementFacts> {
+        let tokens = tokenize_in(text, self.dialect)?;
+        let settings = Arc::clone(&self.settings);
+        let _path = self.enter_search_path(&settings);
+        let _constraints = self.enter_constraints();
+        let _types = crate::user_types::enter(None);
+        let _attached = crate::attached::enter(&self.attached);
+        let mut parser = Parser::new(text, &tokens)
+            .with_context(Parameters::Types(declared_types), &settings)
+            .in_dialect(self.dialect);
+        parser.skip_empty_statements();
+        if parser.at_end() {
+            return Ok(crate::StatementFacts::default());
+        }
+        let statement = parser.statement()?;
+        drop(parser);
+        self.read(|reader, cache| crate::statement_facts::facts_of(reader, cache, &statement))
+    }
+
     /// Runs the one statement of a prepared statement with values for its parameters, as
     /// [`Session::execute_while`] runs statements. `parameters` holds one value per `$n`.
     pub fn execute_prepared(
@@ -2477,7 +2543,7 @@ impl<'s> Session<'s> {
                 let result = self.keep_deferred(result);
                 self.leave_sequences();
                 let settled = self.settle_sequences();
-                let result = self.after_statement(result?, false);
+                let result = self.after_statement(self.without_undone_changes(result)?, false);
                 settled?;
                 if !on_result(result) {
                     return Ok(Flow::Stopped);
@@ -2712,7 +2778,7 @@ impl<'s> Session<'s> {
                 result.and_then(|result| self.apply_setting_changes(result, &setting_changes));
             let result = with_refused_routine_setting(result, leftover_applied);
             let result = with_refused_routine_setting(result, routine_applied);
-            let result = self.after_statement(result?, diagnostic);
+            let result = self.after_statement(self.without_undone_changes(result)?, diagnostic);
             settled?;
             let mut keep_going = on_result(result);
             for extra in std::mem::take(&mut self.extra_results) {
@@ -3707,6 +3773,12 @@ impl<'s> Session<'s> {
         io: &mut CopyIo<'_, '_>,
     ) -> SqlResult<QueryResult> {
         self.refuse_after_database_switch()?;
+        if !self.columns_read_as_null.is_empty() {
+            let hidden = self.columns_read_as_null.clone();
+            self.read(|reader, cache| {
+                crate::statement_facts::hide_columns(reader, cache, statement, &hidden)
+            })?;
+        }
         self.failed_statement_was_undone = false;
         self.keeps_failed_statement_changes = match statement {
             Statement::Insert(insert) => insert.keeps_changes_on_conflict,
@@ -3734,6 +3806,12 @@ impl<'s> Session<'s> {
             return Ok(planned);
         }
         if self.sqlite() {
+            if let Some(result) = self.run_on_native_table(statement)? {
+                return Ok(result);
+            }
+            if matches!(statement, Statement::Commit) {
+                self.sync_native_tables()?;
+            }
             match statement {
                 Statement::Begin { .. } if self.in_block() => {
                     return Err(sqlite::transaction_error(
@@ -4322,6 +4400,11 @@ impl<'s> Session<'s> {
             Statement::Load(library) => load_library(library),
             Statement::Cursor(command) => self.cursor_command(command, io),
             Statement::Show { name } => self.show(name.as_deref()),
+            Statement::CreateVirtualTable { text, .. } => {
+                let module = crate::native_tables::module_and_arguments(text)
+                    .map_or_else(String::new, |(module, _)| module);
+                Err(crate::native_tables::no_such_module(&module))
+            }
             Statement::CreateTable(create) => {
                 let scheme_ranges = match create
                     .partition_by
@@ -4788,6 +4871,7 @@ impl<'s> Session<'s> {
             | Statement::Savepoint(_)
             | Statement::InstallExtension { .. }
             | Statement::ModuleExtension(_)
+            | Statement::CreateVirtualTable { .. }
             | Statement::MaterializedView(_)
             | Statement::EventTrigger(_)
             | Statement::Prepared(_)
@@ -5060,9 +5144,15 @@ impl<'s> Session<'s> {
             && let Some(writer) = store.begin_boxed_concurrent_write(isolation)?
         {
             self.tables.concurrent_block = Some(isolation);
-            return Ok(writer);
+            return Ok(crate::session_observer::observed(
+                writer,
+                self.observation.as_ref(),
+            ));
         }
-        store.begin_boxed_write()
+        Ok(crate::session_observer::observed(
+            store.begin_boxed_write()?,
+            self.observation.as_ref(),
+        ))
     }
 
     fn begin_statement_writer(
@@ -5076,9 +5166,15 @@ impl<'s> Session<'s> {
             && let Some(isolation) = self.concurrent_isolation()
             && let Some(writer) = store.begin_boxed_concurrent_write(isolation)?
         {
-            return Ok(writer);
+            return Ok(crate::session_observer::observed(
+                writer,
+                self.observation.as_ref(),
+            ));
         }
-        store.begin_boxed_write()
+        Ok(crate::session_observer::observed(
+            store.begin_boxed_write()?,
+            self.observation.as_ref(),
+        ))
     }
 
     fn rebuild_in_steps(

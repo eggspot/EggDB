@@ -87,6 +87,13 @@ mod replication;
 mod scan;
 mod shard_copy;
 pub mod sql;
+/// The files an SQLite database is made of, for a program that keeps them somewhere else than in
+/// the operating system's file system (see [`Options::sqlite_file_system`]).
+pub mod sqlite_files {
+    pub use eggdb_sqlite_format::{
+        FileAccess, FileHold, FileRole, FileSystemAccess, MemoryFiles, OperatingSystemFiles,
+    };
+}
 mod sqlite_link;
 pub mod table_sync;
 mod tenant_space;

@@ -245,23 +245,40 @@ fn functions_a_program_defines_run_in_its_sql() {
     let refuse = CString::new("refuse").unwrap();
     // SAFETY: as above.
     let created = unsafe {
-        sqlite3_create_function(db, refuse.as_ptr(), 0, 1, ptr::null_mut(), Some(refusing), None, None)
+        sqlite3_create_function(
+            db,
+            refuse.as_ptr(),
+            0,
+            1,
+            ptr::null_mut(),
+            Some(refusing),
+            None,
+            None,
+        )
     };
     assert_eq!(created, SQLITE_OK);
     let sql = CString::new("SELECT refuse()").unwrap();
-    let mut statement = ptr::null_mut();
-    // SAFETY: a live connection, NUL-terminated text and memory for one pointer.
-    unsafe { sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut statement, ptr::null_mut()) };
-    // SAFETY: a live statement.
-    assert_eq!(unsafe { sqlite3_step(statement) }, SQLITE_ERROR);
+    // SAFETY: a live connection and a NUL-terminated script.
+    let failed = unsafe { sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) };
+    assert_eq!(failed, SQLITE_ERROR);
     // SAFETY: a live connection.
-    let message = unsafe { CStr::from_ptr(sqlite3_errmsg(db)) };
+    let message = unsafe { sqlite3_errmsg(db) };
+    // SAFETY: the message ends in NUL and lives until the next call.
+    let message = unsafe { CStr::from_ptr(message) };
     assert!(message.to_string_lossy().contains("refused by the program"));
-    // SAFETY: a live statement, used no more.
-    unsafe { sqlite3_finalize(statement) };
     // SAFETY: removing the function: every callback NULL.
     let removed = unsafe {
-        sqlite3_create_function_v2(db, function.as_ptr(), 1, 1, ptr::null_mut(), None, None, None, None)
+        sqlite3_create_function_v2(
+            db,
+            function.as_ptr(),
+            1,
+            1,
+            ptr::null_mut(),
+            None,
+            None,
+            None,
+            None,
+        )
     };
     assert_eq!(removed, SQLITE_OK);
     // SAFETY: a live connection, used no more.
@@ -327,15 +344,31 @@ fn aggregates_a_program_defines_run_per_group() {
     // SAFETY: a live connection and a NUL-terminated script.
     let code = unsafe { sqlite3_exec(db, script.as_ptr(), None, ptr::null_mut(), ptr::null_mut()) };
     assert_eq!(code, SQLITE_OK);
-    assert_eq!(single_text(db, "SELECT sum_of_squares(n) FROM points").as_deref(), Some("14"));
+    assert_eq!(
+        single_text(db, "SELECT sum_of_squares(n) FROM points").as_deref(),
+        Some("14")
+    );
     assert_eq!(
         single_text(db, "SELECT group_concat(s) FROM (SELECT sum_of_squares(n) AS s FROM points GROUP BY side ORDER BY side)").as_deref(),
         Some("5,9")
     );
-    assert_eq!(single_text(db, "SELECT sum_of_squares(n) FROM points WHERE n > 5"), None);
+    assert_eq!(
+        single_text(db, "SELECT sum_of_squares(n) FROM points WHERE n > 5"),
+        None
+    );
     // SAFETY: removing the aggregate: every callback NULL.
     let removed = unsafe {
-        sqlite3_create_function_v2(db, aggregate.as_ptr(), 1, 1, ptr::null_mut(), None, None, None, None)
+        sqlite3_create_function_v2(
+            db,
+            aggregate.as_ptr(),
+            1,
+            1,
+            ptr::null_mut(),
+            None,
+            None,
+            None,
+            None,
+        )
     };
     assert_eq!(removed, SQLITE_OK);
     // SAFETY: a live connection, used no more.
@@ -373,7 +406,10 @@ fn the_interface_reports_text_state_and_completeness() {
     assert_eq!(first.to_str().unwrap(), "?1");
     let second = CString::new("?2").unwrap();
     // SAFETY: a live statement and a NUL-terminated name.
-    assert_eq!(unsafe { sqlite3_bind_parameter_index(statement, second.as_ptr()) }, 2);
+    assert_eq!(
+        unsafe { sqlite3_bind_parameter_index(statement, second.as_ptr()) },
+        2
+    );
     // SAFETY: a live statement.
     assert_eq!(unsafe { sqlite3_stmt_readonly(statement) }, 1);
     // SAFETY: a live statement.
@@ -405,8 +441,14 @@ fn exec(db: *mut Sqlite3, sql: &str) {
 fn an_online_backup_copies_one_connections_database_into_anothers() {
     let source = open_memory();
     let target = open_memory();
-    exec(source, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'kept'), (2, 'also');");
-    exec(target, "CREATE TABLE old (x INTEGER); INSERT INTO old VALUES (9);");
+    exec(
+        source,
+        "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO notes VALUES (1, 'kept'), (2, 'also');",
+    );
+    exec(
+        target,
+        "CREATE TABLE old (x INTEGER); INSERT INTO old VALUES (9);",
+    );
     let main = CString::new("main").unwrap();
     // SAFETY: two live, distinct connections and NUL-terminated names.
     let backup = unsafe { sqlite3_backup_init(target, main.as_ptr(), source, main.as_ptr()) };
@@ -420,7 +462,10 @@ fn an_online_backup_copies_one_connections_database_into_anothers() {
     let query = CString::new("SELECT count(*) FROM notes").unwrap();
     let mut statement = ptr::null_mut();
     // SAFETY: a live connection, NUL-terminated text and memory for one pointer.
-    assert_eq!(unsafe { sqlite3_prepare_v2(target, query.as_ptr(), -1, &mut statement, ptr::null_mut()) }, SQLITE_OK);
+    assert_eq!(
+        unsafe { sqlite3_prepare_v2(target, query.as_ptr(), -1, &mut statement, ptr::null_mut()) },
+        SQLITE_OK
+    );
     // SAFETY: a live statement.
     assert_eq!(unsafe { sqlite3_step(statement) }, SQLITE_ROW);
     // SAFETY: a live statement on a row.
@@ -446,30 +491,45 @@ fn newer_entry_points_prepare_bind_and_expand_statements() {
     // SAFETY: a NUL-terminated name and memory for one pointer.
     assert_eq!(unsafe { sqlite3_open(name.as_ptr(), &mut db) }, SQLITE_OK);
     assert_eq!(sqlite3_initialize(), SQLITE_OK);
-    assert_eq!(sqlite3_limit(db, 9, -1), 32_766);
-    assert_eq!(sqlite3_limit(db, 99, -1), -1);
+    // SAFETY: a live connection.
+    assert_eq!(unsafe { sqlite3_limit(db, 9, -1) }, 32_766);
+    // SAFETY: a live connection.
+    assert_eq!(unsafe { sqlite3_limit(db, 99, -1) }, -1);
     let select = CString::new("SELECT ?, ?2, 'it''s ?'").unwrap();
     let mut statement = ptr::null_mut();
     // SAFETY: a live connection, NUL-terminated text and memory for one pointer.
-    let prepared = unsafe { sqlite3_prepare_v3(db, select.as_ptr(), -1, 0, &mut statement, ptr::null_mut()) };
+    let prepared =
+        unsafe { sqlite3_prepare_v3(db, select.as_ptr(), -1, 0, &mut statement, ptr::null_mut()) };
     assert_eq!(prepared, SQLITE_OK);
     let word = b"O'Brien";
     // SAFETY: a live statement and seven readable bytes.
-    assert_eq!(unsafe { sqlite3_bind_text64(statement, 1, word.as_ptr().cast(), 7, None, 1) }, SQLITE_OK);
+    assert_eq!(
+        unsafe { sqlite3_bind_text64(statement, 1, word.as_ptr().cast(), 7, None, 1) },
+        SQLITE_OK
+    );
     // SAFETY: a live statement.
     assert_eq!(unsafe { sqlite3_bind_zeroblob(statement, 2, 2) }, SQLITE_OK);
-    // SAFETY: a live statement and seven readable bytes, in an encoding this library refuses.
-    assert_eq!(unsafe { sqlite3_bind_text64(statement, 1, word.as_ptr().cast(), 7, None, 2) }, SQLITE_MISUSE);
+    // SAFETY: a live statement and seven readable bytes, in no encoding there is.
+    assert_eq!(
+        unsafe { sqlite3_bind_text64(statement, 1, word.as_ptr().cast(), 7, None, 9) },
+        SQLITE_MISUSE
+    );
     // SAFETY: a live statement.
     let expanded = unsafe { sqlite3_expanded_sql(statement) };
-    assert_eq!(text(expanded.cast()), "SELECT 'O''Brien', X'0000', 'it''s ?'");
+    assert_eq!(
+        text(expanded.cast()),
+        "SELECT 'O''Brien', x'0000', 'it''s ?'"
+    );
     // SAFETY: memory from sqlite3_expanded_sql, freed once.
     unsafe { sqlite3_free(expanded.cast()) };
     // SAFETY: a live statement, finalized once.
     assert_eq!(unsafe { sqlite3_finalize(statement) }, SQLITE_OK);
     let main = CString::new("main").unwrap();
     // SAFETY: a live connection and a NUL-terminated name.
-    assert_eq!(text(unsafe { sqlite3_db_filename(db, main.as_ptr()) }.cast()), "");
+    assert_eq!(
+        text(unsafe { sqlite3_db_filename(db, main.as_ptr()) }.cast()),
+        ""
+    );
     // SAFETY: a live connection and a NUL-terminated name.
     assert_eq!(unsafe { sqlite3_db_readonly(db, main.as_ptr()) }, 0);
     let other = CString::new("temp").unwrap();

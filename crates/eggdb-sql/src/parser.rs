@@ -91,7 +91,7 @@ pub(crate) use sqlserver::{
 
 pub(crate) use schemas::Nesting;
 pub use sqlite::SQLITE_COMPATIBLE_VERSION;
-pub(crate) use sqlite::is_schema_table;
+pub(crate) use sqlite::{affinity_of, is_schema_table};
 
 use crate::ast::{
     AggregateFunction, BinaryOperator, ColumnDefinition, CreateTable, Delete, DerivedTable,

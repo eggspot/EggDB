@@ -51,6 +51,7 @@ mod database_file;
 mod datagram_queue;
 pub mod dbus;
 pub mod dtc;
+pub mod dynamic_library;
 mod error;
 pub mod executable_memory;
 mod file_clone;

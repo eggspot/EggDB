@@ -440,6 +440,49 @@ before any memory was made answers NULL (a group with no rows). An `_error` set 
 the statement. The calls take `DISTINCT` with one argument, `FILTER (WHERE ...)` and `GROUP BY`;
 `OVER` is refused for now. `step` or `finish` NULL removes the definition.
 
+## Programs written for SQLite
+
+`crates/eggdb-sqlite3` builds `libsqlite3`, a shared and a static library with SQLite's own C
+interface, and `include/sqlite3.h` and `include/sqlite3ext.h` declare it. A program written for
+SQLite links to it, or loads it in SQLite's place, and keeps its code. It has every function of
+SQLite 3.51's interface and of its session extension; `sqlite3_libversion()` answers
+`3.51.0-eggdb`.
+
+**Files.** `sqlite3_open_v2` opens an SQLite file as it is and commits into it as SQLite does, and
+opens EggDB's own files. A new file is made in EggDB's format; `file:app.db?format=sqlite` with
+`SQLITE_OPEN_URI`, or `sqlite3_config(SQLITE_CONFIG_EGGDB_SQLITE_FILES, 1)` for every file, makes
+one in SQLite's. Connections of one program to the same file share one open database, each with its
+own transaction, statements and settings. A database in a file system the program registers with
+`sqlite3_vfs_register` is an SQLite file with a rollback journal.
+
+**Statements.** A statement is checked when it is prepared, runs at its first step and keeps its
+rows until it is reset, so a long result takes memory. Values keep their storage class, and text goes
+in and out as UTF-8 or UTF-16. `sqlite3_get_table`, blob handles, `sqlite3_serialize`,
+`sqlite3_deserialize`, backups, checkpoints, status figures and `sqlite3_mprintf` with `%q`, `%Q` and
+`%w` work as in SQLite.
+
+**What the program adds.** Scalar functions, aggregates, window functions, collating sequences (also
+asked for with `sqlite3_collation_needed`), virtual tables of the program's modules, `carray`,
+extensions started with `sqlite3_auto_extension` or loaded with `sqlite3_load_extension` once
+`sqlite3_enable_load_extension` allows it. A function may run SQL on the connection that calls it; a
+change it makes while the outer statement is reading fails with `SQLITE_LOCKED` or `SQLITE_BUSY`.
+
+**What the program is told.** Update, preupdate, commit, rollback and log hooks, traces, the
+authorizer, progress and busy handlers, and sessions that record changesets and patchsets to apply,
+invert, join and rebase.
+
+What differs from SQLite:
+
+- Row hooks are called when the statement ends, in the order of its changes, not as each row
+  changes.
+- `sqlite3_backup_step` copies the whole database in its first step.
+- A virtual table gets the comparisons of the `WHERE` clause with constants; joins, `IN` lists and
+  `ORDER BY` stay with the query, so `sqlite3_vtab_in` and `sqlite3_vtab_distinct` answer 0.
+- `sqlite3_snapshot_open` answers `SQLITE_ERROR_SNAPSHOT` once a later commit was made.
+- `sqlite3_stmt_scanstatus` keeps no counts; `EXPLAIN QUERY PLAN` tells how a statement runs.
+- The settings of SQLite's memory, page caches and mutexes are accepted by `sqlite3_config` and change
+  nothing; those that ask for its function tables answer `SQLITE_ERROR`.
+
 ## Backup and compaction
 `eggdb_backup(db, path, &report)` writes a copy of the last commit to a new file while readers
 and the writer keep working; a file at `path` fails with `EGGDB_ERR_ALREADY_EXISTS`.

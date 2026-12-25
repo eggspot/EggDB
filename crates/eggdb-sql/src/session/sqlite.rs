@@ -6,7 +6,7 @@ use crate::ast::{
 use crate::encoding::ViewDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{self, TableCache};
-use crate::schema::{ColumnSchema, IndexSchema, TableSchema, read_tables};
+use crate::schema::{ColumnSchema, IndexSchema, TableSchema};
 use crate::store::{EntryVisitor, KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::types::{SqlType, Value};
 use std::collections::BTreeMap;
@@ -212,7 +212,7 @@ pub(super) fn listed_views(reader: &dyn KeyValueRead) -> SqlResult<Vec<ListedVie
     Ok(listed)
 }
 
-pub(super) fn kept_create_text(
+pub(crate) fn kept_create_text(
     reader: &dyn KeyValueRead,
     table: &TableSchema,
 ) -> SqlResult<String> {
@@ -275,29 +275,10 @@ impl<'s> Session<'s> {
             ));
         };
         let temporary = from.first.name.text.starts_with("sqlite_temp");
-        let (tables, texts, views, triggers) = if temporary {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        let described = if temporary {
+            super::DescribedSchema::default()
         } else {
-            self.read(|reader, _| {
-                let tables = read_tables(reader)?;
-                let texts = tables
-                    .iter()
-                    .map(|table| {
-                        let indexes = table
-                            .indexes
-                            .iter()
-                            .map(|index| kept_index_text(reader, table, index))
-                            .collect::<SqlResult<Vec<_>>>()?;
-                        Ok((kept_create_text(reader, table)?, indexes))
-                    })
-                    .collect::<SqlResult<Vec<_>>>()?;
-                Ok((
-                    tables,
-                    texts,
-                    listed_views(reader)?,
-                    crate::triggers::every_trigger(reader)?,
-                ))
-            })?
+            self.read(|reader, cache| super::described_schema(reader, cache))?
         };
         let name = from.first.name.text.clone();
         let mut scratch = Scratch::default();
@@ -357,55 +338,51 @@ impl<'s> Session<'s> {
             &create,
             crate::Dialect::PostgreSql,
         )?;
-        if !tables.is_empty() || !views.is_empty() || !triggers.is_empty() {
-            let mut rootpage = 1;
-            let mut rows = Vec::new();
-            for (table, (text, index_texts)) in tables.iter().zip(texts) {
-                rootpage += 1;
-                rows.push(vec![
-                    text_literal("table".to_owned()),
-                    text_literal(table.name.clone()),
-                    text_literal(table.name.clone()),
-                    integer_literal(rootpage),
-                    text_literal(text),
-                ]);
-                for (index, index_text) in table.indexes.iter().zip(index_texts) {
-                    rootpage += 1;
-                    let sql = index_text.map_or_else(null_literal, text_literal);
-                    rows.push(vec![
-                        text_literal("index".to_owned()),
-                        text_literal(index.name.clone()),
-                        text_literal(table.name.clone()),
-                        integer_literal(rootpage),
-                        sql,
-                    ]);
-                }
+        let mut rows = Vec::new();
+        let mut rootpage = 1;
+        let mut row = |kind: &str, name: &str, table: &str, has_root: bool, sql: Option<String>| {
+            rootpage += i64::from(has_root);
+            rows.push(vec![
+                text_literal(kind.to_owned()),
+                text_literal(name.to_owned()),
+                text_literal(table.to_owned()),
+                integer_literal(if has_root { rootpage } else { 0 }),
+                sql.map_or_else(null_literal, text_literal),
+            ]);
+        };
+        for table in &described.tables {
+            let is_virtual = crate::sqlite_virtual_tables::is_virtual(&table.sql);
+            row(
+                "table",
+                &table.name,
+                &table.name,
+                !is_virtual,
+                Some(table.sql.clone()),
+            );
+            for index in &table.indexes {
+                row("index", &index.name, &table.name, true, index.sql.clone());
             }
-            for view in views {
-                rows.push(vec![
-                    text_literal("view".to_owned()),
-                    text_literal(view.name.clone()),
-                    text_literal(view.name),
-                    integer_literal(0),
-                    view.text.map_or_else(null_literal, text_literal),
-                ]);
-            }
-            for listed in &triggers {
-                for trigger in &listed.triggers {
-                    let text = if trigger.dialect == crate::Dialect::Sqlite {
-                        crate::sqlite_schema_text::stored_trigger_text(&trigger.text)
-                    } else {
-                        trigger.text.clone()
-                    };
-                    rows.push(vec![
-                        text_literal("trigger".to_owned()),
-                        text_literal(trigger.name.clone()),
-                        text_literal(listed.table.clone()),
-                        integer_literal(0),
-                        text_literal(text),
-                    ]);
-                }
-            }
+        }
+        if described.tables.iter().any(|table| table.autoincrement) {
+            let sql = super::SEQUENCE_TABLE_SQL.to_owned();
+            row(
+                "table",
+                super::SEQUENCE_TABLE,
+                super::SEQUENCE_TABLE,
+                true,
+                Some(sql),
+            );
+        }
+        for entry in &described.others {
+            row(
+                &entry.kind,
+                &entry.name,
+                &entry.table,
+                false,
+                entry.sql.clone(),
+            );
+        }
+        if !rows.is_empty() {
             let insert = Insert {
                 row_security: None,
                 table: TableReference::named(
@@ -436,11 +413,15 @@ impl<'s> Session<'s> {
             ["INSERT", _, count] | ["UPDATE", count] | ["DELETE", count] => count.parse().ok(),
             _ => None,
         };
+        if let Err(error) = self.report_observed_changes() {
+            result.notices.push(error.message().to_owned());
+        }
         if changed.is_some() || result.tag == "COMMIT" {
             self.note_own_commit();
         }
         if matches!(result.tag.as_str(), "COMMIT" | "ROLLBACK") {
             self.end_deferred_foreign_keys();
+            self.end_native_tables(result.tag == "COMMIT");
         }
         for value in result.rows.iter_mut().flatten() {
             if matches!(value, Value::Defined(_)) {

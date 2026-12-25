@@ -489,8 +489,14 @@ pub(crate) fn unplanned_user_aggregate(expr: &Expr) -> Option<(String, usize)> {
         return None;
     }
     let count = literal_count(arguments.get(3)?)?;
-    let unplanned = matches!(arguments.get(HEADER + 1)?.kind, ExprKind::Literal(Literal::Null));
-    unplanned.then_some((literal_text(arguments.get(HEADER)?)?, count.checked_sub(USER_HEADER)?))
+    let unplanned = matches!(
+        arguments.get(HEADER + 1)?.kind,
+        ExprKind::Literal(Literal::Null)
+    );
+    unplanned.then_some((
+        literal_text(arguments.get(HEADER)?)?,
+        count.checked_sub(USER_HEADER)?,
+    ))
 }
 
 /// Gives a windowed user aggregate call its plans.
@@ -1074,8 +1080,8 @@ pub(crate) fn evaluate_with(
         crate::aggregate::check_window_argument(function, argument_type)
             .map_err(|error| error.at_if_unplaced(spec.position))?;
     }
-    let user_aggregate =
-        planned_user_aggregate(spec, keys, key_types).map_err(|error| error.at_if_unplaced(spec.position))?;
+    let user_aggregate = planned_user_aggregate(spec, keys, key_types)
+        .map_err(|error| error.at_if_unplaced(spec.position))?;
     let evaluator = Evaluator {
         scope: Scope::empty(),
         row: &[],
@@ -1105,6 +1111,13 @@ pub(crate) fn evaluate_with(
         })
     });
     let mut values = vec![Value::Null; keys.len()];
+    let mut native = native_name(keys)
+        .filter(|_| spec.function == WindowFunction::UserAggregate)
+        .map(|name| {
+            let width = spec.arguments.saturating_sub(USER_HEADER);
+            crate::native_functions::NativeFrames::of(name, width)
+        })
+        .transpose()?;
     let mut start = 0;
     while start < sorted.len() {
         let mut end = start + 1;
@@ -1118,18 +1131,46 @@ pub(crate) fn evaluate_with(
             end += 1;
         }
         let partition = Partition::new(spec, &layout, keys, &sorted[start..end]);
-        let filled = match &user_aggregate {
-            Some(plan) => partition.user_framed(spec, &offsets, &evaluator, plan, &mut values),
-            None => partition.fill(spec, &offsets, argument_type, sql_type, &mut values),
+        let filled = match (&mut native, &user_aggregate) {
+            (Some(native), _) => partition.native_framed(spec, &offsets, native, &mut values),
+            (None, Some(plan)) => {
+                partition.user_framed(spec, &offsets, &evaluator, plan, &mut values)
+            }
+            (None, None) => partition.fill(spec, &offsets, argument_type, sql_type, &mut values),
         };
         filled.map_err(|error| error.at_if_unplaced(spec.position))?;
         start = end;
     }
     let sql_type = sql_type.or_else(|| {
-        user_aggregate.as_ref()?;
+        if native.is_none() {
+            user_aggregate.as_ref()?;
+        }
         values.iter().find_map(Value::sql_type)
     });
     Ok(WindowResult { values, sql_type })
+}
+
+/// The plan of an aggregate the program defines: the program itself.
+const NATIVE_PLAN: &str = "\u{2}native";
+
+fn native_name(keys: &[Vec<Value>]) -> Option<&str> {
+    match keys.first()?.as_slice() {
+        [Value::Text(name), Value::Text(plan), ..] if plan == NATIVE_PLAN => Some(name),
+        _ => None,
+    }
+}
+
+/// A call over a window of the aggregate `name` that the program defines.
+pub(crate) fn native_aggregate_call(
+    name: String,
+    arguments: Vec<Expr>,
+    filter: Option<Expr>,
+    window: WindowReference,
+    position: usize,
+) -> Expr {
+    let mut call = user_aggregate_call(name, arguments, filter, window, position);
+    plan_user_aggregate(&mut call, NATIVE_PLAN.to_owned());
+    call
 }
 
 fn planned_user_aggregate(
@@ -1137,7 +1178,7 @@ fn planned_user_aggregate(
     keys: &[Vec<Value>],
     key_types: &[Option<SqlType>],
 ) -> SqlResult<Option<crate::user_aggregates::Plan>> {
-    if spec.function != WindowFunction::UserAggregate {
+    if spec.function != WindowFunction::UserAggregate || native_name(keys).is_some() {
         return Ok(None);
     }
     let Some(first) = keys.first() else {
@@ -1155,7 +1196,9 @@ fn planned_user_aggregate(
         })
         .collect();
     let plans = crate::user_aggregates::unpacked(&plans)?;
-    crate::user_aggregates::chosen_plan(&plans, &name, &types).cloned().map(Some)
+    crate::user_aggregates::chosen_plan(&plans, &name, &types)
+        .cloned()
+        .map(Some)
 }
 
 struct Partition<'k> {
@@ -1695,7 +1738,66 @@ impl<'k> Partition<'k> {
         {
             return None;
         }
-        Some((USER_HEADER..spec.arguments).map(|at| self.value(position, at)).collect())
+        Some(
+            (USER_HEADER..spec.arguments)
+                .map(|at| self.value(position, at))
+                .collect(),
+        )
+    }
+
+    /// An aggregate the program defines, over each row's frame: rows leave the frame one by one
+    /// when the aggregate can take them out, and each frame starts anew otherwise.
+    fn native_framed(
+        &self,
+        spec: &WindowSpec,
+        offsets: &Offsets,
+        aggregate: &mut crate::native_functions::NativeFrames,
+        values: &mut [Value],
+    ) -> SqlResult<()> {
+        let frame = spec.frame.unwrap_or(if spec.order.is_empty() {
+            Frame::WHOLE_PARTITION
+        } else {
+            Frame::DEFAULT
+        });
+        let direction = spec.order.first().copied();
+        let excludes = frame.exclusion != FrameExclusion::NoOthers;
+        let moves = aggregate.moves() && !excludes;
+        aggregate.reset();
+        let (mut first, mut next) = (0, 0);
+        let mut answered: Option<((usize, usize), Value)> = None;
+        for position in 0..self.len() {
+            let bounds = self.frame_range(frame, offsets, direction, position)?;
+            if let Some((known, value)) = &answered
+                && *known == bounds
+                && !excludes
+            {
+                self.store(values, position, value.clone());
+                continue;
+            }
+            let (start, end) = bounds;
+            if !(moves && first <= start && start <= next && next <= end) {
+                aggregate.reset();
+                (first, next) = (start, start);
+            }
+            while first < start {
+                if let Some(inputs) = self.user_inputs(spec, first) {
+                    aggregate.remove(&inputs)?;
+                }
+                first += 1;
+            }
+            while next < end {
+                if !self.excluded(frame.exclusion, position, next)
+                    && let Some(inputs) = self.user_inputs(spec, next)
+                {
+                    aggregate.add(&inputs)?;
+                }
+                next += 1;
+            }
+            let value = aggregate.value()?;
+            self.store(values, position, value.clone());
+            answered = Some((bounds, value));
+        }
+        Ok(())
     }
 
     fn user_framed(

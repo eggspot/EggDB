@@ -289,6 +289,11 @@ impl Database {
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         crate::native_code::allow();
         let path = path.as_ref();
+        if let Some(system) = &options.sqlite_files.0 {
+            let is_new = !options.read_only && options.create_if_missing && !system.exists(path);
+            return crate::sqlite_link::open(path, &options, is_new)
+                .map_err(|error| error.opening(path));
+        }
         crate::sqlite_link::refuse_second_handle(path).map_err(|error| error.opening(path))?;
         let is_new = options.sqlite_file
             && !options.read_only
@@ -636,6 +641,55 @@ impl Database {
     /// programs make are seen by the next transaction. Such a database holds SQL tables only.
     pub fn is_sqlite_file(&self) -> bool {
         self.sqlite_link.is_some()
+    }
+
+    /// The database as the bytes of an SQLite file: those of the file its tables live in, or a
+    /// new one with every SQL table in it.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use eggdb::{Database, Options, sql::Dialect};
+    /// let db = Database::in_memory()?;
+    /// let sql = "CREATE TABLE t (a); INSERT INTO t VALUES (1), (2)";
+    /// db.sql_store().session(Dialect::Sqlite).execute(sql, &mut |_| {})?;
+    /// let copy = Database::from_sqlite_image(db.sqlite_image()?, Options::new())?;
+    /// let mut rows = 0;
+    /// let count = "SELECT a FROM t";
+    /// copy.sql_store()
+    ///     .session(Dialect::Sqlite)
+    ///     .execute(count, &mut |result| rows += result.rows.len())?;
+    /// assert_eq!(rows, 2);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    /// The file cannot be read, or a table holds what an SQLite file cannot.
+    pub fn sqlite_image(&self) -> Result<Vec<u8>> {
+        match self.sqlite_link() {
+            Some(link) => link.serialized(),
+            None => self
+                .sql_store()
+                .session(crate::sql::Dialect::Sqlite)
+                .sqlite_file_bytes()
+                .map_err(|error| Error::new(ErrorKind::Other, error.message().to_owned())),
+        }
+    }
+
+    /// Opens the bytes of an SQLite file as a database in memory, which stays one in SQLite's
+    /// format; no bytes at all make an empty one.
+    ///
+    /// # Errors
+    /// The bytes are no SQLite file, or one that is damaged.
+    pub fn from_sqlite_image(image: Vec<u8>, options: Options) -> Result<Self> {
+        let path = Path::new(":memory:");
+        let is_new = image.is_empty();
+        let files = if is_new {
+            eggdb_sqlite_format::MemoryFiles::default()
+        } else {
+            eggdb_sqlite_format::MemoryFiles::with_file(path, image)
+        };
+        let options = options.sqlite_file_system(std::sync::Arc::new(files));
+        crate::sqlite_link::open(path, &options, is_new)
     }
 
     /// What of an SQLite file could not be read, a line for each statement or row left out; empty

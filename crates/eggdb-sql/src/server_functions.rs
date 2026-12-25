@@ -180,6 +180,7 @@ fn declared_for_sqlite() -> &'static HashMap<&'static str, ServerFunction> {
     DECLARED.get_or_init(|| {
         crate::sqlite_pragmas::DECLARATIONS
             .lines()
+            .chain(crate::native_tables::DECLARATION.lines())
             .filter_map(declaration)
             .map(|function| (function.name, function))
             .collect()
@@ -487,6 +488,9 @@ pub(crate) fn given_rows(
     let Some(function) = named(name) else {
         return Ok(());
     };
+    if name == crate::native_tables::FUNCTION {
+        return crate::native_tables::rows(values, sink);
+    }
     let Some(values) = function.arguments(values)? else {
         return Ok(());
     };

@@ -2,10 +2,10 @@
 //! beside the database until the new ones are safe (D1309).
 
 use crate::pager::{CHANGE_COUNTER, JournalMode};
-use crate::wal::{read_at, write_at};
+use crate::storage::{FileAccess, FileRole, FileSystemAccess};
 use crate::{HEADER_BYTES, SqliteFormatError, is_sqlite, u32_at};
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
@@ -48,16 +48,6 @@ fn nonce() -> u32 {
     nanos ^ std::process::id().rotate_left(16)
 }
 
-fn sync_directory_of(path: &Path) {
-    if let Some(directory) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        && let Ok(handle) = File::open(directory)
-    {
-        let _ = handle.sync_all();
-    }
-}
-
 /// The file change counter in the header of the SQLite file at `path`, which SQLite raises
 /// at every commit in rollback journal mode.
 ///
@@ -77,7 +67,7 @@ pub fn change_counter(path: &Path) -> Result<u32> {
 /// The journal of one commit while it is written.
 #[derive(Debug)]
 pub(crate) struct JournalWriter {
-    file: File,
+    file: Box<dyn FileAccess>,
     path: PathBuf,
     nonce: u32,
     records: u32,
@@ -90,19 +80,20 @@ const BUFFERED_BYTES: usize = 1 << 20;
 
 impl JournalWriter {
     pub(crate) fn create(
+        system: &dyn FileSystemAccess,
         database: &Path,
         page_size: usize,
         original_pages: u32,
         durable: bool,
     ) -> Result<Self> {
         let path = beside(database, "-journal");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|error| io(&error))?;
+        let mut file = system
+            .open(&path, FileRole::Journal, false, true)
+            .map_err(|error| io(&error))?
+            .ok_or_else(|| {
+                SqliteFormatError::Io("the rollback journal cannot be made".to_owned())
+            })?;
+        file.set_length(0).map_err(|error| io(&error))?;
         let nonce = nonce();
         let mut bytes = vec![0u8; SECTOR_BYTES];
         bytes[..8].copy_from_slice(&JOURNAL_MAGIC);
@@ -126,7 +117,9 @@ impl JournalWriter {
     }
 
     fn flush(&mut self) -> Result<()> {
-        write_at(&mut self.file, self.written, &self.bytes)?;
+        self.file
+            .write_all_at(self.written, &self.bytes)
+            .map_err(|error| io(&error))?;
         self.written += self.bytes.len() as u64;
         self.bytes.clear();
         Ok(())
@@ -149,36 +142,35 @@ impl JournalWriter {
     pub(crate) fn finish(&mut self) -> Result<()> {
         self.flush()?;
         if self.durable {
-            self.file.sync_all().map_err(|error| io(&error))?;
+            self.file.sync().map_err(|error| io(&error))?;
         }
-        write_at(
-            &mut self.file,
-            RECORD_COUNT as u64,
-            &self.records.to_be_bytes(),
-        )?;
+        self.file
+            .write_all_at(RECORD_COUNT as u64, &self.records.to_be_bytes())
+            .map_err(|error| io(&error))?;
         if self.durable {
-            self.file.sync_all().map_err(|error| io(&error))?;
-            sync_directory_of(&self.path);
+            self.file.sync().map_err(|error| io(&error))?;
         }
         Ok(())
     }
 
     /// Commits: the journal is no longer hot.
-    pub(crate) fn commit(mut self, mode: JournalMode) -> Result<()> {
+    pub(crate) fn commit(mut self, system: &dyn FileSystemAccess, mode: JournalMode) -> Result<()> {
         match mode {
-            JournalMode::Truncate => self.file.set_len(0).map_err(|error| io(&error))?,
-            JournalMode::Persist => write_at(&mut self.file, 0, &[0; HEADER_FIELDS_BYTES])?,
+            JournalMode::Truncate => self.file.set_length(0).map_err(|error| io(&error))?,
+            JournalMode::Persist => self
+                .file
+                .write_all_at(0, &[0; HEADER_FIELDS_BYTES])
+                .map_err(|error| io(&error))?,
             JournalMode::Delete | JournalMode::Wal => {
                 drop(self.file);
-                std::fs::remove_file(&self.path).map_err(|error| io(&error))?;
-                if self.durable {
-                    sync_directory_of(&self.path);
-                }
+                system
+                    .remove(&self.path, self.durable)
+                    .map_err(|error| io(&error))?;
                 return Ok(());
             }
         }
         if self.durable {
-            self.file.sync_all().map_err(|error| io(&error))?;
+            self.file.sync().map_err(|error| io(&error))?;
         }
         Ok(())
     }
@@ -187,7 +179,7 @@ impl JournalWriter {
 /// A journal an interrupted commit left beside a database.
 #[derive(Debug)]
 pub(crate) struct HotJournal {
-    file: File,
+    file: Box<dyn FileAccess>,
     path: PathBuf,
     bytes: u64,
     records: u32,
@@ -199,19 +191,21 @@ pub(crate) struct HotJournal {
 
 impl HotJournal {
     /// The journal beside `database`, when there is one to roll back.
-    pub(crate) fn beside(database: &Path) -> Result<Option<Self>> {
+    pub(crate) fn beside(system: &dyn FileSystemAccess, database: &Path) -> Result<Option<Self>> {
         let path = beside(database, "-journal");
-        let mut file = match File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(io(&error)),
+        let Some(mut file) = system
+            .open(&path, FileRole::Journal, true, false)
+            .map_err(|error| io(&error))?
+        else {
+            return Ok(None);
         };
-        let bytes = file.metadata().map_err(|error| io(&error))?.len();
+        let bytes = file.length().map_err(|error| io(&error))?;
         if bytes < HEADER_FIELDS_BYTES as u64 {
             return Ok(None);
         }
         let mut header = [0u8; HEADER_FIELDS_BYTES];
-        read_at(&mut file, 0, &mut header)?;
+        file.read_exact_at(0, &mut header)
+            .map_err(|error| io(&error))?;
         let sector_bytes = u32_at(&header, 20)?;
         let page_size = u32_at(&header, 24)?;
         let records = u32_at(&header, RECORD_COUNT)?;
@@ -234,15 +228,17 @@ impl HotJournal {
             bytes,
             records,
         };
-        journal.unless_committed()
+        journal.unless_committed(system)
     }
 
-    fn unless_committed(mut self) -> Result<Option<Self>> {
+    fn unless_committed(mut self, system: &dyn FileSystemAccess) -> Result<Option<Self>> {
         if self.bytes < 16 {
             return Ok(Some(self));
         }
         let mut tail = [0u8; 16];
-        read_at(&mut self.file, self.bytes - 16, &mut tail)?;
+        self.file
+            .read_exact_at(self.bytes - 16, &mut tail)
+            .map_err(|error| io(&error))?;
         let length = u32_at(&tail, 0)?;
         if tail[8..] != JOURNAL_MAGIC
             || length == 0
@@ -252,23 +248,25 @@ impl HotJournal {
             return Ok(Some(self));
         }
         let mut name = vec![0; length as usize];
-        read_at(
-            &mut self.file,
-            self.bytes - 16 - u64::from(length),
-            &mut name,
-        )?;
+        self.file
+            .read_exact_at(self.bytes - 16 - u64::from(length), &mut name)
+            .map_err(|error| io(&error))?;
         let sum = name
             .iter()
             .fold(0u32, |sum, byte| sum.wrapping_add(u32::from(*byte)));
         let committed = sum == u32_at(&tail, 4)?
-            && String::from_utf8(name).is_ok_and(|name| !Path::new(&name).exists());
+            && String::from_utf8(name).is_ok_and(|name| !system.exists(Path::new(&name)));
         Ok((!committed).then_some(self))
     }
 
     /// Writes the kept pages back into `database`, cuts it to its old size and deletes the
     /// journal. A record whose checksum fails was never followed by a write to the database, so
     /// the rest is left alone.
-    pub(crate) fn restore(mut self, database: &mut File) -> Result<()> {
+    pub(crate) fn restore(
+        mut self,
+        system: &dyn FileSystemAccess,
+        database: &mut dyn FileAccess,
+    ) -> Result<()> {
         let page_size = self.page_size as u64;
         let mut record = vec![0u8; self.page_size + 8];
         let mut at = self.sector_bytes;
@@ -276,7 +274,9 @@ impl HotJournal {
         while (self.records == UNKNOWN_RECORD_COUNT || applied < self.records)
             && at + record.len() as u64 <= self.bytes
         {
-            read_at(&mut self.file, at, &mut record)?;
+            self.file
+                .read_exact_at(at, &mut record)
+                .map_err(|error| io(&error))?;
             let number = u32_at(&record, 0)?;
             let page = &record[4..4 + self.page_size];
             if number == 0
@@ -285,19 +285,21 @@ impl HotJournal {
                 break;
             }
             if number <= self.original_pages {
-                write_at(database, u64::from(number - 1) * page_size, page)?;
+                database
+                    .write_all_at(u64::from(number - 1) * page_size, page)
+                    .map_err(|error| io(&error))?;
             }
             applied = applied.saturating_add(1);
             at += record.len() as u64;
         }
         database
-            .set_len(u64::from(self.original_pages) * page_size)
-            .and_then(|()| database.flush())
-            .and_then(|()| database.sync_all())
+            .set_length(u64::from(self.original_pages) * page_size)
+            .and_then(|()| database.sync())
             .map_err(|error| io(&error))?;
         drop(self.file);
-        std::fs::remove_file(&self.path).map_err(|error| io(&error))?;
-        sync_directory_of(&self.path);
+        system
+            .remove(&self.path, true)
+            .map_err(|error| io(&error))?;
         Ok(())
     }
 }
@@ -305,6 +307,9 @@ impl HotJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::OperatingSystemFiles;
+
+    const SYSTEM: OperatingSystemFiles = OperatingSystemFiles;
 
     fn scratch(name: &str) -> PathBuf {
         let directory = std::env::temp_dir().join(format!(
@@ -319,21 +324,20 @@ mod tests {
     fn a_finished_journal_puts_the_old_pages_and_the_old_size_back() {
         let path = scratch("restore");
         let old: Vec<u8> = [vec![1u8; 512], vec![2u8; 512]].concat();
-        let mut journal = JournalWriter::create(&path, 512, 2, false).unwrap();
+        let mut journal = JournalWriter::create(&SYSTEM, &path, 512, 2, false).unwrap();
         journal.keep(1, &old[..512]).unwrap();
         journal.keep(2, &old[512..]).unwrap();
-        assert!(HotJournal::beside(&path).unwrap().is_none());
+        assert!(HotJournal::beside(&SYSTEM, &path).unwrap().is_none());
         journal.finish().unwrap();
         std::fs::write(&path, vec![9u8; 1536]).unwrap();
-        let mut database = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
+        let mut database = SYSTEM
+            .open(&path, FileRole::Main, false, false)
+            .unwrap()
             .unwrap();
-        HotJournal::beside(&path)
+        HotJournal::beside(&SYSTEM, &path)
             .unwrap()
             .unwrap()
-            .restore(&mut database)
+            .restore(&SYSTEM, database.as_mut())
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), old);
         assert!(!beside(&path, "-journal").exists());
@@ -347,11 +351,14 @@ mod tests {
             JournalMode::Truncate,
             JournalMode::Persist,
         ] {
-            let mut journal = JournalWriter::create(&path, 512, 1, false).unwrap();
+            let mut journal = JournalWriter::create(&SYSTEM, &path, 512, 1, false).unwrap();
             journal.keep(1, &[0; 512]).unwrap();
             journal.finish().unwrap();
-            journal.commit(mode).unwrap();
-            assert!(HotJournal::beside(&path).unwrap().is_none(), "{mode:?}");
+            journal.commit(&SYSTEM, mode).unwrap();
+            assert!(
+                HotJournal::beside(&SYSTEM, &path).unwrap().is_none(),
+                "{mode:?}"
+            );
             assert_eq!(
                 beside(&path, "-journal").exists(),
                 mode != JournalMode::Delete
@@ -362,7 +369,7 @@ mod tests {
     #[test]
     fn a_journal_whose_super_journal_is_gone_belongs_to_a_finished_commit() {
         let path = scratch("super");
-        let mut journal = JournalWriter::create(&path, 512, 1, false).unwrap();
+        let mut journal = JournalWriter::create(&SYSTEM, &path, 512, 1, false).unwrap();
         journal.keep(1, &[0; 512]).unwrap();
         journal.finish().unwrap();
         drop(journal);
@@ -375,7 +382,7 @@ mod tests {
         bytes.extend_from_slice(&sum.to_be_bytes());
         bytes.extend_from_slice(&JOURNAL_MAGIC);
         std::fs::write(&journal_path, bytes).unwrap();
-        assert!(HotJournal::beside(&path).unwrap().is_none());
+        assert!(HotJournal::beside(&SYSTEM, &path).unwrap().is_none());
     }
 
     #[test]
