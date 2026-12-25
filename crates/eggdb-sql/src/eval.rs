@@ -7,6 +7,7 @@ use crate::encoding::TableDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::json;
 use crate::numeric::Numeric;
+use crate::type_affinity::TypeAffinity;
 use crate::types::{
     Conversion, SqlType, Value, comparable, compare_values, convert, float_overflow, integer_value,
     out_of_range, parse_input,
@@ -681,10 +682,13 @@ impl Evaluator<'_> {
                 right,
                 negated,
             } => {
-                let (left, right) = self.pair(left, right)?;
+                let (left, right) = self.compared_pair(left, right)?;
                 let distinct = match (&left, &right) {
                     (Value::Null, Value::Null) => false,
                     (Value::Null, _) | (_, Value::Null) => true,
+                    _ if crate::constraints::current_dialect() == crate::Dialect::Sqlite => {
+                        compare_values(&left, &right) != Ordering::Equal
+                    }
                     _ => compare_checked(&left, &right, "=")? != Ordering::Equal,
                 };
                 Ok(Value::Boolean(distinct != *negated))
@@ -695,6 +699,13 @@ impl Evaluator<'_> {
                 high,
                 negated,
             } => {
+                if crate::constraints::current_dialect() == crate::Dialect::Sqlite {
+                    let (value, low) = self.compared_pair(expr, low)?;
+                    let above = compare_truth(&value, &low, ">=")?;
+                    let (value, high) = self.compared_pair(expr, high)?;
+                    let below = compare_truth(&value, &high, "<=")?;
+                    return Ok(truth_value(not_if(and(above, below), *negated)));
+                }
                 let (value, low) = self.pair(expr, low)?;
                 let high = self.eval(high, self.type_of(&value, expr))?;
                 let above = compare_truth(&value, &low, ">=")?;
@@ -708,10 +719,20 @@ impl Evaluator<'_> {
             } => {
                 let value = self.eval(expr, None)?;
                 let hint = self.type_of(&value, expr);
+                let affinity = (crate::constraints::current_dialect() == crate::Dialect::Sqlite)
+                    .then(|| self.sqlite_affinity(expr));
                 let mut result = Some(false);
                 for item in list {
-                    let item = self.eval(item, hint)?;
-                    result = or(result, compare_truth(&value, &item, "=")?);
+                    let truth = match affinity {
+                        Some(affinity) => {
+                            let item = (self.eval(item, None)?, None);
+                            let (value, item) =
+                                crate::type_affinity::compared((value.clone(), affinity), item);
+                            compare_truth(&value, &item, "=")?
+                        }
+                        None => compare_truth(&value, &self.eval(item, hint)?, "=")?,
+                    };
+                    result = or(result, truth);
                     if result == Some(true) {
                         break;
                     }
@@ -937,6 +958,45 @@ impl Evaluator<'_> {
             let right = self.eval(right, self.type_of(&left_value, left))?;
             Ok((left_value, right))
         }
+    }
+
+    /// The affinity SQLite gives an expression: a column's, a cast's or a scalar subquery's.
+    fn sqlite_affinity(&self, expr: &Expr) -> Option<TypeAffinity> {
+        match &expr.kind {
+            ExprKind::Column { .. }
+            | ExprKind::Slot { .. }
+            | ExprKind::OuterColumn { .. }
+            | ExprKind::Subquery(_) => match self.declared_type(expr)? {
+                SqlType::Dynamic(affinity) => Some(affinity),
+                SqlType::SmallInt | SqlType::Integer | SqlType::BigInt => {
+                    Some(TypeAffinity::Integer)
+                }
+                SqlType::Real | SqlType::Double => Some(TypeAffinity::Real),
+                SqlType::Numeric(_) => Some(TypeAffinity::Numeric),
+                SqlType::Text | SqlType::Varchar(_) | SqlType::Bpchar(_) => {
+                    Some(TypeAffinity::Text)
+                }
+                _ => None,
+            },
+            ExprKind::SqliteFunction { name, .. } => crate::type_affinity::affinity_of_cast(name),
+            ExprKind::Function { name, arguments } if name == "collate" => {
+                self.sqlite_affinity(arguments.first()?)
+            }
+            _ => None,
+        }
+    }
+
+    /// The values of two sides that are compared, each as its dialect compares it.
+    pub(crate) fn compared_pair(&self, left: &Expr, right: &Expr) -> SqlResult<(Value, Value)> {
+        if crate::constraints::current_dialect() != crate::Dialect::Sqlite {
+            return self.pair(left, right);
+        }
+        let left_value = self.eval(left, None)?;
+        let right_value = self.eval(right, None)?;
+        Ok(crate::type_affinity::compared(
+            (left_value, self.sqlite_affinity(left)),
+            (right_value, self.sqlite_affinity(right)),
+        ))
     }
 
     fn integer_array_typed(&self, expr: &Expr) -> bool {
@@ -1202,7 +1262,7 @@ impl Evaluator<'_> {
             | BinaryOperator::LessOrEqual
             | BinaryOperator::Greater
             | BinaryOperator::GreaterOrEqual => {
-                let (left, right) = self.pair(left, right)?;
+                let (left, right) = self.compared_pair(left, right)?;
                 Ok(truth_value(compare_truth(
                     &left,
                     &right,

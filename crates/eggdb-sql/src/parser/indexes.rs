@@ -962,11 +962,12 @@ impl Parser<'_> {
         let mut costs = false;
         let mut chosen = ExplainStyle::Plan;
         let style = if self.sqlite() {
-            if !(self.is_word("query") && self.is_word_at(1, "plan")) {
-                return Err(self.not_supported("EXPLAIN without QUERY PLAN (bytecode listings)"));
+            if self.is_word("query") && self.is_word_at(1, "plan") {
+                self.at += 2;
+                ExplainStyle::QueryPlan
+            } else {
+                ExplainStyle::Plan
             }
-            self.at += 2;
-            ExplainStyle::QueryPlan
         } else {
             if self.oracle() {
                 return self.oracle_explain_plan();

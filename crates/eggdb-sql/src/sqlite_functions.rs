@@ -36,7 +36,7 @@ fn ascii_case_changed(mut text: String, case: AsciiCase) -> SqlResult<Value> {
 
 /// The functions `PRAGMA function_list` lists beside the mathematical and JSON ones: each name's
 /// argument counts, `-1` for any, and whether it is scalar, an aggregate or a window function.
-const LISTED: [(&str, &[i64], &str); 58] = [
+const LISTED: [(&str, &[i64], &str); 74] = [
     ("abs", &[1], "s"),
     ("avg", &[1], "w"),
     ("changes", &[0], "s"),
@@ -56,9 +56,10 @@ const LISTED: [(&str, &[i64], &str); 58] = [
     ("format", &[-1], "s"),
     ("glob", &[2], "s"),
     ("group_concat", &[1, 2], "w"),
+    ("if", &[-1], "s"),
     ("hex", &[1], "s"),
     ("ifnull", &[2], "s"),
-    ("iif", &[3], "s"),
+    ("iif", &[-1], "s"),
     ("instr", &[2], "s"),
     ("julianday", &[-1], "s"),
     ("lag", &[1, 2, 3], "w"),
@@ -72,11 +73,16 @@ const LISTED: [(&str, &[i64], &str); 58] = [
     ("lower", &[1], "s"),
     ("ltrim", &[1, 2], "s"),
     ("max", &[1, -1], "w"),
+    ("median", &[1], "w"),
     ("min", &[1, -1], "w"),
     ("nth_value", &[2], "w"),
     ("ntile", &[1], "w"),
     ("nullif", &[2], "s"),
+    ("octet_length", &[1], "s"),
     ("percent_rank", &[0], "w"),
+    ("percentile", &[2], "w"),
+    ("percentile_cont", &[2], "w"),
+    ("percentile_disc", &[2], "w"),
     ("printf", &[-1], "s"),
     ("quote", &[1], "s"),
     ("random", &[0], "s"),
@@ -86,13 +92,23 @@ const LISTED: [(&str, &[i64], &str); 58] = [
     ("row_number", &[0], "w"),
     ("rtrim", &[1, 2], "s"),
     ("sign", &[1], "s"),
+    ("soundex", &[1], "s"),
+    ("sqlite_offset", &[1], "s"),
+    ("sqlite_source_id", &[0], "s"),
+    ("sqlite_version", &[0], "s"),
     ("strftime", &[-1], "s"),
+    ("string_agg", &[2], "w"),
     ("substr", &[2, 3], "s"),
+    ("substring", &[2, 3], "s"),
+    ("subtype", &[1], "s"),
     ("sum", &[1], "w"),
     ("time", &[-1], "s"),
     ("total", &[1], "w"),
     ("trim", &[1, 2], "s"),
+    ("total_changes", &[0], "s"),
     ("typeof", &[1], "s"),
+    ("unistr", &[1], "s"),
+    ("unistr_quote", &[1], "s"),
     ("unixepoch", &[-1], "s"),
     ("upper", &[1], "s"),
 ];
@@ -328,7 +344,13 @@ pub(crate) fn truth(value: &Value) -> Value {
     }
 }
 
-const COMPILE_OPTIONS: [&str; 3] = ["ENABLE_JSON1", "ENABLE_MATH_FUNCTIONS", "THREADSAFE=1"];
+const COMPILE_OPTIONS: [&str; 5] = [
+    "ENABLE_FTS5",
+    "ENABLE_JSON1",
+    "ENABLE_MATH_FUNCTIONS",
+    "SOUNDEX",
+    "THREADSAFE=1",
+];
 
 pub(crate) fn call(name: &str, values: &[Value]) -> SqlResult<Value> {
     if let Some(function) = crate::sqlite_datetime::DateFunction::of_internal_name(name) {
@@ -365,14 +387,40 @@ pub(crate) fn call(name: &str, values: &[Value]) -> SqlResult<Value> {
         "sqlite_typeof" => Value::Text(
             match first {
                 Value::Null => "null",
-                Value::Text(_) => "text",
+                Value::Text(_) | Value::Json(_) | Value::Jsonb(_) => "text",
                 Value::Bytea(_) => "blob",
-                Value::Real(_) | Value::Double(_) => "real",
+                Value::Real(_) | Value::Double(_) | Value::Numeric(_) => "real",
                 _ => "integer",
             }
             .to_owned(),
         ),
         "sqlite_random" => Value::BigInt(random_integer()),
+        "sqlite_cast_integer"
+        | "sqlite_cast_real"
+        | "sqlite_cast_numeric"
+        | "sqlite_cast_text"
+        | "sqlite_cast_blob" => crate::type_affinity::cast_to(name, first),
+        "sqlite_offset" => Value::Null,
+        "sqlite_subtype" => Value::BigInt(match first {
+            Value::Json(_) | Value::Jsonb(_) => i64::from(b'J'),
+            _ => 0,
+        }),
+        "sqlite_concat" => {
+            let joined: String = values.iter().filter_map(text_of).collect();
+            within_limit(joined.len())?;
+            Value::Text(joined)
+        }
+        "sqlite_concat_ws" => match text(0) {
+            None => Value::Null,
+            Some(separator) => {
+                let parts: Vec<String> = values.iter().skip(1).filter_map(text_of).collect();
+                let joined = parts.join(&separator);
+                within_limit(joined.len())?;
+                Value::Text(joined)
+            }
+        },
+        "sqlite_soundex" => Value::Text(soundex(&text(0).unwrap_or_default())),
+        "sqlite_unistr_quote" => Value::Text(unistr_quoted(first)),
         "sqlite_coalesce" => values
             .iter()
             .find(|value| !value.is_null())
@@ -404,6 +452,33 @@ pub(crate) fn call(name: &str, values: &[Value]) -> SqlResult<Value> {
             Some(format) => Value::Text(printf(&format, values.get(1..).unwrap_or(&[]))?),
         },
         _ if any_null => Value::Null,
+        "sqlite_octet_length" => Value::BigInt(match first {
+            Value::Bytea(bytes) => bytes.len() as i64,
+            _ => text(0).unwrap_or_default().len() as i64,
+        }),
+        "sqlite_unistr" => Value::Text(unescaped(&text(0).unwrap_or_default())?),
+        "sqlite_substr" if matches!(first, Value::Bytea(_)) => {
+            let Value::Bytea(bytes) = first else {
+                return Ok(Value::Null);
+            };
+            let as_characters: String = bytes.iter().map(|byte| char::from(*byte)).collect();
+            let start = integer_of(second).unwrap_or(0);
+            let length = values.get(2).and_then(integer_of);
+            let part = chars_between(&as_characters, start, length);
+            Value::Bytea(part.chars().map(|character| character as u8).collect())
+        }
+        "sqlite_instr" if matches!((first, second), (Value::Bytea(_), Value::Bytea(_))) => {
+            let (Value::Bytea(all), Value::Bytea(wanted)) = (first, second) else {
+                return Ok(Value::Null);
+            };
+            let found = match wanted.len() {
+                0 => Some(0),
+                length => all
+                    .windows(length)
+                    .position(|part| part == wanted.as_slice()),
+            };
+            Value::BigInt(found.map_or(0, |at| at as i64 + 1))
+        }
         "sqlite_length" => match first {
             Value::Bytea(bytes) => Value::BigInt(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
             _ => Value::BigInt(text(0).unwrap_or_default().chars().count() as i64),
@@ -500,6 +575,92 @@ pub(crate) fn call(name: &str, values: &[Value]) -> SqlResult<Value> {
             ));
         }
     })
+}
+
+/// SQLite's `soundex`: a letter and three digits, `?000` for text without a letter.
+fn soundex(text: &str) -> String {
+    let code = |letter: char| match letter.to_ascii_uppercase() {
+        'B' | 'F' | 'P' | 'V' => 1,
+        'C' | 'G' | 'J' | 'K' | 'Q' | 'S' | 'X' | 'Z' => 2,
+        'D' | 'T' => 3,
+        'L' => 4,
+        'M' | 'N' => 5,
+        'R' => 6,
+        _ => 0u8,
+    };
+    let mut letters = text
+        .chars()
+        .skip_while(|letter| !letter.is_ascii_alphabetic());
+    let Some(first) = letters.next() else {
+        return "?000".to_owned();
+    };
+    let mut out = String::from(first.to_ascii_uppercase());
+    let mut before = code(first);
+    for digit in letters.map(code) {
+        if digit > 0 && digit != before && out.len() < 4 {
+            out.push(char::from(b'0' + digit));
+        }
+        before = digit;
+    }
+    while out.len() < 4 {
+        out.push('0');
+    }
+    out
+}
+
+/// Text with the escapes `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX` and `\\` turned into the
+/// characters they name.
+fn unescaped(text: &str) -> SqlResult<String> {
+    let invalid = || {
+        SqlError::new(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode escape")
+            .with_sqlite_code(1)
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('\\') {
+            out.push('\\');
+            rest = after;
+            continue;
+        }
+        let (digits, skipped) = match rest.bytes().next() {
+            Some(b'u') => (4, 1),
+            Some(b'U') => (8, 1),
+            Some(b'+') => (6, 1),
+            _ => (4, 0),
+        };
+        let written = rest.get(skipped..skipped + digits).ok_or_else(invalid)?;
+        if !written.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let code = u32::from_str_radix(written, 16).map_err(|_| invalid())?;
+        out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+        rest = &rest[skipped + digits..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The value as a literal that holds no control character: a call of `unistr` where it has one.
+fn unistr_quoted(value: &Value) -> String {
+    let Value::Text(text) = value else {
+        return quoted(value);
+    };
+    if !text.chars().any(|character| character < ' ') {
+        return quoted(value);
+    }
+    let escaped: String = text
+        .chars()
+        .map(|character| match character {
+            '\\' => "\\\\".to_owned(),
+            '\'' => "''".to_owned(),
+            character if character < ' ' => format!("\\u{:04x}", u32::from(character)),
+            character => character.to_string(),
+        })
+        .collect();
+    format!("unistr('{escaped}')")
 }
 
 enum GlobToken {
@@ -910,6 +1071,42 @@ mod tests {
                 "{text} GLOB {pattern}"
             );
         }
+    }
+
+    #[test]
+    fn the_functions_newer_releases_added_answer_as_sqlite_documents() {
+        let text = |text: &str| Value::Text(text.to_owned());
+        let answer = |name: &str, values: &[Value]| call(name, values).unwrap();
+        let parts = [text("a"), Value::Null, Value::BigInt(5)];
+        assert_eq!(answer("sqlite_concat", &parts), text("a5"));
+        let parts = [text("-"), text("a"), Value::Null, text("b")];
+        assert_eq!(answer("sqlite_concat_ws", &parts), text("a-b"));
+        assert_eq!(
+            answer("sqlite_octet_length", &[text("é")]),
+            Value::BigInt(2)
+        );
+        assert_eq!(
+            answer("sqlite_unistr", &[text("\\0041\\u00e9\\+01F600\\\\")]),
+            text("Aé😀\\")
+        );
+        assert!(call("sqlite_unistr", &[text("\\00")]).is_err());
+        assert_eq!(
+            answer("sqlite_unistr_quote", &[text("b'\n")]),
+            text("unistr('b''\\u000a')")
+        );
+        assert_eq!(
+            answer("sqlite_unistr_quote", &[text("a'b")]),
+            text("'a''b'")
+        );
+        assert_eq!(answer("sqlite_soundex", &[text("Robert")]), text("R163"));
+        assert_eq!(answer("sqlite_soundex", &[text("12")]), text("?000"));
+        let blob = Value::Bytea(vec![1, 2, 3, 4]);
+        let wanted = [blob.clone(), Value::BigInt(2), Value::BigInt(2)];
+        assert_eq!(answer("sqlite_substr", &wanted), Value::Bytea(vec![2, 3]));
+        assert_eq!(
+            answer("sqlite_instr", &[blob, Value::Bytea(vec![3])]),
+            Value::BigInt(3)
+        );
     }
 
     #[test]

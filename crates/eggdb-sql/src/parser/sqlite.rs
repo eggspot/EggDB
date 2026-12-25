@@ -1,9 +1,9 @@
 use super::{Level, Parser};
 use crate::ast::InsertValue;
 use crate::ast::{
-    BinaryOperator, ColumnDefinition, ConflictResolution, ConflictTarget, Expr, ExprKind,
-    GeneratedTable, Literal, Name, OnDuplicate, Pragma, Statement, TableFunction, TableReference,
-    UnaryOperator,
+    AggregateFunction, BinaryOperator, ColumnDefinition, ConflictResolution, ConflictTarget, Expr,
+    ExprKind, GeneratedTable, Literal, Name, OnDuplicate, Pragma, Statement, TableFunction,
+    TableReference, UnaryOperator,
 };
 use crate::collations::TextOrder;
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -15,7 +15,7 @@ use crate::types::SqlType;
 
 /// The SQLite release whose documented behaviour EggDB's SQLite dialect follows, as
 /// `sqlite_version()` reports it.
-pub const SQLITE_COMPATIBLE_VERSION: &str = "3.46.0";
+pub const SQLITE_COMPATIBLE_VERSION: &str = "3.51.0";
 
 pub(super) fn is_reserved(word: &str) -> bool {
     matches!(
@@ -82,7 +82,7 @@ pub(super) fn is_reserved(word: &str) -> bool {
 pub(super) fn is_clause_word(word: &str) -> bool {
     matches!(
         word,
-        "glob" | "regexp" | "match" | "collate" | "without" | "strict"
+        "glob" | "regexp" | "match" | "collate" | "without" | "strict" | "indexed"
     )
 }
 
@@ -513,6 +513,120 @@ impl<'t> Parser<'t> {
         Ok(cast_type(&declared))
     }
 
+    /// The function `CAST(x AS type)` is kept as.
+    pub(super) fn sqlite_cast_function(&mut self) -> SqlResult<&'static str> {
+        let declared = self.sqlite_declared_type()?;
+        Ok(match affinity(&declared) {
+            Affinity::Integer => "sqlite_cast_integer",
+            Affinity::Text => "sqlite_cast_text",
+            Affinity::Blob => "sqlite_cast_blob",
+            Affinity::Real => "sqlite_cast_real",
+            Affinity::Numeric => "sqlite_cast_numeric",
+        })
+    }
+
+    /// `INDEXED BY name` and `NOT INDEXED` after a table: the planner chooses its index itself,
+    /// so only the name is checked, before the statement runs.
+    pub(super) fn sqlite_index_choice(&mut self) -> SqlResult<()> {
+        if self.is_word("indexed") && self.is_word_at(1, "by") {
+            self.at += 2;
+            self.name()?;
+        } else if self.is_word("not") && self.is_word_at(1, "indexed") {
+            self.at += 2;
+        }
+        Ok(())
+    }
+
+    /// The aggregates SQLite 3.44 and later have: `string_agg`, `median` and the percentiles.
+    pub(super) fn sqlite_newer_aggregate(&mut self, name: &Name) -> SqlResult<Option<Expr>> {
+        let position = name.position;
+        let (function, scale) = match name.text.as_str() {
+            "string_agg" => {
+                let start = self.at;
+                let count = self.call_arguments_counted()?;
+                if count != 2 {
+                    return Err(wrong_argument_count(name));
+                }
+                self.at = start;
+                return self.group_concat(name).map(Some);
+            }
+            "median" | "percentile_cont" => (AggregateFunction::PercentileCont, 1.0),
+            "percentile" => (AggregateFunction::PercentileCont, 100.0),
+            "percentile_disc" => (AggregateFunction::PercentileDisc, 1.0),
+            _ => return Ok(None),
+        };
+        let mut arguments = self.call_arguments()?.into_iter();
+        let wanted = if name.text == "median" { 1 } else { 2 };
+        let (Some(value), true) = (arguments.next(), arguments.len() + 1 == wanted) else {
+            return Err(wrong_argument_count(name));
+        };
+        let real = |value: f64| Expr {
+            kind: ExprKind::Constant {
+                value: crate::types::Value::Double(value),
+                sql_type: Some(SqlType::Double),
+            },
+            position,
+        };
+        let fraction = match arguments.next() {
+            None => real(0.5),
+            Some(fraction) => Expr {
+                kind: ExprKind::Binary(
+                    BinaryOperator::Divide,
+                    Box::new(sqlite_function(
+                        "sqlite_cast_real",
+                        vec![fraction],
+                        position,
+                    )),
+                    Box::new(real(scale)),
+                ),
+                position,
+            },
+        };
+        let ordered = Expr {
+            kind: ExprKind::Function {
+                name: crate::aggregate::ORDERED_SET_ARGUMENTS.to_owned(),
+                arguments: vec![value.clone(), fraction],
+            },
+            position,
+        };
+        let order = vec![crate::ast::OrderItem {
+            expr: value,
+            descending: false,
+            nulls_first: Some(false),
+        }];
+        Ok(Some(Expr {
+            kind: ExprKind::Aggregate {
+                function,
+                argument: Some(Box::new(crate::aggregate::ordered_arguments(
+                    ordered, order,
+                ))),
+                distinct: false,
+            },
+            position,
+        }))
+    }
+
+    fn call_arguments_counted(&mut self) -> SqlResult<usize> {
+        let mut depth = 0usize;
+        let mut commas = 0;
+        loop {
+            match self.peek_kind() {
+                TokenKind::LeftParen => depth += 1,
+                TokenKind::RightParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(commas + 1);
+                    }
+                }
+                TokenKind::Comma if depth == 1 => commas += 1,
+                TokenKind::Word(word) if depth == 1 && word == "order" => return Ok(commas + 1),
+                TokenKind::End => return Err(self.unexpected()),
+                _ => {}
+            }
+            self.at += 1;
+        }
+    }
+
     fn sqlite_declared_type(&mut self) -> SqlResult<String> {
         let mut words = Vec::new();
         while let TokenKind::Word(word) = self.peek_kind() {
@@ -555,16 +669,7 @@ impl<'t> Parser<'t> {
     pub(super) fn sqlite_conflict_clause(&mut self) -> SqlResult<()> {
         if self.is_word("on") && self.is_word_at(1, "conflict") {
             self.at += 2;
-            if !["rollback", "abort", "fail", "ignore", "replace"]
-                .iter()
-                .any(|word| self.is_word(word))
-            {
-                return Err(self.unexpected());
-            }
-            if !self.is_word("abort") && !self.is_word("fail") {
-                return Err(self.not_supported("ON CONFLICT in a constraint other than ABORT"));
-            }
-            self.at += 1;
+            self.sqlite_conflict_resolution()?;
         }
         Ok(())
     }
@@ -676,7 +781,7 @@ impl<'t> Parser<'t> {
         primary_key: &Option<(Vec<Name>, usize)>,
         integer_columns: &[bool],
     ) -> SqlResult<()> {
-        if table.text.starts_with("sqlite_") {
+        if table.text.starts_with("sqlite_") && !self.reserved_names_allowed {
             return Err(SqlError::new(
                 SqlState::INVALID_TABLE_DEFINITION,
                 format!("object name reserved for internal use: {}", table.text),
@@ -945,6 +1050,18 @@ impl<'t> Parser<'t> {
             return None;
         };
         let name = word.to_ascii_lowercase();
+        if matches!(name.as_str(), "main" | "temp") && self.peek_kind_at(1) == &TokenKind::Dot {
+            let TokenKind::Word(table) = self.peek_kind_at(2) else {
+                return None;
+            };
+            let table = table.to_ascii_lowercase();
+            let is_schema = matches!(table.as_str(), "sqlite_schema" | "sqlite_master");
+            let found = match name.as_str() {
+                "temp" if is_schema => "sqlite_temp_schema".to_owned(),
+                _ => table,
+            };
+            return crate::sqlite_pragmas::is_catalog_table(&found).then_some(found);
+        }
         crate::server_functions::sqlite_columns(&name).map(|_| name)
     }
 
@@ -1000,7 +1117,11 @@ impl<'t> Parser<'t> {
         let name = self
             .sqlite_table_function_name()
             .ok_or_else(|| self.unexpected())?;
-        self.at += 1;
+        self.at += if self.peek_kind_at(1) == &TokenKind::Dot {
+            3
+        } else {
+            1
+        };
         let alias = if self.take_word("as") || self.at_bare_alias() {
             Some(self.name()?.text)
         } else {
@@ -1107,7 +1228,15 @@ impl<'t> Parser<'t> {
             "ifnull" => ("sqlite_coalesce", &[2]),
             "coalesce" => ("sqlite_coalesce", &[]),
             "nullif" => ("nullif", &[2]),
-            "iif" => ("iif", &[3]),
+            "iif" | "if" => ("iif", &[]),
+            "concat" => ("sqlite_concat", &[]),
+            "concat_ws" => ("sqlite_concat_ws", &[]),
+            "octet_length" => ("sqlite_octet_length", &[1]),
+            "subtype" => ("sqlite_subtype", &[1]),
+            "unistr" => ("sqlite_unistr", &[1]),
+            "unistr_quote" => ("sqlite_unistr_quote", &[1]),
+            "soundex" => ("sqlite_soundex", &[1]),
+            "sqlite_offset" => ("sqlite_offset", &[1]),
             "typeof" => ("sqlite_typeof", &[1]),
             "length" => ("sqlite_length", &[1]),
             "substr" | "substring" => ("sqlite_substr", &[2, 3]),
@@ -1146,7 +1275,7 @@ impl<'t> Parser<'t> {
         let arguments = self.call_arguments()?;
         let count_ok = if counts.is_empty() {
             match internal {
-                "sqlite_coalesce" => arguments.len() >= 2,
+                "sqlite_coalesce" | "sqlite_concat_ws" | "iif" => arguments.len() >= 2,
                 "sqlite_date" | "sqlite_time" | "sqlite_datetime" | "sqlite_julianday"
                 | "sqlite_unixepoch" | "sqlite_char" => true,
                 found if crate::sqlite_json::takes_any_count(found) => true,
@@ -1206,16 +1335,19 @@ impl<'t> Parser<'t> {
             "sqlite_random" => sqlite_function("sqlite_random", arguments, position),
             "iif" => {
                 let mut arguments = arguments.into_iter();
-                let (Some(condition), Some(then), Some(otherwise)) =
-                    (arguments.next(), arguments.next(), arguments.next())
-                else {
-                    return Err(wrong_argument_count(name));
-                };
+                let mut branches = Vec::new();
+                let mut otherwise = None;
+                while let Some(first) = arguments.next() {
+                    match arguments.next() {
+                        Some(then) => branches.push((self.condition(first), then)),
+                        None => otherwise = Some(Box::new(first)),
+                    }
+                }
                 Expr {
                     kind: ExprKind::Case {
                         operand: None,
-                        branches: vec![(self.condition(condition), then)],
-                        otherwise: Some(Box::new(otherwise)),
+                        branches,
+                        otherwise,
                     },
                     position,
                 }
@@ -1251,14 +1383,6 @@ impl<'t> Parser<'t> {
         };
         Ok(Some(expr))
     }
-}
-
-pub(crate) fn is_schema_table(table: &TableReference) -> bool {
-    table.derived.is_none()
-        && matches!(
-            table.name.text.as_str(),
-            "sqlite_master" | "sqlite_schema" | "sqlite_temp_master" | "sqlite_temp_schema"
-        )
 }
 
 impl Parser<'_> {

@@ -146,6 +146,11 @@ pub(crate) fn create_table(
             &crate::session::sqlite_create_text(&table),
             original,
         )?;
+        let numbers = tokenize_in(original, Dialect::Sqlite)
+            .is_ok_and(|tokens| tokens.iter().any(|token| is_word(token, "autoincrement")));
+        if numbers && let Some(made) = tables.table(&*writer, &create.name.text)? {
+            crate::sequences::keep_identity(writer, made.id, 0)?;
+        }
     }
     Ok(result)
 }
@@ -224,6 +229,84 @@ pub(crate) fn original_text(
     generated: &str,
 ) -> SqlResult<Option<String>> {
     kept(reader, &text_key(table), generated)
+}
+
+/// The text a relation was made with, whatever became of it since.
+pub(crate) fn written_text(reader: &dyn KeyValueRead, relation: &str) -> SqlResult<Option<String>> {
+    let Some(bytes) = reader.get(&text_key(relation))? else {
+        return Ok(None);
+    };
+    Ok(decode(&bytes).ok().map(|(_, original)| original.to_owned()))
+}
+
+/// The name a `CREATE TABLE` text gives its table, in the case it is written.
+pub(crate) fn written_table_name(text: &str) -> Option<String> {
+    let tokens = tokenize_in(text, Dialect::Sqlite).ok()?;
+    let at = tokens.iter().position(|token| is_word(token, "table"))? + 1;
+    let at = match tokens.get(at) {
+        Some(token) if is_word(token, "if") => at + 3,
+        _ => at,
+    };
+    let at = match tokens.get(at + 1) {
+        Some(token) if token.kind == TokenKind::Dot => at + 2,
+        _ => at,
+    };
+    written_name(text, tokens.get(at)?)
+}
+
+/// The names of the columns a `CREATE TABLE` text declares, in the case they are written.
+pub(crate) fn written_column_names(text: &str) -> Vec<String> {
+    let Ok(tokens) = tokenize_in(text, Dialect::Sqlite) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut starts = false;
+    for token in &tokens {
+        match token.kind {
+            TokenKind::LeftParen => {
+                depth += 1;
+                starts |= depth == 1 && names.is_empty();
+                continue;
+            }
+            TokenKind::RightParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            TokenKind::Comma if depth == 1 => {
+                starts = true;
+                continue;
+            }
+            _ => {}
+        }
+        if std::mem::take(&mut starts) {
+            if TABLE_CONSTRAINT_WORDS
+                .iter()
+                .any(|word| is_word(token, word))
+            {
+                break;
+            }
+            names.extend(written_name(text, token));
+        }
+    }
+    names
+}
+
+fn written_name(text: &str, token: &Token<'_>) -> Option<String> {
+    match &token.kind {
+        TokenKind::Word(_) => text.get(token.start..token.end).map(str::to_owned),
+        TokenKind::QuotedIdentifier(name) => {
+            let inside = text.get(token.start + 1..token.end - 1)?;
+            Some(match inside.eq_ignore_ascii_case(name) {
+                true => inside.to_owned(),
+                false => name.clone(),
+            })
+        }
+        TokenKind::String(name) => Some(name.to_string()),
+        _ => None,
+    }
 }
 
 pub(crate) fn original_index_text(
@@ -307,9 +390,14 @@ impl AlteredTexts {
             match action {
                 AlterAction::RenameTable(_) => {
                     renamed_in_views(writer, &self.old_name, None, base_name(table))?;
+                    renamed_in_triggers(writer, table, &self.old_name, None, base_name(table))?;
+                    renamed_in_references(writer, &self.old_name, None, base_name(table))?;
                 }
                 AlterAction::RenameColumn { from, to } => {
-                    renamed_in_views(writer, base_name(table), Some(&from.text), &to.text)?;
+                    let shown = base_name(table);
+                    renamed_in_views(writer, shown, Some(&from.text), &to.text)?;
+                    renamed_in_triggers(writer, table, shown, Some(&from.text), &to.text)?;
+                    renamed_in_references(writer, shown, Some(&from.text), &to.text)?;
                 }
                 _ => {}
             }
@@ -434,12 +522,17 @@ fn renamed_in_views(
 ) -> SqlResult<()> {
     let prefix = text_key("");
     let mut records: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    writer.scan(&prefix, &crate::encoding::prefix_end(&prefix), crate::store::ScanDirection::Forward, &mut |key, value| {
-        if !key[prefix.len()..].contains(&PART_SEPARATOR) {
-            records.push((key.to_vec(), value.to_vec()));
-        }
-        Ok(true)
-    })?;
+    writer.scan(
+        &prefix,
+        &crate::encoding::prefix_end(&prefix),
+        crate::store::ScanDirection::Forward,
+        &mut |key, value| {
+            if !key[prefix.len()..].contains(&PART_SEPARATOR) {
+                records.push((key.to_vec(), value.to_vec()));
+            }
+            Ok(true)
+        },
+    )?;
     for (key, value) in records {
         let relation = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
         let Some(view) = read_view(&*writer, &relation)? else {
@@ -464,7 +557,102 @@ fn renamed_in_views(
             continue;
         }
         if let Some(edited) = with_edits(original, spans, &quoted(to)) {
-            remember(writer, &key, &crate::session::sqlite_view_text(&view), &edited)?;
+            remember(
+                writer,
+                &key,
+                &crate::session::sqlite_view_text(&view),
+                &edited,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites the triggers that name `table`, or are on it, as [`renamed_in_views`] does views.
+fn renamed_in_triggers(
+    writer: &mut dyn KeyValueWrite,
+    renamed: &str,
+    table: &str,
+    column: Option<&str>,
+    to: &str,
+) -> SqlResult<()> {
+    crate::triggers::edit_sqlite_texts(writer, &|owner, text| {
+        let tokens = tokenize_in(text, Dialect::Sqlite).ok()?;
+        if owner != renamed && !tokens.iter().any(|token| names_column(token, table)) {
+            return None;
+        }
+        let wanted = column.unwrap_or(table);
+        let spans: Vec<(usize, usize)> = tokens
+            .iter()
+            .filter(|token| names_column(token, wanted))
+            .map(|token| (token.start, token.end))
+            .collect();
+        if spans.is_empty() {
+            return None;
+        }
+        with_edits(text, spans, &quoted(to))
+    })
+}
+
+/// The places in a `CREATE TABLE` text where a foreign key names `table`, or with a column that
+/// column of it.
+fn reference_spans(text: &str, table: &str, column: Option<&str>) -> Vec<(usize, usize)> {
+    let Ok(tokens) = tokenize_in(text, Dialect::Sqlite) else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    for (at, token) in tokens.iter().enumerate() {
+        let Some(name) = tokens.get(at + 1).filter(|_| is_word(token, "references")) else {
+            continue;
+        };
+        if !names_column(name, table) {
+            continue;
+        }
+        let Some(column) = column else {
+            spans.push((name.start, name.end));
+            continue;
+        };
+        let is_open = |token: &&Token<'_>| token.kind == TokenKind::LeftParen;
+        if tokens.get(at + 2).filter(is_open).is_none() {
+            continue;
+        }
+        spans.extend(
+            tokens
+                .iter()
+                .skip(at + 3)
+                .take_while(|token| token.kind != TokenKind::RightParen)
+                .filter(|token| names_column(token, column))
+                .map(|token| (token.start, token.end)),
+        );
+    }
+    spans
+}
+
+/// Rewrites the foreign keys of other tables that name a renamed table or column.
+fn renamed_in_references(
+    writer: &mut dyn KeyValueWrite,
+    table: &str,
+    column: Option<&str>,
+    to: &str,
+) -> SqlResult<()> {
+    for schema in crate::schema::read_tables(&*writer)? {
+        if schema.schema != DEFAULT_SCHEMA {
+            continue;
+        }
+        let key = text_key(&schema.name);
+        let Some(bytes) = writer.get(&key)? else {
+            continue;
+        };
+        let Ok((_, original)) = decode(&bytes) else {
+            continue;
+        };
+        let spans = reference_spans(original, table, column);
+        if spans.is_empty() {
+            continue;
+        }
+        if let Some(edited) = with_edits(original, spans, &quoted(to)) {
+            let generated = crate::session::sqlite_create_text(&schema);
+            remember(writer, &key, &generated, &edited)?;
         }
     }
     Ok(())
@@ -539,8 +727,8 @@ fn renamed_column_text(text: &str, table: &str, from: &str, to: &str) -> Option<
         }
         if expecting_referenced {
             expecting_referenced = false;
-            other_table_columns = identifier_text(token)
-                .is_some_and(|name| !name.eq_ignore_ascii_case(table));
+            other_table_columns =
+                identifier_text(token).is_some_and(|name| !name.eq_ignore_ascii_case(table));
             continue;
         }
         other_table_columns = false;

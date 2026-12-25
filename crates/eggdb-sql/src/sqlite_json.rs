@@ -2,9 +2,11 @@ use crate::error::{SqlError, SqlResult, SqlState};
 use crate::json::{Json, Node, Step};
 use crate::types::Value;
 
-pub(crate) const FUNCTIONS: [(&str, &str, &[usize]); 13] = [
+pub(crate) const FUNCTIONS: [(&str, &str, &[usize]); 24] = [
     ("json", "sqlite_json", &[1]),
-    ("json_valid", "sqlite_json_valid", &[1]),
+    ("json_valid", "sqlite_json_valid", &[1, 2]),
+    ("json_pretty", "sqlite_json_pretty", &[1, 2]),
+    ("json_error_position", "sqlite_json_error_position", &[1]),
     ("json_type", "sqlite_json_type", &[1, 2]),
     ("json_extract", "sqlite_json_extract", &[]),
     ("json_array", "sqlite_json_array", &[]),
@@ -16,6 +18,15 @@ pub(crate) const FUNCTIONS: [(&str, &str, &[usize]); 13] = [
     ("json_replace", "sqlite_json_replace", &[]),
     ("json_remove", "sqlite_json_remove", &[]),
     ("json_patch", "sqlite_json_patch", &[2]),
+    ("jsonb", "sqlite_jsonb", &[1]),
+    ("jsonb_extract", "sqlite_jsonb_extract", &[]),
+    ("jsonb_array", "sqlite_jsonb_array", &[]),
+    ("jsonb_object", "sqlite_jsonb_object", &[]),
+    ("jsonb_set", "sqlite_jsonb_set", &[]),
+    ("jsonb_insert", "sqlite_jsonb_insert", &[]),
+    ("jsonb_replace", "sqlite_jsonb_replace", &[]),
+    ("jsonb_remove", "sqlite_jsonb_remove", &[]),
+    ("jsonb_patch", "sqlite_jsonb_patch", &[2]),
 ];
 
 pub(crate) fn named(name: &str) -> Option<(&'static str, &'static [usize])> {
@@ -35,6 +46,13 @@ pub(crate) fn takes_any_count(internal: &str) -> bool {
             | "sqlite_json_insert"
             | "sqlite_json_replace"
             | "sqlite_json_remove"
+            | "sqlite_jsonb_extract"
+            | "sqlite_jsonb_array"
+            | "sqlite_jsonb_object"
+            | "sqlite_jsonb_set"
+            | "sqlite_jsonb_insert"
+            | "sqlite_jsonb_replace"
+            | "sqlite_jsonb_remove"
     )
 }
 
@@ -54,13 +72,67 @@ fn document(value: &Value) -> SqlResult<Option<(String, Node)>> {
     let text = match value {
         Value::Null => return Ok(None),
         Value::Text(text) | Value::Json(text) | Value::Jsonb(text) => text.clone(),
+        Value::Bytea(bytes) => match crate::sqlite_jsonb::decode(bytes) {
+            Some(node) => return Ok(Some((minified(&node.value), node))),
+            None => String::from_utf8(bytes.clone()).map_err(|_| malformed())?,
+        },
         other => match other.to_text() {
             Some(text) => text,
             None => return Err(malformed()),
         },
     };
-    let node = crate::json::parse(&text, false).map_err(|_| malformed())?;
+    let node = match crate::json::parse_document(&text) {
+        Ok(node) => node,
+        Err(_) => crate::sqlite_jsonb::parse_json5(&text).map_err(|_| malformed())?,
+    };
     Ok(Some((text, node)))
+}
+
+/// Where a text stops being JSON5, counted from 1; 0 for one that is.
+fn error_position(value: &Value) -> i64 {
+    let text = match value {
+        Value::Bytea(bytes) if crate::sqlite_jsonb::decode(bytes).is_some() => return 0,
+        Value::Bytea(_) => return 1,
+        other => other.to_text().unwrap_or_default(),
+    };
+    match crate::sqlite_jsonb::parse_json5(&text) {
+        Ok(_) => 0,
+        Err(at) => text
+            .get(..at)
+            .map_or(1, |before| before.chars().count() as i64 + 1),
+    }
+}
+
+const RFC_TEXT: i64 = 1;
+const JSON5_TEXT: i64 = 2;
+const LIKELY_JSONB: i64 = 4;
+const STRICT_JSONB: i64 = 8;
+
+/// Whether a value is JSON in one of the forms `flags` names.
+fn is_valid(value: &Value, flags: i64) -> bool {
+    let has = |flag: i64| flags & flag != 0;
+    match value {
+        Value::Bytea(bytes) => {
+            (has(LIKELY_JSONB) && crate::sqlite_jsonb::looks_like_jsonb(bytes))
+                || (has(STRICT_JSONB) && crate::sqlite_jsonb::decode(bytes).is_some())
+        }
+        other => {
+            let text = other.to_text().unwrap_or_default();
+            (has(RFC_TEXT) && crate::json::parse_document(&text).is_ok())
+                || (has(JSON5_TEXT) && crate::sqlite_jsonb::parse_json5(&text).is_ok())
+        }
+    }
+}
+
+/// The same function's answer as JSONB when it is JSON.
+fn as_jsonb(value: Value) -> SqlResult<Value> {
+    let Value::Json(text) = value else {
+        return Ok(value);
+    };
+    let node = crate::json::parse_document(&text).map_err(|_| malformed())?;
+    let mut out = Vec::new();
+    crate::sqlite_jsonb::encode(&node.value, &mut out);
+    Ok(Value::Bytea(out))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,17 +281,20 @@ fn write_sql_value(value: &Value, out: &mut String) -> SqlResult<()> {
     match value {
         Value::Null => out.push_str("null"),
         Value::Json(text) | Value::Jsonb(text) => {
-            let node = crate::json::parse(text, false).map_err(|_| malformed())?;
+            let node = crate::json::parse_document(text).map_err(|_| malformed())?;
             write_minified(&node.value, out);
         }
         Value::Text(text) => crate::json::write_string(text, out),
-        Value::Bytea(_) => {
-            return Err(SqlError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                "JSON cannot hold BLOB values",
-            )
-            .with_sqlite_code(1));
-        }
+        Value::Bytea(bytes) => match crate::sqlite_jsonb::decode(bytes) {
+            Some(node) => write_minified(&node.value, out),
+            None => {
+                return Err(SqlError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "JSON cannot hold BLOB values",
+                )
+                .with_sqlite_code(1));
+            }
+        },
         Value::Double(number) if !number.is_finite() => out.push_str("null"),
         other => match other.to_text() {
             Some(text) if other.as_float().is_some() => out.push_str(&text),
@@ -239,14 +314,41 @@ fn path_text(value: &Value) -> SqlResult<Option<String>> {
 
 pub(crate) fn call(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
     let first = values.first().unwrap_or(&Value::Null);
+    if let Some(rest) = name.strip_prefix("sqlite_jsonb") {
+        let answer = call(&format!("sqlite_json{rest}"), values)?;
+        return Some(answer.and_then(as_jsonb));
+    }
     Some(match name {
-        "sqlite_json" => document(first).map(|found| {
-            found.map_or(Value::Null, |(_, node)| Value::Json(minified(&node.value)))
+        "sqlite_json_error_position" => Ok(match first {
+            Value::Null => Value::Null,
+            other => Value::BigInt(error_position(other)),
         }),
-        "sqlite_json_valid" => Ok(Value::BigInt(match first {
-            Value::Null => return Some(Ok(Value::Null)),
-            other => i64::from(document(other).is_ok_and(|found| found.is_some())),
-        })),
+        "sqlite_json_pretty" => document(first).map(|found| {
+            found.map_or(Value::Null, |(_, node)| {
+                let indent = values.get(1).and_then(Value::to_text);
+                let indent = indent.unwrap_or_else(|| "    ".to_owned());
+                let mut out = String::new();
+                crate::sqlite_jsonb::write_pretty(&node.value, &indent, 0, &mut out);
+                Value::Text(out)
+            })
+        }),
+        "sqlite_json" => document(first)
+            .map(|found| found.map_or(Value::Null, |(_, node)| Value::Json(minified(&node.value)))),
+        "sqlite_json_valid" => {
+            let flags = match values.get(1) {
+                Some(flags) => flags.as_integer(),
+                None => Some(RFC_TEXT),
+            };
+            match (first, flags) {
+                (Value::Null, _) | (_, None) => Ok(Value::Null),
+                (_, Some(flags)) if !(1..=15).contains(&flags) => Err(SqlError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "FLAGS parameter to json_valid() must be between 1 and 15",
+                )
+                .with_sqlite_code(1)),
+                (value, Some(flags)) => Ok(Value::BigInt(i64::from(is_valid(value, flags)))),
+            }
+        }
         "sqlite_json_type" => (|| {
             let Some((_, node)) = document(first)? else {
                 return Ok(Value::Null);
@@ -258,7 +360,9 @@ pub(crate) fn call(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
                 },
                 None => Some(&node),
             };
-            Ok(target.map_or(Value::Null, |found| Value::Text(type_name(found).to_owned())))
+            Ok(target.map_or(Value::Null, |found| {
+                Value::Text(type_name(found).to_owned())
+            }))
         })(),
         "sqlite_json_array_length" => (|| {
             let Some((_, node)) = document(first)? else {
@@ -350,9 +454,7 @@ pub(crate) fn call(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
             Ok(Value::Json(out))
         })(),
         "sqlite_json_arrow" | "sqlite_json_arrow_text" => arrow(name, values),
-        "sqlite_json_set" | "sqlite_json_insert" | "sqlite_json_replace" => {
-            edited(name, values)
-        }
+        "sqlite_json_set" | "sqlite_json_insert" | "sqlite_json_replace" => edited(name, values),
         "sqlite_json_remove" => removed(values),
         "sqlite_json_patch" => patched(values),
         "sqlite_json_quote" => (|| {
@@ -553,7 +655,10 @@ fn patched(values: &[Value]) -> SqlResult<Value> {
     ) else {
         return Ok(Value::Null);
     };
-    Ok(Value::Json(minified(&merge_patch(target.value, patch.value))))
+    Ok(Value::Json(minified(&merge_patch(
+        target.value,
+        patch.value,
+    ))))
 }
 
 fn arrow_path(right: &Value) -> Option<String> {
@@ -600,7 +705,9 @@ pub(crate) const EACH_COLUMNS: [(&str, crate::types::SqlType); 8] = [
     ("path", crate::types::SqlType::Text),
 ];
 
-pub(crate) fn each_type(types: &[Option<crate::types::SqlType>]) -> SqlResult<crate::types::SqlType> {
+pub(crate) fn each_type(
+    types: &[Option<crate::types::SqlType>],
+) -> SqlResult<crate::types::SqlType> {
     if types.is_empty() || types.len() > 2 {
         return Err(SqlError::new(
             SqlState::UNDEFINED_FUNCTION,
@@ -608,7 +715,9 @@ pub(crate) fn each_type(types: &[Option<crate::types::SqlType>]) -> SqlResult<cr
         )
         .with_sqlite_code(1));
     }
-    Ok(crate::types::SqlType::Defined(crate::types::DefinedType::RECORD))
+    Ok(crate::types::SqlType::Defined(
+        crate::types::DefinedType::RECORD,
+    ))
 }
 
 fn child_path(path: &str, key: &Value) -> String {
@@ -616,7 +725,9 @@ fn child_path(path: &str, key: &Value) -> String {
         Value::BigInt(index) => format!("{path}[{index}]"),
         Value::Text(name)
             if !name.is_empty()
-                && name.chars().all(|character| character.is_ascii_alphanumeric() || character == '_') =>
+                && name
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || character == '_') =>
         {
             format!("{path}.{name}")
         }
@@ -676,7 +787,14 @@ impl Walk<'_, '_> {
         }
     }
 
-    fn tree(&mut self, node: &Node, key: Value, parent: Option<i64>, fullkey: &str, path: &str) -> SqlResult<()> {
+    fn tree(
+        &mut self,
+        node: &Node,
+        key: Value,
+        parent: Option<i64>,
+        fullkey: &str,
+        path: &str,
+    ) -> SqlResult<()> {
         let id = self.emit(node, key, parent, fullkey, path)?;
         for (child_key, child) in Self::children(node) {
             let child_fullkey = child_path(fullkey, &child_key);
@@ -729,8 +847,10 @@ pub(crate) fn each_rows(
         sink(crate::records::record_value(
             crate::records::RECORD_OID,
             fields,
-            EACH_COLUMNS.iter().map(|(column, _)| (*column).to_owned()).collect(),
+            EACH_COLUMNS
+                .iter()
+                .map(|(column, _)| (*column).to_owned())
+                .collect(),
         ))
     })
 }
-

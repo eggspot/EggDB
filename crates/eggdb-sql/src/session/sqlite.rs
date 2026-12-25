@@ -1,24 +1,19 @@
 use super::{OutputColumn, QueryResult, Session};
 use crate::ast::{
-    ColumnDefinition, CreateTable, Expr, ExprKind, Insert, InsertSource, InsertValue, Literal,
-    Name, OnDuplicate, Select, TableReference,
+    Expr, ExprKind, Insert, InsertSource, InsertValue, Literal, Name, OnDuplicate, Statement,
+    TableReference,
 };
-use crate::encoding::ViewDefinition;
+use crate::encoding::{TableDefinition, ViewDefinition};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{self, TableCache};
 use crate::schema::{ColumnSchema, IndexSchema, TableSchema};
 use crate::store::{EntryVisitor, KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::types::{SqlType, Value};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-const SCHEMA_COLUMNS: [(&str, SqlType); 5] = [
-    ("type", SqlType::Text),
-    ("name", SqlType::Text),
-    ("tbl_name", SqlType::Text),
-    ("rootpage", SqlType::BigInt),
-    ("sql", SqlType::Text),
-];
+/// The columns a table was written with, and the definition they were read for.
+pub(super) type KnownNames = (Weak<TableDefinition>, Arc<Vec<String>>);
 
 #[derive(Default)]
 pub(super) struct Scratch(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -233,18 +228,76 @@ fn text_literal(text: String) -> InsertValue {
     })
 }
 
-fn null_literal() -> InsertValue {
-    InsertValue::Expr(Expr {
-        kind: ExprKind::Literal(Literal::Null),
-        position: 0,
-    })
-}
-
 fn integer_literal(number: i64) -> InsertValue {
     InsertValue::Expr(Expr {
         kind: ExprKind::Literal(Literal::Integer(number)),
         position: 0,
     })
+}
+
+fn sequence_name() -> Name {
+    Name {
+        text: super::SEQUENCE_TABLE.to_owned(),
+        position: 0,
+    }
+}
+
+/// Runs a change of `sqlite_sequence` on a table in memory that holds `rows`.
+fn on_scratch_sequences(
+    scratch: &mut Scratch,
+    cache: &mut TableCache,
+    rows: Vec<Vec<InsertValue>>,
+    statement: &mut Statement,
+) -> SqlResult<QueryResult> {
+    let tokens = crate::lexer::tokenize_in(super::SEQUENCE_TABLE_SQL, crate::Dialect::Sqlite)?;
+    let create = crate::parser::Parser::new(super::SEQUENCE_TABLE_SQL, &tokens)
+        .in_dialect(crate::Dialect::Sqlite)
+        .reserved_names_allowed()
+        .statement()?;
+    if let Statement::CreateTable(create) = &create {
+        execute::create_table(scratch, cache, create, crate::Dialect::Sqlite)?;
+    }
+    if !rows.is_empty() {
+        let insert = Insert {
+            row_security: None,
+            table: TableReference::named(sequence_name(), None),
+            columns: None,
+            source: InsertSource::Values(rows),
+            returning: None,
+            on_duplicate: OnDuplicate::Fail,
+            conflict_target: None,
+            rollback_on_conflict: false,
+            keeps_changes_on_conflict: false,
+            overriding: None,
+        };
+        execute::insert(scratch, cache, &insert)?;
+    }
+    match statement {
+        Statement::Insert(insert) => {
+            insert.table.name = sequence_name();
+            execute::insert(scratch, cache, insert)
+        }
+        Statement::Update(update) => {
+            update.table.name = sequence_name();
+            execute::update(scratch, cache, update)
+        }
+        Statement::Delete(delete) => {
+            delete.table.name = sequence_name();
+            execute::delete(scratch, cache, delete)
+        }
+        _ => Err(SqlError::new(
+            SqlState::INTERNAL_ERROR,
+            "not a change of sqlite_sequence",
+        )),
+    }
+}
+
+fn scratch_rows(scratch: &Scratch, cache: &mut TableCache) -> SqlResult<Vec<Vec<Value>>> {
+    let Some(table) = cache.table(scratch, super::SEQUENCE_TABLE)? else {
+        return Ok(Vec::new());
+    };
+    let rows = execute::every_row(scratch, &table)?;
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
 }
 
 pub(super) fn column(name: &str, sql_type: Option<SqlType>) -> OutputColumn {
@@ -263,147 +316,118 @@ pub(super) fn single(name: &str, sql_type: SqlType, value: Value) -> QueryResult
 }
 
 impl<'s> Session<'s> {
-    pub(super) fn select_schema(
-        &mut self,
-        select: &Select,
-        columns_only: bool,
-    ) -> SqlResult<QueryResult> {
-        let Some(from) = &select.from else {
-            return Err(SqlError::new(
-                SqlState::INTERNAL_ERROR,
-                "a schema query without FROM",
-            ));
-        };
-        let temporary = from.first.name.text.starts_with("sqlite_temp");
-        let described = if temporary {
-            super::DescribedSchema::default()
-        } else {
-            self.read(|reader, cache| super::described_schema(reader, cache))?
-        };
-        let name = from.first.name.text.clone();
-        let mut scratch = Scratch::default();
-        let mut cache = TableCache::default();
-        let create = CreateTable {
-            system_versioning: None,
-            of_type: None,
-            likes: Vec::new(),
-            unlogged: false,
-            rowversion_column: None,
-            lsm_storage: false,
-            comment: None,
-            partition_by: None,
-            inherits: Vec::new(),
-            partition_of: None,
-            temporary: None,
-            name: Name {
-                text: name.clone(),
-                position: 0,
-            },
-            if_not_exists: false,
-            columns: SCHEMA_COLUMNS
+    /// Names a result's columns as SQLite does, from the statement's text and its tables'.
+    pub(super) fn name_sqlite_columns(&mut self, text: &str, columns: &mut [OutputColumn]) {
+        let written = crate::sqlite_names::written_items(text);
+        let declared: Vec<Arc<Vec<String>>> = written
+            .tables
+            .iter()
+            .filter_map(|table| self.written_columns_of(&table.to_lowercase()))
+            .collect();
+        let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
+        let of_a_table = |name: &str| {
+            declared
                 .iter()
-                .map(|(column, sql_type)| ColumnDefinition {
-                    name: Name {
-                        text: (*column).to_owned(),
-                        position: 0,
-                    },
-                    sql_type: *sql_type,
-                    not_null: false,
-                    primary_key: false,
-                    default: None,
-                    default_dialect: crate::Dialect::PostgreSql,
-                    auto_increment: false,
-                    serial: false,
-                    identity_seed: None,
-                    generated_always: false,
-                    identity_on_null: false,
-                    sequence_identity: None,
-                    on_update_current_timestamp: false,
-                    unique: None,
-                    unique_nulls_not_distinct: false,
-                    constraints: Vec::new(),
-                    comment: None,
-                    generated: None,
-                })
-                .collect(),
-            primary_key: None,
-            primary_key_name: None,
-            indexes: Vec::new(),
-            constraints: Vec::new(),
-            sqlite_text: None,
+                .flat_map(|names| names.iter())
+                .find(|known| known.eq_ignore_ascii_case(name))
+                .cloned()
         };
-        execute::create_table(
-            &mut scratch,
-            &mut cache,
-            &create,
-            crate::Dialect::PostgreSql,
-        )?;
-        let mut rows = Vec::new();
-        let mut rootpage = 1;
-        let mut row = |kind: &str, name: &str, table: &str, has_root: bool, sql: Option<String>| {
-            rootpage += i64::from(has_root);
-            rows.push(vec![
-                text_literal(kind.to_owned()),
-                text_literal(name.to_owned()),
-                text_literal(table.to_owned()),
-                integer_literal(if has_root { rootpage } else { 0 }),
-                sql.map_or_else(null_literal, text_literal),
-            ]);
-        };
-        for table in &described.tables {
-            let is_virtual = crate::sqlite_virtual_tables::is_virtual(&table.sql);
-            row(
-                "table",
-                &table.name,
-                &table.name,
-                !is_virtual,
-                Some(table.sql.clone()),
-            );
-            for index in &table.indexes {
-                row("index", &index.name, &table.name, true, index.sql.clone());
+        let shown = crate::sqlite_names::result_names(&written, &names, of_a_table);
+        for (column, name) in columns.iter_mut().zip(shown) {
+            if let Some(name) = name {
+                column.name = name;
             }
         }
-        if described.tables.iter().any(|table| table.autoincrement) {
-            let sql = super::SEQUENCE_TABLE_SQL.to_owned();
-            row(
-                "table",
-                super::SEQUENCE_TABLE,
-                super::SEQUENCE_TABLE,
-                true,
-                Some(sql),
-            );
-        }
-        for entry in &described.others {
-            row(
-                &entry.kind,
-                &entry.name,
-                &entry.table,
-                false,
-                entry.sql.clone(),
-            );
-        }
-        if !rows.is_empty() {
-            let insert = Insert {
-                row_security: None,
-                table: TableReference::named(
-                    Name {
-                        text: name,
-                        position: 0,
-                    },
-                    None,
-                ),
-                columns: None,
-                source: InsertSource::Values(rows),
-                returning: None,
-                on_duplicate: OnDuplicate::Fail,
-                conflict_target: None,
-                rollback_on_conflict: false,
-                keeps_changes_on_conflict: false,
-                overriding: None,
+    }
+
+    /// The columns of a table as its `CREATE TABLE` writes them, kept while its definition stays.
+    fn written_columns_of(&mut self, table: &str) -> Option<Arc<Vec<String>>> {
+        let known = self.sqlite_names.get(table).cloned();
+        let read = self.read(|reader, cache| {
+            let Some(definition) = cache.table(reader, table)? else {
+                return Ok(None);
             };
-            execute::insert(&mut scratch, &mut cache, &insert)?;
+            if let Some((of, names)) = known
+                && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, &definition))
+            {
+                return Ok(Some((Arc::downgrade(&definition), names)));
+            }
+            let text = crate::sqlite_schema_text::written_text(reader, &definition.name)?;
+            let names = text.map_or_else(Vec::new, |text| {
+                crate::sqlite_schema_text::written_column_names(&text)
+            });
+            Ok(Some((Arc::downgrade(&definition), Arc::new(names))))
+        });
+        let found = read.ok().flatten()?;
+        let names = Arc::clone(&found.1);
+        self.sqlite_names.insert(table.to_owned(), found);
+        Some(names)
+    }
+
+    /// Runs a change of `sqlite_sequence`, whose rows are the marks of the tables with
+    /// `AUTOINCREMENT`: on a copy of it, whose rows then become the marks.
+    pub(super) fn run_on_sequence_table(
+        &mut self,
+        statement: &Statement,
+    ) -> SqlResult<Option<QueryResult>> {
+        let target = match statement {
+            Statement::Insert(insert) => &insert.table.name,
+            Statement::Update(update) => &update.table.name,
+            Statement::Delete(delete) => &delete.table.name,
+            _ => return Ok(None),
+        };
+        if crate::schemas::base_name(&target.text) != super::SEQUENCE_TABLE {
+            return Ok(None);
         }
-        execute::select(&scratch, &mut cache, select, columns_only)
+        let mut statement = statement.clone();
+        let position = target.position;
+        self.write("UPDATE", move |writer, cache| {
+            let described = super::described_schema(&*writer, cache)?;
+            let numbered: Vec<_> = described
+                .tables
+                .iter()
+                .filter(|table| table.autoincrement)
+                .collect();
+            if numbered.is_empty() {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_TABLE,
+                    format!("no such table: {}", super::SEQUENCE_TABLE),
+                )
+                .with_sqlite_code(1)
+                .at(position));
+            }
+            let mut rows = Vec::new();
+            for table in &numbered {
+                if let Some(largest) =
+                    crate::sqlite_values::largest_rowid(&*writer, &table.definition)?
+                {
+                    rows.push(vec![
+                        text_literal(table.name.clone()),
+                        integer_literal(largest),
+                    ]);
+                }
+            }
+            let mut scratch = Scratch::default();
+            let mut scratch_cache = TableCache::default();
+            let result =
+                on_scratch_sequences(&mut scratch, &mut scratch_cache, rows, &mut statement)?;
+            let kept = scratch_rows(&scratch, &mut scratch_cache)?;
+            for table in numbered {
+                let found = kept.iter().find_map(|row| match row.as_slice() {
+                    [Value::Text(name), largest] if name.eq_ignore_ascii_case(&table.name) => {
+                        Some(largest.as_integer().unwrap_or(0))
+                    }
+                    _ => None,
+                });
+                crate::sequences::keep_identity(
+                    writer,
+                    table.definition.id,
+                    found.unwrap_or(0).max(0),
+                )?;
+            }
+            Ok(result)
+        })
+        .map(Some)
     }
 
     pub(super) fn sqlite_after_statement(&mut self, result: &mut QueryResult) {
@@ -422,6 +446,11 @@ impl<'s> Session<'s> {
         if matches!(result.tag.as_str(), "COMMIT" | "ROLLBACK") {
             self.end_deferred_foreign_keys();
             self.end_native_tables(result.tag == "COMMIT");
+        }
+        if let (Some(text), Some(columns)) =
+            (self.written_statement.take(), result.columns.as_mut())
+        {
+            self.name_sqlite_columns(&text, columns);
         }
         for value in result.rows.iter_mut().flatten() {
             if matches!(value, Value::Defined(_)) {

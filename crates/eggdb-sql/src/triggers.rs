@@ -534,6 +534,29 @@ pub(crate) fn rewrite_conditions(
     Ok(any)
 }
 
+/// Writes the texts of SQLite's triggers again as `edited` gives them for a trigger's table and
+/// text.
+pub(crate) fn edit_sqlite_texts(
+    writer: &mut dyn KeyValueWrite,
+    edited: &dyn Fn(&str, &str) -> Option<String>,
+) -> SqlResult<()> {
+    for mut listed in every_trigger(&*writer)? {
+        let mut changed = false;
+        for trigger in &mut listed.triggers {
+            if trigger.dialect == Dialect::Sqlite
+                && let Some(text) = edited(&listed.table, &trigger.text)
+            {
+                trigger.text = text;
+                changed = true;
+            }
+        }
+        if changed {
+            save(writer, &listed)?;
+        }
+    }
+    Ok(())
+}
+
 /// Makes every trigger that runs the function `from` run it under its new name `to`.
 pub(crate) fn rename_function(
     writer: &mut dyn KeyValueWrite,

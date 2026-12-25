@@ -340,7 +340,7 @@ What it reads, on top of the statements of "What runs today":
   `substring`, `upper`, `lower` (ASCII only, as SQLite's), `trim`, `ltrim`, `rtrim`, `replace`,
   `instr`, `abs`, `round`, `sqrt` (NULL for a negative argument or text that is no number;
   D350), scalar `min` and `max`, `random`, `hex`, `quote`, `printf` and
-  `format`, `like`, `glob`, `sqlite_version()` (`3.46.0`), `last_insert_rowid`, `changes`,
+  `format`, `like`, `glob`, `sqlite_version()` (`3.51.0`), `last_insert_rowid`, `changes`,
   `total_changes`, `unicode`, `char`, `sign`, and the aggregates `count`, `sum`, `avg`, `min`
   and `max`.
 - **Dates and times** as SQLite's documented date and time functions: `date`, `time`,
@@ -6519,76 +6519,37 @@ And more, not in the suite yet:
   creating one makes no index on the child's columns (InnoDB makes one).
 
 ## Known differences from SQLite
-Views are read-only unless an `INSTEAD OF` trigger makes them writable, as in SQLite,
-`CREATE TEMP VIEW`, `CREATE TEMP TRIGGER` and the `temp` schema are `0A000`, and
-`ALTER TABLE ... RENAME COLUMN` and `DROP COLUMN` (and a table rename's references in views and
-triggers) leave `sqlite_schema` showing generated text instead of SQLite's edited text.
+Views are read-only unless an `INSTEAD OF` trigger makes them writable, as in SQLite. The dialect
+follows SQLite 3.51 (`sqlite_version()`), and the SQLite suite
+(`crates/eggdb-sql/correctness/sqlite.test`, 263 cases from sqlite.org's documentation, never SQLite's
+source) runs against it.
 
-The SQLite suite (`crates/eggdb-sql/correctness/sqlite.test`, 263 cases from sqlite.org's
-documentation of SQLite 3.46, never SQLite's source) marks these as differing until they are
-fixed:
-- Indexes: `EXPLAIN` without `QUERY PLAN` (the bytecode listing), partial indexes and indexes
-  on expressions answer an error; an `ON CONFLICT (columns)` that names no unique key answers
-  `42P10` with PostgreSQL's message; `sqlite_schema.sql` of an index is regenerated from the
-  catalog.
-- A column of `INTEGER` affinity has one type, `bigint`: an `INTEGER` column given `'abc'`
-  keeps the text in SQLite, where EggDB answers `datatype mismatch`. Columns of the other
-  affinities hold every storage class (D153, D305).
-- Dates and times: `date()`, `time()`, `datetime()`, `julianday()`, `strftime()`,
-  `unixepoch()` and `CURRENT_TIMESTAMP` are not supported yet; `DATE` and `DATETIME` columns
-  keep their text, as SQLite's do.
+Types, casts and comparisons follow SQLite's datatype documentation: a column keeps what its affinity
+does not turn into a number or text, `CAST` never fails, a comparison applies a column's affinity to
+the other side, and names of tables and result columns come back in the case they were written in.
+Constraints keep their `ON CONFLICT` clauses, `AUTOINCREMENT` never gives a rowid twice,
+`sqlite_schema`, `temp.sqlite_schema` and `sqlite_sequence` are tables any query can join, and
+`sqlite_sequence` can be changed. JSON functions read JSON5 and JSONB, and the `jsonb_` functions
+answer JSONB in the layout SQLite publishes.
 
-And more, not in the suite yet:
-- A real given to an `INTEGER` column is rounded where SQLite keeps it as a real, and
-  `CAST('abc' AS INTEGER)` is an error where SQLite gives 0. `CAST(x AS NUMERIC)` gives a
-  real where SQLite gives an integer for a whole number. An integer compared with a `TEXT`
-  column is not turned into text first (SQLite compares `t = 5` as `t = '5'`), and a column of
-  a view has no affinity of its own.
+These differ:
+
+- `EXPLAIN` without `QUERY PLAN` lists the plan in the shape of SQLite's bytecode; EggDB runs its own
+  plan, not that program.
+- `INDEXED BY` checks that the index exists, and the planner still chooses its own.
+- An `ON CONFLICT (columns)` that names no unique key answers `42P10` with PostgreSQL's message.
+- An update that can break several keys whose clauses differ acts as `ABORT`.
+- An attached database file is read when it is attached. A commit writes the tables it changed back
+  into the file, in one step with the main database; what other programs write to it meanwhile is not
+  seen until it is attached again.
+- `REINDEX [name]` is accepted and changes nothing, since indexes are kept exact (D384).
+- `VACUUM [schema] INTO 'file'` writes the database as a new SQLite file in embedded use (`eggdb sql`,
+  `eggdb shell`, the `libsqlite3` library, and sessions given `eggdb::sql::LOCAL_FILES`); a server
+  refuses it with `0A000`. Inside a transaction it answers `25001`, and over an existing file `58030`
+  (D631, D789).
 - Tables made before D305 keep the types they were made with: their `TEXT`, untyped and `DATE`
-  columns stay `text`, their `BOOLEAN` columns `bigint`, and their `REAL`, `NUMERIC` and
-  `DECIMAL` columns `double precision`.
-- A `NUMERIC` or `REAL` column compared with a `TEXT` or untyped column does not apply its
-  affinity to the other column's values (SQLite compares `n = t` with `t` turned into a number
-  when it looks like one); only constants take the affinity.
-- Names fold to lower case: result columns and `PRAGMA table_info` show `id` for a column
-  declared `Id`. `PRAGMA table_info` shows each column's type as the `CREATE TABLE` text declared it (`DATETIME`,
-  `DECIMAL(10, 2)`, empty for an untyped column), as SQLite does; a table whose kept text no
-  longer matches its catalog (after a change other than `ADD COLUMN`), or that was not made in
-  the SQLite dialect, shows the affinity's type name (`INTEGER`, `TEXT`, `REAL`).
-- An `INTEGER PRIMARY KEY` given `0` takes the next row id where SQLite stores 0, and
-  `AUTOINCREMENT` reuses the row id of a deleted last row (SQLite's never does).
-  `last_insert_rowid()` is not changed by inserts into tables whose key is not an `INTEGER
-  PRIMARY KEY`.
-- The `OR` forms of `INSERT` cover the primary key only (there are no `UNIQUE` constraints
-  yet), and an `ON CONFLICT FAIL` clause written in a table's constraints acts as `ABORT`.
-- `PRAGMA user_version`, `foreign_keys`, `journal_mode` and `synchronous` are per session, not
-  kept in the file; foreign keys are never enforced.
-- Not supported yet: `CREATE INDEX`, `UNIQUE` and `CHECK` constraints, `COLLATE NOCASE`,
-  views, `ATTACH`, and bare columns in aggregate
-  queries. `group_concat(X [, Y])` (with `DISTINCT` and `ORDER BY`) and `total(X)` are built
-  (D376), and so are SQLite's math functions (`acos` ... `trunc`, `log(B, X)`, `pi()`, NULL for
-  an argument that does not look like a number or is out of the function's domain) and `unhex`,
-  `zeroblob` and `randomblob` (D377), and the JSON functions `json`, `json_valid`, `json_type`,
-  `json_extract` (one path gives an SQL value, several a JSON array), `json_array`,
-  `json_object`, `json_array_length` and `json_quote`, with SQLite's paths (`$.key`, `$."key"`,
-  `$[N]`, `$[#-N]`) (D378), and `json_set`, `json_insert`, `json_replace` (`$[#]` appends,
-  missing objects on the way are created), `json_remove` and `json_patch` (RFC 7396) (D379),
-  and `X -> P` (JSON text) and `X ->> P` (SQL value), where `P` is a path, an object label or an
-  array index (negative from the end) (D380), and the aggregates `json_group_array(X)` and
-  `json_group_object(NAME, VALUE)` (`[]` and `{}` over no rows) (D381), and the table-valued
-  `json_each(X [, P])` and `json_tree(X [, P])` with SQLite's columns `key`, `value`, `type`,
-  `atom`, `id`, `parent`, `fullkey` and `path` (D382). `CREATE TEMP TRIGGER` defines a trigger,
-  on a temporary or a main table, that only its session sees and that ends with it (D383).
-  `VACUUM [schema]` rewrites the file without its free pages while it stays open
-  ([Compacting the file](#compacting-the-file)); `REINDEX [name]` is accepted and changes nothing,
-  since indexes are kept exact (D384). `VACUUM
-  [schema] INTO 'file'` writes the database as a new SQLite file (its tables, rows, indexes,
-  views and triggers) in embedded use (`eggdb sql`, `eggdb shell`, the `libsqlite3` library, and
-  sessions given `eggdb::sql::LOCAL_FILES`); a server refuses it with `0A000`, as it does inside
-  a transaction (`25001`) and over an existing file (`58030`) (D631). Partial indexes, indexes on
-  expressions and those over `NOCASE` or `RTRIM` columns are written as SQLite keeps them.
-  `WITHOUT ROWID` tables are written as SQLite keeps them, in an index b-tree ordered by the
-  primary key, with their other indexes keyed by the primary key instead of a rowid (D789).
+  columns stay `text`, their `BOOLEAN` columns `bigint`, and their `REAL`, `NUMERIC` and `DECIMAL`
+  columns `double precision`.
 
 ## Known differences from Oracle
 The Oracle suite (`crates/eggdb-sql/correctness/oracle.test`, 773 cases from Oracle's SQL

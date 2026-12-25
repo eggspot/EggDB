@@ -1996,14 +1996,30 @@ pub(crate) fn insert_rows(
         }
         None => None,
     };
-    let mut replace_firing = match insert.on_duplicate {
-        OnDuplicate::Replace => Firing::for_replace(&mut *writer, tables, &table, dialect)?,
+    let own_resolution = match insert.on_duplicate {
+        OnDuplicate::Ignore => Some(ConflictResolution::Ignore),
+        OnDuplicate::Replace => Some(ConflictResolution::Replace),
+        _ if insert.rollback_on_conflict => Some(ConflictResolution::Rollback),
+        _ if insert.keeps_changes_on_conflict => Some(ConflictResolution::Fail),
         _ => None,
+    };
+    let clauses = match (dialect, own_resolution) {
+        (Dialect::Sqlite, None) => {
+            crate::sqlite_conflicts::ConflictClauses::of_table(&*writer, &table)?
+        }
+        _ => None,
+    };
+    let may_replace = matches!(insert.on_duplicate, OnDuplicate::Replace)
+        || clauses.as_ref().is_some_and(|clauses| clauses.replaces());
+    let mut replace_firing = match may_replace {
+        true => Firing::for_replace(&mut *writer, tables, &table, dialect)?,
+        false => None,
     };
     let mut stored = StoredRows::new(&table);
     stored.checks = Some(&checks);
     stored.identity_insert = identity_insert;
-    stored.track = !matches!(insert.on_duplicate, OnDuplicate::Fail | OnDuplicate::Ignore)
+    stored.track = (may_replace
+        || !matches!(insert.on_duplicate, OnDuplicate::Fail | OnDuplicate::Ignore))
         && constraints::is_referenced(&table);
     let mut inserted_children = ChildRows::new(&table);
     let security = {
@@ -2065,6 +2081,18 @@ pub(crate) fn insert_rows(
         if let Some(rowid) = given_rowid {
             stored.set_next_row_id(rowid);
         }
+        if dialect == Dialect::Sqlite
+            && !crate::sqlite_conflicts::settle_new_row(
+                &*writer,
+                &table,
+                &checks,
+                &mut row,
+                own_resolution,
+                clauses.as_ref(),
+            )?
+        {
+            continue;
+        }
         match stored.try_insert(writer, &mut row)? {
             None => {
                 if let Some(changed) = changed_once.as_mut() {
@@ -2079,7 +2107,15 @@ pub(crate) fn insert_rows(
             }
             Some(found) => {
                 let conflict = stored.arbitrated(writer, arbiter, found, &row)?;
-                match (&insert.on_duplicate, &updates) {
+                let clause = clauses
+                    .as_ref()
+                    .and_then(|clauses| clauses.for_key(&table, conflict.index));
+                let action = match (&insert.on_duplicate, clause) {
+                    (OnDuplicate::Fail, Some(ConflictResolution::Ignore)) => &OnDuplicate::Ignore,
+                    (OnDuplicate::Fail, Some(ConflictResolution::Replace)) => &OnDuplicate::Replace,
+                    (written, _) => written,
+                };
+                match (action, &updates) {
                     (OnDuplicate::Ignore, _) => {
                         warnings.push(Warning {
                             level: "Warning",
@@ -2210,7 +2246,10 @@ pub(crate) fn insert_rows(
                         }
                         continue;
                     }
-                    _ => return Err(conflict.error(&*writer, &table, &row)),
+                    _ => {
+                        crate::sqlite_conflicts::fails_by(clause);
+                        return Err(conflict.error(&*writer, &table, &row));
+                    }
                 }
             }
         }
@@ -5774,7 +5813,16 @@ pub(crate) fn update_rows(
     }
     let checks = PreparedChecks::of(&table)?.with_partitions(writer, tables, &table)?;
     let may_move = moved.is_some();
-    let resolution = update.conflict_resolution;
+    let resolution = match update.conflict_resolution {
+        ConflictResolution::Abort if constraints::current_dialect() == Dialect::Sqlite => {
+            let targets = updated_columns(&table, &update.assignments)?;
+            let clause = crate::sqlite_conflicts::ConflictClauses::of_table(&*writer, &table)?
+                .and_then(|clauses| clauses.for_update(&table, &targets));
+            crate::sqlite_conflicts::fails_by(clause);
+            clause.unwrap_or(ConflictResolution::Abort)
+        }
+        written => written,
+    };
     let mut stopped = None;
     let rule = assignment_rule(constraints::current_dialect());
     let referenced = constraints::is_referenced(&table);

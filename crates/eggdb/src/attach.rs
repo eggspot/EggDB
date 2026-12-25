@@ -1,8 +1,9 @@
-use crate::sql::{Dialect, SqlType, Store, Value};
-use crate::{Database, Options};
+use crate::sql::{Dialect, SqlError, SqlResult, SqlState, SqlType, Store, Value};
+use crate::{Database, Options, WriteTransaction};
+use eggdb_sql::{Attached, AttachedDatabase, AttachedTable};
 use eggdb_sqlite_format::{SqliteFile, SqliteValue};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const ROWS_PER_INSERT: usize = 500;
 
@@ -47,7 +48,10 @@ fn value_literal(value: &Value) -> String {
         Value::Real(number) if number.is_finite() => format!("{number:?}"),
         Value::Double(number) if number.is_finite() => format!("{number:?}"),
         Value::Bytea(bytes) => blob(bytes),
-        other => format!("'{}'", other.to_text().replace('\'', "''")),
+        other => format!(
+            "'{}'",
+            other.to_text().unwrap_or_default().replace('\'', "''")
+        ),
     }
 }
 
@@ -87,7 +91,9 @@ fn rowid_alias(definitions: &str) -> Option<usize> {
             .map(str::to_ascii_lowercase)
             .collect();
         words.get(1).is_some_and(|kind| kind == "integer")
-            && words.windows(2).any(|pair| pair[0] == "primary" && pair[1] == "key")
+            && words
+                .windows(2)
+                .any(|pair| pair[0] == "primary" && pair[1] == "key")
     })
 }
 
@@ -114,7 +120,9 @@ fn sqlite_statements(path: &Path, alias: &str) -> Result<Vec<String>, String> {
             qualified(alias, &entry.name)
         ));
         let alias_column = rowid_alias(definitions);
-        let rows = file.rows(entry.root_page).map_err(|error| error.to_string())?;
+        let rows = file
+            .rows(entry.root_page)
+            .map_err(|error| error.to_string())?;
         for chunk in rows.chunks(ROWS_PER_INSERT) {
             let tuples: Vec<String> = chunk
                 .iter()
@@ -142,7 +150,8 @@ fn sqlite_statements(path: &Path, alias: &str) -> Result<Vec<String>, String> {
 }
 
 fn eggdb_statements(path: &Path, alias: &str) -> Result<Vec<String>, String> {
-    let database = Database::open_with(path, Options::new().read_only(true)).map_err(|error| error.to_string())?;
+    let database = Database::open_with(path, Options::new().read_only(true))
+        .map_err(|error| error.to_string())?;
     let store = Store(&database);
     let mut session = store.session(Dialect::Sqlite);
     let tables = session.tables().map_err(|error| error.to_string())?;
@@ -152,7 +161,8 @@ fn eggdb_statements(path: &Path, alias: &str) -> Result<Vec<String>, String> {
             .columns
             .iter()
             .map(|column| {
-                let mut definition = format!("{} {}", quoted(&column.name), affinity(column.sql_type));
+                let mut definition =
+                    format!("{} {}", quoted(&column.name), affinity(column.sql_type));
                 if column.not_null {
                     definition.push_str(" NOT NULL");
                 }
@@ -170,14 +180,20 @@ fn eggdb_statements(path: &Path, alias: &str) -> Result<Vec<String>, String> {
         ));
         let mut rows = Vec::new();
         session
-            .execute(&format!("SELECT * FROM {}", quoted(&table.name)), &mut |result| {
-                rows.extend(result.rows)
-            })
+            .execute(
+                &format!("SELECT * FROM {}", quoted(&table.name)),
+                &mut |result| rows.extend(result.rows),
+            )
             .map_err(|error| error.to_string())?;
         for chunk in rows.chunks(ROWS_PER_INSERT) {
             let tuples: Vec<String> = chunk
                 .iter()
-                .map(|row| format!("({})", row.iter().map(value_literal).collect::<Vec<_>>().join(", ")))
+                .map(|row| {
+                    format!(
+                        "({})",
+                        row.iter().map(value_literal).collect::<Vec<_>>().join(", ")
+                    )
+                })
                 .collect();
             statements.push(format!(
                 "INSERT INTO {} VALUES {}",
@@ -196,16 +212,136 @@ fn is_sqlite(path: &Path) -> bool {
         .is_ok_and(|()| eggdb_sqlite_format::is_sqlite(&start))
 }
 
-fn read_attached(path: &str, alias: &str) -> Result<Vec<String>, String> {
-    let path = Path::new(path.strip_prefix("file:").unwrap_or(path));
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-    if is_sqlite(path) {
-        sqlite_statements(path, alias)
+/// An attached database file, opened again for each commit that changes it.
+#[derive(Debug)]
+struct AttachedPath {
+    path: PathBuf,
+}
+
+fn sql_error(error: &crate::Error) -> SqlError {
+    let code = match error.kind() {
+        crate::ErrorKind::Locked | crate::ErrorKind::WriterActive => 5,
+        crate::ErrorKind::ReadOnly => 8,
+        _ => 10,
+    };
+    SqlError::new(SqlState::IO_ERROR, error.to_string()).with_sqlite_code(code)
+}
+
+fn rows_of(transaction: &mut WriteTransaction<'_>, sql: &str) -> SqlResult<Vec<Vec<Value>>> {
+    let results = transaction.sql(Dialect::Sqlite, sql)?;
+    Ok(results.into_iter().flat_map(|result| result.rows).collect())
+}
+
+fn names_of(rows: Vec<Vec<Value>>) -> Vec<String> {
+    rows.into_iter()
+        .filter_map(|row| row.first().and_then(Value::to_text))
+        .collect()
+}
+
+fn text_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// Makes the table in the file what `table` is, when it is not that already.
+fn write_table(transaction: &mut WriteTransaction<'_>, table: &AttachedTable) -> SqlResult<()> {
+    let name = quoted(&table.name);
+    let listing = format!(
+        "SELECT name FROM pragma_table_info({})",
+        text_literal(&table.name)
+    );
+    let columns = names_of(rows_of(transaction, &listing)?);
+    let is_same = columns.len() == table.columns.len()
+        && columns
+            .iter()
+            .zip(&table.columns)
+            .all(|(ours, theirs)| ours.eq_ignore_ascii_case(theirs));
+    if is_same {
+        let mut before: Vec<String> = Vec::new();
+        for row in rows_of(transaction, &format!("SELECT * FROM {name}"))? {
+            before.push(row.iter().map(value_literal).collect::<Vec<_>>().join(","));
+        }
+        let mut after: Vec<String> = Vec::new();
+        for row in &table.rows {
+            after.push(row.iter().map(value_literal).collect::<Vec<_>>().join(","));
+        }
+        before.sort_unstable();
+        after.sort_unstable();
+        if before == after {
+            return Ok(());
+        }
+        rows_of(transaction, &format!("DELETE FROM {name}"))?;
     } else {
-        eggdb_statements(path, alias)
+        if !columns.is_empty() {
+            rows_of(transaction, &format!("DROP TABLE {name}"))?;
+        }
+        rows_of(transaction, &table.create)?;
     }
+    for rows in table.rows.chunks(ROWS_PER_INSERT) {
+        let tuples: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let values: Vec<String> = row.iter().map(value_literal).collect();
+                format!("({})", values.join(", "))
+            })
+            .collect();
+        rows_of(
+            transaction,
+            &format!("INSERT INTO {name} VALUES {}", tuples.join(", ")),
+        )?;
+    }
+    Ok(())
+}
+
+impl AttachedDatabase for AttachedPath {
+    fn write_around(
+        &self,
+        tables: &[AttachedTable],
+        commit: &mut dyn FnMut() -> SqlResult<()>,
+    ) -> SqlResult<()> {
+        let options = Options::new().sqlite_file(true);
+        let database =
+            Database::open_with(&self.path, options).map_err(|error| sql_error(&error))?;
+        let mut transaction = database.begin_write().map_err(|error| sql_error(&error))?;
+        let listing = "SELECT name FROM sqlite_schema WHERE type = 'table' \
+                       AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'";
+        for name in names_of(rows_of(&mut transaction, listing)?) {
+            if !tables
+                .iter()
+                .any(|table| table.name.eq_ignore_ascii_case(&name))
+            {
+                rows_of(&mut transaction, &format!("DROP TABLE {}", quoted(&name)))?;
+            }
+        }
+        for table in tables {
+            write_table(&mut transaction, table)?;
+        }
+        if let Err(error) = commit() {
+            let _ = transaction.rollback();
+            return Err(error);
+        }
+        transaction
+            .commit()
+            .map(drop)
+            .map_err(|error| sql_error(&error))
+    }
+}
+
+fn read_attached(path: &str, alias: &str) -> Result<Attached, String> {
+    let path = Path::new(path.strip_prefix("file:").unwrap_or(path));
+    let statements = if !path.exists() {
+        Vec::new()
+    } else if is_sqlite(path) {
+        sqlite_statements(path, alias)?
+    } else {
+        eggdb_statements(path, alias)?
+    };
+    let database = Box::new(AttachedPath {
+        path: path.to_owned(),
+    });
+    Ok(Attached {
+        statements,
+        database,
+    })
 }
 
 pub(crate) fn install() {

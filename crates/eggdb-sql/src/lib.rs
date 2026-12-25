@@ -306,13 +306,16 @@ mod sparkplug;
 mod spreadsheet;
 mod sql_json;
 mod sql_json_constructors;
+mod sqlite_conflicts;
 mod sqlite_datetime;
 mod sqlite_errors;
 mod sqlite_files;
 mod sqlite_fts;
 mod sqlite_functions;
 mod sqlite_json;
+mod sqlite_jsonb;
 mod sqlite_math;
+mod sqlite_names;
 mod sqlite_pragmas;
 mod sqlite_rowids;
 mod sqlite_schema_text;
@@ -535,6 +538,8 @@ mod sql_json_tests;
 #[cfg(test)]
 mod sql_speed_tests;
 #[cfg(test)]
+mod sqlite_sql_tests;
+#[cfg(test)]
 mod sqlserver_tests;
 #[cfg(test)]
 mod statement_rollback_tests;
@@ -583,7 +588,7 @@ mod xml_path;
 mod xml_table_tests;
 
 pub use arrays::{ArrayElement, ArrayValue};
-pub use attached::{AttachReader, set_attach_reader};
+pub use attached::{AttachReader, Attached, AttachedDatabase, AttachedTable, set_attach_reader};
 pub use bulk_load::{
     BcpCharacterReader, BcpFileFormat, BcpFileReader, BcpFileWriter, BcpFormat, BcpTableWritten,
     BcpTerminators, BcpUnicodeInput, BulkColumn, BulkRows, write_bcp_table,

@@ -91,7 +91,7 @@ pub(crate) use sqlserver::{
 
 pub(crate) use schemas::Nesting;
 pub use sqlite::SQLITE_COMPATIBLE_VERSION;
-pub(crate) use sqlite::{affinity_of, is_schema_table};
+pub(crate) use sqlite::affinity_of;
 
 use crate::ast::{
     AggregateFunction, BinaryOperator, ColumnDefinition, CreateTable, Delete, DerivedTable,
@@ -498,6 +498,7 @@ pub(crate) struct Parser<'t> {
     rowversion_column: Option<String>,
     typed_columns: Option<TypedColumns>,
     stored_conditions: bool,
+    reserved_names_allowed: bool,
 }
 
 enum WrittenPrimaryKey {
@@ -687,6 +688,7 @@ impl<'t> Parser<'t> {
             rowversion_column: None,
             typed_columns: None,
             stored_conditions: false,
+            reserved_names_allowed: false,
         }
     }
 
@@ -706,6 +708,12 @@ impl<'t> Parser<'t> {
 
     /// Reads a row-security condition stored by EggDB, where an Oracle VPD predicate keeps the
     /// Oracle dialect it was written in.
+    /// Lets a `CREATE TABLE` make one of SQLite's own tables.
+    pub(crate) fn reserved_names_allowed(mut self) -> Self {
+        self.reserved_names_allowed = true;
+        self
+    }
+
     pub(crate) fn reading_stored_conditions(mut self) -> Self {
         self.stored_conditions = true;
         self
@@ -3781,6 +3789,9 @@ impl<'t> Parser<'t> {
             } else {
                 Vec::new()
             };
+        if self.sqlite() {
+            self.sqlite_index_choice()?;
+        }
         if self.is_word("tablesample") && !self.sqlite() {
             let sampled_alias = alias
                 .clone()
@@ -6526,8 +6537,31 @@ impl<'t> Parser<'t> {
         {
             return self.group_concat(&name);
         }
+        if self.sqlite()
+            && self.peek_kind() == &TokenKind::LeftParen
+            && let Some(expr) = self.sqlite_newer_aggregate(&name)?
+        {
+            return Ok(expr);
+        }
         if text == "total" && self.sqlite() && self.peek_kind() == &TokenKind::LeftParen {
             return self.sqlite_total(&name);
+        }
+        if (text == "jsonb_group_array" || text == "jsonb_group_object")
+            && self.sqlite()
+            && self.peek_kind() == &TokenKind::LeftParen
+        {
+            let plain = Name {
+                text: text.replacen("jsonb", "json", 1),
+                position: name.position,
+            };
+            let expr = self.sqlite_json_aggregate(&plain)?;
+            return Ok(Expr {
+                position: expr.position,
+                kind: ExprKind::SqliteFunction {
+                    name: "sqlite_jsonb",
+                    arguments: vec![expr],
+                },
+            });
         }
         if (text == "json_group_array" || text == "json_group_object")
             && self.sqlite()
@@ -7009,6 +7043,17 @@ impl<'t> Parser<'t> {
         self.expect(&TokenKind::LeftParen)?;
         let expr = self.expression()?;
         self.expect_word("as")?;
+        if self.sqlite() {
+            let name = self.sqlite_cast_function()?;
+            self.expect(&TokenKind::RightParen)?;
+            return Ok(Expr {
+                kind: ExprKind::SqliteFunction {
+                    name,
+                    arguments: vec![expr],
+                },
+                position,
+            });
+        }
         if self.postgresql() && self.is_regclass_type() {
             self.expect(&TokenKind::RightParen)?;
             return Ok(regclass_cast(expr, position));

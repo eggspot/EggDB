@@ -44,7 +44,88 @@ pragma_foreign_keys(arg text?, schema text?) set record(foreign_keys int8)
 pragma_auto_vacuum(arg text?, schema text?) set record(auto_vacuum int8)
 pragma_synchronous(arg text?, schema text?) set record(synchronous int8)
 pragma_cache_size(arg text?, schema text?) set record(cache_size int8)
+sqlite_schema() set record(type text, name text, tbl_name text, rootpage int8, sql text)
+sqlite_master() set record(type text, name text, tbl_name text, rootpage int8, sql text)
+sqlite_temp_schema() set record(type text, name text, tbl_name text, rootpage int8, sql text)
+sqlite_temp_master() set record(type text, name text, tbl_name text, rootpage int8, sql text)
+sqlite_sequence() set record(name text, seq int8)
 ";
+
+/// SQLite's own tables, read as functions without arguments.
+const CATALOG_TABLES: [&str; 5] = [
+    "sqlite_schema",
+    "sqlite_master",
+    "sqlite_temp_schema",
+    "sqlite_temp_master",
+    "sqlite_sequence",
+];
+
+pub(crate) fn is_catalog_table(name: &str) -> bool {
+    CATALOG_TABLES.contains(&name)
+}
+
+/// The rows of `sqlite_schema`: each table with its indexes, then the views and triggers.
+fn listed_objects(described: &crate::session::DescribedSchema) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    let mut root = 1;
+    let mut row = |kind: &str, name: &str, table: &str, has_root: bool, sql: Option<&String>| {
+        root += i64::from(has_root);
+        rows.push(vec![
+            text(kind),
+            text(name),
+            text(table),
+            Value::BigInt(if has_root { root } else { 0 }),
+            sql.map_or(Value::Null, |sql| text(sql.clone())),
+        ]);
+    };
+    for table in &described.tables {
+        let has_root = !crate::sqlite_virtual_tables::is_virtual(&table.sql);
+        row(
+            "table",
+            &table.name,
+            &table.name,
+            has_root,
+            Some(&table.sql),
+        );
+        for index in &table.indexes {
+            row("index", &index.name, &table.name, true, index.sql.as_ref());
+        }
+    }
+    if described.tables.iter().any(|table| table.autoincrement) {
+        let name = crate::session::SEQUENCE_TABLE;
+        let sql = crate::session::SEQUENCE_TABLE_SQL.to_owned();
+        row("table", name, name, true, Some(&sql));
+    }
+    for entry in &described.others {
+        row(
+            &entry.kind,
+            &entry.name,
+            &entry.table,
+            false,
+            entry.sql.as_ref(),
+        );
+    }
+    rows
+}
+
+fn catalog_rows(reader: &dyn KeyValueRead, name: &str) -> SqlResult<Vec<Vec<Value>>> {
+    let mut cache = TableCache::default();
+    if name.starts_with("sqlite_temp") {
+        let described = crate::session::described_temporary(reader, &mut cache)?;
+        return Ok(listed_objects(&described));
+    }
+    let described = described_schema(reader, &mut cache)?;
+    if name != "sqlite_sequence" {
+        return Ok(listed_objects(&described));
+    }
+    let mut rows = Vec::new();
+    for table in described.tables.iter().filter(|table| table.autoincrement) {
+        if let Some(largest) = crate::sqlite_values::largest_rowid(reader, &table.definition)? {
+            rows.push(vec![text(table.name.clone()), Value::BigInt(largest)]);
+        }
+    }
+    Ok(rows)
+}
 
 /// The pragmas whose rows come from the schema alone, so their argument may be a column of
 /// another table in the same `FROM`.
@@ -621,6 +702,10 @@ pub(crate) fn forget_kept() {
 
 /// Makes the rows a call of `function` answers, when they come from the schema.
 pub(crate) fn load(function: &str, values: &[Value], reader: &dyn KeyValueRead) -> SqlResult<()> {
+    if is_catalog_table(function) {
+        keep(function.to_owned(), catalog_rows(reader, function)?);
+        return Ok(());
+    }
     let Some(name) = function
         .strip_prefix("pragma_")
         .filter(|name| reads_the_schema(name))

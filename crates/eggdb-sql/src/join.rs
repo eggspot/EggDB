@@ -124,7 +124,11 @@ pub(crate) fn type_family(sql_type: SqlType) -> u8 {
             crate::types::DefinedKind::Base => 22,
         },
         SqlType::Dynamic(affinity) => match affinity.text_order() {
-            None => 21,
+            None => match affinity.plain() {
+                crate::type_affinity::TypeAffinity::Text => 25,
+                crate::type_affinity::TypeAffinity::Blob => 21,
+                _ => 26,
+            },
             Some(crate::collations::TextOrder::NoCase) => 23,
             Some(_) => 24,
         },

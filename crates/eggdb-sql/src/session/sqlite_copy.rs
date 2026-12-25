@@ -405,12 +405,16 @@ fn describe_table(
     } else {
         rowid_alias(&definition)
     };
+    let shown_name = crate::schemas::base_name(&table.name);
+    let shown_name = crate::sqlite_schema_text::written_table_name(&sql)
+        .filter(|written| written.eq_ignore_ascii_case(shown_name))
+        .unwrap_or_else(|| shown_name.to_owned());
     let primary_key_apart = !without_rowid && alias.is_none() && !definition.primary_key.is_empty();
     let mut indexes: Vec<DescribedIndex> = constraint_keys(&definition, primary_key_apart, &words)
         .into_iter()
         .enumerate()
         .map(|(number, key)| DescribedIndex {
-            name: format!("{CONSTRAINT_INDEX_PREFIX}{}_{}", table.name, number + 1),
+            name: format!("{CONSTRAINT_INDEX_PREFIX}{shown_name}_{}", number + 1),
             sql: None,
             key,
         })
@@ -432,7 +436,7 @@ fn describe_table(
     }
     let autoincrement = alias.is_some() && words.iter().any(|word| word.upper == "AUTOINCREMENT");
     Ok(DescribedTable {
-        name: table.name.clone(),
+        name: shown_name,
         sql,
         definition,
         alias,
@@ -484,6 +488,48 @@ pub(crate) fn described_schema(
                 trigger.text.clone()
             };
             other("trigger", trigger.name.clone(), listed.table.clone(), sql);
+        }
+    }
+    Ok(described)
+}
+
+/// What `sqlite_temp_schema` lists: the session's own tables, views and triggers.
+pub(crate) fn described_temporary(
+    reader: &dyn KeyValueRead,
+    cache: &mut TableCache,
+) -> SqlResult<DescribedSchema> {
+    let mut described = DescribedSchema::default();
+    for table in read_tables(reader)? {
+        if crate::temporary::is_temporary_name(&table.name) {
+            described
+                .tables
+                .push(describe_table(reader, cache, &table)?);
+        }
+    }
+    let mut other = |kind: &str, name: String, table: String, sql: String| {
+        described.others.push(SchemaEntry {
+            kind: kind.to_owned(),
+            name,
+            table,
+            root_page: 0,
+            sql: Some(sql),
+        });
+    };
+    for view in crate::views::every_view(reader)? {
+        if crate::temporary::is_temporary_name(&view.name) {
+            let name = crate::schemas::base_name(&view.name).to_owned();
+            let sql = super::sqlite::view_text(&view);
+            other("view", name.clone(), name, sql);
+        }
+    }
+    for listed in crate::triggers::every_trigger(reader)? {
+        if !crate::temporary::is_temporary_name(&listed.table) {
+            continue;
+        }
+        let table = crate::schemas::base_name(&listed.table).to_owned();
+        for trigger in &listed.triggers {
+            let sql = crate::sqlite_schema_text::stored_trigger_text(&trigger.text);
+            other("trigger", trigger.name.clone(), table.clone(), sql);
         }
     }
     Ok(described)

@@ -969,7 +969,12 @@ pub(crate) fn static_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
         ExprKind::Function { name, arguments } => function_type(name, arguments, scope)
             .or_else(|| catalog_function_type(name, arguments, scope)),
         ExprKind::OracleFunction { name, arguments } => oracle_function_type(name, arguments),
-        ExprKind::SqliteFunction { .. } => None,
+        ExprKind::SqliteFunction { name, .. } => match *name {
+            "sqlite_cast_integer" => Some(SqlType::BigInt),
+            "sqlite_cast_real" => Some(SqlType::Double),
+            "sqlite_cast_text" => Some(SqlType::Text),
+            _ => None,
+        },
         ExprKind::SqlServerFunction {
             function,
             arguments,

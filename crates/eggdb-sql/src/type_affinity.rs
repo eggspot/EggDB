@@ -216,9 +216,144 @@ pub(crate) fn number_of_text(text: &str) -> Option<Value> {
         .map(Value::Double)
 }
 
+/// The part of a text that starts it and is a number, `0` when it starts with none.
+fn leading_number(text: &str, whole_only: bool) -> Value {
+    let text = text.trim_start();
+    let bytes = text.as_bytes();
+    let digits = |from: usize| {
+        bytes
+            .iter()
+            .skip(from)
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let sign = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let whole = digits(sign);
+    let mut end = sign + whole;
+    if !whole_only {
+        let mut decimals = 0;
+        if bytes.get(end) == Some(&b'.') {
+            decimals = digits(end + 1);
+            if whole + decimals > 0 {
+                end += 1 + decimals;
+            }
+        }
+        if whole + decimals > 0 && matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+            let exponent = digits(end + 1 + sign);
+            if exponent > 0 {
+                end += 1 + sign + exponent;
+            }
+        }
+    }
+    let written = &text[..end];
+    if whole_only && whole > 0 {
+        let beyond = if written.starts_with('-') {
+            i64::MIN
+        } else {
+            i64::MAX
+        };
+        return Value::BigInt(written.parse().unwrap_or(beyond));
+    }
+    number_of_text(written).unwrap_or(Value::BigInt(0))
+}
+
+fn bytes_as_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// `CAST` as SQLite does it: any value becomes one of the class asked for, text by the number
+/// it starts with. `name` is the function a cast is written as inside the engine.
+pub(crate) fn cast_to(name: &str, value: &Value) -> Value {
+    let value = crate::types::storage_class_value(crate::collations::without_order(value.clone()));
+    if value.is_null() {
+        return Value::Null;
+    }
+    let text = |value: &Value| match value {
+        Value::Bytea(bytes) => bytes_as_text(bytes),
+        Value::Double(number) => crate::sqlite_functions::real_text(*number).unwrap_or_default(),
+        other => other.to_text().unwrap_or_default(),
+    };
+    match (name, value) {
+        ("sqlite_cast_text", value) => Value::Text(text(&value)),
+        ("sqlite_cast_blob", Value::Bytea(bytes)) => Value::Bytea(bytes),
+        ("sqlite_cast_blob", value) => Value::Bytea(text(&value).into_bytes()),
+        ("sqlite_cast_integer", Value::Double(number)) => Value::BigInt(number as i64),
+        ("sqlite_cast_integer", Value::BigInt(number)) => Value::BigInt(number),
+        ("sqlite_cast_integer", value) => leading_number(&text(&value), true),
+        ("sqlite_cast_real", Value::BigInt(number)) => Value::Double(number as f64),
+        ("sqlite_cast_real", Value::Double(number)) => Value::Double(number),
+        ("sqlite_cast_real", value) => match leading_number(&text(&value), false) {
+            Value::BigInt(number) => Value::Double(number as f64),
+            other => other,
+        },
+        (_, value @ (Value::BigInt(_) | Value::Double(_))) => value,
+        (_, value) => whole_when_exact(leading_number(&text(&value), false)),
+    }
+}
+
+/// The affinity a cast gives, by the function it is written as.
+pub(crate) fn affinity_of_cast(name: &str) -> Option<TypeAffinity> {
+    Some(match name {
+        "sqlite_cast_integer" => TypeAffinity::Integer,
+        "sqlite_cast_real" => TypeAffinity::Real,
+        "sqlite_cast_numeric" => TypeAffinity::Numeric,
+        "sqlite_cast_text" => TypeAffinity::Text,
+        "sqlite_cast_blob" => TypeAffinity::Blob,
+        _ => return None,
+    })
+}
+
+fn is_number(affinity: Option<TypeAffinity>) -> bool {
+    matches!(
+        affinity,
+        Some(TypeAffinity::Integer | TypeAffinity::Real | TypeAffinity::Numeric)
+    )
+}
+
+/// The two sides of a comparison as SQLite compares them: beside a side with a number's
+/// affinity, text that is a number counts as that number, and beside a side with `TEXT`
+/// affinity a value of no affinity counts as its text.
+pub(crate) fn compared(
+    left: (Value, Option<TypeAffinity>),
+    right: (Value, Option<TypeAffinity>),
+) -> (Value, Value) {
+    let plain = |affinity: Option<TypeAffinity>| {
+        affinity
+            .map(TypeAffinity::plain)
+            .filter(|affinity| *affinity != TypeAffinity::Blob)
+    };
+    let (left, left_affinity) = (left.0, plain(left.1));
+    let (right, right_affinity) = (right.0, plain(right.1));
+    let numbered = |value: Value| match crate::collations::collated_of(&value) {
+        Some(collated) => number_of_text(&collated.text).unwrap_or(value),
+        None => match &value {
+            Value::Text(text) => number_of_text(text).unwrap_or(value),
+            _ => value,
+        },
+    };
+    let (left_text, right_text) = (
+        left_affinity == Some(TypeAffinity::Text),
+        right_affinity == Some(TypeAffinity::Text),
+    );
+    if is_number(left_affinity) && !is_number(right_affinity) {
+        return (left, numbered(right));
+    }
+    if is_number(right_affinity) && !is_number(left_affinity) {
+        return (numbered(left), right);
+    }
+    if left_text && right_affinity.is_none() {
+        return (left, as_text(crate::types::storage_class_value(right)));
+    }
+    if right_text && left_affinity.is_none() {
+        return (as_text(crate::types::storage_class_value(left)), right);
+    }
+    (left, right)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{TypeAffinity, number_of_text};
+    use super::{TypeAffinity, cast_to, compared, number_of_text};
     use crate::collations::TextOrder;
     use crate::types::Value;
 
@@ -313,6 +448,77 @@ mod tests {
         assert_eq!(
             affinity.stored(Value::Bytea(vec![0])),
             Value::Bytea(vec![0])
+        );
+    }
+
+    #[test]
+    fn a_cast_never_fails_and_reads_the_number_a_text_starts_with() {
+        assert_eq!(
+            cast_to("sqlite_cast_integer", &text("12.9abc")),
+            Value::BigInt(12)
+        );
+        assert_eq!(
+            cast_to("sqlite_cast_integer", &text("abc")),
+            Value::BigInt(0)
+        );
+        assert_eq!(
+            cast_to("sqlite_cast_integer", &Value::Double(-1.9)),
+            Value::BigInt(-1)
+        );
+        let large = cast_to("sqlite_cast_integer", &text("99999999999999999999"));
+        assert_eq!(large, Value::BigInt(i64::MAX));
+        assert_eq!(
+            cast_to("sqlite_cast_real", &text(" 1.5e2x")),
+            Value::Double(150.0)
+        );
+        assert_eq!(
+            cast_to("sqlite_cast_numeric", &text("3.0")),
+            Value::BigInt(3)
+        );
+        assert_eq!(
+            cast_to("sqlite_cast_numeric", &Value::Double(3.0)),
+            Value::Double(3.0)
+        );
+        assert_eq!(
+            cast_to("sqlite_cast_text", &Value::Double(1.0)),
+            text("1.0")
+        );
+        assert_eq!(
+            cast_to("sqlite_cast_blob", &Value::BigInt(7)),
+            Value::Bytea(vec![b'7'])
+        );
+        assert_eq!(cast_to("sqlite_cast_text", &Value::Null), Value::Null);
+    }
+
+    #[test]
+    fn sides_of_a_comparison_take_each_others_affinity() {
+        let whole = Some(TypeAffinity::Integer);
+        let letters = Some(TypeAffinity::Text);
+        let five = || (Value::BigInt(5), None);
+        assert_eq!(
+            compared((text("5"), letters), five()),
+            (text("5"), text("5"))
+        );
+        assert_eq!(
+            compared((Value::BigInt(5), whole), (text("5"), None)).1,
+            Value::BigInt(5)
+        );
+        assert_eq!(
+            compared((Value::BigInt(5), whole), (text("x"), None)).1,
+            text("x")
+        );
+        assert_eq!(
+            compared((text("7"), letters), (Value::BigInt(7), whole)).0,
+            Value::BigInt(7)
+        );
+        assert_eq!(
+            compared((text("5"), None), five()),
+            (text("5"), Value::BigInt(5))
+        );
+        let blob = Some(TypeAffinity::Blob);
+        assert_eq!(
+            compared((text("5"), blob), five()),
+            (text("5"), Value::BigInt(5))
         );
     }
 

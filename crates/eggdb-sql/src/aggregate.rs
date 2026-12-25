@@ -654,7 +654,9 @@ fn check_argument_type(function: AggregateFunction, sql_type: SqlType) -> SqlRes
             undefined_aggregate(function, &format!("double precision ORDER BY {}", name())),
         ),
         AggregateFunction::PercentileCont
-            if !sql_type.is_numeric() && !matches!(sql_type, SqlType::Interval { .. }) =>
+            if !sql_type.is_numeric()
+                && !sql_type.is_dynamic()
+                && !matches!(sql_type, SqlType::Interval { .. }) =>
         {
             Err(undefined_aggregate(
                 function,

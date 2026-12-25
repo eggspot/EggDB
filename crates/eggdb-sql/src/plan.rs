@@ -247,6 +247,15 @@ fn constant(expr: &Expr, column: &Column) -> Option<Value> {
     if !key_lookup_matches_comparison(column.sql_type) {
         return None;
     }
+    if crate::constraints::current_dialect() == crate::Dialect::Sqlite
+        && let SqlType::Dynamic(affinity) = column.sql_type
+    {
+        let value = (evaluator.eval(expr, None).ok()?, None);
+        let nothing = (Value::Null, Some(affinity));
+        let compared = crate::type_affinity::compared(nothing, value).1;
+        let compared = crate::types::storage_class_value(compared);
+        return (!compared.is_null()).then_some(compared);
+    }
     let original = evaluator.eval(expr, Some(column.sql_type)).ok()?;
     if !column.sql_type.is_dynamic() && !same_family(&original, column.sql_type) {
         return None;

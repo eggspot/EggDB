@@ -8,6 +8,7 @@ mod foreign_tables;
 mod rowversion;
 mod system_versioning;
 pub(crate) use rowversion::{FIRST_ROWVERSION, ROWVERSION_SEQUENCE};
+mod attached_files;
 mod backup;
 pub(crate) mod distributed;
 mod dynamic_policies;
@@ -59,6 +60,8 @@ pub use sqlserver::{BatchStep, NamedParameter, ParameterDeclaration, StoredProce
 pub(crate) use oracle::create_text as oracle_create_text;
 pub(crate) use oracle::identifier as oracle_identifier;
 
+use attached_files::AttachedFile;
+use sqlite::KnownNames;
 pub(crate) use sqlite::create_text as sqlite_create_text;
 pub(crate) use sqlite::{
     index_text as sqlite_index_text, kept_create_text, sqlite_type_name,
@@ -66,7 +69,7 @@ pub(crate) use sqlite::{
 };
 pub(crate) use sqlite_copy::{
     DescribedIndex, DescribedKey, DescribedSchema, DescribedTable, SEQUENCE_TABLE,
-    SEQUENCE_TABLE_SQL, described_schema, sequence_rows, sqlite_value,
+    SEQUENCE_TABLE_SQL, described_schema, described_temporary, sequence_rows, sqlite_value,
 };
 
 use crate::ast::{
@@ -522,7 +525,10 @@ fn double_quoted_key_part(part: &str) -> String {
 }
 
 fn rolls_back_transaction_on_conflict(statement: &Statement, error: &SqlError) -> bool {
+    let is_settled =
+        crate::sqlite_conflicts::is_settled_as(crate::ast::ConflictResolution::Rollback);
     let rolls_back = match statement {
+        Statement::Insert(_) | Statement::Update(_) if is_settled => true,
         Statement::Insert(insert) => insert.rollback_on_conflict,
         Statement::Update(update) => {
             update.conflict_resolution == crate::ast::ConflictResolution::Rollback
@@ -611,6 +617,8 @@ pub struct Session<'s> {
     keeps_identity_values: bool,
     statement_start: usize,
     shown_statement: Option<String>,
+    written_statement: Option<String>,
+    sqlite_names: std::collections::HashMap<String, KnownNames>,
     global_temporary_tables: Vec<String>,
     ddl_command_text: Option<String>,
     explain_plan_displays: bool,
@@ -644,6 +652,7 @@ pub struct Session<'s> {
     advisory_locks: Arc<crate::advisory_locks::AdvisoryLocks>,
     carried_locks: Vec<Arc<crate::advisory_locks::AdvisoryLocks>>,
     attached: Vec<String>,
+    attached_files: Vec<AttachedFile>,
     notifications: crate::notifications::Notifications,
     deallocated: Vec<Option<String>>,
     sql_prepared: prepared::SqlPreparedStatements,
@@ -711,6 +720,8 @@ impl<'s> Session<'s> {
             keeps_identity_values: false,
             statement_start: 0,
             shown_statement: None,
+            written_statement: None,
+            sqlite_names: std::collections::HashMap::new(),
             global_temporary_tables: Vec::new(),
             ddl_command_text: None,
             explain_plan_displays: false,
@@ -744,6 +755,7 @@ impl<'s> Session<'s> {
             advisory_locks: Arc::new(crate::advisory_locks::AdvisoryLocks::new(store.store_id())),
             carried_locks: Vec::new(),
             attached: Vec::new(),
+            attached_files: Vec::new(),
             temporary: crate::temporary::TemporaryObjects::default(),
             portals: crate::portals::Portals::default(),
             notifications: crate::notifications::Notifications::default(),
@@ -1499,7 +1511,7 @@ impl<'s> Session<'s> {
             crate::activity::rolled_back();
             return Err(error);
         }
-        if let Err(error) = writer.commit() {
+        if let Err(error) = self.commit_with_attached(writer) {
             self.temporary.rollback();
             self.notifications.rollback();
             crate::activity::rolled_back();
@@ -1763,16 +1775,6 @@ impl<'s> Session<'s> {
         let _describing = crate::materialized_views::describing();
         crate::current_row::forget_cursors(&mut statement);
         let columns = match &mut statement {
-            Statement::Select(select)
-                if self.sqlite()
-                    && select
-                        .from
-                        .as_ref()
-                        .is_some_and(|from| crate::parser::is_schema_table(&from.first)) =>
-            {
-                self.select_schema(select, true)
-                    .map(|result| result.columns)
-            }
             Statement::Select(select) => self
                 .read(|reader, tables| {
                     binding.select(reader, tables, select)?;
@@ -1829,6 +1831,13 @@ impl<'s> Session<'s> {
             } else {
                 columns
             }
+        });
+        let columns = columns.map(|columns| match columns {
+            Some(mut columns) if self.sqlite() => {
+                self.name_sqlite_columns(text, &mut columns);
+                Some(columns)
+            }
+            columns => columns,
         });
         match columns {
             Ok(columns) => Ok(StatementDescription {
@@ -2682,6 +2691,12 @@ impl<'s> Session<'s> {
                     .get(self.statement_start..end)
                     .map(|shown| shown.trim().trim_end_matches(';').trim_end().to_owned());
             }
+            self.written_statement = self.sqlite().then(|| {
+                let end = tokens.get(resume.0).map_or(text.len(), |token| token.start);
+                text.get(self.statement_start..end)
+                    .unwrap_or_default()
+                    .to_owned()
+            });
             self.ddl_command_text = (self.sqlserver()
                 && (crate::event_triggers::ddl_tag(&statement).is_some()
                     || crate::sqlserver_ddl_triggers::security_tag(&statement, "").is_some()))
@@ -3780,6 +3795,7 @@ impl<'s> Session<'s> {
             })?;
         }
         self.failed_statement_was_undone = false;
+        crate::sqlite_conflicts::forget_settled();
         self.keeps_failed_statement_changes = match statement {
             Statement::Insert(insert) => insert.keeps_changes_on_conflict,
             Statement::Update(update) => {
@@ -3806,6 +3822,11 @@ impl<'s> Session<'s> {
             return Ok(planned);
         }
         if self.sqlite() {
+            self.check_index_choice()?;
+            self.note_attached_change(statement);
+            if let Some(result) = self.run_on_sequence_table(statement)? {
+                return Ok(result);
+            }
             if let Some(result) = self.run_on_native_table(statement)? {
                 return Ok(result);
             }
@@ -4045,15 +4066,6 @@ impl<'s> Session<'s> {
             Statement::Pragma(pragma) => self.run_pragma(pragma),
             Statement::VacuumInto(vacuum) => self.vacuum_into(vacuum),
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, binding),
-            Statement::Select(select)
-                if self.sqlite()
-                    && select
-                        .from
-                        .as_ref()
-                        .is_some_and(|from| crate::parser::is_schema_table(&from.first)) =>
-            {
-                self.select_schema(select, false)
-            }
             Statement::Listen(channel) => {
                 self.notifications.listen(&channel.text);
                 Ok(QueryResult::command("LISTEN"))
@@ -5366,11 +5378,15 @@ impl<'s> Session<'s> {
         };
         let keeps_failed_changes = std::mem::take(&mut self.keeps_failed_statement_changes);
         self.failed_statement_was_undone = false;
+        let keeps_changes = move || {
+            keeps_failed_changes
+                || crate::sqlite_conflicts::is_settled_as(crate::ast::ConflictResolution::Fail)
+        };
         let undoes = |result: &SqlResult<QueryResult>| {
             rolls_back_statements
-                && result.as_ref().is_err_and(|error| {
-                    !(keeps_failed_changes && conflict_resolution_applies(error))
-                })
+                && result
+                    .as_ref()
+                    .is_err_and(|error| !(keeps_changes() && conflict_resolution_applies(error)))
         };
         let transaction = std::sync::Arc::clone(&self.settings.transaction);
         let remote_mark = transaction.remotes().mark();
@@ -5517,9 +5533,9 @@ impl<'s> Session<'s> {
                 );
                 if !keep_open
                     && !implicit
-                    && outcome.as_ref().is_err_and(|error| {
-                        keeps_failed_changes && conflict_resolution_applies(error)
-                    })
+                    && outcome
+                        .as_ref()
+                        .is_err_and(|error| keeps_changes() && conflict_resolution_applies(error))
                 {
                     return self.commit_statement(writer).and(outcome);
                 }
@@ -5647,7 +5663,7 @@ impl<'s> Session<'s> {
             self.temporary.rollback();
             return Err(error);
         }
-        if let Err(error) = writer.commit() {
+        if let Err(error) = self.commit_with_attached(writer) {
             self.temporary.rollback();
             return Err(error);
         }
@@ -5799,11 +5815,15 @@ impl<'s> Session<'s> {
             )
             .at(alias.position));
         }
+        let mut database = None;
         let statements = if crate::attached::is_memory(path) {
             Vec::new()
         } else {
             match crate::attached::read(path, &name) {
-                Some(Ok(statements)) => statements,
+                Some(Ok(attached)) => {
+                    database = Some(attached.database);
+                    attached.statements
+                }
                 Some(Err(reason)) => {
                     return Err(SqlError::new(
                         SqlState::IO_ERROR,
@@ -5858,6 +5878,9 @@ impl<'s> Session<'s> {
                 return Err(error);
             }
         }
+        if let Some(database) = database {
+            self.keep_attached_file(&name, database);
+        }
         Ok(QueryResult::command("ATTACH"))
     }
 
@@ -5898,6 +5921,7 @@ impl<'s> Session<'s> {
             Ok(QueryResult::command("DETACH"))
         })?;
         self.attached.remove(position);
+        self.attached_files.retain(|file| file.alias != name);
         Ok(QueryResult::command("DETACH"))
     }
 
@@ -6004,6 +6028,9 @@ impl<'s> Session<'s> {
     }
 
     fn rollback(&mut self) -> SqlResult<QueryResult> {
+        for file in &mut self.attached_files {
+            file.is_changed = false;
+        }
         self.writer_snapshot = None;
         crate::large_objects::close_all();
         self.notifications.rollback();

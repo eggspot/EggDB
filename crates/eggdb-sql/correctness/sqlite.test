@@ -176,7 +176,6 @@ rows
 INSERT INTO affinity (i) VALUES ('abc')
 ----
 INSERT 0 1
-... differs
 
 ok
 CREATE TABLE untyped (a, b)
@@ -437,7 +436,7 @@ rows
 SELECT sqlite_version()
 ----
 sqlite_version()
-3.46.0
+3.51.0
 SELECT 1
 
 rows
