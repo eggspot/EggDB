@@ -4,10 +4,13 @@ use crate::ast::VacuumInto;
 use crate::encoding::TableDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
-use crate::schema::{IndexSchema, TableSchema, read_tables};
+use crate::schema::{TableSchema, read_tables};
 use crate::store::KeyValueRead;
 use crate::types::Value;
-use eggdb_sqlite_format::{KeyOrder, SqliteObject, SqliteRow, SqliteValue};
+use eggdb_sqlite_format::{
+    KeyCollation, KeyOrder, SchemaEntry, SqliteObject, SqliteRow, SqliteValue,
+};
+use std::sync::Arc;
 
 const CONSTRAINT_INDEX_PREFIX: &str = "sqlite_autoindex_";
 
@@ -20,14 +23,6 @@ enum ConstraintKind {
 struct Word {
     upper: String,
     depth: usize,
-}
-
-fn not_written_yet(what: &str, position: usize) -> SqlError {
-    SqlError::new(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        format!("VACUUM INTO does not write {what} yet"),
-    )
-    .at(position)
 }
 
 fn closing_quote(chars: &[char], open: usize) -> usize {
@@ -97,18 +92,6 @@ fn without_rowid(words: &[Word]) -> bool {
     })
 }
 
-fn non_binary_collation(words: &[Word]) -> bool {
-    words
-        .windows(2)
-        .any(|pair| pair[0].upper == "COLLATE" && pair[1].upper != "BINARY")
-}
-
-fn has_top_level_where(words: &[Word]) -> bool {
-    words
-        .iter()
-        .any(|word| word.depth == 0 && word.upper == "WHERE")
-}
-
 fn constraint_order(words: &[Word]) -> Vec<ConstraintKind> {
     words
         .iter()
@@ -144,7 +127,7 @@ fn integer_of(value: &Value) -> Option<i64> {
     }
 }
 
-fn sqlite_value(value: &Value) -> SqliteValue {
+pub(crate) fn sqlite_value(value: &Value) -> SqliteValue {
     match value {
         Value::Null => SqliteValue::Null,
         Value::Boolean(flag) => SqliteValue::Integer(i64::from(*flag)),
@@ -171,153 +154,245 @@ fn sqlite_value(value: &Value) -> SqliteValue {
     }
 }
 
-struct TableCopy<'t> {
-    definition: &'t TableDefinition,
-    rows: Vec<Vec<Value>>,
-    rowids: Vec<i64>,
-    alias: Option<usize>,
-    without_rowid: bool,
+/// Which key of its table an index of an SQLite file keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DescribedKey {
+    /// The primary key, which EggDB keeps the rows under.
+    PrimaryKey,
+    /// The index at this place of the table's definition.
+    Index(usize),
 }
 
-impl TableCopy<'_> {
-    fn without_rowid_entries(&self, columns: &[usize]) -> Vec<Vec<SqliteValue>> {
-        let key = &self.definition.primary_key;
-        self.rows
-            .iter()
-            .map(|values| {
-                columns
-                    .iter()
-                    .chain(key.iter().filter(|column| !columns.contains(column)))
-                    .map(|column| values.get(*column).map_or(SqliteValue::Null, sqlite_value))
-                    .collect()
-            })
-            .collect()
-    }
+/// An index as an SQLite file lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DescribedIndex {
+    pub(crate) name: String,
+    pub(crate) sql: Option<String>,
+    pub(crate) key: DescribedKey,
+}
 
-    fn index_entries(&self, columns: &[usize]) -> Vec<Vec<SqliteValue>> {
-        if self.without_rowid {
-            self.without_rowid_entries(columns)
-        } else {
-            self.entries(columns)
+/// A table as an SQLite file lists it, and how its rows become records.
+#[derive(Debug, Clone)]
+pub(crate) struct DescribedTable {
+    pub(crate) name: String,
+    pub(crate) sql: String,
+    pub(crate) definition: Arc<TableDefinition>,
+    /// The `INTEGER PRIMARY KEY` column, whose value is the rowid.
+    pub(crate) alias: Option<usize>,
+    pub(crate) without_rowid: bool,
+    pub(crate) autoincrement: bool,
+    pub(crate) indexes: Vec<DescribedIndex>,
+}
+
+/// Everything of a database an SQLite file holds.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DescribedSchema {
+    pub(crate) tables: Vec<DescribedTable>,
+    /// The views and triggers, whose root page is 0.
+    pub(crate) others: Vec<SchemaEntry>,
+}
+
+impl DescribedTable {
+    /// The rowid of a row, when the row itself or its key tells it; `None` for a table whose
+    /// rows are kept under another key.
+    pub(crate) fn rowid(&self, row_key: &[u8], row: &[Value]) -> Option<i64> {
+        if let Some(alias) = self.alias {
+            return row.get(alias).and_then(integer_of);
         }
+        if !self.definition.primary_key.is_empty() {
+            return None;
+        }
+        let prefix = crate::encoding::rows_prefix(self.definition.id).len();
+        let id: [u8; 8] = row_key.get(prefix..)?.try_into().ok()?;
+        Some(u64::from_be_bytes(id) as i64)
     }
 
-    fn column(&self, name: &str, position: usize) -> SqlResult<usize> {
+    fn is_virtual(&self, column: usize) -> bool {
         self.definition
-            .columns
-            .iter()
-            .position(|column| column.name == name)
-            .ok_or_else(|| not_written_yet("indexes on expressions", position))
-    }
-
-    fn columns_of(&self, index: &IndexSchema, position: usize) -> SqlResult<Vec<usize>> {
-        index
-            .columns
-            .iter()
-            .map(|name| self.column(name, position))
-            .collect()
-    }
-
-    fn key_value(&self, values: &[Value], column: usize, rowid: i64) -> SqliteValue {
-        if Some(column) == self.alias {
-            return SqliteValue::Integer(rowid);
-        }
-        values.get(column).map_or(SqliteValue::Null, sqlite_value)
-    }
-
-    fn entries(&self, columns: &[usize]) -> Vec<Vec<SqliteValue>> {
-        self.rows
-            .iter()
-            .zip(&self.rowids)
-            .map(|(values, rowid)| {
-                let mut entry: Vec<SqliteValue> = columns
-                    .iter()
-                    .map(|column| self.key_value(values, *column, *rowid))
-                    .collect();
-                entry.push(SqliteValue::Integer(*rowid));
-                entry
-            })
-            .collect()
-    }
-
-    fn records(&self) -> SqlResult<Vec<SqliteRow>> {
-        let virtual_columns: Vec<usize> = self
-            .definition
             .generated
             .iter()
-            .filter(|generated| !generated.stored)
-            .map(|generated| generated.column)
-            .collect();
-        Ok(self
-            .rows
-            .iter()
-            .zip(&self.rowids)
-            .map(|(values, rowid)| SqliteRow {
-                rowid: *rowid,
-                values: (0..self.definition.columns.len())
-                    .filter(|column| !virtual_columns.contains(column))
-                    .map(|column| {
-                        if Some(column) == self.alias {
-                            SqliteValue::Null
-                        } else {
-                            values.get(column).map_or(SqliteValue::Null, sqlite_value)
-                        }
-                    })
-                    .collect(),
+            .any(|generated| generated.column == column && !generated.stored)
+    }
+
+    /// The row as the file's record: the primary key's columns first in a `WITHOUT ROWID`
+    /// table, NULL for the rowid's column, and no virtual columns.
+    pub(crate) fn record(&self, row: &[Value]) -> Vec<SqliteValue> {
+        let key: &[usize] = if self.without_rowid {
+            &self.definition.primary_key
+        } else {
+            &[]
+        };
+        key.iter()
+            .copied()
+            .chain((0..self.definition.columns.len()).filter(|column| !key.contains(column)))
+            .filter(|column| !self.is_virtual(*column))
+            .map(|column| {
+                if Some(column) == self.alias {
+                    SqliteValue::Null
+                } else {
+                    row.get(column).map_or(SqliteValue::Null, sqlite_value)
+                }
             })
-            .collect())
+            .collect()
+    }
+
+    /// The columns a `WITHOUT ROWID` table's index keeps after its own to name the row.
+    fn key_columns_after(&self, key: &DescribedKey) -> Vec<usize> {
+        let own: &[usize] = match key {
+            DescribedKey::PrimaryKey => return Vec::new(),
+            DescribedKey::Index(at) => self
+                .definition
+                .indexes
+                .get(*at)
+                .map_or(&[], |index| &index.columns),
+        };
+        self.definition
+            .primary_key
+            .iter()
+            .copied()
+            .filter(|column| !own.contains(column))
+            .collect()
+    }
+
+    /// The index's entry for a row; `None` when a partial index leaves the row out.
+    pub(crate) fn entry(
+        &self,
+        reader: &dyn KeyValueRead,
+        key: &DescribedKey,
+        row: &[Value],
+        rowid: i64,
+    ) -> SqlResult<Option<Vec<SqliteValue>>> {
+        let of_column = |column: usize| {
+            if Some(column) == self.alias {
+                SqliteValue::Integer(rowid)
+            } else {
+                row.get(column).map_or(SqliteValue::Null, sqlite_value)
+            }
+        };
+        let mut entry: Vec<SqliteValue> = match key {
+            DescribedKey::PrimaryKey => self
+                .definition
+                .primary_key
+                .iter()
+                .copied()
+                .map(of_column)
+                .collect(),
+            DescribedKey::Index(at) => {
+                let Some(index) = self.definition.indexes.get(*at) else {
+                    return Ok(None);
+                };
+                let Some(values) = index.key_values(reader, &self.definition, row)? else {
+                    return Ok(None);
+                };
+                (0..values.len())
+                    .map(|position| sqlite_value(values.at(position)))
+                    .collect()
+            }
+        };
+        if self.without_rowid {
+            entry.extend(self.key_columns_after(key).into_iter().map(of_column));
+        } else {
+            entry.push(SqliteValue::Integer(rowid));
+        }
+        Ok(Some(entry))
+    }
+
+    fn column_order(&self, column: usize) -> KeyOrder {
+        KeyOrder {
+            descending: false,
+            collation: self
+                .definition
+                .columns
+                .get(column)
+                .and_then(|column| column.sql_type.text_order())
+                .map_or(KeyCollation::Binary, collation_of),
+        }
+    }
+
+    /// How the entries of an index sort, the values that name the row included.
+    pub(crate) fn orders(&self, key: &DescribedKey) -> Vec<KeyOrder> {
+        let mut orders: Vec<KeyOrder> = match key {
+            DescribedKey::PrimaryKey => self
+                .definition
+                .primary_key
+                .iter()
+                .map(|column| self.column_order(*column))
+                .collect(),
+            DescribedKey::Index(at) => {
+                self.definition
+                    .indexes
+                    .get(*at)
+                    .map_or_else(Vec::new, |index| {
+                        index
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .map(|(position, column)| {
+                                let own = index
+                                    .collation_at(position)
+                                    .map(|own| collation_of(own.order));
+                                KeyOrder {
+                                    descending: index.sort_options.is_descending(position),
+                                    collation: match (own, index.expression_at(position)) {
+                                        (Some(own), _) => own,
+                                        (None, Some(_)) => KeyCollation::Binary,
+                                        (None, None) => self.column_order(*column).collation,
+                                    },
+                                }
+                            })
+                            .collect()
+                    })
+            }
+        };
+        if self.without_rowid {
+            let after = self.key_columns_after(key);
+            orders.extend(after.into_iter().map(|column| self.column_order(column)));
+        }
+        orders
+    }
+}
+
+fn collation_of(order: crate::collations::TextOrder) -> KeyCollation {
+    match order {
+        crate::collations::TextOrder::NoCase => KeyCollation::NoCase,
+        crate::collations::TextOrder::Rtrim => KeyCollation::Rtrim,
+        _ => KeyCollation::Binary,
     }
 }
 
 fn constraint_keys(
-    copy: &TableCopy<'_>,
-    table: &TableSchema,
+    definition: &TableDefinition,
+    primary_key_apart: bool,
     words: &[Word],
-    position: usize,
-) -> SqlResult<Vec<Vec<usize>>> {
-    let primary_key = (!copy.without_rowid
-        && copy.alias.is_none()
-        && !copy.definition.primary_key.is_empty())
-        .then(|| copy.definition.primary_key.clone());
-    let mut uniques = table
+) -> Vec<DescribedKey> {
+    let mut primary_key = primary_key_apart.then_some(DescribedKey::PrimaryKey);
+    let mut uniques = definition
         .indexes
         .iter()
-        .filter(|index| index.name.starts_with(CONSTRAINT_INDEX_PREFIX));
+        .enumerate()
+        .filter(|(_, index)| index.name.starts_with(CONSTRAINT_INDEX_PREFIX))
+        .map(|(at, _)| DescribedKey::Index(at));
     let mut keys = Vec::new();
-    let mut primary_key_placed = primary_key.is_none();
     for kind in constraint_order(words) {
         match kind {
-            ConstraintKind::PrimaryKey => {
-                if let (false, Some(key)) = (primary_key_placed, &primary_key) {
-                    keys.push(key.clone());
-                    primary_key_placed = true;
-                }
-            }
-            ConstraintKind::Unique => {
-                if let Some(index) = uniques.next() {
-                    keys.push(copy.columns_of(index, position)?);
-                }
-            }
+            ConstraintKind::PrimaryKey => keys.extend(primary_key.take()),
+            ConstraintKind::Unique => keys.extend(uniques.next()),
         }
     }
-    if let (false, Some(key)) = (primary_key_placed, primary_key) {
+    if let Some(key) = primary_key {
         keys.insert(0, key);
     }
-    for index in uniques {
-        keys.push(copy.columns_of(index, position)?);
-    }
-    Ok(keys)
+    keys.extend(uniques);
+    keys
 }
 
-fn table_objects(
+fn describe_table(
     reader: &dyn KeyValueRead,
     cache: &mut TableCache,
     table: &TableSchema,
-    position: usize,
-    objects: &mut Vec<SqliteObject>,
-) -> SqlResult<()> {
-    let text = kept_create_text(reader, table)?;
-    let words = words_of(&text);
+) -> SqlResult<DescribedTable> {
+    let sql = kept_create_text(reader, table)?;
+    let words = words_of(&sql);
     let without_rowid = without_rowid(&words);
     let definition = cache.table(reader, &table.name)?.ok_or_else(|| {
         SqlError::new(
@@ -325,134 +400,77 @@ fn table_objects(
             format!("table \"{}\" vanished while it was copied", table.name),
         )
     })?;
-    if without_rowid && definition.generated.iter().any(|generated| !generated.stored) {
-        return Err(not_written_yet(
-            "WITHOUT ROWID tables with virtual generated columns",
-            position,
-        ));
-    }
     let alias = if without_rowid {
         None
     } else {
         rowid_alias(&definition)
     };
-    let rows: Vec<Vec<Value>> = crate::execute::every_row(reader, &definition)?
+    let primary_key_apart = !without_rowid && alias.is_none() && !definition.primary_key.is_empty();
+    let mut indexes: Vec<DescribedIndex> = constraint_keys(&definition, primary_key_apart, &words)
         .into_iter()
-        .map(|(_, values)| values)
-        .collect();
-    let mut rowids = Vec::with_capacity(rows.len());
-    let mut counted = 0i64;
-    for values in &rows {
-        let rowid = match alias {
-            Some(column) => values.get(column).and_then(integer_of).ok_or_else(|| {
-                SqlError::new(
-                    SqlState::INTERNAL_ERROR,
-                    format!("a row of \"{}\" has no integer row id", table.name),
-                )
-            })?,
-            None => {
-                counted += 1;
-                counted
-            }
-        };
-        rowids.push(rowid);
-    }
-    let copy = TableCopy {
-        definition: &definition,
-        rows,
-        rowids,
-        alias,
-        without_rowid,
-    };
-    if without_rowid {
-        objects.push(SqliteObject::WithoutRowidTable {
-            name: table.name.clone(),
-            sql: text.clone(),
-            rows: copy
-                .records()?
-                .into_iter()
-                .map(|row| row.values)
-                .collect(),
-            primary_key: definition.primary_key.clone(),
-            orders: Vec::new(),
-        });
-    } else {
-        objects.push(SqliteObject::Table {
-            name: table.name.clone(),
-            sql: text.clone(),
-            rows: copy.records()?,
-        });
-    }
-    let keys = constraint_keys(&copy, table, &words, position)?;
-    let explicit: Vec<&IndexSchema> = table
-        .indexes
-        .iter()
-        .filter(|index| !index.name.starts_with(CONSTRAINT_INDEX_PREFIX))
-        .collect();
-    if (!keys.is_empty() || !explicit.is_empty()) && non_binary_collation(&words) {
-        return Err(not_written_yet(
-            "indexes of a table with NOCASE or RTRIM columns",
-            position,
-        ));
-    }
-    for (number, key) in keys.iter().enumerate() {
-        objects.push(SqliteObject::Index {
+        .enumerate()
+        .map(|(number, key)| DescribedIndex {
             name: format!("{CONSTRAINT_INDEX_PREFIX}{}_{}", table.name, number + 1),
-            table: table.name.clone(),
             sql: None,
-            entries: copy.index_entries(key),
-            orders: Vec::new(),
-        });
-    }
-    for index in explicit {
-        let Some(sql) = kept_index_text(reader, table, index)? else {
+            key,
+        })
+        .collect();
+    for (at, index) in definition.indexes.iter().enumerate() {
+        if index.name.starts_with(CONSTRAINT_INDEX_PREFIX) || !index.inverted.is_empty() {
+            continue;
+        }
+        let Some(shown) = table.indexes.iter().find(|shown| shown.name == index.name) else {
             continue;
         };
-        let index_words = words_of(&sql);
-        if has_top_level_where(&index_words) {
-            return Err(not_written_yet("partial indexes", position));
+        if let Some(sql) = kept_index_text(reader, table, shown)? {
+            indexes.push(DescribedIndex {
+                name: index.name.clone(),
+                sql: Some(sql),
+                key: DescribedKey::Index(at),
+            });
         }
-        if non_binary_collation(&index_words) {
-            return Err(not_written_yet("indexes with a NOCASE or RTRIM key", position));
-        }
-        let columns = copy.columns_of(index, position)?;
-        objects.push(SqliteObject::Index {
-            name: index.name.clone(),
-            table: table.name.clone(),
-            sql: Some(sql),
-            entries: copy.index_entries(&columns),
-            orders: index
-                .orders
-                .iter()
-                .map(|order| KeyOrder {
-                    descending: order.descending,
-                })
-                .collect(),
-        });
     }
-    Ok(())
+    let autoincrement = alias.is_some() && words.iter().any(|word| word.upper == "AUTOINCREMENT");
+    Ok(DescribedTable {
+        name: table.name.clone(),
+        sql,
+        definition,
+        alias,
+        without_rowid,
+        autoincrement,
+        indexes,
+    })
 }
 
-fn sqlite_objects(
+/// What of the database `reader` sees an SQLite file holds: the tables of the default schema
+/// with their indexes, the views and the triggers.
+pub(crate) fn described_schema(
     reader: &dyn KeyValueRead,
     cache: &mut TableCache,
-    position: usize,
-) -> SqlResult<Vec<SqliteObject>> {
-    let mut objects = Vec::new();
+) -> SqlResult<DescribedSchema> {
+    let mut described = DescribedSchema::default();
     for table in read_tables(reader)? {
         if table.schema != crate::schemas::DEFAULT_SCHEMA
             || crate::temporary::is_temporary_name(&table.name)
         {
             continue;
         }
-        table_objects(reader, cache, &table, position, &mut objects)?;
+        described
+            .tables
+            .push(describe_table(reader, cache, &table)?);
     }
+    let mut other = |kind: &str, name: String, table: String, sql: String| {
+        described.others.push(SchemaEntry {
+            kind: kind.to_owned(),
+            name,
+            table,
+            root_page: 0,
+            sql: Some(sql),
+        });
+    };
     for view in listed_views(reader)? {
         if let Some(sql) = view.text {
-            objects.push(SqliteObject::View {
-                name: view.name,
-                sql,
-            });
+            other("view", view.name.clone(), view.name, sql);
         }
     }
     for listed in crate::triggers::every_trigger(reader)? {
@@ -462,20 +480,135 @@ fn sqlite_objects(
             } else {
                 trigger.text.clone()
             };
-            objects.push(SqliteObject::Trigger {
-                name: trigger.name.clone(),
-                table: listed.table.clone(),
-                sql,
-            });
+            other("trigger", trigger.name.clone(), listed.table.clone(), sql);
         }
     }
+    Ok(described)
+}
+
+fn table_objects(
+    reader: &dyn KeyValueRead,
+    table: &DescribedTable,
+    objects: &mut Vec<SqliteObject>,
+) -> SqlResult<()> {
+    let stored = crate::execute::every_row(reader, &table.definition)?;
+    let mut rows = Vec::with_capacity(stored.len());
+    let mut counted = 0i64;
+    for (key, row) in stored {
+        counted += 1;
+        rows.push((table.rowid(&key, &row).unwrap_or(counted), row));
+    }
+    if table.without_rowid {
+        objects.push(SqliteObject::WithoutRowidTable {
+            name: table.name.clone(),
+            sql: table.sql.clone(),
+            rows: rows.iter().map(|(_, row)| table.record(row)).collect(),
+            primary_key: (0..table.definition.primary_key.len()).collect(),
+            orders: table.orders(&DescribedKey::PrimaryKey),
+        });
+    } else {
+        objects.push(SqliteObject::Table {
+            name: table.name.clone(),
+            sql: table.sql.clone(),
+            rows: rows
+                .iter()
+                .map(|(rowid, row)| SqliteRow {
+                    rowid: *rowid,
+                    values: table.record(row),
+                })
+                .collect(),
+        });
+    }
+    for index in &table.indexes {
+        let mut entries = Vec::with_capacity(rows.len());
+        for (rowid, row) in &rows {
+            entries.extend(table.entry(reader, &index.key, row, *rowid)?);
+        }
+        objects.push(SqliteObject::Index {
+            name: index.name.clone(),
+            table: table.name.clone(),
+            sql: index.sql.clone(),
+            entries,
+            orders: table.orders(&index.key),
+        });
+    }
+    Ok(())
+}
+
+fn sqlite_objects(
+    reader: &dyn KeyValueRead,
+    cache: &mut TableCache,
+) -> SqlResult<Vec<SqliteObject>> {
+    let described = described_schema(reader, cache)?;
+    let mut objects = Vec::new();
+    for table in &described.tables {
+        table_objects(reader, table, &mut objects)?;
+    }
+    if described.tables.iter().any(|table| table.autoincrement) {
+        objects.push(SqliteObject::Table {
+            name: SEQUENCE_TABLE.to_owned(),
+            sql: SEQUENCE_TABLE_SQL.to_owned(),
+            rows: sequence_rows(reader, &described.tables)?,
+        });
+    }
+    objects.extend(described.others.into_iter().map(|entry| {
+        let sql = entry.sql.unwrap_or_default();
+        if entry.kind == "view" {
+            SqliteObject::View {
+                name: entry.name,
+                sql,
+            }
+        } else {
+            SqliteObject::Trigger {
+                name: entry.name,
+                table: entry.table,
+                sql,
+            }
+        }
+    }));
     Ok(objects)
+}
+
+/// The table SQLite keeps the largest rowid of each `AUTOINCREMENT` table in.
+pub(crate) const SEQUENCE_TABLE: &str = "sqlite_sequence";
+pub(crate) const SEQUENCE_TABLE_SQL: &str = "CREATE TABLE sqlite_sequence(name,seq)";
+
+/// The rows of `sqlite_sequence`: each `AUTOINCREMENT` table that has had rows, with the
+/// largest rowid it ever gave.
+pub(crate) fn sequence_rows(
+    reader: &dyn KeyValueRead,
+    tables: &[DescribedTable],
+) -> SqlResult<Vec<SqliteRow>> {
+    let mut rows = Vec::new();
+    for table in tables.iter().filter(|table| table.autoincrement) {
+        let Some(largest) = crate::sqlite_values::largest_rowid(reader, &table.definition)? else {
+            continue;
+        };
+        rows.push(SqliteRow {
+            rowid: rows.len() as i64 + 1,
+            values: vec![
+                SqliteValue::Text(table.name.clone()),
+                SqliteValue::Integer(largest),
+            ],
+        });
+    }
+    Ok(rows)
 }
 
 impl Session<'_> {
     fn sqlite_bytes(&mut self, position: usize) -> SqlResult<Vec<u8>> {
-        let objects = self.read(|reader, cache| sqlite_objects(reader, cache, position))?;
-        eggdb_sqlite_format::write_database(&objects).map_err(|error| {
+        let (objects, header) = self.read(|reader, cache| {
+            Ok((
+                sqlite_objects(reader, cache)?,
+                crate::sqlite_values::header_values(reader)?,
+            ))
+        })?;
+        let shape = eggdb_sqlite_format::FileShape {
+            user_version: header.user_version,
+            application_id: header.application_id,
+            ..eggdb_sqlite_format::FileShape::default()
+        };
+        eggdb_sqlite_format::write_database_as(&objects, shape).map_err(|error| {
             SqlError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, error.to_string()).at(position)
         })
     }

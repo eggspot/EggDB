@@ -1997,6 +1997,8 @@ pub(crate) enum GeneratedTable {
     Variable(String),
     Sequence(String),
     SystemColumns(String),
+    /// The one row of an SQLite table with this rowid, with its system columns.
+    SystemColumnsAt(String, i64),
 }
 
 #[derive(Debug, Clone, PartialEq)]

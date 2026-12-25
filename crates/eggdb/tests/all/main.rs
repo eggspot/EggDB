@@ -29,6 +29,7 @@ mod serve;
 mod serve_databases;
 mod shell_blocks;
 mod sql;
+mod sqlite_files;
 mod statement_statistics;
 mod subscriptions;
 mod transactions;

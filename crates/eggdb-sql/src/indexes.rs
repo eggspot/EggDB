@@ -37,6 +37,9 @@ pub(crate) fn column_types<'a>(
     (0..kept)
         .map(move |position| {
             let labelled = index.own_orders.get(position).is_some_and(Option::is_some);
+            if let Some(sql_type) = index.collation_at(position).and_then(sqlite_order_type) {
+                return sql_type;
+            }
             if inverted || labelled || index.collations.get(position).is_some_and(Option::is_some) {
                 SqlType::Bytea
             } else {
@@ -44,6 +47,14 @@ pub(crate) fn column_types<'a>(
             }
         })
         .chain(exclusion)
+}
+
+/// The type an index part kept by one of SQLite's collations is encoded as: any storage class,
+/// with its text in the collation's order. `None` for a linguistic collation.
+pub(crate) fn sqlite_order_type(collation: crate::collations::Collation) -> Option<SqlType> {
+    (collation.order != crate::collations::TextOrder::Linguistic).then(|| {
+        SqlType::Dynamic(crate::type_affinity::TypeAffinity::Blob.ordered_by(collation.order))
+    })
 }
 
 fn part_type(table: &TableDefinition, index: &IndexDefinition, position: usize) -> SqlType {
@@ -59,6 +70,9 @@ fn push_column_key(
     position: usize,
     value: &Value,
 ) {
+    if let Some(sql_type) = index.collation_at(position).and_then(sqlite_order_type) {
+        return encode_column_key(key, value, sql_type);
+    }
     match (index.collation_at(position), value) {
         (Some(_), Value::Null) => encode_column_key(key, value, SqlType::Bytea),
         (Some(collation), value) => {

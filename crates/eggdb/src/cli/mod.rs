@@ -9,7 +9,6 @@ mod output;
 mod progress;
 mod render;
 mod reports;
-mod sqlite_import;
 mod ui;
 
 use args::{CommandName, Format, Invocation};

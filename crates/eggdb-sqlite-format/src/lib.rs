@@ -6,8 +6,11 @@
 //! a hang. Text in UTF-8, UTF-16LE and UTF-16BE databases is decoded, and `WITHOUT ROWID`
 //! tables, whose rows live in index b-trees, are read through [`SqliteFile::without_rowid_rows`].
 //! [`write_database`] writes a whole new file: table and index b-trees, records and
-//! overflow pages; editing a file in place, with its rollback journal or write-ahead log, is not
-//! part of this crate yet.
+//! overflow pages. [`SqliteDatabase`] edits a file in place beside SQLite's own connections to
+//! it: it takes the same locks, commits through the same rollback journal or write-ahead log
+//! and its `-shm` index, and keeps the free list and the auto-vacuum pointers right. It also
+//! checks a file's structure, tells how its pages are used, and [`recover_rows`] reads what a
+//! damaged file still holds.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -38,6 +41,10 @@ pub enum SqliteFormatError {
     Unsupported(String),
     /// The file breaks the format.
     Damaged(String),
+    /// Another program holds a lock on the file that this needs.
+    Busy,
+    /// The file was opened read-only, or no write transaction is open.
+    ReadOnly,
 }
 
 impl fmt::Display for SqliteFormatError {
@@ -47,6 +54,8 @@ impl fmt::Display for SqliteFormatError {
             Self::NotSqlite => formatter.write_str("the file is not an SQLite database"),
             Self::Unsupported(what) => write!(formatter, "{what} is not read yet"),
             Self::Damaged(problem) => write!(formatter, "the SQLite file is damaged: {problem}"),
+            Self::Busy => formatter.write_str("database is locked"),
+            Self::ReadOnly => formatter.write_str("attempt to write a readonly database"),
         }
     }
 }
@@ -187,28 +196,31 @@ fn wal_checksum(words: &[u8], big_endian: bool, mut sums: (u32, u32)) -> (u32, u
     sums
 }
 
-fn read_wal(bytes: &[u8], page_size: usize) -> Result<HashMap<u32, Vec<u8>>> {
+type LoggedPages = (HashMap<u32, Vec<u8>>, Option<u32>);
+
+fn read_wal(bytes: &[u8], page_size: usize) -> Result<LoggedPages> {
     let mut pages = HashMap::new();
+    let mut page_count = None;
     if bytes.len() < WAL_HEADER_BYTES {
-        return Ok(pages);
+        return Ok((pages, None));
     }
     let magic = u32_at(bytes, 0)?;
     let big_endian = match magic {
         WAL_MAGIC_BIG => true,
         WAL_MAGIC_LITTLE => false,
-        _ => return Ok(pages),
+        _ => return Ok((pages, None)),
     };
     let wal_page_size = match u32_at(bytes, 8)? {
         1 => 65_536,
         size => size as usize,
     };
     if wal_page_size != page_size {
-        return Ok(pages);
+        return Ok((pages, None));
     }
     let salts = (u32_at(bytes, 16)?, u32_at(bytes, 20)?);
     let mut sums = wal_checksum(&bytes[..24], big_endian, (0, 0));
     if sums != (u32_at(bytes, 24)?, u32_at(bytes, 28)?) {
-        return Ok(pages);
+        return Ok((pages, None));
     }
     let frame_bytes = WAL_FRAME_HEADER_BYTES + page_size;
     let mut pending: Vec<(u32, &[u8])> = Vec::new();
@@ -229,14 +241,16 @@ fn read_wal(bytes: &[u8], page_size: usize) -> Result<HashMap<u32, Vec<u8>>> {
             break;
         }
         pending.push((page_number, page));
-        if u32_at(header, 4)? != 0 {
+        let committed = u32_at(header, 4)?;
+        if committed != 0 {
+            page_count = Some(committed);
             for (number, page) in pending.drain(..) {
                 pages.insert(number, page.to_vec());
             }
         }
         at += frame_bytes;
     }
-    Ok(pages)
+    Ok((pages, page_count))
 }
 
 impl SqliteFile {
@@ -299,9 +313,9 @@ impl SqliteFile {
         } else {
             pages_in_file
         };
-        let wal_pages = read_wal(wal, page_size)?;
-        if let Some(&highest) = wal_pages.keys().max() {
-            page_count = page_count.max(highest);
+        let (wal_pages, wal_page_count) = read_wal(wal, page_size)?;
+        if let Some(size) = wal_page_count {
+            page_count = size;
         }
         let held_bytes = bytes
             .len()
@@ -364,7 +378,9 @@ impl SqliteFile {
             || primary_key.iter().any(|at| *at >= columns)
             || (1..primary_key.len()).any(|at| primary_key[..at].contains(&primary_key[at]))
         {
-            return Err(damaged("a WITHOUT ROWID table's primary key does not fit its columns"));
+            return Err(damaged(
+                "a WITHOUT ROWID table's primary key does not fit its columns",
+            ));
         }
         let rest: Vec<usize> = (0..columns)
             .filter(|at| !primary_key.contains(at))
@@ -465,21 +481,7 @@ impl SqliteFile {
     pub fn schema(&self) -> Result<Vec<SchemaEntry>> {
         let mut entries = Vec::new();
         for row in self.rows(1)? {
-            let text = |index: usize| match row.values.get(index) {
-                Some(SqliteValue::Text(text)) => Some(text.clone()),
-                _ => None,
-            };
-            let root_page = match row.values.get(3) {
-                Some(SqliteValue::Integer(page)) => u32::try_from(*page).unwrap_or(0),
-                _ => 0,
-            };
-            entries.push(SchemaEntry {
-                kind: text(0).unwrap_or_default(),
-                name: text(1).unwrap_or_default(),
-                table: text(2).unwrap_or_default(),
-                root_page,
-                sql: text(4),
-            });
+            entries.push(create::schema_entry(&row.values));
         }
         Ok(entries)
     }
@@ -636,8 +638,7 @@ fn record(payload: &[u8], encoding: TextEncoding) -> Result<Vec<SqliteValue>> {
     let mut body = header_bytes;
     let mut values = Vec::with_capacity(types.len());
     for serial in types {
-        let (value, width) =
-            value_of(serial, payload.get(body..).unwrap_or_default(), encoding)?;
+        let (value, width) = value_of(serial, payload.get(body..).unwrap_or_default(), encoding)?;
         body += width;
         values.push(value);
     }
@@ -706,11 +707,28 @@ fn value_of(serial: u64, rest: &[u8], encoding: TextEncoding) -> Result<(SqliteV
     })
 }
 
+mod check;
+mod create;
 mod journal;
+mod locks;
+mod node;
+mod pager;
+mod pointers;
+mod rsync;
+mod tree;
+mod wal;
 mod writer;
 
-pub use journal::{change_counter, replace_database, roll_back_hot_journal};
-pub use writer::{KeyOrder, SqliteObject, compare_values, encode_record, write_database};
+pub use check::{CheckedTree, LostRow, PageUse, RecoveredRows, guess_page_size, recover_rows};
+pub use journal::change_counter;
+pub use pager::{AutoVacuum, FileVersion, JournalMode, OpenSettings, SqliteDatabase};
+pub use rsync::{CopySide, PageCopy, serve_page_copy, take_page_copy};
+pub use tree::TreeKind;
+pub use wal::{Checkpoint, CheckpointMode};
+pub use writer::{
+    FileShape, KeyCollation, KeyOrder, SqliteObject, compare_collated, compare_entries,
+    compare_values, encode_record, encode_record_in, write_database, write_database_as,
+};
 
 /// Whether an SQLite `CREATE TABLE` statement ends with the `WITHOUT ROWID` option.
 pub fn creates_without_rowid(sql: &str) -> bool {
@@ -727,6 +745,8 @@ pub fn creates_without_rowid(sql: &str) -> bool {
         .any(|pair| pair[0] == "without" && pair[1] == "rowid")
 }
 
+#[cfg(test)]
+mod edit_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

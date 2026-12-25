@@ -1,22 +1,58 @@
+use crate::locks::PENDING_BYTE;
+use crate::node::{Cell, Node, PageLayout, interior_key};
 use crate::{
     HEADER_BYTES, INDEX_INTERIOR, INDEX_LEAF, MAGIC, Result, SqliteFormatError, SqliteRow,
-    SqliteValue, TABLE_INTERIOR, TABLE_LEAF,
+    SqliteValue, TABLE_INTERIOR, TABLE_LEAF, TextEncoding,
 };
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
-const PAGE_BYTES: usize = 4096;
-const WRITTEN_BY_VERSION: u32 = 3_045_000;
-const LEAF_HEADER_BYTES: usize = 8;
-const INTERIOR_HEADER_BYTES: usize = 12;
-const CELL_POINTER_BYTES: usize = 2;
-const CHILD_POINTER_BYTES: usize = 4;
-const MOST_PAGES: usize = 1 << 28;
+pub(crate) const WRITTEN_BY_VERSION: u32 = 3_045_000;
+const MOST_FILE_BYTES: usize = 1 << 40;
+
+/// How a key column compares text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KeyCollation {
+    /// Byte by byte, in the file's encoding.
+    #[default]
+    Binary,
+    /// With the 26 ASCII letters folded.
+    NoCase,
+    /// Without the spaces at the end.
+    Rtrim,
+}
 
 /// How one key column of an index sorts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyOrder {
     /// Whether the column sorts from the largest value to the smallest (`DESC`).
     pub descending: bool,
+    /// How it compares text.
+    pub collation: KeyCollation,
+}
+
+/// The parts of a new file that its tables don't decide.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileShape {
+    /// The page size: a power of two from 512 to 65536.
+    pub page_size: usize,
+    /// How text is stored.
+    pub encoding: TextEncoding,
+    /// `PRAGMA user_version`.
+    pub user_version: i32,
+    /// `PRAGMA application_id`.
+    pub application_id: i32,
+}
+
+impl Default for FileShape {
+    fn default() -> Self {
+        Self {
+            page_size: 4096,
+            encoding: TextEncoding::Utf8,
+            user_version: 0,
+            application_id: 0,
+        }
+    }
 }
 
 /// One object of a new SQLite file, written in the order given, as `sqlite_schema` lists it.
@@ -76,10 +112,20 @@ pub enum SqliteObject {
 }
 
 /// The bytes of a new SQLite database file, version 3, holding `objects`: 4,096-byte pages,
-/// UTF-8 text, rollback journal mode, and no free pages. Index entries are sorted with SQLite's
-/// `BINARY` collation; the caller leaves out indexes that need another one.
+/// UTF-8 text, rollback journal mode, and no free pages.
+///
+/// # Errors
+/// Two rows share a key, or the file would be larger than 1 TiB.
 pub fn write_database(objects: &[SqliteObject]) -> Result<Vec<u8>> {
-    let mut pages = Pages::new();
+    write_database_as(objects, FileShape::default())
+}
+
+/// As [`write_database`], with the page size, text encoding and header values of `shape`.
+///
+/// # Errors
+/// As for [`write_database`], or the page size is not one SQLite has.
+pub fn write_database_as(objects: &[SqliteObject], shape: FileShape) -> Result<Vec<u8>> {
+    let mut pages = Pages::new(shape)?;
     let mut schema = Vec::with_capacity(objects.len());
     for object in objects {
         schema.push(match object {
@@ -104,7 +150,7 @@ pub fn write_database(objects: &[SqliteObject]) -> Result<Vec<u8>> {
                 primary_key,
                 orders,
             } => {
-                let entries = without_rowid_records(rows, primary_key)?;
+                let entries = without_rowid_records(rows, primary_key, shape.encoding)?;
                 let root = index_tree(&mut pages, &entries, orders)?;
                 schema_row("table", name, name, root, Some(sql))
             }
@@ -126,6 +172,7 @@ pub fn write_database(objects: &[SqliteObject]) -> Result<Vec<u8>> {
 fn without_rowid_records(
     rows: &[Vec<SqliteValue>],
     primary_key: &[usize],
+    encoding: TextEncoding,
 ) -> Result<Vec<Vec<SqliteValue>>> {
     let columns = rows.first().map_or(0, Vec::len);
     if primary_key.is_empty()
@@ -154,10 +201,10 @@ fn without_rowid_records(
     }
     let width = primary_key.len();
     let mut keys: Vec<&[SqliteValue]> = records.iter().map(|record| &record[..width]).collect();
-    keys.sort_by(|left, right| compare_entries(left, right, &[]));
+    keys.sort_by(|left, right| compare_entries(left, right, &[], encoding));
     if keys
         .windows(2)
-        .any(|pair| compare_entries(pair[0], pair[1], &[]) == Ordering::Equal)
+        .any(|pair| compare_entries(pair[0], pair[1], &[], encoding) == Ordering::Equal)
     {
         return Err(SqliteFormatError::Damaged(
             "two rows of a WITHOUT ROWID table share a primary key".to_owned(),
@@ -188,60 +235,94 @@ fn too_large() -> SqliteFormatError {
 
 struct Pages {
     pages: Vec<Vec<u8>>,
+    layout: PageLayout,
+    shape: FileShape,
 }
 
 impl Pages {
-    fn new() -> Self {
-        Self {
-            pages: vec![vec![0; PAGE_BYTES]],
+    fn new(shape: FileShape) -> Result<Self> {
+        if !(512..=65_536).contains(&shape.page_size) || !shape.page_size.is_power_of_two() {
+            return Err(SqliteFormatError::Unsupported(format!(
+                "a page size of {}",
+                shape.page_size
+            )));
         }
+        Ok(Self {
+            pages: vec![vec![0; shape.page_size]],
+            layout: PageLayout {
+                page_size: shape.page_size,
+                usable: shape.page_size,
+            },
+            shape,
+        })
     }
 
     fn allocate(&mut self) -> Result<u32> {
-        if self.pages.len() >= MOST_PAGES {
+        if self.pages.len() >= MOST_FILE_BYTES / self.layout.page_size {
             return Err(too_large());
         }
-        self.pages.push(vec![0; PAGE_BYTES]);
+        self.pages.push(vec![0; self.layout.page_size]);
+        if (self.pages.len() - 1) as u64 == PENDING_BYTE / self.layout.page_size as u64 {
+            self.pages.push(vec![0; self.layout.page_size]);
+        }
         u32::try_from(self.pages.len()).map_err(|_| too_large())
     }
 
-    fn set(&mut self, number: u32, bytes: Vec<u8>) -> Result<()> {
-        let slot = usize::try_from(number)
-            .ok()
-            .and_then(|number| number.checked_sub(1))
+    fn page(&mut self, number: u32) -> Result<&mut Vec<u8>> {
+        (number as usize)
+            .checked_sub(1)
             .and_then(|index| self.pages.get_mut(index))
-            .ok_or_else(too_large)?;
-        *slot = bytes;
-        Ok(())
+            .ok_or_else(too_large)
+    }
+
+    fn put(&mut self, number: u32, node: &Node) -> Result<()> {
+        let layout = self.layout;
+        node.encode(layout, number, self.page(number)?)
     }
 
     fn finish(mut self) -> Result<Vec<u8>> {
         let count = u32::try_from(self.pages.len()).map_err(|_| too_large())?;
-        let header = file_header(count)?;
+        let header = file_header(self.shape, count);
         self.pages[0][..HEADER_BYTES].copy_from_slice(&header);
         Ok(self.pages.concat())
     }
 }
 
-fn file_header(page_count: u32) -> Result<[u8; HEADER_BYTES]> {
+pub(crate) fn file_header(shape: FileShape, page_count: u32) -> [u8; HEADER_BYTES] {
     let mut header = [0u8; HEADER_BYTES];
     header[..16].copy_from_slice(MAGIC);
-    let page_bytes = u16::try_from(PAGE_BYTES).map_err(|_| too_large())?;
-    header[16..18].copy_from_slice(&page_bytes.to_be_bytes());
+    let page_size = u16::try_from(shape.page_size).unwrap_or(1);
+    header[16..18].copy_from_slice(&page_size.to_be_bytes());
     header[18] = 1;
     header[19] = 1;
     header[20] = 0;
     header[21] = 64;
     header[22] = 32;
     header[23] = 32;
-    header[24..28].copy_from_slice(&1u32.to_be_bytes());
-    header[28..32].copy_from_slice(&page_count.to_be_bytes());
-    header[40..44].copy_from_slice(&1u32.to_be_bytes());
-    header[44..48].copy_from_slice(&4u32.to_be_bytes());
-    header[56..60].copy_from_slice(&1u32.to_be_bytes());
-    header[92..96].copy_from_slice(&1u32.to_be_bytes());
-    header[96..100].copy_from_slice(&WRITTEN_BY_VERSION.to_be_bytes());
-    Ok(header)
+    let encoding: u32 = match shape.encoding {
+        TextEncoding::Utf8 => 1,
+        TextEncoding::Utf16Le => 2,
+        TextEncoding::Utf16Be => 3,
+    };
+    for (at, value) in [
+        (24, 1),
+        (28, page_count),
+        (40, 1),
+        (44, 4),
+        (56, encoding),
+        (60, shape.user_version as u32),
+        (68, shape.application_id as u32),
+        (92, 1),
+        (96, WRITTEN_BY_VERSION),
+    ] {
+        header[at..at + 4].copy_from_slice(&u32::to_be_bytes(value));
+    }
+    header
+}
+
+/// The one page of a new database without tables.
+pub(crate) fn empty_database(shape: FileShape) -> Result<Vec<u8>> {
+    write_database_as(&[], shape)
 }
 
 pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
@@ -267,7 +348,11 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) {
     }
     let last = groups.len() - 1;
     for (position, group) in groups.iter().rev().enumerate() {
-        out.push(if position < last { group | 0x80 } else { *group });
+        out.push(if position < last {
+            group | 0x80
+        } else {
+            *group
+        });
     }
 }
 
@@ -281,7 +366,19 @@ fn length(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-fn serial_of(value: &SqliteValue) -> (u64, Vec<u8>) {
+pub(crate) fn text_bytes(text: &str, encoding: TextEncoding) -> Cow<'_, [u8]> {
+    match encoding {
+        TextEncoding::Utf8 => Cow::Borrowed(text.as_bytes()),
+        TextEncoding::Utf16Le => {
+            Cow::Owned(text.encode_utf16().flat_map(u16::to_le_bytes).collect())
+        }
+        TextEncoding::Utf16Be => {
+            Cow::Owned(text.encode_utf16().flat_map(u16::to_be_bytes).collect())
+        }
+    }
+}
+
+fn serial_of(value: &SqliteValue, encoding: TextEncoding) -> (u64, Vec<u8>) {
     match value {
         SqliteValue::Null => (0, Vec::new()),
         SqliteValue::Integer(0) => (8, Vec::new()),
@@ -299,15 +396,29 @@ fn serial_of(value: &SqliteValue) -> (u64, Vec<u8>) {
         }
         SqliteValue::Real(number) if number.is_nan() => (0, Vec::new()),
         SqliteValue::Real(number) => (7, number.to_be_bytes().to_vec()),
-        SqliteValue::Text(text) => (13 + 2 * length(text.len()), text.as_bytes().to_vec()),
+        SqliteValue::Text(text) => {
+            let bytes = text_bytes(text, encoding).into_owned();
+            (13 + 2 * length(bytes.len()), bytes)
+        }
         SqliteValue::Blob(bytes) => (12 + 2 * length(bytes.len()), bytes.clone()),
     }
 }
 
 /// The record SQLite stores for `values`: its header of serial types, then the values' bodies.
 pub fn encode_record(values: &[SqliteValue]) -> Vec<u8> {
-    let serials: Vec<(u64, Vec<u8>)> = values.iter().map(serial_of).collect();
-    let types_bytes: usize = serials.iter().map(|(serial, _)| varint_bytes(*serial)).sum();
+    encode_record_in(values, TextEncoding::Utf8)
+}
+
+/// As [`encode_record`], for a file that stores text in `encoding`.
+pub fn encode_record_in(values: &[SqliteValue], encoding: TextEncoding) -> Vec<u8> {
+    let serials: Vec<(u64, Vec<u8>)> = values
+        .iter()
+        .map(|value| serial_of(value, encoding))
+        .collect();
+    let types_bytes: usize = serials
+        .iter()
+        .map(|(serial, _)| varint_bytes(*serial))
+        .sum();
     let mut header_bytes = types_bytes + 1;
     while types_bytes + varint_bytes(length(header_bytes)) != header_bytes {
         header_bytes = types_bytes + varint_bytes(length(header_bytes));
@@ -324,107 +435,37 @@ pub fn encode_record(values: &[SqliteValue]) -> Vec<u8> {
     record
 }
 
-fn table_max_local() -> usize {
-    PAGE_BYTES - 35
-}
-
-fn index_max_local() -> usize {
-    (PAGE_BYTES - 12) * 64 / 255 - 23
-}
-
-fn min_local() -> usize {
-    (PAGE_BYTES - 12) * 32 / 255 - 23
-}
-
-fn local_bytes(payload: usize, max_local: usize) -> usize {
-    if payload <= max_local {
-        return payload;
-    }
-    let kept = min_local() + (payload - min_local()) % (PAGE_BYTES - 4);
-    let local = if kept <= max_local { kept } else { min_local() };
-    local + CHILD_POINTER_BYTES
-}
-
-fn spilled(pages: &mut Pages, payload: &[u8], max_local: usize) -> Result<Vec<u8>> {
-    if payload.len() <= max_local {
-        return Ok(payload.to_vec());
-    }
-    let kept = min_local() + (payload.len() - min_local()) % (PAGE_BYTES - 4);
-    let local = if kept <= max_local { kept } else { min_local() };
+fn spilled(pages: &mut Pages, kind: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    let local = pages.layout.local_bytes(kind, payload.len());
     let mut out = payload[..local].to_vec();
-    let chunks: Vec<&[u8]> = payload[local..].chunks(PAGE_BYTES - 4).collect();
+    if local == payload.len() {
+        return Ok(out);
+    }
+    let chunks: Vec<&[u8]> = payload[local..].chunks(pages.layout.usable - 4).collect();
     let numbers = chunks
         .iter()
         .map(|_| pages.allocate())
         .collect::<Result<Vec<u32>>>()?;
     for (position, chunk) in chunks.iter().enumerate() {
         let next = numbers.get(position + 1).copied().unwrap_or(0);
-        let mut page = vec![0u8; PAGE_BYTES];
+        let page = pages.page(numbers[position])?;
         page[..4].copy_from_slice(&next.to_be_bytes());
         page[4..4 + chunk.len()].copy_from_slice(chunk);
-        pages.set(numbers[position], page)?;
     }
     out.extend_from_slice(&numbers[0].to_be_bytes());
     Ok(out)
 }
 
-struct Node {
-    kind: u8,
-    cells: Vec<Vec<u8>>,
-    right: Option<u32>,
-}
-
-impl Node {
-    fn image(&self, number: u32) -> Result<Vec<u8>> {
-        let start = if number == 1 { HEADER_BYTES } else { 0 };
-        let header_bytes = if self.right.is_some() {
-            INTERIOR_HEADER_BYTES
-        } else {
-            LEAF_HEADER_BYTES
-        };
-        let mut page = vec![0u8; PAGE_BYTES];
-        let mut content = PAGE_BYTES;
-        let mut pointer = start + header_bytes;
-        for cell in &self.cells {
-            content = content
-                .checked_sub(cell.len())
-                .filter(|content| *content >= pointer + CELL_POINTER_BYTES)
-                .ok_or_else(|| SqliteFormatError::Damaged("a page overflowed".to_owned()))?;
-            page[content..content + cell.len()].copy_from_slice(cell);
-            let offset = u16::try_from(content).map_err(|_| too_large())?;
-            page[pointer..pointer + CELL_POINTER_BYTES].copy_from_slice(&offset.to_be_bytes());
-            pointer += CELL_POINTER_BYTES;
-        }
-        page[start] = self.kind;
-        let count = u16::try_from(self.cells.len()).map_err(|_| too_large())?;
-        page[start + 3..start + 5].copy_from_slice(&count.to_be_bytes());
-        let content_start = if content == 65_536 {
-            0
-        } else {
-            u16::try_from(content).map_err(|_| too_large())?
-        };
-        page[start + 5..start + 7].copy_from_slice(&content_start.to_be_bytes());
-        if let Some(right) = self.right {
-            page[start + 8..start + 12].copy_from_slice(&right.to_be_bytes());
-        }
-        Ok(page)
-    }
-}
-
-fn reserve_for(root: Option<u32>) -> usize {
-    if root == Some(1) { HEADER_BYTES } else { 0 }
-}
-
 fn write_node(pages: &mut Pages, node: &Node) -> Result<u32> {
     let number = pages.allocate()?;
-    pages.set(number, node.image(number)?)?;
+    pages.put(number, node)?;
     Ok(number)
 }
 
 fn write_root(pages: &mut Pages, node: &Node, root: Option<u32>) -> Result<u32> {
     match root {
         Some(number) => {
-            pages.set(number, node.image(number)?)?;
+            pages.put(number, node)?;
             Ok(number)
         }
         None => write_node(pages, node),
@@ -438,30 +479,28 @@ fn table_tree(pages: &mut Pages, mut rows: Vec<SqliteRow>, root: Option<u32>) ->
             "two rows of a table share a rowid".to_owned(),
         ));
     }
-    let capacity = PAGE_BYTES - reserve_for(root);
+    let capacity = pages.layout.capacity(root.unwrap_or(2));
     let mut level: Vec<(Node, i64)> = Vec::new();
-    let mut cells: Vec<Vec<u8>> = Vec::new();
-    let mut used = LEAF_HEADER_BYTES;
+    let mut node = Node::empty_leaf(TABLE_LEAF);
+    let mut used = node.space();
     let mut last_rowid = 0i64;
     for row in &rows {
-        let payload = encode_record(&row.values);
-        let size = varint_bytes(length(payload.len()))
-            + varint_bytes(row.rowid as u64)
-            + local_bytes(payload.len(), table_max_local())
-            + CELL_POINTER_BYTES;
-        if used + size > capacity && !cells.is_empty() {
-            level.push((leaf(TABLE_LEAF, std::mem::take(&mut cells)), last_rowid));
-            used = LEAF_HEADER_BYTES;
+        let payload = encode_record_in(&row.values, pages.shape.encoding);
+        let mut body = Vec::new();
+        put_varint(&mut body, length(payload.len()));
+        put_varint(&mut body, row.rowid as u64);
+        body.extend_from_slice(&spilled(pages, TABLE_LEAF, &payload)?);
+        let cell = Cell { child: None, body };
+        if used + cell.space() > capacity && !node.cells.is_empty() {
+            let full = std::mem::replace(&mut node, Node::empty_leaf(TABLE_LEAF));
+            level.push((full, last_rowid));
+            used = node.space();
         }
-        let mut cell = Vec::with_capacity(size);
-        put_varint(&mut cell, length(payload.len()));
-        put_varint(&mut cell, row.rowid as u64);
-        cell.extend_from_slice(&spilled(pages, &payload, table_max_local())?);
-        cells.push(cell);
-        used += size;
+        used += cell.space();
+        node.cells.push(cell);
         last_rowid = row.rowid;
     }
-    level.push((leaf(TABLE_LEAF, cells), last_rowid));
+    level.push((node, last_rowid));
     loop {
         if level.len() == 1 {
             return write_root(pages, &level[0].0, root);
@@ -474,25 +513,26 @@ fn table_tree(pages: &mut Pages, mut rows: Vec<SqliteRow>, root: Option<u32>) ->
     }
 }
 
-fn leaf(kind: u8, cells: Vec<Vec<u8>>) -> Node {
-    Node {
-        kind,
-        cells,
+fn table_interior_level(children: &[(u32, i64)], capacity: usize) -> Vec<(Node, i64)> {
+    let cell_of = |(page, key): (u32, i64)| Cell {
+        child: Some(page),
+        body: interior_key(key),
+    };
+    let header = Node {
+        kind: TABLE_INTERIOR,
+        cells: Vec::new(),
         right: None,
     }
-}
-
-fn table_interior_level(children: &[(u32, i64)], capacity: usize) -> Vec<(Node, i64)> {
-    let cell_size = |key: i64| CHILD_POINTER_BYTES + varint_bytes(key as u64) + CELL_POINTER_BYTES;
+    .space();
     let mut groups: Vec<Vec<(u32, i64)>> = Vec::new();
     let mut group: Vec<(u32, i64)> = Vec::new();
-    let mut used = INTERIOR_HEADER_BYTES;
+    let mut used = header;
     for child in children {
         if let Some(previous) = group.last() {
-            let size = cell_size(previous.1);
+            let size = cell_of(*previous).space();
             if used + size > capacity {
                 groups.push(std::mem::take(&mut group));
-                used = INTERIOR_HEADER_BYTES;
+                used = header;
             } else {
                 used += size;
             }
@@ -510,14 +550,7 @@ fn table_interior_level(children: &[(u32, i64)], capacity: usize) -> Vec<(Node, 
         .into_iter()
         .filter_map(|group| {
             let (&(right, key), rest) = group.split_last()?;
-            let cells = rest
-                .iter()
-                .map(|(page, key)| {
-                    let mut cell = page.to_be_bytes().to_vec();
-                    put_varint(&mut cell, *key as u64);
-                    cell
-                })
-                .collect();
+            let cells = rest.iter().copied().map(cell_of).collect();
             Some((
                 Node {
                     kind: TABLE_INTERIOR,
@@ -542,7 +575,9 @@ fn class_rank(value: &SqliteValue) -> u8 {
 fn compare_numbers(left: &SqliteValue, right: &SqliteValue) -> Ordering {
     match (left, right) {
         (SqliteValue::Integer(left), SqliteValue::Integer(right)) => left.cmp(right),
-        (SqliteValue::Integer(left), SqliteValue::Real(right)) => compare_integer_real(*left, *right),
+        (SqliteValue::Integer(left), SqliteValue::Real(right)) => {
+            compare_integer_real(*left, *right)
+        }
         (SqliteValue::Real(left), SqliteValue::Integer(right)) => {
             compare_integer_real(*right, *left).reverse()
         }
@@ -579,13 +614,33 @@ fn compare_integer_real(integer: i64, real: f64) -> Ordering {
     }
 }
 
-/// How SQLite's `BINARY` collation orders two values of a record.
+/// How SQLite's `BINARY` collation orders two values of a record in a UTF-8 file.
 pub fn compare_values(left: &SqliteValue, right: &SqliteValue) -> Ordering {
+    compare_collated(left, right, KeyCollation::Binary, TextEncoding::Utf8)
+}
+
+/// How two values of a record order under `collation` in a file that stores text in `encoding`.
+pub fn compare_collated(
+    left: &SqliteValue,
+    right: &SqliteValue,
+    collation: KeyCollation,
+    encoding: TextEncoding,
+) -> Ordering {
     match class_rank(left).cmp(&class_rank(right)) {
         Ordering::Equal => match (left, right) {
-            (SqliteValue::Text(left), SqliteValue::Text(right)) => {
-                left.as_bytes().cmp(right.as_bytes())
-            }
+            (SqliteValue::Text(left), SqliteValue::Text(right)) => match collation {
+                KeyCollation::Binary => {
+                    text_bytes(left, encoding).cmp(&text_bytes(right, encoding))
+                }
+                KeyCollation::NoCase => left
+                    .bytes()
+                    .map(|byte| byte.to_ascii_lowercase())
+                    .cmp(right.bytes().map(|byte| byte.to_ascii_lowercase())),
+                KeyCollation::Rtrim => left
+                    .trim_end_matches(' ')
+                    .as_bytes()
+                    .cmp(right.trim_end_matches(' ').as_bytes()),
+            },
             (SqliteValue::Blob(left), SqliteValue::Blob(right)) => left.cmp(right),
             (SqliteValue::Null, SqliteValue::Null) => Ordering::Equal,
             _ => compare_numbers(left, right),
@@ -594,71 +649,69 @@ pub fn compare_values(left: &SqliteValue, right: &SqliteValue) -> Ordering {
     }
 }
 
-fn compare_entries(left: &[SqliteValue], right: &[SqliteValue], orders: &[KeyOrder]) -> Ordering {
+/// How two records order under `orders`; a missing one sorts ascending in `BINARY`.
+pub fn compare_entries(
+    left: &[SqliteValue],
+    right: &[SqliteValue],
+    orders: &[KeyOrder],
+    encoding: TextEncoding,
+) -> Ordering {
     for (position, (left, right)) in left.iter().zip(right).enumerate() {
-        let order = compare_values(left, right);
-        let order = if orders.get(position).is_some_and(|order| order.descending) {
-            order.reverse()
+        let order = orders.get(position).copied().unwrap_or_default();
+        let compared = compare_collated(left, right, order.collation, encoding);
+        let compared = if order.descending {
+            compared.reverse()
         } else {
-            order
+            compared
         };
-        if order != Ordering::Equal {
-            return order;
+        if compared != Ordering::Equal {
+            return compared;
         }
     }
     left.len().cmp(&right.len())
 }
 
-fn index_tree(
-    pages: &mut Pages,
-    entries: &[Vec<SqliteValue>],
-    orders: &[KeyOrder],
-) -> Result<u32> {
+fn index_tree(pages: &mut Pages, entries: &[Vec<SqliteValue>], orders: &[KeyOrder]) -> Result<u32> {
+    let encoding = pages.shape.encoding;
+    let capacity = pages.layout.usable;
     let mut sorted: Vec<&Vec<SqliteValue>> = entries.iter().collect();
-    sorted.sort_by(|left, right| compare_entries(left, right, orders));
-    let records: Vec<Vec<u8>> = sorted.iter().map(|entry| encode_record(entry)).collect();
-    let leaf_size = |record: &Vec<u8>| {
-        varint_bytes(length(record.len()))
-            + local_bytes(record.len(), index_max_local())
-            + CELL_POINTER_BYTES
-    };
-    let mut leaves: Vec<Vec<usize>> = Vec::new();
-    let mut dividers: Vec<usize> = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
-    let mut used = LEAF_HEADER_BYTES;
-    let mut position = 0;
-    while position < records.len() {
-        let size = leaf_size(&records[position]);
-        if used + size <= PAGE_BYTES || current.is_empty() {
-            current.push(position);
-            used += size;
-            position += 1;
-            continue;
-        }
-        if position + 1 < records.len() {
-            leaves.push(std::mem::take(&mut current));
-            dividers.push(position);
-            position += 1;
-        } else if let Some(divider) = current.pop() {
-            leaves.push(std::mem::take(&mut current));
-            dividers.push(divider);
-            current.push(position);
-            position += 1;
-        }
-        used = LEAF_HEADER_BYTES + current.iter().map(|at| leaf_size(&records[*at])).sum::<usize>();
+    sorted.sort_by(|left, right| compare_entries(left, right, orders, encoding));
+    let mut leaves: Vec<Node> = Vec::new();
+    let mut dividers: Vec<Cell> = Vec::new();
+    let mut node = Node::empty_leaf(INDEX_LEAF);
+    let mut used = node.space();
+    let mut cells = Vec::with_capacity(sorted.len());
+    for entry in sorted {
+        let record = encode_record_in(entry, encoding);
+        let mut body = Vec::new();
+        put_varint(&mut body, length(record.len()));
+        body.extend_from_slice(&spilled(pages, INDEX_LEAF, &record)?);
+        cells.push(Cell { child: None, body });
     }
-    leaves.push(current);
-    let mut level: Vec<Node> = Vec::with_capacity(leaves.len());
-    for members in leaves {
-        let mut cells = Vec::with_capacity(members.len());
-        for at in members {
-            let mut cell = Vec::new();
-            put_varint(&mut cell, length(records[at].len()));
-            cell.extend_from_slice(&spilled(pages, &records[at], index_max_local())?);
-            cells.push(cell);
+    let mut cells = cells.into_iter().peekable();
+    while let Some(cell) = cells.next() {
+        if used + cell.space() > capacity && !node.cells.is_empty() {
+            let divider = if cells.peek().is_some() {
+                None
+            } else {
+                node.cells.pop()
+            };
+            let full = std::mem::replace(&mut node, Node::empty_leaf(INDEX_LEAF));
+            leaves.push(full);
+            used = node.space();
+            match divider {
+                Some(divider) => dividers.push(divider),
+                None => {
+                    dividers.push(cell);
+                    continue;
+                }
+            }
         }
-        level.push(leaf(INDEX_LEAF, cells));
+        used += cell.space();
+        node.cells.push(cell);
     }
+    leaves.push(node);
+    let mut level = leaves;
     loop {
         if level.len() == 1 {
             return write_root(pages, &level[0], None);
@@ -667,74 +720,58 @@ fn index_tree(
         for node in &level {
             children.push(write_node(pages, node)?);
         }
-        let (groups, promoted) = index_interior_groups(&children, &dividers, &records);
-        level = Vec::with_capacity(groups.len());
-        for (members, separators) in groups {
-            let Some((&right, rest)) = members.split_last() else {
-                continue;
-            };
-            let mut cells = Vec::with_capacity(rest.len());
-            for (child, at) in rest.iter().zip(&separators) {
-                let mut cell = child.to_be_bytes().to_vec();
-                put_varint(&mut cell, length(records[*at].len()));
-                cell.extend_from_slice(&spilled(pages, &records[*at], index_max_local())?);
-                cells.push(cell);
-            }
-            level.push(Node {
-                kind: INDEX_INTERIOR,
-                cells,
-                right: Some(right),
-            });
-        }
-        dividers = promoted;
+        (level, dividers) = index_interior_level(children, dividers, capacity);
     }
 }
 
-type IndexGroup = (Vec<u32>, Vec<usize>);
-
-fn index_interior_groups(
-    children: &[u32],
-    dividers: &[usize],
-    records: &[Vec<u8>],
-) -> (Vec<IndexGroup>, Vec<usize>) {
-    let cell_size = |at: usize| {
-        CHILD_POINTER_BYTES
-            + varint_bytes(length(records[at].len()))
-            + local_bytes(records[at].len(), index_max_local())
-            + CELL_POINTER_BYTES
+fn index_interior_level(
+    children: Vec<u32>,
+    dividers: Vec<Cell>,
+    capacity: usize,
+) -> (Vec<Node>, Vec<Cell>) {
+    let empty = || Node {
+        kind: INDEX_INTERIOR,
+        cells: Vec::new(),
+        right: None,
     };
-    let mut groups: Vec<IndexGroup> = Vec::new();
-    let mut promoted: Vec<usize> = Vec::new();
-    let mut members: Vec<u32> = vec![children[0]];
-    let mut separators: Vec<usize> = Vec::new();
-    let mut used = INTERIOR_HEADER_BYTES;
-    for (index, &divider) in dividers.iter().enumerate() {
-        let next = children[index + 1];
-        let size = cell_size(divider);
-        if used + size <= PAGE_BYTES || separators.is_empty() {
-            separators.push(divider);
-            members.push(next);
-            used += size;
+    let mut nodes = Vec::new();
+    let mut promoted = Vec::new();
+    let mut node = empty();
+    let mut used = node.space();
+    let mut dividers = dividers.into_iter().peekable();
+    for child in children {
+        let Some(divider) = dividers.next() else {
+            node.right = Some(child);
+            break;
+        };
+        let cell = Cell {
+            child: Some(child),
+            body: divider.body,
+        };
+        if used + cell.space() <= capacity || node.cells.is_empty() {
+            used += cell.space();
+            node.cells.push(cell);
             continue;
         }
-        let last_child = index + 2 == children.len();
-        if last_child && separators.len() >= 2 {
-            let (Some(moved_child), Some(moved_separator)) = (members.pop(), separators.pop())
-            else {
-                continue;
-            };
-            groups.push((std::mem::take(&mut members), std::mem::take(&mut separators)));
-            promoted.push(moved_separator);
-            members = vec![moved_child, next];
-            separators = vec![divider];
-            used = INTERIOR_HEADER_BYTES + cell_size(divider);
-        } else {
-            groups.push((std::mem::take(&mut members), std::mem::take(&mut separators)));
-            promoted.push(divider);
-            members = vec![next];
-            used = INTERIOR_HEADER_BYTES;
+        if dividers.peek().is_some() {
+            node.right = Some(child);
+            nodes.push(std::mem::replace(&mut node, empty()));
+            promoted.push(Cell {
+                child: None,
+                body: cell.body,
+            });
+            used = node.space();
+        } else if let Some(last) = node.cells.pop() {
+            node.right = last.child;
+            nodes.push(std::mem::replace(&mut node, empty()));
+            promoted.push(Cell {
+                child: None,
+                body: last.body,
+            });
+            used = node.space() + cell.space();
+            node.cells.push(cell);
         }
     }
-    groups.push((members, separators));
-    (groups, promoted)
+    nodes.push(node);
+    (nodes, promoted)
 }

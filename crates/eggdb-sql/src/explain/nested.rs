@@ -62,6 +62,9 @@ fn generated_scan(generated: &GeneratedTable, label: &str) -> String {
         GeneratedTable::Sequence(name) | GeneratedTable::SystemColumns(name) => {
             super::scan_text("Seq Scan", crate::schemas::base_name(name), label)
         }
+        GeneratedTable::SystemColumnsAt(name, _) => {
+            super::scan_text("Tid Scan", crate::schemas::base_name(name), label)
+        }
         GeneratedTable::Expansion(_) => "ProjectSet".to_owned(),
     }
 }

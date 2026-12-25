@@ -762,15 +762,16 @@ The file name `:memory:` runs on a database in memory, as SQLite's does: `eggdb 
 starts empty, writes nothing to disk, and is gone when the command ends. Every command that
 opens a database takes it.
 
-A file in SQLite's format (`eggdb sql app.sqlite`) is read into a database in memory, with its
-tables, rows, indexes, views and triggers, and any committed pages still in its `-wal` file.
-The SQL then runs on that copy. When the command ends, the changes go back into the SQLite
-file the way SQLite writes in rollback journal mode: the old pages are kept in `<file>-journal`
-until the new ones are on disk, so a crash leaves either the old file or the new one, and
-SQLite programs see the change. A file that another program changed meanwhile, or whose `-wal`
-file still holds frames, is left as it was, with the reason on stderr; a journal left by a
-crash is rolled back before the file is read. `--read-only` writes nothing back. The file is
-written whole, in rollback journal mode with 4,096-byte pages. A statement EggDB refuses is
+A file in SQLite's format opens as it is (`eggdb sql app.sqlite`, `eggdb shell app.sqlite`,
+`eggdb serve app.sqlite`). EggDB reads its tables into memory, and every commit is written into the
+file's own b-trees, through the rollback journal or, for a file in WAL mode, the write-ahead log
+and its `-shm` index, with the same locks SQLite takes. SQLite programs can use the file at the same
+time: each side sees the other's commits, and a file another program is writing to answers
+`database is locked` after `--busy-timeout`. The file keeps its page size, its text encoding
+(UTF-8 or UTF-16), its `WITHOUT ROWID` tables, its free pages and its auto-vacuum mode, and a
+journal a crash left behind is rolled back first, as SQLite does. `--read-only` writes nothing.
+What an SQLite file cannot hold, such as a table in another schema or a key of the key-value
+commands, is refused and nothing is written. A statement of the file's schema that EggDB refuses is
 skipped with a note on stderr.
 
 `eggdb sql` runs SQL statements on the file: from `-c "<sql>"`, from a script file, or from

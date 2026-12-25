@@ -51,7 +51,9 @@ pub(crate) struct ServerFunction {
 /// The type PostgreSQL's catalogs call `word`; `None` for `any`.
 pub(crate) fn type_called(word: &str) -> Option<SqlType> {
     if let Some(element) = word.strip_prefix('_') {
-        return type_called(element).and_then(ArrayElement::of).map(SqlType::Array);
+        return type_called(element)
+            .and_then(ArrayElement::of)
+            .map(SqlType::Array);
     }
     Some(match word {
         "text" => SqlType::Text,
@@ -96,7 +98,8 @@ pub(crate) fn type_numbered(oid: u32) -> Option<SqlType> {
 
 /// Splits `name type, name type` into its pairs.
 pub(crate) fn pairs(list: &'static str) -> impl Iterator<Item = (&'static str, &'static str)> {
-    list.split(',').filter_map(|entry| entry.trim().split_once(' '))
+    list.split(',')
+        .filter_map(|entry| entry.trim().split_once(' '))
 }
 
 pub(crate) fn typed_columns(list: &'static str) -> Vec<(&'static str, SqlType)> {
@@ -133,7 +136,10 @@ fn declaration(line: &'static str) -> Option<ServerFunction> {
         Some(rest) => (true, rest),
         None => (false, result),
     };
-    let shape = match result.strip_prefix("record(").and_then(|list| list.strip_suffix(')')) {
+    let shape = match result
+        .strip_prefix("record(")
+        .and_then(|list| list.strip_suffix(')'))
+    {
         Some(list) => Shape::Record {
             columns: typed_columns(list),
             many,
@@ -141,7 +147,11 @@ fn declaration(line: &'static str) -> Option<ServerFunction> {
         None if result == "given" => Shape::Given,
         None => {
             let sql_type = type_called(result).unwrap_or(SqlType::Text);
-            if many { Shape::Set(sql_type) } else { Shape::Scalar(sql_type) }
+            if many {
+                Shape::Set(sql_type)
+            } else {
+                Shape::Scalar(sql_type)
+            }
         }
     };
     Some(ServerFunction {
@@ -163,6 +173,27 @@ fn declared() -> &'static HashMap<&'static str, ServerFunction> {
             .map(|function| (function.name, function))
             .collect()
     })
+}
+
+fn declared_for_sqlite() -> &'static HashMap<&'static str, ServerFunction> {
+    static DECLARED: OnceLock<HashMap<&'static str, ServerFunction>> = OnceLock::new();
+    DECLARED.get_or_init(|| {
+        crate::sqlite_pragmas::DECLARATIONS
+            .lines()
+            .filter_map(declaration)
+            .map(|function| (function.name, function))
+            .collect()
+    })
+}
+
+/// Every table-valued function of SQLite's dialect, in no particular order.
+pub(crate) fn every_of_sqlite() -> impl Iterator<Item = &'static ServerFunction> {
+    declared_for_sqlite().values()
+}
+
+/// The columns of a table-valued function of SQLite's dialect.
+pub(crate) fn sqlite_columns(name: &str) -> Option<&'static [(&'static str, SqlType)]> {
+    declared_for_sqlite().get(name).map(ServerFunction::columns)
 }
 
 /// Every declared function, in no particular order.
@@ -194,11 +225,17 @@ const WITHOUT_UNDERSCORE: [&str; 18] = [
 ];
 
 fn may_be_declared(name: &str) -> bool {
-    name.contains('_') || WITHOUT_UNDERSCORE.iter().any(|declared| name.eq_ignore_ascii_case(declared))
+    name.contains('_')
+        || WITHOUT_UNDERSCORE
+            .iter()
+            .any(|declared| name.eq_ignore_ascii_case(declared))
 }
 
-/// The declared function `name`, in PostgreSQL's dialect.
+/// The declared function `name`, in PostgreSQL's dialect or SQLite's.
 pub(crate) fn named(name: &str) -> Option<&'static ServerFunction> {
+    if crate::constraints::current_dialect() == Dialect::Sqlite {
+        return declared_for_sqlite().get(name);
+    }
     if !may_be_declared(name) || crate::constraints::current_dialect() != Dialect::PostgreSql {
         return None;
     }
@@ -240,7 +277,13 @@ pub(crate) fn reads_catalog(word: &str) -> bool {
 /// The names of the function's parameters, for a call that names its arguments.
 pub(crate) fn parameter_names(name: &str) -> Option<Vec<&'static str>> {
     named(name)
-        .map(|function| function.parameters.iter().map(|parameter| parameter.name).collect())
+        .map(|function| {
+            function
+                .parameters
+                .iter()
+                .map(|parameter| parameter.name)
+                .collect()
+        })
         .or_else(|| crate::query_functions::parameter_names(name))
 }
 
@@ -272,7 +315,10 @@ impl ServerFunction {
             .iter()
             .filter(|parameter| !parameter.optional && !parameter.variadic)
             .count();
-        let variadic = self.parameters.last().is_some_and(|parameter| parameter.variadic);
+        let variadic = self
+            .parameters
+            .last()
+            .is_some_and(|parameter| parameter.variadic);
         given >= needed && (variadic || given <= self.parameters.len())
     }
 
@@ -305,7 +351,11 @@ impl ServerFunction {
         }
         let mut typed = Vec::with_capacity(self.parameters.len().max(values.len()));
         for (at, value) in values.iter().enumerate() {
-            let declared = self.parameters.get(at).or(self.parameters.last()).and_then(|parameter| parameter.sql_type);
+            let declared = self
+                .parameters
+                .get(at)
+                .or(self.parameters.last())
+                .and_then(|parameter| parameter.sql_type);
             typed.push(match declared {
                 Some(sql_type) if !value.is_null() && value.sql_type() != Some(sql_type) => {
                     convert(value.clone(), sql_type, Conversion::Explicit)?
@@ -313,7 +363,12 @@ impl ServerFunction {
                 _ => value.clone(),
             });
         }
-        while typed.len() < self.parameters.len() && !self.parameters.get(typed.len()).is_some_and(|parameter| parameter.variadic) {
+        while typed.len() < self.parameters.len()
+            && !self
+                .parameters
+                .get(typed.len())
+                .is_some_and(|parameter| parameter.variadic)
+        {
             typed.push(Value::Null);
         }
         Ok(Some(typed))
@@ -348,10 +403,16 @@ impl ServerFunction {
     fn records(&self, values: &[Value]) -> SqlResult<Vec<Vec<Value>>> {
         let Some(values) = self.arguments(values)? else {
             return Ok(match &self.shape {
-                Shape::Record { columns, many: false } => vec![vec![Value::Null; columns.len()]],
+                Shape::Record {
+                    columns,
+                    many: false,
+                } => vec![vec![Value::Null; columns.len()]],
                 _ => Vec::new(),
             });
         };
+        if crate::constraints::current_dialect() == Dialect::Sqlite {
+            return Ok(crate::sqlite_pragmas::loaded_rows(self.name));
+        }
         if self.reads_store {
             return crate::extension_functions::rows(self.name, &values);
         }
@@ -373,18 +434,23 @@ impl ServerFunction {
 
 /// The names and types of the fields the declared function `name` returns, in every dialect.
 pub(crate) fn declared_columns(name: &str) -> Vec<(&'static str, SqlType)> {
-    declared().get(name).map_or_else(Vec::new, |function| function.columns().to_vec())
+    declared()
+        .get(name)
+        .map_or_else(Vec::new, |function| function.columns().to_vec())
 }
 
 /// The rows of the declared function `name` called without arguments, for the view over it.
 pub(crate) fn rows_without_arguments(name: &str) -> SqlResult<Vec<Vec<Value>>> {
-    declared().get(name).map_or_else(|| Ok(Vec::new()), |function| function.records(&[]))
+    declared()
+        .get(name)
+        .map_or_else(|| Ok(Vec::new()), |function| function.records(&[]))
 }
 
 /// The value of the declared function `name` that returns one.
 pub(crate) fn scalar(name: &str, values: &[Value]) -> Option<SqlResult<Value>> {
     let function = named(name)?;
-    (matches!(function.shape, Shape::Scalar(_)) && !function.reads_store).then(|| function.value(values))
+    (matches!(function.shape, Shape::Scalar(_)) && !function.reads_store)
+        .then(|| function.value(values))
 }
 
 /// The value of the declared function `name` that returns one and reads the database for it.
@@ -393,14 +459,21 @@ pub(crate) fn scalar_from_store(
     values: &[Value],
     reader: Option<&dyn KeyValueRead>,
 ) -> Option<SqlResult<Value>> {
-    let function = named(name).filter(|function| function.reads_store && matches!(function.shape, Shape::Scalar(_)))?;
-    Some(function.arguments(values).and_then(|values| match (values, reader) {
-        (None, _) => Ok(Value::Null),
-        (Some(values), Some(reader)) => crate::extension_functions::value(name, &values, reader),
-        (Some(_), None) => Err(SqlError::not_supported(format!(
-            "{name}() reads the database, which an expression here cannot do"
-        ))),
-    }))
+    let function = named(name)
+        .filter(|function| function.reads_store && matches!(function.shape, Shape::Scalar(_)))?;
+    Some(
+        function
+            .arguments(values)
+            .and_then(|values| match (values, reader) {
+                (None, _) => Ok(Value::Null),
+                (Some(values), Some(reader)) => {
+                    crate::extension_functions::value(name, &values, reader)
+                }
+                (Some(_), None) => Err(SqlError::not_supported(format!(
+                    "{name}() reads the database, which an expression here cannot do"
+                ))),
+            }),
+    )
 }
 
 /// The rows of the function `name` whose caller lists the columns, each value in the listed
@@ -430,7 +503,11 @@ pub(crate) fn record_rows(
     if matches!(function.shape, Shape::Scalar(_)) {
         return None;
     }
-    Some(function.records(values).and_then(|rows| rows.into_iter().try_for_each(sink)))
+    Some(
+        function
+            .records(values)
+            .and_then(|rows| rows.into_iter().try_for_each(sink)),
+    )
 }
 
 /// The rows of the declared function `name` as single values: a record as one value.
@@ -441,7 +518,11 @@ pub(crate) fn value_rows(
 ) -> Option<SqlResult<()>> {
     let function = named(name)?;
     let is_record = matches!(function.shape, Shape::Record { .. });
-    let names: Vec<String> = function.columns().iter().map(|(column, _)| (*column).to_owned()).collect();
+    let names: Vec<String> = function
+        .columns()
+        .iter()
+        .map(|(column, _)| (*column).to_owned())
+        .collect();
     record_rows(name, values, &mut |mut row| {
         sink(if is_record {
             crate::records::record_value(crate::records::RECORD_OID, row, names.clone())
@@ -454,13 +535,21 @@ pub(crate) fn value_rows(
 /// Reads what a declared function needs from the store before its rows are made.
 pub(crate) fn prepare(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> SqlResult<()> {
     match named(name) {
+        Some(function) if crate::constraints::current_dialect() == Dialect::Sqlite => {
+            match function.arguments(values)? {
+                Some(values) => crate::sqlite_pragmas::load(function.name, &values, reader),
+                None => Ok(()),
+            }
+        }
         Some(function) if function.reads_store => match function.arguments(values)? {
             Some(values) => crate::extension_functions::load(function.name, &values, reader),
             None => Ok(()),
         },
         Some(function) if crate::replication_slots::reads_changes(function.name) => {
             match function.arguments(values)? {
-                Some(values) => crate::replication_slots::load_changes(reader, function.name, &values),
+                Some(values) => {
+                    crate::replication_slots::load_changes(reader, function.name, &values)
+                }
                 None => Ok(()),
             }
         }
@@ -475,10 +564,24 @@ mod tests {
     #[test]
     fn every_declaration_reads_with_types_the_engine_knows() {
         let lines = DECLARATIONS.lines().filter(|line| !line.is_empty()).count();
-        assert_eq!(every().count(), lines, "a line does not read, or two name one function");
+        assert_eq!(
+            every().count(),
+            lines,
+            "a line does not read, or two name one function"
+        );
         for line in DECLARATIONS.lines() {
-            let types = line.split(['(', ')', ',', ' ']).filter(|word| word.starts_with('_') || word.starts_with("pg_lsn"));
-            assert!(may_be_declared(line.trim_start_matches(['~', '!', '@']).split('(').next().unwrap()), "{line}");
+            let types = line
+                .split(['(', ')', ',', ' '])
+                .filter(|word| word.starts_with('_') || word.starts_with("pg_lsn"));
+            assert!(
+                may_be_declared(
+                    line.trim_start_matches(['~', '!', '@'])
+                        .split('(')
+                        .next()
+                        .unwrap()
+                ),
+                "{line}"
+            );
             for word in types {
                 let word = word.trim_end_matches(['?', '*']);
                 if word.starts_with('_') {

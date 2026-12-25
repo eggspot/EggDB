@@ -640,7 +640,9 @@ pub(crate) fn collated(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlResu
     let (argument, collation) = match arguments {
         [argument] => (argument, None),
         [argument, name] => match &name.kind {
-            crate::ast::ExprKind::Literal(crate::ast::Literal::String(name)) => (argument, crate::collations::named(name)),
+            crate::ast::ExprKind::Literal(crate::ast::Literal::String(name)) => {
+                (argument, crate::collations::named(name))
+            }
             _ => (argument, None),
         },
         _ => {
@@ -650,6 +652,17 @@ pub(crate) fn collated(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlResu
             ));
         }
     };
+    if let Some(collation) =
+        collation.filter(|collation| collation.order != crate::collations::TextOrder::Linguistic)
+    {
+        return Ok(match evaluator.eval(argument, None)? {
+            Value::Text(text) => crate::collations::value(text, collation),
+            value => match crate::collations::without_order(value) {
+                Value::Text(text) => crate::collations::value(text, collation),
+                other => other,
+            },
+        });
+    }
     let value = evaluator.eval(argument, Some(SqlType::Text))?;
     let sql_type = value
         .sql_type()

@@ -30,8 +30,11 @@ fn is_untyped_literal(expr: &Expr) -> bool {
 }
 
 fn is_character_type(sql_type: Option<SqlType>) -> bool {
-    matches!(sql_type, Some(SqlType::Text | SqlType::Varchar(_) | SqlType::Bpchar(_)))
-        || sql_type.is_some_and(|sql_type| sql_type == SqlType::Defined(crate::types::DefinedType::CITEXT))
+    matches!(
+        sql_type,
+        Some(SqlType::Text | SqlType::Varchar(_) | SqlType::Bpchar(_))
+    ) || sql_type
+        .is_some_and(|sql_type| sql_type == SqlType::Defined(crate::types::DefinedType::CITEXT))
 }
 
 fn arithmetic_type(
@@ -54,16 +57,28 @@ fn arithmetic_type(
     if let Some(sql_type) = crate::money::arithmetic_type(operator, left_type, right_type) {
         return Some(sql_type);
     }
-    if let Some(sql_type) = crate::geometric_types::arithmetic_type(operator, left_type, right_type) {
+    if let Some(sql_type) = crate::geometric_types::arithmetic_type(operator, left_type, right_type)
+    {
         return Some(sql_type);
     }
-    let is_address = |sql_type: SqlType| sql_type.defined().and_then(crate::network_types::kind_of).is_some();
+    let is_address = |sql_type: SqlType| {
+        sql_type
+            .defined()
+            .and_then(crate::network_types::kind_of)
+            .is_some()
+    };
     if is_address(left_type) || is_address(right_type) {
-        return crate::operator_functions::symbol_type(operator.symbol(), &[Some(left_type), Some(right_type)]);
+        return crate::operator_functions::symbol_type(
+            operator.symbol(),
+            &[Some(left_type), Some(right_type)],
+        );
     }
     if crate::ranges::multiranges::is_multirange_type(left_type)
         && left_type == right_type
-        && matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply)
+        && matches!(
+            operator,
+            BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
+        )
     {
         return Some(left_type);
     }
@@ -196,20 +211,22 @@ fn added_function_type(
         "tsvector_to_array" => Some(SqlType::Array(crate::arrays::ArrayElement::Text)),
         "numnode" => Some(SqlType::Integer),
         "querytree" => Some(SqlType::Text),
-        "to_tsquery" | "plainto_tsquery" | "phraseto_tsquery" | "websearch_to_tsquery" | "tsquery_phrase" => {
-            Some(SqlType::Defined(crate::types::DefinedType::TSQUERY))
-        }
+        "to_tsquery"
+        | "plainto_tsquery"
+        | "phraseto_tsquery"
+        | "websearch_to_tsquery"
+        | "tsquery_phrase" => Some(SqlType::Defined(crate::types::DefinedType::TSQUERY)),
         "ts_rank" | "ts_rank_cd" => Some(SqlType::Real),
         crate::parser::mysql_match::MATCH_FUNCTION => Some(SqlType::Double),
-        crate::table_sample::FUNCTION | crate::table_sample::TIME_FUNCTION => Some(SqlType::Integer),
-        crate::table_sample::ORDER_FUNCTION => Some(SqlType::Double),
-        crate::table_sample::ROWS_FUNCTION => Some(SqlType::BigInt),
-        crate::sqlserver_fulltext::CONTAINS_FUNCTION | crate::sqlserver_fulltext::FREETEXT_FUNCTION => {
-            Some(SqlType::Boolean)
-        }
-        crate::sqlserver_fulltext::CONTAINS_RANK_FUNCTION | crate::sqlserver_fulltext::FREETEXT_RANK_FUNCTION => {
+        crate::table_sample::FUNCTION | crate::table_sample::TIME_FUNCTION => {
             Some(SqlType::Integer)
         }
+        crate::table_sample::ORDER_FUNCTION => Some(SqlType::Double),
+        crate::table_sample::ROWS_FUNCTION => Some(SqlType::BigInt),
+        crate::sqlserver_fulltext::CONTAINS_FUNCTION
+        | crate::sqlserver_fulltext::FREETEXT_FUNCTION => Some(SqlType::Boolean),
+        crate::sqlserver_fulltext::CONTAINS_RANK_FUNCTION
+        | crate::sqlserver_fulltext::FREETEXT_RANK_FUNCTION => Some(SqlType::Integer),
         "l2_distance" | "cosine_distance" | "inner_product" | "l1_distance" | "vector_norm"
         | "hamming_distance" | "jaccard_distance" => Some(SqlType::Double),
         "subvector" | "binary_quantize" => Some(SqlType::Text),
@@ -237,9 +254,11 @@ fn added_function_type(
         name if crate::remote_models::FUNCTIONS.contains(&name) => Some(SqlType::Text),
         "l2_normalize" => Some(SqlType::Text),
         "strpos" | "position" | "ascii" | "regexp_count" | "regexp_instr" => Some(SqlType::Integer),
-        "starts_with" | "regexp_like" | "isfinite" | "is_normalized" | "eggdb_cron_schedule_check" => {
-            Some(SqlType::Boolean)
-        }
+        "starts_with"
+        | "regexp_like"
+        | "isfinite"
+        | "is_normalized"
+        | "eggdb_cron_schedule_check" => Some(SqlType::Boolean),
         name if crate::row_values::is_internal_call(name) => Some(SqlType::Boolean),
         "regexp_match" | "regexp_split_to_array" => {
             Some(SqlType::Array(crate::arrays::ArrayElement::Text))
@@ -283,8 +302,8 @@ fn added_function_type(
         | "json_extract_path"
         | crate::json_functions::WHOLE_ROW
         | crate::json_functions::ROW_OBJECT => Some(SqlType::Json),
-        "to_jsonb" | "jsonb_build_object" | "jsonb_build_array" | "jsonb_set" | "jsonb_set_lax" | "jsonb_insert"
-        | "jsonb_strip_nulls" | "jsonb_extract_path" => Some(SqlType::Jsonb),
+        "to_jsonb" | "jsonb_build_object" | "jsonb_build_array" | "jsonb_set" | "jsonb_set_lax"
+        | "jsonb_insert" | "jsonb_strip_nulls" | "jsonb_extract_path" => Some(SqlType::Jsonb),
         _ => return None,
     })
 }
@@ -357,7 +376,10 @@ fn operator_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     }
     let symbol = crate::ranges::symbol_of(name)?;
     let operands = types(arguments);
-    if !operands.iter().any(|operand| matches!(operand, Some(SqlType::Defined(_)))) {
+    if !operands
+        .iter()
+        .any(|operand| matches!(operand, Some(SqlType::Defined(_))))
+    {
         return None;
     }
     crate::operator_functions::symbol_type(symbol, &operands)
@@ -388,9 +410,9 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     }
     if name == crate::user_expressions::BUILT_IN_CHOICE {
         let original = arguments.get(3)?;
-        let built_in = crate::eval::children(original)
-            .into_iter()
-            .all(|operand| static_type(operand, scope).is_some_and(|own| !matches!(own, SqlType::Defined(_))));
+        let built_in = crate::eval::children(original).into_iter().all(|operand| {
+            static_type(operand, scope).is_some_and(|own| !matches!(own, SqlType::Defined(_)))
+        });
         return built_in.then(|| static_type(original, scope)).flatten();
     }
     if let Some(sql_type) = operator_type(name, arguments, scope) {
@@ -399,22 +421,33 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     if name == crate::bit_strings::FIT_FUNCTION {
         return Some(crate::bit_strings::fitted_type(arguments));
     }
-    if let Some(sql_type) =
-        crate::bit_strings::result_type(name, arguments.first().and_then(|argument| static_type(argument, scope)))
-    {
+    if let Some(sql_type) = crate::bit_strings::result_type(
+        name,
+        arguments
+            .first()
+            .and_then(|argument| static_type(argument, scope)),
+    ) {
         return Some(sql_type);
     }
-    if let Some(sql_type) =
-        crate::geometric_types::result_type(name, arguments.first().and_then(|argument| static_type(argument, scope)))
-    {
+    if let Some(sql_type) = crate::geometric_types::result_type(
+        name,
+        arguments
+            .first()
+            .and_then(|argument| static_type(argument, scope)),
+    ) {
         return Some(sql_type);
     }
-    if crate::geometric_types::OPERATORS.iter().any(|(_, function)| *function == name) {
+    if crate::geometric_types::OPERATORS
+        .iter()
+        .any(|(_, function)| *function == name)
+    {
         return Some(SqlType::Boolean);
     }
     if let Some(sql_type) = crate::ranges::multiranges::function_type(
         name,
-        arguments.first().and_then(|argument| static_type(argument, scope)),
+        arguments
+            .first()
+            .and_then(|argument| static_type(argument, scope)),
     ) {
         return Some(sql_type);
     }
@@ -507,6 +540,9 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     if name == crate::system_columns::ROW_ADDRESS_FUNCTION {
         return Some(crate::system_columns::ROW_ADDRESS_TYPE);
     }
+    if name == crate::system_columns::SQLITE_ROWID_FUNCTION {
+        return Some(SqlType::BigInt);
+    }
     if name == crate::system_columns::ORACLE_ROWID_FUNCTION {
         return Some(SqlType::Text);
     }
@@ -524,9 +560,12 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     if let Some(sql_type) = crate::arrays::function_type(name, arguments, scope) {
         return sql_type;
     }
-    if let Some(sql_type) =
-        crate::math_functions::result_type(name, arguments.first().and_then(|argument| static_type(argument, scope)))
-    {
+    if let Some(sql_type) = crate::math_functions::result_type(
+        name,
+        arguments
+            .first()
+            .and_then(|argument| static_type(argument, scope)),
+    ) {
         return Some(sql_type);
     }
     if crate::constraints::current_dialect() == crate::Dialect::MySql
@@ -542,20 +581,27 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     }
     if name == "age"
         && let [argument] = arguments
-        && static_type(argument, scope) == Some(SqlType::Catalog(crate::pg_catalog::CatalogType::Xid))
+        && static_type(argument, scope)
+            == Some(SqlType::Catalog(crate::pg_catalog::CatalogType::Xid))
     {
         return Some(SqlType::Integer);
     }
     if let Some(sql_type) = crate::pg_administration::result_type(name) {
         return Some(sql_type);
     }
-    if let Some(sql_type) =
-        crate::vendor_scalars::result_type(name, arguments.first().and_then(|argument| static_type(argument, scope)))
-    {
+    if let Some(sql_type) = crate::vendor_scalars::result_type(
+        name,
+        arguments
+            .first()
+            .and_then(|argument| static_type(argument, scope)),
+    ) {
         return Some(sql_type);
     }
-    if crate::hstore_functions::is_populate(name) || crate::sql_json::SCALAR_POPULATE.contains(&name) {
-        if matches!(arguments.first().map(|argument| &argument.kind), Some(ExprKind::Function { name: marker, .. }) if marker == crate::sql_json::ROW_TYPE) {
+    if crate::hstore_functions::is_populate(name)
+        || crate::sql_json::SCALAR_POPULATE.contains(&name)
+    {
+        if matches!(arguments.first().map(|argument| &argument.kind), Some(ExprKind::Function { name: marker, .. }) if marker == crate::sql_json::ROW_TYPE)
+        {
             return Some(SqlType::Defined(crate::types::DefinedType::RECORD));
         }
         return arguments
@@ -672,10 +718,15 @@ fn concatenation_type(left: &Expr, right: &Expr, scope: Scope<'_>) -> SqlType {
     {
         return SqlType::Jsonb;
     }
-    if left_type.is_some_and(crate::bit_strings::is_bit_type) && right_type.is_some_and(crate::bit_strings::is_bit_type) {
+    if left_type.is_some_and(crate::bit_strings::is_bit_type)
+        && right_type.is_some_and(crate::bit_strings::is_bit_type)
+    {
         return SqlType::Defined(crate::types::DefinedType::VARBIT);
     }
-    for searched in [crate::types::DefinedType::TSVECTOR, crate::types::DefinedType::TSQUERY] {
+    for searched in [
+        crate::types::DefinedType::TSVECTOR,
+        crate::types::DefinedType::TSQUERY,
+    ] {
         let searched = Some(SqlType::Defined(searched));
         if left_type == searched && right_type.is_none_or(|_| right_type == searched)
             || right_type == searched && left_type.is_none()
@@ -803,16 +854,21 @@ pub(crate) fn static_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
             })
         }
         ExprKind::Binary(operator, left, right) => match operator {
-            BinaryOperator::Modulo if is_character_type(static_type(left, scope)) || is_character_type(static_type(right, scope)) => {
+            BinaryOperator::Modulo
+                if is_character_type(static_type(left, scope))
+                    || is_character_type(static_type(right, scope)) =>
+            {
                 Some(SqlType::Boolean)
             }
             BinaryOperator::VectorL2Distance
-                if is_character_type(static_type(left, scope)) || is_character_type(static_type(right, scope)) =>
+                if is_character_type(static_type(left, scope))
+                    || is_character_type(static_type(right, scope)) =>
             {
                 Some(SqlType::Real)
             }
             BinaryOperator::Add | BinaryOperator::Subtract
-                if crate::intarray::arithmetic_type(*operator, static_type(left, scope)).is_some() =>
+                if crate::intarray::arithmetic_type(*operator, static_type(left, scope))
+                    .is_some() =>
             {
                 crate::intarray::arithmetic_type(*operator, static_type(left, scope))
             }
@@ -839,9 +895,14 @@ pub(crate) fn static_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
             BinaryOperator::Concat
                 if [static_type(left, scope), static_type(right, scope)]
                     .into_iter()
-                    .any(|side| crate::contrib_types::kind_of_type(side) == Some(crate::contrib_types::ContribKind::Ltree)) =>
+                    .any(|side| {
+                        crate::contrib_types::kind_of_type(side)
+                            == Some(crate::contrib_types::ContribKind::Ltree)
+                    }) =>
             {
-                Some(SqlType::Defined(crate::contrib_types::ContribKind::Ltree.defined_type()))
+                Some(SqlType::Defined(
+                    crate::contrib_types::ContribKind::Ltree.defined_type(),
+                ))
             }
             BinaryOperator::Equal
             | BinaryOperator::NotEqual
@@ -905,9 +966,8 @@ pub(crate) fn static_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
                 .all(|result| static_type(result, scope) == Some(first_type))
                 .then_some(first_type)
         }
-        ExprKind::Function { name, arguments } => {
-            function_type(name, arguments, scope).or_else(|| catalog_function_type(name, arguments, scope))
-        }
+        ExprKind::Function { name, arguments } => function_type(name, arguments, scope)
+            .or_else(|| catalog_function_type(name, arguments, scope)),
         ExprKind::OracleFunction { name, arguments } => oracle_function_type(name, arguments),
         ExprKind::SqliteFunction { .. } => None,
         ExprKind::SqlServerFunction {

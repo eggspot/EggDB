@@ -99,6 +99,7 @@ pub struct Database {
     page_store_generation: std::sync::atomic::AtomicU64,
     page_store_side: AtomicU8,
     memory_collections: crate::memory_collections::MemoryCollections,
+    sqlite_link: Option<Box<crate::sqlite_link::SqliteLink>>,
 }
 
 /// How much more log a commit leaves before its automatic checkpoint while the machine runs on
@@ -269,7 +270,8 @@ impl Database {
         Self::open_with(path, Options::new())
     }
 
-    /// Opens the database file at `path` as `options` say (see [`Options`]).
+    /// Opens the database file at `path` as `options` say (see [`Options`]). A file in SQLite's
+    /// format opens too and stays one: see [`Database::is_sqlite_file`].
     ///
     /// ```
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -287,6 +289,15 @@ impl Database {
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         crate::native_code::allow();
         let path = path.as_ref();
+        crate::sqlite_link::refuse_second_handle(path).map_err(|error| error.opening(path))?;
+        let is_new = options.sqlite_file
+            && !options.read_only
+            && options.create_if_missing
+            && std::fs::metadata(path).map_or(true, |metadata| metadata.len() == 0);
+        if is_new || crate::sqlite_link::is_sqlite_file(path) {
+            return crate::sqlite_link::open(path, &options, is_new)
+                .map_err(|error| error.opening(path));
+        }
         Self::open_file(path, &options).map_err(|error| error.opening(path))
     }
 
@@ -601,7 +612,50 @@ impl Database {
             page_store_generation: std::sync::atomic::AtomicU64::new(0),
             page_store_side: AtomicU8::new(0),
             memory_collections: crate::memory_collections::MemoryCollections::default(),
+            sqlite_link: None,
         })
+    }
+
+    pub(crate) fn link_sqlite_file(
+        &mut self,
+        link: crate::sqlite_link::SqliteLink,
+        path: PathBuf,
+        read_only: bool,
+    ) {
+        self.sqlite_link = Some(Box::new(link));
+        self.path = path;
+        self.read_only = read_only;
+    }
+
+    pub(crate) fn sqlite_link(&self) -> Option<&crate::sqlite_link::SqliteLink> {
+        self.sqlite_link.as_deref()
+    }
+
+    /// Whether the database's tables live in an SQLite file, which [`Database::open_with`] opens
+    /// as it is: every commit is written into the file as SQLite writes it, and commits other
+    /// programs make are seen by the next transaction. Such a database holds SQL tables only.
+    pub fn is_sqlite_file(&self) -> bool {
+        self.sqlite_link.is_some()
+    }
+
+    /// What of an SQLite file could not be read, a line for each statement or row left out; empty
+    /// for a database of EggDB's own.
+    pub fn sqlite_file_warnings(&self) -> Vec<String> {
+        self.sqlite_link()
+            .map(crate::sqlite_link::SqliteLink::warnings)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn writer_turn(
+        &self,
+        timeout: Duration,
+    ) -> Result<crate::writer_slot::WriterTurn<'_>> {
+        self.writer.take(timeout)
+    }
+
+    pub(crate) fn begin_unlinked_write(&self, timeout: Duration) -> Result<WriteTransaction<'_>> {
+        let turn = self.writer.take(timeout)?;
+        WriteTransaction::begin(self, turn, None)
     }
 
     pub(crate) fn memory_collections(&self) -> &crate::memory_collections::MemoryCollections {
@@ -759,6 +813,9 @@ impl Database {
     /// Begins a read transaction, which sees the last commit before it began and nothing
     /// after it (see [`ReadTransaction`]).
     pub fn begin_read(&self) -> Result<ReadTransaction<'_>> {
+        if let Some(link) = self.sqlite_link() {
+            link.refresh(self)?;
+        }
         ReadTransaction::begin(self)
     }
 
@@ -794,8 +851,12 @@ impl Database {
         if self.read_only {
             return Err(Error::storage(StorageError::ReadOnly));
         }
+        let file = match self.sqlite_link() {
+            Some(link) => Some(link.begin_write(self, timeout)?),
+            None => None,
+        };
         let turn = self.writer.take(timeout)?;
-        WriteTransaction::begin(self, turn)
+        WriteTransaction::begin(self, turn, file)
     }
 
     /// Runs `read` in a new read transaction and returns what it returns.

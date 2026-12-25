@@ -3708,6 +3708,9 @@ impl<'t> Parser<'t> {
             }
             return Ok(reference);
         }
+        if self.sqlite() && self.at_sqlite_table_function() {
+            return self.sqlite_table_function();
+        }
         if self.oracle() && self.is_word("table") && self.peek_kind_at(1) == &TokenKind::LeftParen {
             return self.oracle_collection_table();
         }
@@ -5523,6 +5526,8 @@ impl<'t> Parser<'t> {
             } else if self.is_word("collate") && self.sqlserver() {
                 self.at += 1;
                 self.name()?;
+            } else if self.is_word("collate") && self.sqlite() {
+                expr = self.sqlite_collate(expr)?;
             } else if self.is_word("collate") {
                 return Err(self.not_supported("COLLATE"));
             } else if self.is_word("at") && self.is_word_at(1, "time") && self.postgresql() {

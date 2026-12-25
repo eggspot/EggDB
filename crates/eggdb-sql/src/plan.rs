@@ -165,8 +165,11 @@ fn agreed(left: Option<Collation>, right: Option<Collation>) -> Option<Option<Co
 /// The value of `expr` when a key of `column` kept by `collation` can be searched for it.
 fn collated_constant(expr: &Expr, column: &Column, collation: Option<Collation>) -> Option<Value> {
     let value = constant(expr, column)?;
-    (collation.is_none() || (column.sql_type.is_string() && matches!(value, Value::Text(_))))
-        .then_some(value)
+    let is_text = matches!(value, Value::Text(_));
+    let takes_any = collation.is_some_and(|collation| {
+        collation.order != crate::collations::TextOrder::Linguistic && column.sql_type.is_dynamic()
+    });
+    (collation.is_none() || takes_any || (column.sql_type.is_string() && is_text)).then_some(value)
 }
 
 fn same_family(value: &Value, sql_type: SqlType) -> bool {
@@ -703,6 +706,13 @@ struct ColumnBounds {
 type KeyColumn = (usize, Option<Collation>);
 
 fn collated_key(value: &Value, whole: bool, collation: Collation) -> Vec<u8> {
+    if let Some(sql_type) = crate::indexes::sqlite_order_type(collation) {
+        let mut key = encoded(value, sql_type);
+        if !whole && value.character_text().is_some() {
+            key.truncate(key.len().saturating_sub(ESCAPED_END.len()));
+        }
+        return key;
+    }
     let text = value.character_text().unwrap_or_default();
     if whole {
         return encoded(

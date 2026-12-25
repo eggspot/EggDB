@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use crate::advisory_locks::{RowWait, lock_row};
 use crate::ast::{
-    BinaryOperator, DerivedTable, Expr, ExprKind, FromClause, GeneratedTable, JoinKind, Literal, Name, OrderItem,
-    Query, RowLockWait, Select, SelectItem, SetExpr, SetOperation, SetOperator, TableReference,
+    BinaryOperator, DerivedTable, Expr, ExprKind, FromClause, GeneratedTable, JoinKind, Literal,
+    Name, OrderItem, Query, RowLockWait, Select, SelectItem, SetExpr, SetOperation, SetOperator,
+    TableReference,
 };
 use crate::encoding::TableDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -31,11 +32,23 @@ struct LockTarget {
 impl LockTarget {
     fn of_table(qualifier: String, table: Arc<TableDefinition>) -> Self {
         let (key_columns, key_types, by_address) = if table.primary_key.is_empty() {
-            (vec![ROW_ADDRESS_COLUMN.to_owned()], vec![ROW_ADDRESS_TYPE], true)
+            (
+                vec![ROW_ADDRESS_COLUMN.to_owned()],
+                vec![ROW_ADDRESS_TYPE],
+                true,
+            )
         } else {
             (
-                table.primary_key.iter().map(|&index| table.columns[index].name.clone()).collect(),
-                table.primary_key.iter().map(|&index| table.columns[index].sql_type).collect(),
+                table
+                    .primary_key
+                    .iter()
+                    .map(|&index| table.columns[index].name.clone())
+                    .collect(),
+                table
+                    .primary_key
+                    .iter()
+                    .map(|&index| table.columns[index].sql_type)
+                    .collect(),
                 false,
             )
         };
@@ -58,7 +71,10 @@ impl LockTarget {
     }
 
     fn column_types(&self) -> impl Iterator<Item = SqlType> + '_ {
-        self.discriminator.iter().map(|_| SqlType::Text).chain(self.key_types.iter().copied())
+        self.discriminator
+            .iter()
+            .map(|_| SqlType::Text)
+            .chain(self.key_types.iter().copied())
     }
 
     fn width(&self) -> usize {
@@ -134,7 +150,9 @@ fn union_all_branches<'q>(body: &'q mut SetExpr, branches: &mut Vec<&'q mut Sele
             branches.push(select);
             true
         }
-        SetExpr::Operation(operation) if operation.operator == SetOperator::Union && operation.all => {
+        SetExpr::Operation(operation)
+            if operation.operator == SetOperator::Union && operation.all =>
+        {
             let SetOperation { left, right, .. } = &mut **operation;
             union_all_branches(left, branches) && union_all_branches(right, branches)
         }
@@ -173,7 +191,10 @@ impl TargetFinder<'_> {
             Purpose::Lock => "locked",
             Purpose::Cursor { .. } => "read",
         };
-        format!("{HIDDEN_COLUMN_MARKER}{purpose} row {}", self.hidden_columns)
+        format!(
+            "{HIDDEN_COLUMN_MARKER}{purpose} row {}",
+            self.hidden_columns
+        )
     }
 
     fn not_allowed_with(&self, what: &str) -> SqlError {
@@ -200,7 +221,8 @@ impl TargetFinder<'_> {
         if select.having.is_some() {
             return Err(self.not_allowed_with("HAVING clause"));
         }
-        let aggregates_allowed = top && crate::constraints::current_dialect() == crate::Dialect::MySql;
+        let aggregates_allowed =
+            top && crate::constraints::current_dialect() == crate::Dialect::MySql;
         if !aggregates_allowed && crate::aggregate::is_aggregate_query(select) {
             return Err(self.not_allowed_with("aggregate functions"));
         }
@@ -228,7 +250,8 @@ impl TargetFinder<'_> {
             }
         }
         let chosen_by_name = top && !self.named.is_empty();
-        let references = std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
+        let references = std::iter::once(&mut from.first)
+            .chain(from.joins.iter_mut().map(|join| &mut join.table));
         let mut targets = Vec::new();
         for (reference, nullable) in references.zip(nullable) {
             let inside = chosen_by_name && crate::join_groups::members(reference).is_some();
@@ -247,7 +270,13 @@ impl TargetFinder<'_> {
                 }
                 self.found_named.push(label);
             }
-            targets.extend(self.reference_targets(tables, reference, ctes, nullable, chosen_by_name && !inside)?);
+            targets.extend(self.reference_targets(
+                tables,
+                reference,
+                ctes,
+                nullable,
+                chosen_by_name && !inside,
+            )?);
         }
         Ok(targets)
     }
@@ -265,7 +294,11 @@ impl TargetFinder<'_> {
             if derived.hierarchy.is_some() {
                 return Err(self.not_allowed_with("CONNECT BY"));
             }
-            let DerivedTable { query, column_names, .. } = derived;
+            let DerivedTable {
+                query,
+                column_names,
+                ..
+            } = derived;
             let mut targets = self.query_targets(tables, query, ctes, nullable)?;
             if !column_names.is_empty() {
                 for target in &targets {
@@ -282,7 +315,9 @@ impl TargetFinder<'_> {
         }
         let name = match reference.generated.as_deref() {
             None => reference.name.text.clone(),
-            Some(GeneratedTable::SystemColumns(name)) => name.clone(),
+            Some(
+                GeneratedTable::SystemColumns(name) | GeneratedTable::SystemColumnsAt(name, _),
+            ) => name.clone(),
             Some(GeneratedTable::Values(_)) if named => return Err(self.cannot_apply_to("VALUES")),
             Some(_) if named => return Err(self.cannot_apply_to("a function")),
             Some(_) => return Ok(Vec::new()),
@@ -303,7 +338,12 @@ impl TargetFinder<'_> {
         if crate::temp_tables::is_temp_table(&table.name) {
             return Ok(Vec::new());
         }
-        if table.primary_key.is_empty() && self.purpose == (Purpose::Cursor { shows_addresses: false }) {
+        if table.primary_key.is_empty()
+            && self.purpose
+                == (Purpose::Cursor {
+                    shows_addresses: false,
+                })
+        {
             return Err(self.cannot_apply_to("a table without a primary key"));
         }
         if table.primary_key.is_empty() && reference.generated.is_none() {
@@ -345,7 +385,9 @@ impl TargetFinder<'_> {
         for select in &mut branches {
             self.check_shape(select, false)?;
             scoped.push(match select.from.as_mut() {
-                Some(from) => self.from_targets(tables, from, &inner_ctes, nullable, named_inside)?,
+                Some(from) => {
+                    self.from_targets(tables, from, &inner_ctes, nullable, named_inside)?
+                }
                 None => Vec::new(),
             });
         }
@@ -353,7 +395,11 @@ impl TargetFinder<'_> {
             return Ok(Vec::new());
         };
         let lines_up = rest.iter().all(|other| {
-            other.len() == first.len() && other.iter().zip(first).all(|(one, two)| one.lines_up_with(two))
+            other.len() == first.len()
+                && other
+                    .iter()
+                    .zip(first)
+                    .all(|(one, two)| one.lines_up_with(two))
         });
         if !lines_up {
             return Err(self.not_allowed_with("UNION/INTERSECT/EXCEPT"));
@@ -361,8 +407,13 @@ impl TargetFinder<'_> {
         let several = branches.len() > 1;
         let mut shown = Vec::with_capacity(first.len());
         for (place, model) in first.iter().enumerate() {
-            let discriminator = (several || model.discriminator.is_some()).then(|| self.hidden_name());
-            let key_columns: Vec<String> = model.key_columns.iter().map(|_| self.hidden_name()).collect();
+            let discriminator =
+                (several || model.discriminator.is_some()).then(|| self.hidden_name());
+            let key_columns: Vec<String> = model
+                .key_columns
+                .iter()
+                .map(|_| self.hidden_name())
+                .collect();
             let mut reached: Vec<Arc<TableDefinition>> = Vec::new();
             for (select, targets) in branches.iter_mut().zip(&scoped) {
                 let Some(target) = targets.get(place) else {
@@ -371,7 +422,9 @@ impl TargetFinder<'_> {
                 if let Some(shown_as) = &discriminator {
                     let table_name = match (&target.discriminator, target.tables.first()) {
                         (Some(inner), _) => column(&target.qualifier, inner),
-                        (None, Some(table)) => constant(Value::Text(table.name.clone()), SqlType::Text),
+                        (None, Some(table)) => {
+                            constant(Value::Text(table.name.clone()), SqlType::Text)
+                        }
                         (None, None) => continue,
                     };
                     select.items.push(SelectItem::Expr {
@@ -405,7 +458,10 @@ impl TargetFinder<'_> {
 }
 
 fn order_by_inputs(select: &Select) -> Vec<OrderItem> {
-    let positional = select.items.iter().all(|item| matches!(item, SelectItem::Expr { .. }));
+    let positional = select
+        .items
+        .iter()
+        .all(|item| matches!(item, SelectItem::Expr { .. }));
     select
         .order_by
         .iter()
@@ -433,7 +489,11 @@ fn order_by_inputs(select: &Select) -> Vec<OrderItem> {
 
 fn key_query(select: &Select, targets: &[LockTarget], aggregate: bool) -> Select {
     let mut keys = select.clone();
-    keys.order_by = if aggregate { Vec::new() } else { order_by_inputs(select) };
+    keys.order_by = if aggregate {
+        Vec::new()
+    } else {
+        order_by_inputs(select)
+    };
     keys.items = targets
         .iter()
         .flat_map(|target| {
@@ -465,7 +525,12 @@ fn locked_rows_filter(targets: &[LockTarget], locked: &[Vec<Value>]) -> Expr {
                 expr: Box::new(column(&target.qualifier, only)),
                 list: locked
                     .iter()
-                    .filter_map(|values| values.first().cloned().map(|value| constant(value, *sql_type)))
+                    .filter_map(|values| {
+                        values
+                            .first()
+                            .cloned()
+                            .map(|value| constant(value, *sql_type))
+                    })
                     .collect(),
                 negated: false,
             },
@@ -532,10 +597,17 @@ fn lock_rows(
         Some(from) => finder.from_targets(tables, from, ctes, false, true)?,
         None => Vec::new(),
     };
-    if let Some(missing) = finder.named.iter().find(|&name| !finder.found_named.contains(name)) {
+    if let Some(missing) = finder
+        .named
+        .iter()
+        .find(|&name| !finder.found_named.contains(name))
+    {
         return Err(SqlError::new(
             SqlState::UNDEFINED_TABLE,
-            format!("relation \"{missing}\" in {} clause not found in FROM clause", finder.clause),
+            format!(
+                "relation \"{missing}\" in {} clause not found in FROM clause",
+                finder.clause
+            ),
         ));
     }
     if targets.is_empty() {
@@ -543,7 +615,10 @@ fn lock_rows(
     }
     let aggregate = crate::aggregate::is_aggregate_query(select);
     let found = run(reader, tables, key_query(select, &targets, aggregate))?;
-    let wanted = match (literal_count(select.limit.as_ref()), literal_count(select.offset.as_ref())) {
+    let wanted = match (
+        literal_count(select.limit.as_ref()),
+        literal_count(select.offset.as_ref()),
+    ) {
         (Some(limit), offset) if !aggregate => Some(limit.saturating_add(offset.unwrap_or(0))),
         _ => None,
     };
@@ -613,7 +688,11 @@ pub(crate) fn rows_of_cursor(
     let mut finder = TargetFinder {
         reader,
         clause: "WHERE CURRENT OF",
-        named: select.locking.as_ref().map(|locking| locking.of.clone()).unwrap_or_default(),
+        named: select
+            .locking
+            .as_ref()
+            .map(|locking| locking.of.clone())
+            .unwrap_or_default(),
         found_named: Vec::new(),
         hidden_columns: 0,
         named_inside: false,
@@ -632,7 +711,11 @@ pub(crate) fn rows_of_cursor(
                 (None, Some(table)) => constant(Value::Text(table.name.clone()), SqlType::Text),
                 (None, None) => return None,
             };
-            let key = target.key_columns.iter().map(|name| column(&target.qualifier, name)).collect();
+            let key = target
+                .key_columns
+                .iter()
+                .map(|name| column(&target.qualifier, name))
+                .collect();
             Some(ReadRow {
                 table,
                 key,

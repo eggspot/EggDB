@@ -708,11 +708,13 @@ impl Parser<'_> {
             let postgresql = !self.mysql() && !self.sqlite() && !self.oracle();
             let mut collation_of_column = written_collation;
             if (postgresql || self.sqlite()) && self.take_word("collate") {
-                let collation = self.label()?;
+                let collation = if self.sqlite() {
+                    self.sqlite_collation()?
+                } else {
+                    self.label()?
+                };
                 if self.sqlite() {
-                    if !collation.eq_ignore_ascii_case("binary") {
-                        return Err(self.not_supported("index columns with a collation"));
-                    }
+                    collation_of_column = Some(collation);
                 } else if !matches!(collation.as_str(), "C" | "POSIX" | "default" | "ucs_basic") {
                     let target = if crate::collations::named(&collation).is_some() {
                         Some(collation.clone())

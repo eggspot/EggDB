@@ -185,7 +185,9 @@ pub trait KeyValueWrite: KeyValueRead {
     /// table created `WITH (storage = lsm)` (D1119); `false` when it already is. The keys read,
     /// scan and write as before. A store without LSM trees, the default, refuses with `0A000`.
     fn store_prefix_in_lsm_tree(&mut self, _prefix: &[u8]) -> SqlResult<bool> {
-        Err(SqlError::not_supported("tables stored in an LSM tree on this store"))
+        Err(SqlError::not_supported(
+            "tables stored in an LSM tree on this store",
+        ))
     }
 
     /// Stores `value` under `key` with a time to live of `ttl` from now, replacing any value
@@ -482,6 +484,11 @@ pub trait KeyValueStore {
         Ok(None)
     }
 
+    /// The SQLite file the store's tables live in; `None`, the default, for a store of its own.
+    fn sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl> {
+        None
+    }
+
     /// Rewrites the store's file without its free pages while the store stays open, for SQL's
     /// `VACUUM FULL`, `OPTIMIZE TABLE` and `DBCC SHRINKDATABASE` (#317). `None` when the store
     /// keeps no file, the default.
@@ -533,6 +540,8 @@ pub struct CacheSummary {
     pub checkpoints: u64,
     /// The size of a page.
     pub page_bytes: u64,
+    /// The pages of the store's file.
+    pub file_pages: u64,
 }
 
 /// Page lookups a store's page cache answered from memory and from its file.
@@ -618,6 +627,10 @@ impl<S: KeyValueStore> KeyValueStore for &S {
     fn compact(&self) -> SqlResult<Option<StoreCompaction>> {
         (**self).compact()
     }
+
+    fn sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl> {
+        (**self).sqlite_file()
+    }
 }
 
 impl<S: KeyValueStore> KeyValueStore for std::sync::Arc<S> {
@@ -683,6 +696,10 @@ impl<S: KeyValueStore> KeyValueStore for std::sync::Arc<S> {
 
     fn compact(&self) -> SqlResult<Option<StoreCompaction>> {
         (**self).compact()
+    }
+
+    fn sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl> {
+        (**self).sqlite_file()
     }
 }
 
@@ -900,7 +917,11 @@ impl KeyValueRead for ConcurrentBoxed<'_> {
         self.0.get(key)
     }
 
-    fn get_with(&self, key: &[u8], read: &mut dyn FnMut(&[u8]) -> SqlResult<()>) -> SqlResult<bool> {
+    fn get_with(
+        &self,
+        key: &[u8],
+        read: &mut dyn FnMut(&[u8]) -> SqlResult<()>,
+    ) -> SqlResult<bool> {
         self.note_read(key, None);
         self.0.get_with(key, read)
     }
@@ -1030,9 +1051,15 @@ pub(crate) trait ErasedStore {
 
     fn erased_prepared_transactions(&self) -> SqlResult<Vec<PreparedTransactionInfo>>;
 
-    fn erased_backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>>;
+    fn erased_backup_to(
+        &self,
+        path: &std::path::Path,
+        clone: bool,
+    ) -> SqlResult<Option<StoreBackup>>;
 
     fn erased_compact(&self) -> SqlResult<Option<StoreCompaction>>;
+
+    fn erased_sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl>;
 }
 
 impl<S: KeyValueStore> ErasedStore for S {
@@ -1045,12 +1072,20 @@ impl<S: KeyValueStore> ErasedStore for S {
             .map(|writer| Box::new(ConcurrentBoxed(writer)) as Box<dyn BoxedWrite + '_>))
     }
 
-    fn erased_backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<StoreBackup>> {
+    fn erased_backup_to(
+        &self,
+        path: &std::path::Path,
+        clone: bool,
+    ) -> SqlResult<Option<StoreBackup>> {
         self.backup_to(path, clone)
     }
 
     fn erased_compact(&self) -> SqlResult<Option<StoreCompaction>> {
         self.compact()
+    }
+
+    fn erased_sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl> {
+        self.sqlite_file()
     }
 
     fn begin_boxed_read(&self) -> SqlResult<Box<dyn KeyValueRead + '_>> {

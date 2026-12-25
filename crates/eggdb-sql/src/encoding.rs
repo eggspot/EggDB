@@ -58,7 +58,8 @@ const GENERATED_COLUMNS_FORMAT_VERSION: u8 = 14;
 const IDENTITY_ANYWHERE_FORMAT_VERSION: u8 = 15;
 const ON_UPDATE_FORMAT_VERSION: u8 = 16;
 const REBUILD_FORMAT_VERSION: u8 = 17;
-const NEWEST_TABLE_FORMAT_VERSION: u8 = REBUILD_FORMAT_VERSION;
+const TEXT_ORDER_FORMAT_VERSION: u8 = 18;
+const NEWEST_TABLE_FORMAT_VERSION: u8 = TEXT_ORDER_FORMAT_VERSION;
 pub(crate) const BASE_TYPES_VIEW_FORMAT_VERSION: u8 = 12;
 const _: () = assert!(
     NEWEST_TABLE_FORMAT_VERSION != VIEW_FORMAT_VERSION
@@ -152,6 +153,14 @@ pub(crate) fn is_table_key(key: &[u8]) -> bool {
     key.strip_prefix(NAMESPACE)
         .and_then(|rest| rest.first())
         .is_some_and(|space| *space == TABLE_SPACE)
+}
+
+/// Whether a key of `space` describes a table, view, index or trigger, or keeps its text.
+pub(crate) fn is_schema_space(space: u8) -> bool {
+    matches!(
+        space,
+        TABLE_SPACE | triggers::TRIGGER_SPACE | crate::sqlite_schema_text::SQLITE_TEXT_SPACE
+    )
 }
 
 const TYPICAL_KEY_BYTES: usize = 48;
@@ -919,8 +928,20 @@ impl TableDefinition {
             .position(|column| column.name == name)
             .or_else(|| {
                 let hidden = crate::temp_tables::system_column(name)?;
-                self.columns.iter().position(|column| column.name == hidden)
+                self.columns
+                    .iter()
+                    .position(|column| column.name == hidden)
+                    .or_else(|| self.sqlite_rowid_column())
             })
+    }
+
+    /// The `INTEGER PRIMARY KEY` column that `rowid` is another name of, in SQLite's dialect.
+    pub(crate) fn sqlite_rowid_column(&self) -> Option<usize> {
+        if crate::constraints::current_dialect() != crate::Dialect::Sqlite {
+            return None;
+        }
+        self.auto_increment_column()
+            .filter(|column| self.primary_key == [*column])
     }
 
     pub(crate) fn auto_increment_column(&self) -> Option<usize> {
@@ -1178,6 +1199,12 @@ impl TableDefinition {
         self.columns
             .iter()
             .any(|column| has_affinity(column.sql_type))
+    }
+
+    fn uses_text_orders(&self) -> bool {
+        self.columns.iter().any(|column| {
+            matches!(column.sql_type, SqlType::Dynamic(affinity) if affinity.text_order().is_some())
+        })
     }
 
     fn keys_a_dynamic_column(&self) -> bool {
@@ -1460,7 +1487,9 @@ impl TableDefinition {
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         let stamped = self.stamped_columns();
-        let version = if self.rebuild.is_some() {
+        let version = if self.uses_text_orders() {
+            TEXT_ORDER_FORMAT_VERSION
+        } else if self.rebuild.is_some() {
             REBUILD_FORMAT_VERSION
         } else if !stamped.is_empty() {
             ON_UPDATE_FORMAT_VERSION
@@ -1562,6 +1591,9 @@ impl TableDefinition {
                 put_varint(&mut out, column as u64);
             }
         }
+        if version >= TEXT_ORDER_FORMAT_VERSION {
+            out.push(u8::from(self.rebuild.is_some()));
+        }
         if let Some(rebuild) = &self.rebuild {
             put_bytes(&mut out, &rebuild.encode());
         }
@@ -1616,7 +1648,8 @@ impl TableDefinition {
             | GENERATED_COLUMNS_FORMAT_VERSION
             | IDENTITY_ANYWHERE_FORMAT_VERSION
             | ON_UPDATE_FORMAT_VERSION
-            | REBUILD_FORMAT_VERSION => true,
+            | REBUILD_FORMAT_VERSION
+            | TEXT_ORDER_FORMAT_VERSION => true,
             _ => !qualified,
         };
         if !name_fits_version || !crate::schemas::is_well_formed(name) {
@@ -1716,25 +1749,15 @@ impl TableDefinition {
             }
             primary_key.push(index);
         }
-        let mut indexes = match version {
-            INDEXES_FORMAT_VERSION => decode_indexes(&mut reader, columns.len(), false, false)?,
-            TYPES_FORMAT_VERSION
-            | MORE_TYPES_FORMAT_VERSION
-            | CONSTRAINTS_FORMAT_VERSION
-            | SCHEMA_FORMAT_VERSION
-            | IDENTITY_AND_INDEX_OPTIONS_FORMAT_VERSION
-            | DEFINED_TYPES_FORMAT_VERSION
-            | BASE_TYPES_FORMAT_VERSION
-            | AFFINITY_FORMAT_VERSION
-            | GENERATED_COLUMNS_FORMAT_VERSION
-            | IDENTITY_ANYWHERE_FORMAT_VERSION
-            | ON_UPDATE_FORMAT_VERSION => decode_indexes(
+        let mut indexes = if version >= INDEXES_FORMAT_VERSION {
+            decode_indexes(
                 &mut reader,
                 columns.len(),
-                true,
+                version >= TYPES_FORMAT_VERSION,
                 version >= IDENTITY_AND_INDEX_OPTIONS_FORMAT_VERSION,
-            )?,
-            _ => Vec::new(),
+            )?
+        } else {
+            Vec::new()
         };
         let constraints = if version >= CONSTRAINTS_FORMAT_VERSION {
             Some(decode_constraints(&mut reader, &columns, &indexes)?)
@@ -1766,7 +1789,14 @@ impl TableDefinition {
         } else {
             Vec::new()
         };
-        let rebuild = if version >= REBUILD_FORMAT_VERSION {
+        let has_rebuild = version == REBUILD_FORMAT_VERSION
+            || (version >= TEXT_ORDER_FORMAT_VERSION
+                && match reader.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(reader.damaged()),
+                });
+        let rebuild = if has_rebuild {
             let length = reader.count()?;
             let nested = reader.take(length)?;
             let shadow = TableDefinition::decode(name, nested)?;
@@ -2487,7 +2517,7 @@ pub(crate) fn decode_key_values(
 
 pub(crate) fn encode_column_key(out: &mut Vec<u8>, value: &Value, sql_type: SqlType) {
     if sql_type.is_dynamic() {
-        dynamic_keys::encode_dynamic_key(out, value);
+        dynamic_keys::encode_dynamic_key(out, value, sql_type.text_order());
     } else {
         encode_key_value(out, value);
     }
@@ -3068,7 +3098,10 @@ pub(crate) fn decode_row_into(
                 1 => Value::Boolean(true),
                 _ => return Err(reader.damaged()),
             },
-            7 if wanted => Value::Text(reader.text()?),
+            7 if wanted => match column.sql_type.text_order() {
+                Some(order) => crate::collations::column_text(reader.text()?, order),
+                None => Value::Text(reader.text()?),
+            },
             13 if wanted => Value::Json(reader.json(false)?),
             14 if wanted => Value::Jsonb(reader.json(true)?),
             18 if wanted => {

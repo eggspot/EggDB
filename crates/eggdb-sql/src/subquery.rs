@@ -3885,9 +3885,24 @@ fn prepare_generated(
             name,
             env.columns_only,
         )?),
-        GeneratedTable::SystemColumns(name) => Filling::Rows(
-            crate::system_columns::generated_rows(env.reader, tables, name, env.columns_only)?,
-        ),
+        GeneratedTable::SystemColumns(name) => {
+            Filling::Rows(crate::system_columns::generated_rows(
+                env.reader,
+                tables,
+                name,
+                env.columns_only,
+                None,
+            )?)
+        }
+        GeneratedTable::SystemColumnsAt(name, rowid) => {
+            Filling::Rows(crate::system_columns::generated_rows(
+                env.reader,
+                tables,
+                name,
+                env.columns_only,
+                Some(*rowid),
+            )?)
+        }
         GeneratedTable::Sequence(name) => Filling::Rows(crate::sequences::relation_rows(
             env.reader,
             name,
@@ -3972,7 +3987,8 @@ fn prepare_generated(
                 | GeneratedTable::Catalog(_)
                 | GeneratedTable::Variable(_)
                 | GeneratedTable::Sequence(_)
-                | GeneratedTable::SystemColumns(_) => {
+                | GeneratedTable::SystemColumns(_)
+                | GeneratedTable::SystemColumnsAt(..) => {
                     Filling::Rows(crate::set_returning::GeneratedRows::empty(Vec::new()))
                 }
             }
@@ -3985,7 +4001,8 @@ fn prepare_generated(
         | GeneratedTable::Catalog(_)
         | GeneratedTable::Variable(_)
         | GeneratedTable::Sequence(_)
-        | GeneratedTable::SystemColumns(_) => Vec::new(),
+        | GeneratedTable::SystemColumns(_)
+        | GeneratedTable::SystemColumnsAt(..) => Vec::new(),
     };
     let (columns, rows, streamed, charge) = match built {
         Filling::Rows(built) => (built.columns, built.rows, None, Some(built.charge)),

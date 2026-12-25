@@ -127,6 +127,12 @@ impl Database {
     /// # Ok(()) }
     /// ```
     pub fn begin_concurrent(&self, isolation: Isolation) -> Result<ConcurrentTransaction<'_>> {
+        if self.is_sqlite_file() {
+            return Err(crate::Error::new(
+                crate::ErrorKind::InvalidOption,
+                "an SQLite file has one writer at a time; begin its write transaction instead",
+            ));
+        }
         Ok(ConcurrentTransaction {
             database: self,
             snapshot: self.begin_read()?,
@@ -251,7 +257,8 @@ impl<'db> ConcurrentTransaction<'db> {
     pub fn collection_delete(&mut self, name: &str, key: impl AsRef<[u8]>) -> Result<bool> {
         let key = key.as_ref();
         let existed = self.collection_get(name, key)?.is_some();
-        self.collection_writes.insert((name.to_owned(), key.to_vec()), None);
+        self.collection_writes
+            .insert((name.to_owned(), key.to_vec()), None);
         Ok(existed)
     }
 
@@ -484,12 +491,25 @@ enum Change {
 fn apply_changes(writer: &mut crate::WriteTransaction<'_>, changes: &[Change]) -> Result<()> {
     for change in changes {
         match change {
-            Change::Put { key, value, ttl: Some(ttl) } => writer.put_with_expiry(key, value, *ttl)?,
-            Change::Put { key, value, ttl: None } => writer.put(key, value)?,
+            Change::Put {
+                key,
+                value,
+                ttl: Some(ttl),
+            } => writer.put_with_expiry(key, value, *ttl)?,
+            Change::Put {
+                key,
+                value,
+                ttl: None,
+            } => writer.put(key, value)?,
             Change::Delete { key } => {
                 writer.delete(key)?;
             }
-            Change::CollectionPut { name, key, value, ttl } => {
+            Change::CollectionPut {
+                name,
+                key,
+                value,
+                ttl,
+            } => {
                 let mut collection = writer.collection(name)?;
                 match ttl {
                     Some(ttl) => collection.put_with_expiry(key, value, *ttl)?,
@@ -522,14 +542,20 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 }
 
 fn put_ttl(out: &mut Vec<u8>, ttl: Option<Duration>) {
-    let millis = ttl.map_or(u64::MAX, |ttl| u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX - 1));
+    let millis = ttl.map_or(u64::MAX, |ttl| {
+        u64::try_from(ttl.as_millis()).unwrap_or(u64::MAX - 1)
+    });
     out.extend_from_slice(&millis.to_be_bytes());
 }
 
 fn encode_prepared(prepared_at_micros: i64, changes: &[Change]) -> Vec<u8> {
     let mut out = vec![PREPARED_RECORD_VERSION];
     out.extend_from_slice(&prepared_at_micros.to_be_bytes());
-    out.extend_from_slice(&u32::try_from(changes.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(changes.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
     for change in changes {
         match change {
             Change::Put { key, value, ttl } => {
@@ -542,7 +568,12 @@ fn encode_prepared(prepared_at_micros: i64, changes: &[Change]) -> Vec<u8> {
                 out.push(1);
                 put_bytes(&mut out, key);
             }
-            Change::CollectionPut { name, key, value, ttl } => {
+            Change::CollectionPut {
+                name,
+                key,
+                value,
+                ttl,
+            } => {
                 out.push(2);
                 put_bytes(&mut out, name.as_bytes());
                 put_bytes(&mut out, key);
@@ -565,7 +596,10 @@ struct RecordReader<'r> {
 
 impl<'r> RecordReader<'r> {
     fn damaged() -> Error {
-        Error::new(ErrorKind::Corrupt, "a prepared transaction's record is damaged")
+        Error::new(
+            ErrorKind::Corrupt,
+            "a prepared transaction's record is damaged",
+        )
     }
 
     fn take(&mut self, count: usize) -> Result<&'r [u8]> {
@@ -621,7 +655,9 @@ fn decode_prepared(bytes: &[u8]) -> Result<(i64, Vec<Change>)> {
                 value: reader.bytes()?,
                 ttl: reader.ttl()?,
             },
-            1 => Change::Delete { key: reader.bytes()? },
+            1 => Change::Delete {
+                key: reader.bytes()?,
+            },
             2 => Change::CollectionPut {
                 name: reader.text()?,
                 key: reader.bytes()?,
@@ -690,9 +726,15 @@ impl Database {
             *last += 1;
         }
         let mut prepared = Vec::new();
-        let mut scan = crate::scan::Scan::within_between(read.reader(), read.tree(), b"", &(prefix.clone()..end));
+        let mut scan = crate::scan::Scan::within_between(
+            read.reader(),
+            read.tree(),
+            b"",
+            &(prefix.clone()..end),
+        );
         while let Some((key, value)) = scan.next_entry()? {
-            let gid = String::from_utf8_lossy(key.get(prefix.len()..).unwrap_or_default()).into_owned();
+            let gid =
+                String::from_utf8_lossy(key.get(prefix.len()..).unwrap_or_default()).into_owned();
             let (prepared_at_micros, changes) = decode_prepared(value)?;
             prepared.push(PreparedTransaction {
                 gid,
@@ -712,14 +754,33 @@ mod prepared_tests {
     #[test]
     fn a_prepared_record_reads_back_every_kind_of_change() {
         let changes = vec![
-            Change::Put { key: b"a".to_vec(), value: b"1".to_vec(), ttl: None },
-            Change::Put { key: b"b".to_vec(), value: Vec::new(), ttl: Some(Duration::from_secs(5)) },
+            Change::Put {
+                key: b"a".to_vec(),
+                value: b"1".to_vec(),
+                ttl: None,
+            },
+            Change::Put {
+                key: b"b".to_vec(),
+                value: Vec::new(),
+                ttl: Some(Duration::from_secs(5)),
+            },
             Change::Delete { key: b"c".to_vec() },
-            Change::CollectionPut { name: "carts".into(), key: b"k".to_vec(), value: b"v".to_vec(), ttl: None },
-            Change::CollectionDelete { name: "carts".into(), key: b"gone".to_vec() },
+            Change::CollectionPut {
+                name: "carts".into(),
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+                ttl: None,
+            },
+            Change::CollectionDelete {
+                name: "carts".into(),
+                key: b"gone".to_vec(),
+            },
         ];
         let record = encode_prepared(1_700_000_000_000_000, &changes);
-        assert_eq!(decode_prepared(&record).unwrap(), (1_700_000_000_000_000, changes));
+        assert_eq!(
+            decode_prepared(&record).unwrap(),
+            (1_700_000_000_000_000, changes)
+        );
         assert!(decode_prepared(&record[..record.len() - 1]).is_err());
     }
 }

@@ -263,7 +263,9 @@ pub(crate) fn stored_table(
     tables: &mut TableCache,
     reference: &TableReference,
 ) -> SqlResult<Option<Arc<TableDefinition>>> {
-    if let Some(GeneratedTable::SystemColumns(name)) = reference.generated.as_deref() {
+    if let Some(GeneratedTable::SystemColumns(name) | GeneratedTable::SystemColumnsAt(name, _)) =
+        reference.generated.as_deref()
+    {
         return tables.table(reader, name);
     }
     if reference.derived.is_some()

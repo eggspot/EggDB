@@ -724,6 +724,19 @@ impl Evaluator<'_> {
                 negated,
                 case_insensitive,
             } => {
+                if crate::constraints::current_dialect() == crate::Dialect::Sqlite {
+                    let text = self.eval(expr, None)?.to_text();
+                    let pattern = self.eval(pattern, None)?.to_text();
+                    let (Some(text), Some(pattern)) = (text, pattern) else {
+                        return Ok(Value::Null);
+                    };
+                    let matched = if crate::sqlite_pragmas::active().case_sensitive_like {
+                        like(&text, &pattern)?
+                    } else {
+                        like(&text.to_ascii_lowercase(), &pattern.to_ascii_lowercase())?
+                    };
+                    return Ok(Value::Boolean(matched != *negated));
+                }
                 let value = as_text_if_character(self.eval(expr, Some(SqlType::Text))?);
                 let pattern = as_text_if_character(self.eval(pattern, Some(SqlType::Text))?);
                 let (value, pattern, folded) = crate::citext::like_operands(value, pattern);
@@ -790,7 +803,17 @@ impl Evaluator<'_> {
             }
             ExprKind::Function { name, arguments } => self.function(name, arguments),
             ExprKind::SqliteFunction { name, arguments } => {
-                let values = self.arguments(arguments)?;
+                let mut values = self.arguments(arguments)?;
+                if !COLLATION_KEEPERS.contains(name) {
+                    for value in &mut values {
+                        if matches!(value, Value::Defined(_)) {
+                            *value = crate::collations::without_order(std::mem::replace(
+                                value,
+                                Value::Null,
+                            ));
+                        }
+                    }
+                }
                 crate::sqlite_functions::call(name, &values)
             }
             ExprKind::OracleFunction { name, arguments } if *name == "oracle_decode" => {
@@ -1920,7 +1943,11 @@ impl Evaluator<'_> {
                 }
             };
             held.add(&value)?;
-            values.push(value);
+            values.push(if COLLATION_KEEPERS.contains(&name) {
+                value
+            } else {
+                crate::collations::without_order(value)
+            });
         }
         if let Some(result) = crate::native_functions::call(name, &values) {
             return result;
@@ -1965,6 +1992,11 @@ impl Evaluator<'_> {
         }
         if name == crate::system_columns::ROW_ADDRESS_FUNCTION {
             return Ok(crate::system_columns::row_address_of(&values));
+        }
+        if name == crate::system_columns::SQLITE_ROWID_FUNCTION {
+            return Ok(crate::system_columns::sqlite_rowid_of(
+                values.first().unwrap_or(&Value::Null),
+            ));
         }
         if name == crate::system_columns::ORACLE_ROWID_FUNCTION {
             return Ok(crate::system_columns::oracle_rowid_of(&values));
@@ -3105,11 +3137,26 @@ fn mysql_divides_to_null(operator: BinaryOperator, right: &Value) -> bool {
         }
 }
 
+/// The functions that compare their arguments, and so go by a column's or a `COLLATE`'s order.
+const COLLATION_KEEPERS: [&str; 5] = ["nullif", "greatest", "least", "sqlite_min", "sqlite_max"];
+
 pub(crate) fn arithmetic(
     operator: BinaryOperator,
     left: &Value,
     right: &Value,
 ) -> SqlResult<Value> {
+    if [left, right]
+        .into_iter()
+        .any(|value| crate::collations::collated_of(value).is_some())
+    {
+        let plain = |value: &Value| crate::collations::without_order(value.clone());
+        let (left, right) = (plain(left), plain(right));
+        if crate::collations::collated_of(&left).is_none()
+            && crate::collations::collated_of(&right).is_none()
+        {
+            return arithmetic(operator, &left, &right);
+        }
+    }
     if matches!(left, Value::Defined(_))
         && let Some(result) = crate::ranges::arithmetic(operator, left, right)
     {

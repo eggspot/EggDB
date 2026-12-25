@@ -2,6 +2,7 @@ use crate::ast::{Expr, ExprKind, Literal};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::types::Value;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,6 +30,9 @@ pub trait NativeAggregateState {
 /// An aggregate the embedding program supplies: each call starts a fresh state for one group.
 pub type NativeAggregate = Arc<dyn Fn() -> Box<dyn NativeAggregateState> + Send + Sync>;
 
+/// A collating sequence the program supplies: how two texts order.
+pub type NativeCollation = Arc<dyn Fn(&str, &str) -> Ordering + Send + Sync>;
+
 type Overloads<T> = HashMap<String, Vec<(Option<usize>, T)>>;
 
 /// The functions and aggregates a program defined for its connection, by lower-case name and
@@ -40,6 +44,7 @@ type Overloads<T> = HashMap<String, Vec<(Option<usize>, T)>>;
 pub struct NativeFunctions {
     functions: Overloads<NativeFunction>,
     aggregates: Overloads<NativeAggregate>,
+    collations: Vec<(String, Option<NativeCollation>)>,
 }
 
 pub(crate) const AGGREGATE_ARGUMENTS: &str = "native_aggregate_arguments";
@@ -93,7 +98,12 @@ impl NativeFunctions {
 
     /// Defines the aggregate `name` for `arguments` arguments (`None` for any number),
     /// replacing an earlier function or aggregate for the same name and count.
-    pub fn define_aggregate(&mut self, name: &str, arguments: Option<usize>, aggregate: NativeAggregate) {
+    pub fn define_aggregate(
+        &mut self,
+        name: &str,
+        arguments: Option<usize>,
+        aggregate: NativeAggregate,
+    ) {
         let lowered = name.to_lowercase();
         take(&mut self.functions, &lowered, arguments);
         put(&mut self.aggregates, lowered, arguments, aggregate);
@@ -107,9 +117,52 @@ impl NativeFunctions {
         function || aggregate
     }
 
-    /// Whether no function or aggregate is defined.
+    /// Defines the collating sequence `name`, replacing an earlier one of that name.
+    pub fn define_collation(&mut self, name: &str, collation: NativeCollation) {
+        let lowered = name.to_lowercase();
+        match self
+            .collations
+            .iter_mut()
+            .find(|(known, _)| *known == lowered)
+        {
+            Some((_, slot)) => *slot = Some(collation),
+            None => self.collations.push((lowered, Some(collation))),
+        }
+    }
+
+    /// Removes the collating sequence `name`; whether there was one.
+    pub fn remove_collation(&mut self, name: &str) -> bool {
+        let lowered = name.to_lowercase();
+        self.collations
+            .iter_mut()
+            .find(|(known, _)| *known == lowered)
+            .is_some_and(|(_, slot)| slot.take().is_some())
+    }
+
+    /// The names of the collating sequences, in the order they were defined.
+    pub fn collation_names(&self) -> impl Iterator<Item = &str> {
+        self.collations
+            .iter()
+            .filter(|(_, slot)| slot.is_some())
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The names of the functions and aggregates, each with its argument count.
+    pub fn function_names(&self) -> Vec<(String, Option<usize>)> {
+        let functions = self.functions.iter().flat_map(|(name, entries)| {
+            entries.iter().map(move |(count, _)| (name.clone(), *count))
+        });
+        let aggregates = self.aggregates.iter().flat_map(|(name, entries)| {
+            entries.iter().map(move |(count, _)| (name.clone(), *count))
+        });
+        let mut names: Vec<(String, Option<usize>)> = functions.chain(aggregates).collect();
+        names.sort();
+        names
+    }
+
+    /// Whether nothing is defined.
     pub fn is_empty(&self) -> bool {
-        self.functions.is_empty() && self.aggregates.is_empty()
+        self.functions.is_empty() && self.aggregates.is_empty() && self.collations.is_empty()
     }
 }
 
@@ -124,6 +177,7 @@ impl Drop for Active {
         ACTIVE.with(|active| {
             active.borrow_mut().pop();
         });
+        REPRESENTATIVES.with(|known| known.borrow_mut().clear());
     }
 }
 
@@ -135,6 +189,77 @@ pub fn with_native_functions<T>(functions: &Arc<NativeFunctions>, body: impl FnO
     ACTIVE.with(|active| active.borrow_mut().push(Arc::clone(functions)));
     let _active = Active;
     body()
+}
+
+fn active_collation(place: u16) -> Option<NativeCollation> {
+    ACTIVE.with(|active| {
+        let active = active.borrow();
+        active.last()?.collations.get(usize::from(place))?.1.clone()
+    })
+}
+
+/// Where the collating sequence `name` (in lower case) stands among those the program defined.
+pub(crate) fn collation_place(name: &str) -> Option<u16> {
+    ACTIVE.with(|active| {
+        let active = active.borrow();
+        let place = active
+            .last()?
+            .collations
+            .iter()
+            .position(|(known, slot)| known == name && slot.is_some())?;
+        u16::try_from(place).ok()
+    })
+}
+
+/// The names of the collating sequences the program defined for the running statement.
+pub(crate) fn collation_names() -> Vec<String> {
+    ACTIVE.with(|active| {
+        active.borrow().last().map_or_else(Vec::new, |functions| {
+            functions.collation_names().map(str::to_owned).collect()
+        })
+    })
+}
+
+/// The functions the program defined for the running statement, with their argument counts.
+pub(crate) fn function_names() -> Vec<(String, Option<usize>)> {
+    ACTIVE.with(|active| {
+        active
+            .borrow()
+            .last()
+            .map_or_else(Vec::new, |functions| functions.function_names())
+    })
+}
+
+/// How the program's collating sequence at `place` orders two texts; byte by byte when it was
+/// removed meanwhile.
+pub(crate) fn compare_collated(place: u16, left: &str, right: &str) -> Ordering {
+    match active_collation(place) {
+        Some(collation) => collation(left, right),
+        None => left.as_bytes().cmp(right.as_bytes()),
+    }
+}
+
+thread_local! {
+    static REPRESENTATIVES: RefCell<HashMap<u16, Vec<String>>> = RefCell::new(HashMap::new());
+}
+
+/// The same bytes for every text the collating sequence at `place` holds equal: the first of
+/// them seen on this thread since the statement began.
+pub(crate) fn collation_key(place: u16, text: &str) -> Vec<u8> {
+    let Some(collation) = active_collation(place) else {
+        return text.as_bytes().to_vec();
+    };
+    REPRESENTATIVES.with(|known| {
+        let mut known = known.borrow_mut();
+        let texts = known.entry(place).or_default();
+        match texts.binary_search_by(|seen| collation(seen, text)) {
+            Ok(at) => texts[at].as_bytes().to_vec(),
+            Err(at) => {
+                texts.insert(at, text.to_owned());
+                text.as_bytes().to_vec()
+            }
+        }
+    })
 }
 
 fn failed(message: String) -> SqlError {
@@ -234,11 +359,37 @@ mod tests {
         let functions = Arc::new(functions);
         with_native_functions(&functions, || {
             let two = [Value::Null, Value::Null];
-            assert_eq!(call("twice", &two).map(Result::ok), Some(Some(Value::Integer(2))));
-            assert_eq!(call("twice", &[]).map(Result::ok), Some(Some(Value::Integer(1))));
+            assert_eq!(
+                call("twice", &two).map(Result::ok),
+                Some(Some(Value::Integer(2)))
+            );
+            assert_eq!(
+                call("twice", &[]).map(Result::ok),
+                Some(Some(Value::Integer(1)))
+            );
             assert!(call("other", &[]).is_none());
         });
         assert!(call("twice", &[]).is_none());
+    }
+
+    #[test]
+    fn a_collation_the_program_defines_orders_texts_and_names_equal_ones() {
+        let mut functions = NativeFunctions::default();
+        functions.define_collation(
+            "Length",
+            Arc::new(|left, right| left.len().cmp(&right.len())),
+        );
+        assert_eq!(functions.collation_names().collect::<Vec<_>>(), ["length"]);
+        let shared = Arc::new(functions.clone());
+        with_native_functions(&shared, || {
+            let place = collation_place("length").unwrap();
+            assert_eq!(compare_collated(place, "abc", "xy"), Ordering::Greater);
+            assert_eq!(collation_key(place, "abc"), collation_key(place, "xyz"));
+            assert_ne!(collation_key(place, "ab"), collation_key(place, "xyz"));
+        });
+        assert_eq!(collation_place("length"), None);
+        assert!(functions.remove_collation("LENGTH"));
+        assert!(!functions.remove_collation("length"));
     }
 
     #[test]
@@ -286,8 +437,14 @@ mod tests {
             assert!(aggregate_defined("TOTAL"));
             assert!(call("total", &[Value::Null]).is_none());
             let rows = vec![vec![Value::Integer(2)], vec![Value::Integer(5)]];
-            assert_eq!(finish_aggregate("total", 1, &rows).ok(), Some(Value::BigInt(7)));
-            assert_eq!(finish_aggregate("total", 1, &[]).ok(), Some(Value::BigInt(0)));
+            assert_eq!(
+                finish_aggregate("total", 1, &rows).ok(),
+                Some(Value::BigInt(7))
+            );
+            assert_eq!(
+                finish_aggregate("total", 1, &[]).ok(),
+                Some(Value::BigInt(0))
+            );
             assert!(finish_aggregate("total", 1, &[vec![Value::Null]]).is_err());
             assert!(finish_aggregate("total", 2, &rows).is_err());
         });

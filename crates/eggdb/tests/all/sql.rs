@@ -1014,14 +1014,17 @@ fn memory_runs_a_whole_database_without_a_file() {
 }
 
 #[test]
-fn changes_to_an_sqlite_file_are_written_back_into_it() {
+fn statements_on_an_sqlite_file_change_the_file_itself() {
     let file = TempPath::new("sql-sqlite-write-back");
     let bytes = eggdb_sqlite_format::write_database(&[eggdb_sqlite_format::SqliteObject::Table {
         name: "notes".to_owned(),
         sql: "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)".to_owned(),
         rows: vec![eggdb_sqlite_format::SqliteRow {
             rowid: 1,
-            values: vec![eggdb_sqlite_format::SqliteValue::Null, eggdb_sqlite_format::SqliteValue::Text("first".to_owned())],
+            values: vec![
+                eggdb_sqlite_format::SqliteValue::Null,
+                eggdb_sqlite_format::SqliteValue::Text("first".to_owned()),
+            ],
         }],
     }])
     .unwrap();
@@ -1029,19 +1032,45 @@ fn changes_to_an_sqlite_file_are_written_back_into_it() {
     let counter = eggdb_sqlite_format::change_counter(file.path()).unwrap();
     let written = eggdb_sql(
         file.path(),
-        &["--dialect", "sqlite", "-c", "INSERT INTO notes (body) VALUES ('second')"],
+        &[
+            "--dialect",
+            "sqlite",
+            "-c",
+            "INSERT INTO notes (body) VALUES ('second')",
+        ],
         b"",
     );
-    assert!(written.status.success(), "{}", String::from_utf8_lossy(&written.stderr));
-    assert!(String::from_utf8_lossy(&written.stderr).contains("writes the changes back"));
-    assert_eq!(eggdb_sqlite_format::change_counter(file.path()).unwrap(), counter.wrapping_add(1));
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert_eq!(
+        eggdb_sqlite_format::change_counter(file.path()).unwrap(),
+        counter.wrapping_add(1)
+    );
     let mut journal = file.path().as_os_str().to_owned();
     journal.push("-journal");
     assert!(!Path::new(&journal).exists());
-    let read = eggdb_sql(file.path(), &["--dialect", "sqlite", "-c", "SELECT body FROM notes ORDER BY id"], b"");
+    let read = eggdb_sql(
+        file.path(),
+        &[
+            "--dialect",
+            "sqlite",
+            "-c",
+            "SELECT body FROM notes ORDER BY id",
+        ],
+        b"",
+    );
     let shown = String::from_utf8_lossy(&read.stdout);
-    assert!(shown.contains("first") && shown.contains("second"), "{shown}");
-    assert_eq!(eggdb_sqlite_format::change_counter(file.path()).unwrap(), counter.wrapping_add(1));
+    assert!(
+        shown.contains("first") && shown.contains("second"),
+        "{shown}"
+    );
+    assert_eq!(
+        eggdb_sqlite_format::change_counter(file.path()).unwrap(),
+        counter.wrapping_add(1)
+    );
 }
 
 #[test]
@@ -1049,7 +1078,11 @@ fn pageinspect_reads_the_pages_of_a_database_file() {
     let file = TempPath::new("sql-pageinspect");
     let run = |statement: &str, args: &[&str]| {
         let output = eggdb_sql(file.path(), &[args, &["-c", statement]].concat(), b"");
-        assert!(output.status.success(), "{statement}: {}", text(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{statement}: {}",
+            text(&output.stderr)
+        );
         text(&output.stdout)
     };
     run(
@@ -1058,11 +1091,24 @@ fn pageinspect_reads_the_pages_of_a_database_file() {
     );
     assert!(run("SELECT magic FROM bt_metap('pages')", &[]).contains("340322"));
     let shown = run("SELECT root FROM bt_metap('pages')", &[]);
-    let root: u64 = shown.lines().find_map(|line| line.trim().parse().ok()).unwrap();
-    let stats = run(&format!("SELECT type, live_items > 0 AS filled FROM bt_page_stats('pages', {root})"), &[]);
+    let root: u64 = shown
+        .lines()
+        .find_map(|line| line.trim().parse().ok())
+        .unwrap();
+    let stats = run(
+        &format!("SELECT type, live_items > 0 AS filled FROM bt_page_stats('pages', {root})"),
+        &[],
+    );
     assert!(stats.contains('r') && stats.contains("| t"), "{stats}");
-    let items = run(&format!("SELECT count(*) > 0 AS listed FROM bt_page_items('pages', {root})"), &[]);
+    let items = run(
+        &format!("SELECT count(*) > 0 AS listed FROM bt_page_items('pages', {root})"),
+        &[],
+    );
     assert!(items.lines().any(|line| line.trim() == "t"), "{items}");
-    let beyond = eggdb_sql(file.path(), &["-c", "SELECT get_raw_page('pages', 99999999)"], b"");
+    let beyond = eggdb_sql(
+        file.path(),
+        &["-c", "SELECT get_raw_page('pages', 99999999)"],
+        b"",
+    );
     assert!(!beyond.status.success());
 }

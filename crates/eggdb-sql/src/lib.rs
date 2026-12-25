@@ -306,11 +306,16 @@ mod sql_json;
 mod sql_json_constructors;
 mod sqlite_datetime;
 mod sqlite_errors;
+mod sqlite_files;
 mod sqlite_fts;
 mod sqlite_functions;
 mod sqlite_json;
 mod sqlite_math;
+mod sqlite_pragmas;
+mod sqlite_rowids;
 mod sqlite_schema_text;
+mod sqlite_values;
+mod sqlite_virtual_tables;
 mod sqlserver_catalog;
 mod sqlserver_conversion;
 mod sqlserver_ddl_triggers;
@@ -609,7 +614,8 @@ pub use mysql_errors::Warning;
 pub use mysql_spatial::mysql_geometry_bytes;
 pub use mysql_variables::MYSQL_COMPATIBLE_VERSION;
 pub use native_functions::{
-    NativeAggregate, NativeAggregateState, NativeFunction, NativeFunctions, with_native_functions,
+    NativeAggregate, NativeAggregateState, NativeCollation, NativeFunction, NativeFunctions,
+    with_native_functions,
 };
 pub use new_files::{FileFacts, FileReader, NewFileWriter};
 pub use notifications::Notification;
@@ -663,6 +669,9 @@ pub use session::{
 };
 pub use settings::POSTGRESQL_COMPATIBLE_VERSION;
 pub use sqlite_errors::sqlite_result_code_name;
+pub use sqlite_files::{
+    ChangedEntries, SqliteFileControl, read_sqlite_file, sqlite_file_error, write_sqlite_file,
+};
 pub use sqlserver_catalog::is_catalog_procedure;
 pub use stack_depth::{SESSION_STACK_BYTES, set_thread_stack_size};
 pub use store::{

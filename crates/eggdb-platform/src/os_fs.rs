@@ -462,17 +462,17 @@ fn lock_file(file: &fs::File, lock: FileLock) -> Result<()> {
 }
 
 #[cfg(windows)]
-mod windows_lock {
+pub(crate) mod windows_lock {
     use std::ffi::c_void;
     use std::os::windows::io::RawHandle;
 
-    pub(super) const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
-    pub(super) const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
-    pub(super) const ERROR_LOCK_VIOLATION: i32 = 33;
+    pub(crate) const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x1;
+    pub(crate) const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x2;
+    pub(crate) const ERROR_LOCK_VIOLATION: i32 = 33;
     const LOCKED_BYTE: u64 = 1 << 62;
 
     #[repr(C)]
-    pub(super) struct Overlapped {
+    pub(crate) struct Overlapped {
         internal: usize,
         internal_high: usize,
         offset: u32,
@@ -482,11 +482,15 @@ mod windows_lock {
 
     impl Overlapped {
         pub(super) fn at_the_locked_byte() -> Self {
+            Self::at(LOCKED_BYTE)
+        }
+
+        pub(crate) fn at(offset: u64) -> Self {
             Self {
                 internal: 0,
                 internal_high: 0,
-                offset: LOCKED_BYTE as u32,
-                offset_high: (LOCKED_BYTE >> 32) as u32,
+                offset: offset as u32,
+                offset_high: (offset >> 32) as u32,
                 event: std::ptr::null_mut(),
             }
         }
@@ -494,7 +498,7 @@ mod windows_lock {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        pub(super) fn LockFileEx(
+        pub(crate) fn LockFileEx(
             file: RawHandle,
             flags: u32,
             reserved: u32,
@@ -502,7 +506,7 @@ mod windows_lock {
             bytes_high: u32,
             overlapped: *mut Overlapped,
         ) -> i32;
-        pub(super) fn UnlockFileEx(
+        pub(crate) fn UnlockFileEx(
             file: RawHandle,
             reserved: u32,
             bytes_low: u32,
@@ -563,7 +567,8 @@ fn unlock_file(file: &fs::File) -> Result<()> {
     let mut overlapped = windows_lock::Overlapped::at_the_locked_byte();
     // SAFETY: the handle is open for the duration of the call, and `overlapped` lives on this
     // stack frame until the synchronous call returns.
-    let unlocked = unsafe { windows_lock::UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
+    let unlocked =
+        unsafe { windows_lock::UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &mut overlapped) };
     if unlocked == 0 {
         return Err(Error::from(io::Error::last_os_error()));
     }

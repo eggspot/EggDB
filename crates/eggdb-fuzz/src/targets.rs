@@ -19,7 +19,14 @@ pub(crate) enum Target {
 }
 
 fn sample_text(random: &mut Random) -> Vec<u8> {
-    let words: [&[u8]; 6] = [b"egg ", b"database ", b"row ", b"page ", b"0123 ", b"\xff\x00"];
+    let words: [&[u8]; 6] = [
+        b"egg ",
+        b"database ",
+        b"row ",
+        b"page ",
+        b"0123 ",
+        b"\xff\x00",
+    ];
     let mut text = Vec::new();
     for _ in 0..random.below(400) {
         text.extend_from_slice(words[random.below(words.len())]);
@@ -125,13 +132,18 @@ impl Target {
             }
             Self::Sqlite => {
                 guarded(|| {
-                    if let Ok(file) = eggdb_sqlite_format::SqliteFile::from_bytes(input.to_vec(), &[])
+                    if let Ok(file) =
+                        eggdb_sqlite_format::SqliteFile::from_bytes(input.to_vec(), &[])
                         && let Ok(schema) = file.schema()
                     {
-                        for entry in schema {
-                            let _ = file.rows(entry.root_page);
+                        let roots: Vec<u32> = schema.iter().map(|entry| entry.root_page).collect();
+                        for root in &roots {
+                            let _ = file.rows(*root);
+                            let _ = file.index_records(*root);
                         }
+                        let _ = eggdb_sqlite_format::recover_rows(input, &roots);
                     }
+                    let _ = eggdb_sqlite_format::guess_page_size(input);
                 })?;
                 Ok(())
             }
@@ -167,7 +179,9 @@ fn sqlite_sample(random: &mut Random) -> Vec<u8> {
             rowid,
             values: vec![
                 eggdb_sqlite_format::SqliteValue::Integer(rowid * 7),
-                eggdb_sqlite_format::SqliteValue::Text(String::from_utf8_lossy(&sample_text(random)).into_owned()),
+                eggdb_sqlite_format::SqliteValue::Text(
+                    String::from_utf8_lossy(&sample_text(random)).into_owned(),
+                ),
             ],
         })
         .collect();
@@ -183,11 +197,18 @@ fn bson_sample(random: &mut Random) -> Vec<u8> {
     let mut inner = eggdb_bson::Document::new();
     inner.insert("n", eggdb_bson::Bson::Double(random.next() as f64));
     let mut document = eggdb_bson::Document::new();
-    document.insert("name", eggdb_bson::Bson::String(String::from_utf8_lossy(&sample_text(random)).into_owned()));
+    document.insert(
+        "name",
+        eggdb_bson::Bson::String(String::from_utf8_lossy(&sample_text(random)).into_owned()),
+    );
     document.insert("inner", eggdb_bson::Bson::Document(inner));
     document.insert(
         "list",
-        eggdb_bson::Bson::Array((0..random.below(10)).map(|at| eggdb_bson::Bson::Double(at as f64)).collect()),
+        eggdb_bson::Bson::Array(
+            (0..random.below(10))
+                .map(|at| eggdb_bson::Bson::Double(at as f64))
+                .collect(),
+        ),
     );
     document.to_bytes()
 }
@@ -202,13 +223,23 @@ fn sample_columns(random: &mut Random) -> Vec<Column> {
         name: "n".to_owned(),
         column_type: ColumnType::Int64,
         nullable: true,
-        cells: (0..count).map(|at| if at % 5 == 0 { Cell::Null } else { Cell::Int(at as i64) }).collect(),
+        cells: (0..count)
+            .map(|at| {
+                if at % 5 == 0 {
+                    Cell::Null
+                } else {
+                    Cell::Int(at as i64)
+                }
+            })
+            .collect(),
     };
     let texts = Column {
         name: "t".to_owned(),
         column_type: ColumnType::Text,
         nullable: false,
-        cells: (0..count).map(|at| Cell::Bytes(format!("row {at}").into_bytes())).collect(),
+        cells: (0..count)
+            .map(|at| Cell::Bytes(format!("row {at}").into_bytes()))
+            .collect(),
     };
     vec![numbers, texts]
 }

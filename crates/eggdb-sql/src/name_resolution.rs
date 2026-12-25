@@ -903,7 +903,7 @@ impl<'a> Resolver<'a> {
         {
             let named = matches!(
                 crate::constraints::current_dialect(),
-                Dialect::PostgreSql | Dialect::Oracle
+                Dialect::PostgreSql | Dialect::Oracle | Dialect::Sqlite
             ) && (crate::system_columns::named_in(select, query_order)
                 || self.system_columns_named && crate::join_groups::is_group_select(select));
             let outer = std::mem::replace(&mut self.system_columns_named, named);
@@ -1478,10 +1478,15 @@ impl<'a> Resolver<'a> {
             return self.read_members(reference, table, &members);
         }
         if self.system_columns_named && crate::system_columns::wanted_for(table) {
-            reference.alias = Some(reference_label(reference));
-            reference.generated = Some(Box::new(GeneratedTable::SystemColumns(
-                reference.name.text.clone(),
-            )));
+            let label = reference_label(reference);
+            let name = reference.name.text.clone();
+            let rowid =
+                filter.and_then(|filter| crate::system_columns::wanted_rowid(filter, &label));
+            reference.alias = Some(label);
+            reference.generated = Some(Box::new(match rowid {
+                Some(rowid) => GeneratedTable::SystemColumnsAt(name, rowid),
+                None => GeneratedTable::SystemColumns(name),
+            }));
         }
         Ok(())
     }

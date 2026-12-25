@@ -565,6 +565,15 @@ impl SqlType {
 
     pub(crate) const DYNAMIC: Self = Self::Dynamic(TypeAffinity::Blob);
 
+    /// How a column of this type compares text, when it was declared with one of SQLite's
+    /// collations.
+    pub(crate) fn text_order(self) -> Option<crate::collations::TextOrder> {
+        match self {
+            Self::Dynamic(affinity) => affinity.text_order(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_dynamic(self) -> bool {
         matches!(self, Self::Dynamic(_))
     }
@@ -1044,6 +1053,7 @@ fn storage_class_rank(value: &Value) -> Option<u8> {
         | Value::Double(_)
         | Value::Numeric(_) => Some(1),
         Value::Text(_) | Value::Bpchar(_) => Some(2),
+        Value::Defined(_) => crate::collations::collated_of(value).map(|_| 2),
         Value::Bytea(_) => Some(3),
         _ => None,
     }
@@ -1274,6 +1284,7 @@ fn padded(text: String, length: Option<u32>, conversion: Conversion) -> SqlResul
 }
 
 pub(crate) fn convert(value: Value, target: SqlType, conversion: Conversion) -> SqlResult<Value> {
+    let value = crate::collations::without_order(value);
     let Some(source) = value.sql_type() else {
         return Ok(Value::Null);
     };
@@ -1657,7 +1668,7 @@ fn compare_defined(left: &DefinedValue, right: &DefinedValue) -> Ordering {
         (DefinedValue::Multirange(_), _) => Ordering::Greater,
         (_, DefinedValue::Multirange(_)) => Ordering::Less,
         (DefinedValue::Collated(a), DefinedValue::Collated(b)) => {
-            crate::collations::compare(&a.text, &b.text, a.collation)
+            crate::collations::compare_collated(a, b)
         }
         (DefinedValue::Collated(_), _) => Ordering::Greater,
         (_, DefinedValue::Collated(_)) => Ordering::Less,

@@ -168,7 +168,10 @@ impl<'db> ReadTransaction<'db> {
         read: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>> {
         if let Some(lsm) = self.lsm.route(stored) {
-            return Ok(self.reader().lsm_get(&lsm, stored)?.map(|value| read(&value)));
+            return Ok(self
+                .reader()
+                .lsm_get(&lsm, stored)?
+                .map(|value| read(&value)));
         }
         let Some(tree) = &self.tree else {
             return Ok(None);
@@ -239,7 +242,10 @@ impl<'db> ReadTransaction<'db> {
             return Scan::within_between(self.reader(), self.tree(), b"", &..);
         }
         let segments = vec![
-            (Bound::Unbounded, Bound::Excluded(lsm_tables::routes_start())),
+            (
+                Bound::Unbounded,
+                Bound::Excluded(lsm_tables::routes_start()),
+            ),
             (Bound::Included(lsm_tables::routes_end()), Bound::Unbounded),
         ];
         Scan::over_segments(self.reader(), self.tree(), segments).over_lsm_tables(&self.lsm)
@@ -305,6 +311,7 @@ pub struct WriteTransaction<'db> {
     counts: KeptCounts,
     archived_keys: Option<Vec<Vec<u8>>>,
     captured: Option<std::collections::BTreeMap<Vec<u8>, Option<Vec<u8>>>>,
+    sqlite_file: Option<crate::sqlite_link::FileTransaction<'db>>,
     prepared_gid: Option<String>,
     turn: WriterTurn<'db>,
 }
@@ -312,7 +319,11 @@ pub struct WriteTransaction<'db> {
 pub(crate) type StoredChange = (Vec<u8>, Option<Vec<u8>>);
 
 impl<'db> WriteTransaction<'db> {
-    pub(crate) fn begin(database: &'db Database, turn: WriterTurn<'db>) -> Result<Self> {
+    pub(crate) fn begin(
+        database: &'db Database,
+        turn: WriterTurn<'db>,
+        sqlite_file: Option<crate::sqlite_link::FileTransaction<'db>>,
+    ) -> Result<Self> {
         let inner = database.store().begin_write().map_err(Error::storage)?;
         let tree = database.tree_at(inner.catalog_root(), |root| inner.open_tree(root))?;
         let now = database.now_after(inner.began_after());
@@ -334,9 +345,13 @@ impl<'db> WriteTransaction<'db> {
             sweeps_on_commit: true,
             journal: None,
             counts: KeptCounts::default(),
-            archived_keys: (database.change_archive().is_some() || database.primary().is_some()).then(Vec::new),
-            captured: database.row_capture().map(|_| std::collections::BTreeMap::new()),
+            archived_keys: (database.change_archive().is_some() || database.primary().is_some())
+                .then(Vec::new),
+            captured: database
+                .row_capture()
+                .map(|_| std::collections::BTreeMap::new()),
             prepared_gid: None,
+            sqlite_file,
             turn,
         })
     }
@@ -627,11 +642,48 @@ impl<'db> WriteTransaction<'db> {
         Ok(true)
     }
 
+    /// Removes every key SQL keeps, to read an SQLite file again.
+    pub(crate) fn erase_sql(&mut self) -> Result<()> {
+        const BATCH: usize = 1024;
+        let mut end = eggdb_sql::RESERVED_KEY_PREFIX.to_vec();
+        end.push(0xFF);
+        loop {
+            let mut keys = Vec::with_capacity(BATCH);
+            let range = eggdb_sql::RESERVED_KEY_PREFIX.to_vec()..end.clone();
+            for entry in Scan::within_between(self.reader(), self.tree(), b"", &range).take(BATCH) {
+                keys.push(entry?.0);
+            }
+            if keys.is_empty() {
+                return Ok(());
+            }
+            for key in &keys {
+                self.delete_raw(key)?;
+            }
+        }
+    }
+
+    fn note_for_the_sqlite_file(&mut self, key: &[u8]) -> Result<()> {
+        if self.sqlite_file.as_ref().is_none_or(|file| file.knows(key)) {
+            return Ok(());
+        }
+        let before = self.get_raw(key)?;
+        if let Some(file) = self.sqlite_file.as_mut() {
+            file.note(key, before);
+        }
+        Ok(())
+    }
+
     fn note_captured(&mut self, key: &[u8]) -> Result<()> {
+        self.note_for_the_sqlite_file(key)?;
         let Some(filter) = self.database.row_capture() else {
             return Ok(());
         };
-        if !filter(key) || self.captured.as_ref().is_some_and(|captured| captured.contains_key(key)) {
+        if !filter(key)
+            || self
+                .captured
+                .as_ref()
+                .is_some_and(|captured| captured.contains_key(key))
+        {
             return Ok(());
         }
         let before = self.get_raw(key)?;
@@ -687,10 +739,19 @@ impl<'db> WriteTransaction<'db> {
     fn next_capture_sequence(&self) -> Result<u64> {
         let mut end = eggdb_sql::cdc::CAPTURE_PREFIX.to_vec();
         end.push(0xFF);
-        let last = Scan::within_between(self.reader(), self.tree(), b"", &(eggdb_sql::cdc::CAPTURE_PREFIX.to_vec()..end))
-            .next_back()
-            .transpose()?
-            .and_then(|(key, _)| key.get(eggdb_sql::cdc::CAPTURE_PREFIX.len()..).and_then(|bytes| bytes.try_into().ok()).map(u64::from_be_bytes));
+        let last = Scan::within_between(
+            self.reader(),
+            self.tree(),
+            b"",
+            &(eggdb_sql::cdc::CAPTURE_PREFIX.to_vec()..end),
+        )
+        .next_back()
+        .transpose()?
+        .and_then(|(key, _)| {
+            key.get(eggdb_sql::cdc::CAPTURE_PREFIX.len()..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u64::from_be_bytes)
+        });
         if let Some(last) = last {
             return Ok(last + 1);
         }
@@ -698,9 +759,14 @@ impl<'db> WriteTransaction<'db> {
         for prefix in eggdb_sql::cdc::CAPTURE_CONSUMER_PREFIXES {
             let mut end = prefix.to_vec();
             end.push(0xFF);
-            for entry in Scan::within_between(self.reader(), self.tree(), b"", &(prefix.to_vec()..end)) {
+            for entry in
+                Scan::within_between(self.reader(), self.tree(), b"", &(prefix.to_vec()..end))
+            {
                 let (_, position) = entry?;
-                passed = position.get(..8).and_then(|bytes| bytes.try_into().ok()).map_or(passed, |bytes| passed.max(u64::from_le_bytes(bytes)));
+                passed = position
+                    .get(..8)
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .map_or(passed, |bytes| passed.max(u64::from_le_bytes(bytes)));
             }
         }
         Ok(passed + 1)
@@ -926,6 +992,9 @@ impl<'db> WriteTransaction<'db> {
     /// everything with [`ErrorKind::NeedsReopen`](crate::ErrorKind::NeedsReopen) until it is
     /// opened again.
     pub fn commit(mut self) -> Result<CommitStamp> {
+        if let Some(file) = self.sqlite_file.take() {
+            file.commit(&self)?;
+        }
         if self.sweeps_on_commit && self.database.has_expiring_keys() {
             self.sweep_before_commit()?;
         }
@@ -953,12 +1022,17 @@ impl<'db> WriteTransaction<'db> {
         }
         self.write_capture_record()?;
         if let Some(primary) = self.database.primary()
-            && self.archived_keys.as_ref().is_some_and(|keys| !keys.is_empty())
+            && self
+                .archived_keys
+                .as_ref()
+                .is_some_and(|keys| !keys.is_empty())
         {
             let position = primary.next_position()?;
             self.put_raw(crate::replication::POSITION_KEY, &position)?;
         }
-        let archived = self.archived_changes()?.filter(|changes| !changes.is_empty());
+        let archived = self
+            .archived_changes()?
+            .filter(|changes| !changes.is_empty());
         if let (Some(changes), Some(archive)) = (&archived, self.database.change_archive()) {
             archive.pending(changes)?;
         }
@@ -973,7 +1047,10 @@ impl<'db> WriteTransaction<'db> {
         let committed = inner.commit().map_err(Error::storage);
         let mut replicated = None;
         if let (Some(changes), Some(primary), Ok(_)) = (&archived, database.primary(), &committed) {
-            replicated = primary.committed(changes).ok().map(|sequence| (std::sync::Arc::clone(primary), sequence));
+            replicated = primary
+                .committed(changes)
+                .ok()
+                .map(|sequence| (std::sync::Arc::clone(primary), sequence));
         }
         if let (Some(_), Some(archive)) = (&archived, database.change_archive()) {
             match &committed {
@@ -1023,14 +1100,26 @@ fn read_whole(len: u64, source: &mut dyn std::io::Read) -> Result<Vec<u8>> {
     let length = usize::try_from(len)
         .ok()
         .filter(|length| *length <= LsmTree::MAX_VALUE_BYTES)
-        .ok_or_else(|| Error::new(ErrorKind::TooLarge, "the value is larger than an LSM table holds"))?;
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::TooLarge,
+                "the value is larger than an LSM table holds",
+            )
+        })?;
     let mut value = vec![0u8; length];
     source
         .read_exact(&mut value)
         .map_err(|error| Error::new(ErrorKind::Io, format!("reading the value: {error}")))?;
     let mut extra = [0u8; 1];
-    if source.read(&mut extra).map_err(|error| Error::new(ErrorKind::Io, format!("reading the value: {error}")))? != 0 {
-        return Err(Error::new(ErrorKind::Other, "the source holds more than the length given"));
+    if source
+        .read(&mut extra)
+        .map_err(|error| Error::new(ErrorKind::Io, format!("reading the value: {error}")))?
+        != 0
+    {
+        return Err(Error::new(
+            ErrorKind::Other,
+            "the source holds more than the length given",
+        ));
     }
     Ok(value)
 }

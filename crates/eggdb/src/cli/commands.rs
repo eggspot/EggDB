@@ -8,7 +8,7 @@ use super::reports::{self, Damage};
 use super::ui;
 use eggdb::{Database, Error, ErrorKind, Options};
 use eggdb_storage::{BTree, PageSize, StorageError};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::ops::Bound;
 use std::path::PathBuf;
 
@@ -118,7 +118,6 @@ enum Access {
 enum Opened<'a> {
     Owned(Box<Database>),
     Shared(&'a Database),
-    SqliteCopy(Box<super::sqlite_import::SqliteCopy>),
 }
 
 impl Opened<'_> {
@@ -126,7 +125,6 @@ impl Opened<'_> {
         match self {
             Self::Owned(db) => db.close(),
             Self::Shared(_) => Ok(()),
-            Self::SqliteCopy(mut copy) => copy.write_back().map(drop),
         }
     }
 }
@@ -138,7 +136,6 @@ impl std::ops::Deref for Opened<'_> {
         match self {
             Self::Owned(db) => db,
             Self::Shared(db) => db,
-            Self::SqliteCopy(copy) => copy.database(),
         }
     }
 }
@@ -909,26 +906,16 @@ impl<'a> Session<'a> {
         Database::open_with(&self.request.file, options)
     }
 
-    fn opens_an_sqlite_file(&self) -> bool {
-        self.request.serve.edge_of.is_none()
-            && self.request.serve.page_store.is_none()
-            && self.request.file.as_os_str() != IN_MEMORY_FILE
-            && super::sqlite_import::is_sqlite_file(&self.request.file)
-    }
-
     fn open_owned<'o>(
         &self,
         access: Access,
         cache_for_command: Option<usize>,
     ) -> Result<Opened<'o>, Error> {
-        if self.opens_an_sqlite_file() {
-            let options = self.database_options(access, cache_for_command);
-            let writable = matches!(access, Access::Write { .. });
-            return super::sqlite_import::open_copy(&self.request.file, options, writable)
-                .map(|copy| Opened::SqliteCopy(Box::new(copy)));
+        let db = self.open_database(access, cache_for_command)?;
+        for warning in db.sqlite_file_warnings() {
+            let _ = writeln!(std::io::stderr().lock(), "eggdb: {warning}");
         }
-        self.open_database(access, cache_for_command)
-            .map(|db| Opened::Owned(Box::new(db)))
+        Ok(Opened::Owned(Box::new(db)))
     }
 
     fn busy_timeout(&self) -> std::time::Duration {
@@ -995,9 +982,6 @@ impl<'a> Session<'a> {
         match db {
             Opened::Owned(db) => self.close_database(*db),
             Opened::Shared(_) => Ok(()),
-            sqlite @ Opened::SqliteCopy(_) => sqlite.finish().map_err(|error| {
-                operation_failure(&error, &format!("cannot write back {}", self.file))
-            }),
         }
     }
 

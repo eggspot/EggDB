@@ -659,6 +659,10 @@ dependencies = [
 [[package]]
 name = "eggdb-sqlite-format"
 version = "0.5.0"
+dependencies = [
+ "eggdb-crypto",
+ "eggdb-platform",
+]
 
 [[package]]
 name = "eggdb-sqlite3"

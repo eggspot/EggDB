@@ -1,3 +1,4 @@
+use crate::collations::TextOrder;
 use crate::types::Value;
 
 /// The type affinity of a column whose rows may hold values of different storage classes, as
@@ -16,12 +17,60 @@ pub enum TypeAffinity {
     /// `INTEGER` (any declared type naming `INT`, but an `INTEGER PRIMARY KEY`, which is the row
     /// id): stores as `NUMERIC` does (D1346).
     Integer,
+    /// `TEXT` declared `COLLATE NOCASE`.
+    TextNoCase,
+    /// `TEXT` declared `COLLATE RTRIM`.
+    TextRtrim,
+    /// `BLOB`, or no declared type, declared `COLLATE NOCASE`.
+    BlobNoCase,
+    /// `BLOB`, or no declared type, declared `COLLATE RTRIM`.
+    BlobRtrim,
 }
 
 const LARGEST_WHOLE_REAL: f64 = 9_223_372_036_854_775_808.0;
 
 impl TypeAffinity {
-    pub(crate) const ALL: [Self; 5] = [Self::Text, Self::Numeric, Self::Real, Self::Blob, Self::Integer];
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Text,
+        Self::Numeric,
+        Self::Real,
+        Self::Blob,
+        Self::Integer,
+        Self::TextNoCase,
+        Self::TextRtrim,
+        Self::BlobNoCase,
+        Self::BlobRtrim,
+    ];
+
+    /// The affinity without its collation.
+    pub(crate) fn plain(self) -> Self {
+        match self {
+            Self::TextNoCase | Self::TextRtrim => Self::Text,
+            Self::BlobNoCase | Self::BlobRtrim => Self::Blob,
+            other => other,
+        }
+    }
+
+    /// How the column's text compares, when it was declared with a collation.
+    pub(crate) fn text_order(self) -> Option<TextOrder> {
+        match self {
+            Self::TextNoCase | Self::BlobNoCase => Some(TextOrder::NoCase),
+            Self::TextRtrim | Self::BlobRtrim => Some(TextOrder::Rtrim),
+            _ => None,
+        }
+    }
+
+    /// The affinity with a collation; a numeric one, whose text is what is not a number, keeps
+    /// comparing it byte by byte.
+    pub(crate) fn ordered_by(self, order: TextOrder) -> Self {
+        match (self.plain(), order) {
+            (Self::Text, TextOrder::NoCase) => Self::TextNoCase,
+            (Self::Text, TextOrder::Rtrim) => Self::TextRtrim,
+            (Self::Blob, TextOrder::NoCase) => Self::BlobNoCase,
+            (Self::Blob, TextOrder::Rtrim) => Self::BlobRtrim,
+            (plain, _) => plain,
+        }
+    }
 
     pub(crate) fn code(self) -> u8 {
         match self {
@@ -30,6 +79,10 @@ impl TypeAffinity {
             Self::Real => 3,
             Self::Blob => 4,
             Self::Integer => 5,
+            Self::TextNoCase => 6,
+            Self::TextRtrim => 7,
+            Self::BlobNoCase => 8,
+            Self::BlobRtrim => 9,
         }
     }
 
@@ -40,34 +93,35 @@ impl TypeAffinity {
     }
 
     pub(crate) fn sqlite_name(self) -> &'static str {
-        match self {
+        match self.plain() {
             Self::Text => "TEXT",
             Self::Numeric => "NUMERIC",
             Self::Real => "REAL",
-            Self::Blob => "BLOB",
             Self::Integer => "INTEGER",
+            _ => "BLOB",
         }
     }
 
     pub(crate) fn type_name(self) -> &'static str {
-        match self {
+        match self.plain() {
             Self::Text => "text",
             Self::Numeric => "numeric",
             Self::Real => "real",
-            Self::Blob => "blob",
             Self::Integer => "integer",
+            _ => "blob",
         }
     }
 
     pub(crate) fn stored(self, value: Value) -> Value {
-        match self {
-            Self::Blob => value,
+        let value = crate::collations::without_order(value);
+        match self.plain() {
             Self::Text => as_text(value),
             Self::Numeric | Self::Integer => as_number(value),
             Self::Real => match as_number(value) {
                 Value::BigInt(number) => Value::Double(number as f64),
                 other => other,
             },
+            _ => value,
         }
     }
 }
@@ -165,6 +219,7 @@ pub(crate) fn number_of_text(text: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::{TypeAffinity, number_of_text};
+    use crate::collations::TextOrder;
     use crate::types::Value;
 
     fn text(value: &str) -> Value {
@@ -177,8 +232,26 @@ mod tests {
             assert_eq!(TypeAffinity::of_code(affinity.code()), Some(affinity));
         }
         assert_eq!(TypeAffinity::of_code(0), None);
-        assert_eq!(TypeAffinity::of_code(6), None);
+        assert_eq!(TypeAffinity::of_code(10), None);
         assert_eq!(TypeAffinity::of_code(0xFF), None);
+    }
+
+    #[test]
+    fn a_collation_changes_how_text_compares_and_nothing_else() {
+        let folded = TypeAffinity::Text.ordered_by(TextOrder::NoCase);
+        assert_eq!(folded, TypeAffinity::TextNoCase);
+        assert_eq!(folded.plain(), TypeAffinity::Text);
+        assert_eq!(folded.sqlite_name(), "TEXT");
+        assert_eq!(folded.stored(Value::BigInt(7)), text("7"));
+        assert_eq!(folded.text_order(), Some(TextOrder::NoCase));
+        assert_eq!(
+            TypeAffinity::Integer.ordered_by(TextOrder::Rtrim),
+            TypeAffinity::Integer
+        );
+        assert_eq!(
+            TypeAffinity::Blob.ordered_by(TextOrder::Rtrim).type_name(),
+            "blob"
+        );
     }
 
     #[test]

@@ -519,10 +519,16 @@ pub(crate) struct SqliteState {
     pub(crate) last_insert_rowid: i64,
     pub(crate) changes: i64,
     pub(crate) total_changes: i64,
-    pub(crate) user_version: i64,
     pub(crate) foreign_keys: bool,
     pub(crate) journal_mode: &'static str,
     pub(crate) synchronous: i64,
+    pub(crate) exclusive_locking: bool,
+    pub(crate) switches: std::collections::BTreeMap<&'static str, i64>,
+    pub(crate) auto_vacuum_at_vacuum: Option<eggdb_sqlite_format::AutoVacuum>,
+    pub(crate) data_version: i64,
+    pub(crate) version_seen: Option<u64>,
+    pub(crate) main_path: String,
+    pub(crate) attached_paths: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for SqliteState {
@@ -531,10 +537,16 @@ impl Default for SqliteState {
             last_insert_rowid: 0,
             changes: 0,
             total_changes: 0,
-            user_version: 0,
             foreign_keys: false,
             journal_mode: "wal",
             synchronous: 2,
+            exclusive_locking: false,
+            switches: std::collections::BTreeMap::new(),
+            auto_vacuum_at_vacuum: None,
+            data_version: 1,
+            version_seen: None,
+            main_path: String::new(),
+            attached_paths: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -677,7 +689,10 @@ impl Settings {
                 }
             },
         };
-        let value = if matches!(known.name, "default_transaction_isolation" | "transaction_isolation") {
+        let value = if matches!(
+            known.name,
+            "default_transaction_isolation" | "transaction_isolation"
+        ) {
             isolation_level(&value).ok_or_else(|| {
                 SqlError::new(
                     SqlState::INVALID_PARAMETER_VALUE,
@@ -699,7 +714,9 @@ impl Settings {
                         SqlState::INVALID_PARAMETER_VALUE,
                         format!("invalid value for parameter \"DateStyle\": \"{value}\""),
                     )
-                    .with_hint("Available values: ISO, SQL, Postgres, German, with DMY, MDY or YMD.")
+                    .with_hint(
+                        "Available values: ISO, SQL, Postgres, German, with DMY, MDY or YMD.",
+                    )
                 })?
                 .setting_text()
         } else if known.name == "TimeZone" {
@@ -851,15 +868,21 @@ impl Settings {
 
     /// The role `SET ROLE` chose, or `None` when the session acts as its own user.
     pub(crate) fn set_role(&self) -> Option<&str> {
-        self.values.get("role").map(String::as_str).filter(|role| !role.is_empty() && *role != "none")
+        self.values
+            .get("role")
+            .map(String::as_str)
+            .filter(|role| !role.is_empty() && *role != "none")
     }
 
     pub(crate) fn choose_role(&mut self, role: Option<&str>) {
-        self.values.insert("role", role.unwrap_or("none").to_owned());
+        self.values
+            .insert("role", role.unwrap_or("none").to_owned());
     }
 
     pub(crate) fn is_superuser(&self) -> bool {
-        self.values.get("is_superuser").is_none_or(|shown| shown == "on")
+        self.values
+            .get("is_superuser")
+            .is_none_or(|shown| shown == "on")
     }
 
     pub(crate) fn reset_all(&mut self) {
@@ -869,8 +892,9 @@ impl Settings {
                 self.values.insert(known.name, (known.default)());
             }
         }
-        self.replaced
-            .retain(|name, _| named(name).is_some_and(|parameter| !parameter.is_reset_by_reset_all()));
+        self.replaced.retain(|name, _| {
+            named(name).is_some_and(|parameter| !parameter.is_reset_by_reset_all())
+        });
         self.custom.clear();
         self.time_zone = crate::time_zones::TimeZone::UTC;
         self.set_session_user(&user);
@@ -946,7 +970,9 @@ impl Settings {
         rows.extend(
             crate::postgresql_settings::all()
                 .iter()
-                .filter(|parameter| parameter.is_shown_by_show_all() && known(parameter.name).is_none())
+                .filter(|parameter| {
+                    parameter.is_shown_by_show_all() && known(parameter.name).is_none()
+                })
                 .map(|parameter| {
                     (
                         parameter.name.to_owned(),

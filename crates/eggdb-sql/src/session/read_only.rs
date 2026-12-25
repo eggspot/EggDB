@@ -170,9 +170,14 @@ fn reads_permanent_table(reference: &TableReference, ctes: &[&str]) -> bool {
         return query_reads_permanent_table(&derived.query, ctes);
     }
     match reference.generated.as_deref() {
-        Some(GeneratedTable::SystemColumns(name)) => is_permanent_table(name),
+        Some(GeneratedTable::SystemColumns(name) | GeneratedTable::SystemColumnsAt(name, _)) => {
+            is_permanent_table(name)
+        }
         Some(_) => false,
-        None => !ctes.contains(&reference.name.text.as_str()) && is_permanent_table(&reference.name.text),
+        None => {
+            !ctes.contains(&reference.name.text.as_str())
+                && is_permanent_table(&reference.name.text)
+        }
     }
 }
 
@@ -183,7 +188,9 @@ fn query_reads_permanent_table(query: &Query, outer: &[&str]) -> bool {
 
 fn body_reads_permanent_table(body: &SetExpr, ctes: &[&str]) -> bool {
     match body {
-        SetExpr::Select(select) => references_of(select).any(|reference| reads_permanent_table(reference, ctes)),
+        SetExpr::Select(select) => {
+            references_of(select).any(|reference| reads_permanent_table(reference, ctes))
+        }
         SetExpr::Query(inner) => query_reads_permanent_table(inner, ctes),
         SetExpr::Operation(operation) => {
             body_reads_permanent_table(&operation.left, ctes)
@@ -195,7 +202,9 @@ fn body_reads_permanent_table(body: &SetExpr, ctes: &[&str]) -> bool {
 fn select_row_locking(select: &Select, ctes: &[&str]) -> Option<&'static str> {
     if let Some(locking) = &select.locking {
         let locks_permanent = references_of(select)
-            .filter(|reference| locking.of.is_empty() || locking.of.iter().any(|name| name == label_of(reference)))
+            .filter(|reference| {
+                locking.of.is_empty() || locking.of.iter().any(|name| name == label_of(reference))
+            })
             .any(|reference| reads_permanent_table(reference, ctes));
         if locks_permanent {
             return Some(locking.strength.command());
@@ -219,9 +228,8 @@ fn body_row_locking(body: &SetExpr, ctes: &[&str]) -> Option<&'static str> {
     match body {
         SetExpr::Select(select) => select_row_locking(select, ctes),
         SetExpr::Query(inner) => query_row_locking(inner, ctes),
-        SetExpr::Operation(operation) => {
-            body_row_locking(&operation.left, ctes).or_else(|| body_row_locking(&operation.right, ctes))
-        }
+        SetExpr::Operation(operation) => body_row_locking(&operation.left, ctes)
+            .or_else(|| body_row_locking(&operation.right, ctes)),
     }
 }
 

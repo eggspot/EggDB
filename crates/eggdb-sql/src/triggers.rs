@@ -34,8 +34,8 @@ pub(crate) use body::{
 pub(crate) use timing::{SettleUntil, run_queued_functions, settle_deferred};
 pub(crate) use transition::replace_transition_tables;
 pub(crate) use views::{
-    constant_select, delete_instead_of_view, every_shown_row, insert_instead_of_view, returned_columns_of_view,
-    update_instead_of_view, view_table,
+    constant_select, delete_instead_of_view, every_shown_row, insert_instead_of_view,
+    returned_columns_of_view, update_instead_of_view, view_table,
 };
 
 #[cfg(test)]
@@ -205,7 +205,11 @@ impl TriggerDefinition {
             .into_iter()
             .map(|event| {
                 if event == TriggerEvent::Update && !self.columns.is_empty() {
-                    let columns: Vec<String> = self.columns.iter().map(|column| quote_ident(column)).collect();
+                    let columns: Vec<String> = self
+                        .columns
+                        .iter()
+                        .map(|column| quote_ident(column))
+                        .collect();
                     format!("UPDATE OF {}", columns.join(", "))
                 } else {
                     event.keyword().to_owned()
@@ -214,7 +218,11 @@ impl TriggerDefinition {
             .collect();
         let mut text = format!(
             "CREATE {}TRIGGER {} {timing} {} ON {}",
-            if self.constraint.is_some() { "CONSTRAINT " } else { "" },
+            if self.constraint.is_some() {
+                "CONSTRAINT "
+            } else {
+                ""
+            },
             quote_ident(&self.name),
             events.join(" OR "),
             crate::schemas::sql_name(table)
@@ -254,8 +262,14 @@ impl TriggerDefinition {
         } else {
             quote_ident(name)
         };
-        let arguments: Vec<String> = arguments.iter().map(|argument| crate::dump::sql_string(argument)).collect();
-        text.push_str(&format!(" EXECUTE FUNCTION {function}({})", arguments.join(", ")));
+        let arguments: Vec<String> = arguments
+            .iter()
+            .map(|argument| crate::dump::sql_string(argument))
+            .collect();
+        text.push_str(&format!(
+            " EXECUTE FUNCTION {function}({})",
+            arguments.join(", ")
+        ));
         text
     }
 
@@ -355,9 +369,9 @@ fn any_enabled(
     Ok(reaching_table(reader, tables, table)?.is_some_and(|table| {
         !crate::postgresql_settings::applies_replicated_changes()
             && table
-            .triggers
-            .iter()
-            .any(|trigger| trigger.enabled && trigger.events.contains(event) && chosen(trigger))
+                .triggers
+                .iter()
+                .any(|trigger| trigger.enabled && trigger.events.contains(event) && chosen(trigger))
     }))
 }
 
@@ -594,7 +608,11 @@ pub(crate) fn move_table_triggers(
     }
     for mut listed in every_trigger(&*writer)? {
         let mut renamed = false;
-        for constraint in listed.triggers.iter_mut().filter_map(|trigger| trigger.constraint.as_mut()) {
+        for constraint in listed
+            .triggers
+            .iter_mut()
+            .filter_map(|trigger| trigger.constraint.as_mut())
+        {
             if constraint.referenced.as_deref() == Some(from) {
                 constraint.referenced = Some(to.to_owned());
                 renamed = true;
@@ -1186,11 +1204,7 @@ fn routed_member(table: &TableDefinition, event: TriggerEvent) -> Option<RoutedM
     })
 }
 
-fn record_in_route(
-    member: &RoutedMember,
-    old: Option<&[Value]>,
-    new: Option<&[Value]>,
-) {
+fn record_in_route(member: &RoutedMember, old: Option<&[Value]>, new: Option<&[Value]>) {
     ROUTES.with(|routes| {
         if let Ok(mut routes) = routes.try_borrow_mut()
             && let Some(route) = routes.get_mut(member.route)
@@ -1275,17 +1289,15 @@ impl RoutedStatement {
                 || firing
                     .as_ref()
                     .is_some_and(|firing| !firing.calls.is_empty()),
-            replaces_writes: firing
-                .as_ref()
-                .is_some_and(|firing| firing.replaces_writes),
+            replaces_writes: firing.as_ref().is_some_and(|firing| firing.replaces_writes),
             old_rows: Vec::new(),
             new_rows: Vec::new(),
             row_calls: Vec::new(),
         };
         let position = ROUTES.with(|routes| {
-            let mut routes = routes.try_borrow_mut().map_err(|_| {
-                SqlError::new(SqlState::INTERNAL_ERROR, "trigger routes in use")
-            })?;
+            let mut routes = routes
+                .try_borrow_mut()
+                .map_err(|_| SqlError::new(SqlState::INTERNAL_ERROR, "trigger routes in use"))?;
             routes.push(route);
             Ok::<usize, SqlError>(routes.len() - 1)
         })?;
@@ -1467,7 +1479,12 @@ fn take_queued_checks() -> Vec<PendingCheck> {
         state
             .try_borrow_mut()
             .ok()
-            .and_then(|mut state| state.frames.last_mut().map(|frame| std::mem::take(&mut frame.checks)))
+            .and_then(|mut state| {
+                state
+                    .frames
+                    .last_mut()
+                    .map(|frame| std::mem::take(&mut frame.checks))
+            })
             .unwrap_or_default()
     })
 }
@@ -1588,6 +1605,7 @@ pub(crate) fn trigger_depth() -> usize {
 
 fn recursion_allowed(dialect: Dialect) -> bool {
     dialect == Dialect::PostgreSql
+        || (dialect == Dialect::Sqlite && crate::sqlite_pragmas::active().recursive_triggers)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1867,7 +1885,11 @@ impl Firing {
     fn record(&mut self, timing: TriggerTiming, old: Option<&[Value]>, new: Option<&[Value]>) {
         if let Some(member) = &self.routed {
             record_in_route(member, old, new);
-        } else if self.after.iter().any(|trigger| trigger.has_transition_tables()) {
+        } else if self
+            .after
+            .iter()
+            .any(|trigger| trigger.has_transition_tables())
+        {
             Arc::make_mut(&mut self.old_rows).extend(old.map(<[Value]>::to_vec));
             Arc::make_mut(&mut self.new_rows).extend(new.map(<[Value]>::to_vec));
         }
@@ -1924,7 +1946,11 @@ impl Firing {
         old: Option<&[Value]>,
         mut new: Option<&mut Vec<Value>>,
     ) -> SqlResult<RowOutcome> {
-        self.record(TriggerTiming::InsteadOf, old, new.as_deref().map(Vec::as_slice));
+        self.record(
+            TriggerTiming::InsteadOf,
+            old,
+            new.as_deref().map(Vec::as_slice),
+        );
         for trigger in &self.instead {
             let end = body::run_row_trigger(
                 writer,

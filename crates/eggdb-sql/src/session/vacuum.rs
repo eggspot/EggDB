@@ -10,7 +10,10 @@ const DATA_FILE_ID: i32 = 1;
 const SQL_SERVER_PAGE_BYTES: u64 = 8_192;
 
 fn column(name: &str, sql_type: SqlType) -> OutputColumn {
-    OutputColumn { name: name.to_owned(), sql_type: Some(sql_type) }
+    OutputColumn {
+        name: name.to_owned(),
+        sql_type: Some(sql_type),
+    }
 }
 
 fn sql_server_pages(bytes: u64) -> Value {
@@ -45,14 +48,20 @@ impl Session<'_> {
     /// `SHRINKFILE` (#317). Freed pages are reused by themselves, so a plain `VACUUM` has
     /// nothing to do; the others rewrite the whole file without them while the server keeps
     /// serving, for a superuser, outside a transaction.
-    pub(super) fn vacuum(&mut self, vacuum: &Vacuum, binding: &Binding<'_>) -> SqlResult<QueryResult> {
+    pub(super) fn vacuum(
+        &mut self,
+        vacuum: &Vacuum,
+        binding: &Binding<'_>,
+    ) -> SqlResult<QueryResult> {
         if !matches!(self.block, Block::None) {
             let message = if self.sqlite() {
                 "cannot VACUUM from within a transaction"
             } else {
                 "VACUUM cannot run inside a transaction block"
             };
-            return Err(SqlError::new(SqlState::ACTIVE_SQL_TRANSACTION, message).at(vacuum.position));
+            return Err(
+                SqlError::new(SqlState::ACTIVE_SQL_TRANSACTION, message).at(vacuum.position)
+            );
         }
         let mut tables = vacuum.tables.clone();
         self.read(|reader, cache| {
@@ -71,12 +80,21 @@ impl Session<'_> {
             Ok(())
         })?;
         if vacuum.analyze {
-            self.write("ANALYZE", |writer, cache| crate::statistics::analyze(writer, cache, &tables))?;
+            self.write("ANALYZE", |writer, cache| {
+                crate::statistics::analyze(writer, cache, &tables)
+            })?;
         }
         if !matches!(self.block, Block::None) {
             self.commit()?;
         }
-        let done = if vacuum.full { self.compact_store(vacuum.position)? } else { None };
+        if self.sqlite() && self.vacuum_sqlite_file()? {
+            return Ok(QueryResult::command("VACUUM"));
+        }
+        let done = if vacuum.full {
+            self.compact_store(vacuum.position)?
+        } else {
+            None
+        };
         Ok(match vacuum.reply {
             VacuumReply::Command => {
                 let answer = QueryResult::command("VACUUM");
@@ -95,13 +113,21 @@ impl Session<'_> {
                     .tables
                     .iter()
                     .map(|table| {
-                        [format!("{database}.{}", table.text), "optimize".to_owned(), "status".to_owned(), "OK".to_owned()]
-                            .into_iter()
-                            .map(Value::Text)
-                            .collect()
+                        [
+                            format!("{database}.{}", table.text),
+                            "optimize".to_owned(),
+                            "status".to_owned(),
+                            "OK".to_owned(),
+                        ]
+                        .into_iter()
+                        .map(Value::Text)
+                        .collect()
                     })
                     .collect();
-                let columns = ["Table", "Op", "Msg_type", "Msg_text"].iter().map(|name| column(name, SqlType::Text)).collect();
+                let columns = ["Table", "Op", "Msg_type", "Msg_text"]
+                    .iter()
+                    .map(|name| column(name, SqlType::Text))
+                    .collect();
                 QueryResult::rows("OPTIMIZE".to_owned(), columns, rows)
             }
         })
@@ -128,7 +154,9 @@ mod tests {
 
     fn answers(session: &mut Session<'_>, text: &str) -> Vec<QueryResult> {
         let mut found = Vec::new();
-        session.execute(text, &mut |result| found.push(result)).unwrap_or_else(|error| panic!("{text}: {error}"));
+        session
+            .execute(text, &mut |result| found.push(result))
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
         found
     }
 
@@ -136,8 +164,18 @@ mod tests {
     fn each_dialect_answers_its_own_compaction_statement() {
         let store = MemoryStore::default();
         let mut session = Session::new(&store);
-        answers(&mut session, "CREATE TABLE eggs (id INTEGER PRIMARY KEY, colour TEXT)");
-        for text in ["VACUUM", "VACUUM FULL", "VACUUM FULL VERBOSE eggs", "VACUUM (FULL, ANALYZE off) eggs", "VACUUM (FULL 0) eggs", "VACUUM ANALYZE eggs (colour)"] {
+        answers(
+            &mut session,
+            "CREATE TABLE eggs (id INTEGER PRIMARY KEY, colour TEXT)",
+        );
+        for text in [
+            "VACUUM",
+            "VACUUM FULL",
+            "VACUUM FULL VERBOSE eggs",
+            "VACUUM (FULL, ANALYZE off) eggs",
+            "VACUUM (FULL 0) eggs",
+            "VACUUM ANALYZE eggs (colour)",
+        ] {
             assert_eq!(answers(&mut session, text)[0].tag, "VACUUM", "{text}");
         }
         assert!(session.execute("VACUUM missing", &mut |_| {}).is_err());
@@ -147,7 +185,10 @@ mod tests {
         let optimized = answers(&mut mysql, "OPTIMIZE NO_WRITE_TO_BINLOG TABLE eggs");
         assert_eq!(optimized[0].rows[0][3].to_text().as_deref(), Some("OK"));
         let mut sqlserver = Session::with_dialect(&store, Dialect::SqlServer);
-        let shrunk = answers(&mut sqlserver, "DBCC SHRINKDATABASE (N'eggdb', 10) WITH NO_INFOMSGS");
+        let shrunk = answers(
+            &mut sqlserver,
+            "DBCC SHRINKDATABASE (N'eggdb', 10) WITH NO_INFOMSGS",
+        );
         assert_eq!(shrunk[0].columns.as_ref().map(Vec::len), Some(6));
         let mut sqlite = Session::with_dialect(&store, Dialect::Sqlite);
         assert_eq!(answers(&mut sqlite, "VACUUM main")[0].tag, "VACUUM");

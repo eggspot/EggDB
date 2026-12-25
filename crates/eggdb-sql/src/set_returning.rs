@@ -734,6 +734,7 @@ fn server_functions() -> &'static [SetReturningFunction] {
     static DECLARED: std::sync::OnceLock<Vec<SetReturningFunction>> = std::sync::OnceLock::new();
     DECLARED.get_or_init(|| {
         crate::server_functions::every()
+            .chain(crate::server_functions::every_of_sqlite())
             .filter(|function| !matches!(function.shape, crate::server_functions::Shape::Scalar(_)))
             .map(|function| SetReturningFunction {
                 name: function.name,
@@ -3083,7 +3084,8 @@ pub(crate) fn expressions(generated: &GeneratedTable) -> Vec<&Expr> {
         | GeneratedTable::Catalog(_)
         | GeneratedTable::Variable(_)
         | GeneratedTable::Sequence(_)
-        | GeneratedTable::SystemColumns(_) => Vec::new(),
+        | GeneratedTable::SystemColumns(_)
+        | GeneratedTable::SystemColumnsAt(..) => Vec::new(),
     }
 }
 
@@ -3104,7 +3106,8 @@ pub(crate) fn expressions_mut(generated: &mut GeneratedTable) -> Vec<&mut Expr> 
         | GeneratedTable::Catalog(_)
         | GeneratedTable::Variable(_)
         | GeneratedTable::Sequence(_)
-        | GeneratedTable::SystemColumns(_) => Vec::new(),
+        | GeneratedTable::SystemColumns(_)
+        | GeneratedTable::SystemColumnsAt(..) => Vec::new(),
     }
 }
 
@@ -3145,6 +3148,7 @@ pub(crate) fn generate_rows(
         | GeneratedTable::Catalog(_)
         | GeneratedTable::Variable(_)
         | GeneratedTable::Sequence(_)
-        | GeneratedTable::SystemColumns(_) => Ok(()),
+        | GeneratedTable::SystemColumns(_)
+        | GeneratedTable::SystemColumnsAt(..) => Ok(()),
     }
 }

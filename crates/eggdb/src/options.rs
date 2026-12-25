@@ -64,6 +64,7 @@ impl Durability {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub(crate) create_if_missing: bool,
+    pub(crate) sqlite_file: bool,
     pub(crate) read_only: bool,
     pub(crate) durability: Durability,
     pub(crate) cache_bytes: usize,
@@ -93,7 +94,10 @@ pub(crate) struct ShippingChoice {
 
 impl ShippingChoice {
     pub(crate) fn target(&self) -> Option<crate::change_archive::ShippingTarget> {
-        Some(crate::change_archive::ShippingTarget { objects: Arc::clone(self.objects.as_ref()?), report: self.report.clone() })
+        Some(crate::change_archive::ShippingTarget {
+            objects: Arc::clone(self.objects.as_ref()?),
+            report: self.report.clone(),
+        })
     }
 }
 
@@ -163,6 +167,7 @@ impl Options {
     pub fn new() -> Self {
         Self {
             create_if_missing: true,
+            sqlite_file: false,
             read_only: false,
             durability: Durability::Full,
             cache_bytes: DEFAULT_CACHE_BYTES,
@@ -189,6 +194,14 @@ impl Options {
     /// fails with [`ErrorKind::NotFound`]. A read-only open never creates a file.
     pub fn create_if_missing(mut self, create: bool) -> Self {
         self.create_if_missing = create;
+        self
+    }
+
+    /// Whether a new database file is made in SQLite's format, so SQLite's own programs can
+    /// open it too, instead of EggDB's. A file that exists opens in the format it has. The
+    /// default is `false`.
+    pub fn sqlite_file(mut self, sqlite_file: bool) -> Self {
+        self.sqlite_file = sqlite_file;
         self
     }
 
@@ -338,7 +351,10 @@ impl Options {
     /// at most once a minute while it goes on failing, when it recovers (its
     /// [`last_error`](crate::ChangeShipping::last_error) is `None` then), and when the last
     /// shipment on closing fails. It runs on the thread that ships.
-    pub fn report_change_shipping(mut self, report: impl Fn(&crate::ChangeShipping) + Send + Sync + 'static) -> Self {
+    pub fn report_change_shipping(
+        mut self,
+        report: impl Fn(&crate::ChangeShipping) + Send + Sync + 'static,
+    ) -> Self {
         self.change_shipping.report = Some(Arc::new(report));
         self
     }

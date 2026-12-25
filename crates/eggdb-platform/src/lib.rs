@@ -132,6 +132,7 @@ mod os_terminal_windows;
 mod os_wait_status;
 mod power;
 pub mod process;
+pub mod range_lock;
 mod rng;
 pub mod secure_random;
 mod sim_cpus;

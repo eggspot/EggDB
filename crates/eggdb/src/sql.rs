@@ -29,8 +29,9 @@
 use crate::{Database, Error, ErrorKind, ReadTransaction, WriteTransaction};
 use eggdb_sql::StoreFailure;
 pub use eggdb_sql::{
-    CancelSignal, FileFacts, FileReader, NativeAggregate, NativeAggregateState, NativeFunction, NativeFunctions, NewFileWriter, ColumnSchema, CopyChannel, CopyFormat, CopyStart, Dialect, IndexCheck,
-    IndexColumnOrder, IndexSchema, Interval, IntervalFields, Numeric, NumericModifier,
+    CancelSignal, ColumnSchema, CopyChannel, CopyFormat, CopyStart, Dialect, FileFacts, FileReader,
+    IndexCheck, IndexColumnOrder, IndexSchema, Interval, IntervalFields, NativeAggregate,
+    NativeAggregateState, NativeFunction, NativeFunctions, NewFileWriter, Numeric, NumericModifier,
     OneStatementError, OneStatementRefusal, OutputColumn, Parameter, QueryResult,
     RESERVED_KEY_PREFIX, Session, SqlError, SqlResult, SqlState, SqlType, TableSchema,
     TransactionStatus, Value, ViewColumnSchema, ViewSchema, sqlite_result_code_name,
@@ -64,9 +65,14 @@ pub static LOCAL_FILES: LocalFiles = LocalFiles;
 impl FileReader for LocalFiles {
     fn read_file(&self, path: &str, most_bytes: usize) -> Result<Vec<u8>, String> {
         let target = std::path::Path::new(path);
-        let size = std::fs::metadata(target).map_err(|error| format!("cannot read {}: {error}", target.display()))?.len();
+        let size = std::fs::metadata(target)
+            .map_err(|error| format!("cannot read {}: {error}", target.display()))?
+            .len();
         if size > most_bytes as u64 {
-            return Err(format!("{} is larger than {most_bytes} bytes", target.display()));
+            return Err(format!(
+                "{} is larger than {most_bytes} bytes",
+                target.display()
+            ));
         }
         std::fs::read(target).map_err(|error| format!("cannot read {}: {error}", target.display()))
     }
@@ -103,15 +109,21 @@ fn micros_since_2000(at: std::time::SystemTime) -> Option<i64> {
     let start = std::time::UNIX_EPOCH + Duration::from_secs(SECONDS_FROM_1970_TO_2000);
     match at.duration_since(start) {
         Ok(after) => i64::try_from(after.as_micros()).ok(),
-        Err(before) => i64::try_from(before.duration().as_micros()).ok().map(|micros| -micros),
+        Err(before) => i64::try_from(before.duration().as_micros())
+            .ok()
+            .map(|micros| -micros),
     }
 }
 
 #[cfg(unix)]
 fn status_changed_at(metadata: &std::fs::Metadata) -> Option<i64> {
     use std::os::unix::fs::MetadataExt;
-    let seconds = metadata.ctime().checked_sub(i64::try_from(SECONDS_FROM_1970_TO_2000).ok()?)?;
-    seconds.checked_mul(1_000_000)?.checked_add(metadata.ctime_nsec() / 1000)
+    let seconds = metadata
+        .ctime()
+        .checked_sub(i64::try_from(SECONDS_FROM_1970_TO_2000).ok()?)?;
+    seconds
+        .checked_mul(1_000_000)?
+        .checked_add(metadata.ctime_nsec() / 1000)
 }
 
 #[cfg(not(unix))]
@@ -600,6 +612,7 @@ fn cache_summary_of(database: &Database) -> Option<eggdb_sql::CacheSummary> {
         pages_written: stats.pages_written,
         checkpoints,
         page_bytes,
+        file_pages: database.stats().map_or(0, |stats| stats.page_count),
     })
 }
 
@@ -671,14 +684,33 @@ impl KeyValueStore for Store<'_> {
         cache_summary_of(&self.0)
     }
 
-    fn backup_to(&self, path: &std::path::Path, clone: bool) -> SqlResult<Option<eggdb_sql::StoreBackup>> {
-        let failed = |error: crate::Error| SqlError::new(SqlState::IO_ERROR, format!("BACKUP: {error}"));
+    fn sqlite_file(&self) -> Option<&dyn eggdb_sql::SqliteFileControl> {
+        self.0
+            .sqlite_link()
+            .map(|link| link as &dyn eggdb_sql::SqliteFileControl)
+    }
+
+    fn backup_to(
+        &self,
+        path: &std::path::Path,
+        clone: bool,
+    ) -> SqlResult<Option<eggdb_sql::StoreBackup>> {
+        let failed =
+            |error: crate::Error| SqlError::new(SqlState::IO_ERROR, format!("BACKUP: {error}"));
         if clone {
             let report = self.0.clone_to(path).map_err(failed)?;
-            return Ok(Some(eggdb_sql::StoreBackup { stamp: report.stamp.bits(), entries: 0, instant: report.instant }));
+            return Ok(Some(eggdb_sql::StoreBackup {
+                stamp: report.stamp.bits(),
+                entries: 0,
+                instant: report.instant,
+            }));
         }
         let report = self.0.backup_to(path).map_err(failed)?;
-        Ok(Some(eggdb_sql::StoreBackup { stamp: report.stamp.bits(), entries: report.entries, instant: false }))
+        Ok(Some(eggdb_sql::StoreBackup {
+            stamp: report.stamp.bits(),
+            entries: report.entries,
+            instant: false,
+        }))
     }
 
     fn compact(&self) -> SqlResult<Option<eggdb_sql::StoreCompaction>> {
@@ -703,12 +735,17 @@ fn concurrent_writer(
     database: &Database,
     isolation: eggdb_sql::ConcurrentIsolation,
 ) -> SqlResult<Option<Box<dyn eggdb_sql::ConcurrentWrite + '_>>> {
+    if database.is_sqlite_file() {
+        return Ok(None);
+    }
     let isolation = match isolation {
         eggdb_sql::ConcurrentIsolation::Snapshot => crate::Isolation::Snapshot,
         eggdb_sql::ConcurrentIsolation::Serializable => crate::Isolation::Serializable,
     };
     let transaction = database.begin_concurrent(isolation).map_err(store_error)?;
-    Ok(Some(Box::new(SqlConcurrentWriter(std::cell::RefCell::new(transaction)))))
+    Ok(Some(Box::new(SqlConcurrentWriter(
+        std::cell::RefCell::new(transaction),
+    ))))
 }
 
 /// A write transaction that SQL runs beside other writers for an explicit `REPEATABLE READ` or
@@ -764,7 +801,10 @@ impl KeyValueRead for SqlConcurrentWriter<'_> {
 
 impl KeyValueWrite for SqlConcurrentWriter<'_> {
     fn put_with_expiry(&mut self, key: &[u8], value: &[u8], ttl: Duration) -> SqlResult<()> {
-        self.0.get_mut().put_with_expiry(key, value, ttl).map_err(store_error)
+        self.0
+            .get_mut()
+            .put_with_expiry(key, value, ttl)
+            .map_err(store_error)
     }
 
     fn collection_put(
@@ -778,7 +818,9 @@ impl KeyValueWrite for SqlConcurrentWriter<'_> {
         if !transaction.has_collection(name).map_err(store_error)? {
             return Ok(false);
         }
-        transaction.collection_put(name, key, value, ttl).map_err(store_error)?;
+        transaction
+            .collection_put(name, key, value, ttl)
+            .map_err(store_error)?;
         Ok(true)
     }
 
@@ -787,7 +829,10 @@ impl KeyValueWrite for SqlConcurrentWriter<'_> {
         if !transaction.has_collection(name).map_err(store_error)? {
             return Ok(None);
         }
-        transaction.collection_delete(name, key).map(Some).map_err(store_error)
+        transaction
+            .collection_delete(name, key)
+            .map(Some)
+            .map_err(store_error)
     }
 
     fn create_collection(&mut self, name: &str) -> SqlResult<bool> {
@@ -818,7 +863,11 @@ impl KeyValueWrite for SqlConcurrentWriter<'_> {
     }
 
     fn commit(self) -> SqlResult<()> {
-        self.0.into_inner().commit().map(|_| ()).map_err(store_error)
+        self.0
+            .into_inner()
+            .commit()
+            .map(|_| ())
+            .map_err(store_error)
     }
 
     fn rollback(self) -> SqlResult<()> {
@@ -837,7 +886,11 @@ impl eggdb_sql::ConcurrentWrite for SqlConcurrentWriter<'_> {
     }
 
     fn prepare_concurrent(self: Box<Self>, gid: &str) -> SqlResult<()> {
-        self.0.into_inner().prepare(gid).map(|_| ()).map_err(store_error)
+        self.0
+            .into_inner()
+            .prepare(gid)
+            .map(|_| ())
+            .map_err(store_error)
     }
 
     fn rollback_concurrent(self: Box<Self>) -> SqlResult<()> {
@@ -925,6 +978,12 @@ impl KeyValueStore for OwnedStore {
     fn cache_summary(&self) -> Option<eggdb_sql::CacheSummary> {
         cache_summary_of(&self.0)
     }
+
+    fn sqlite_file(&self) -> Option<&dyn eggdb_sql::SqliteFileControl> {
+        self.0
+            .sqlite_link()
+            .map(|link| link as &dyn eggdb_sql::SqliteFileControl)
+    }
 }
 
 fn this_threads_page_lookups() -> eggdb_sql::PageLookups {
@@ -935,7 +994,27 @@ fn this_threads_page_lookups() -> eggdb_sql::PageLookups {
     }
 }
 
-struct TransactionStore<'t, 'db> {
+/// What a write transaction holds, for the SQLite file its commit goes into.
+pub(crate) struct WriterView<'t, 'db>(pub(crate) &'t WriteTransaction<'db>);
+
+impl KeyValueRead for WriterView<'_, '_> {
+    fn get(&self, key: &[u8]) -> SqlResult<Option<Vec<u8>>> {
+        self.0.get(key).map_err(store_error)
+    }
+
+    fn scan(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        direction: ScanDirection,
+        visit: &mut EntryVisitor<'_>,
+    ) -> SqlResult<()> {
+        let range = (Bound::Included(start), Bound::Excluded(end));
+        scan_through(self.0.scan(range), direction, visit)
+    }
+}
+
+pub(crate) struct TransactionStore<'t, 'db> {
     transaction: std::cell::RefCell<&'t mut WriteTransaction<'db>>,
 }
 
@@ -1285,11 +1364,13 @@ impl KeyValueWrite for SharedWriter<'_, '_> {
     }
 
     fn start_change_journal(&mut self) -> bool {
-        self.writing(|transaction| Ok(transaction.start_journal())).unwrap_or(false)
+        self.writing(|transaction| Ok(transaction.start_journal()))
+            .unwrap_or(false)
     }
 
     fn take_change_journal(&mut self) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-        self.writing(|transaction| Ok(transaction.take_journal())).unwrap_or_default()
+        self.writing(|transaction| Ok(transaction.take_journal()))
+            .unwrap_or_default()
     }
 
     fn put_with_expiry(&mut self, key: &[u8], value: &[u8], ttl: Duration) -> SqlResult<()> {
@@ -1389,9 +1470,27 @@ impl<'db> KeyValueStore for SharedWriteStore<'db> {
         *open = Some(self.db.begin_write().map_err(store_error)?);
         Ok(SharedWriter { open: &self.open })
     }
+
+    fn sqlite_file(&self) -> Option<&dyn eggdb_sql::SqliteFileControl> {
+        self.db
+            .sqlite_link()
+            .map(|link| link as &dyn eggdb_sql::SqliteFileControl)
+    }
 }
 
 impl<'db> WriteTransaction<'db> {
+    /// Runs `work` on a store whose sessions write into this transaction.
+    pub(crate) fn with_sql_store<T>(
+        &mut self,
+        work: impl FnOnce(&TransactionStore<'_, 'db>) -> SqlResult<T>,
+    ) -> SqlResult<T> {
+        eggdb_sql::set_random_source(eggdb_platform::secure_random::fill);
+        let store = TransactionStore {
+            transaction: std::cell::RefCell::new(self),
+        };
+        work(&store)
+    }
+
     /// Runs the SQL statements in `text`, in `dialect`, inside this transaction, and returns
     /// each statement's result. Their changes become part of this transaction, so one commit
     /// keeps key-value writes and SQL changes together and one rollback drops both. A statement

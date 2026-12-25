@@ -1,7 +1,7 @@
 use super::{OutputColumn, QueryResult, Session};
 use crate::ast::{
     ColumnDefinition, CreateTable, Expr, ExprKind, Insert, InsertSource, InsertValue, Literal,
-    Name, OnDuplicate, Pragma, Select, TableReference,
+    Name, OnDuplicate, Select, TableReference,
 };
 use crate::encoding::ViewDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -19,8 +19,6 @@ const SCHEMA_COLUMNS: [(&str, SqlType); 5] = [
     ("rootpage", SqlType::BigInt),
     ("sql", SqlType::Text),
 ];
-
-const JOURNAL_MODES: [&str; 6] = ["delete", "truncate", "persist", "memory", "wal", "off"];
 
 #[derive(Default)]
 pub(super) struct Scratch(BTreeMap<Vec<u8>, Vec<u8>>);
@@ -249,304 +247,22 @@ fn integer_literal(number: i64) -> InsertValue {
     })
 }
 
-fn column(name: &str, sql_type: Option<SqlType>) -> OutputColumn {
+pub(super) fn column(name: &str, sql_type: Option<SqlType>) -> OutputColumn {
     OutputColumn {
         name: name.to_owned(),
         sql_type,
     }
 }
 
-fn rows_result(columns: Vec<OutputColumn>, rows: Vec<Vec<Value>>) -> QueryResult {
+pub(super) fn rows_result(columns: Vec<OutputColumn>, rows: Vec<Vec<Value>>) -> QueryResult {
     QueryResult::rows(format!("SELECT {}", rows.len()), columns, rows)
 }
 
-fn table_info_columns() -> Vec<OutputColumn> {
-    vec![
-        column("cid", Some(SqlType::BigInt)),
-        column("name", Some(SqlType::Text)),
-        column("type", Some(SqlType::Text)),
-        column("notnull", Some(SqlType::BigInt)),
-        column("dflt_value", Some(SqlType::Text)),
-        column("pk", Some(SqlType::BigInt)),
-    ]
-}
-
-fn table_xinfo_columns() -> Vec<OutputColumn> {
-    let mut columns = table_info_columns();
-    columns.push(column("hidden", Some(SqlType::BigInt)));
-    columns
-}
-
-fn hidden_code(column: &crate::schema::ColumnSchema) -> i64 {
-    match &column.generation {
-        Some(generation) if generation.stored => 3,
-        Some(_) => 2,
-        None => 0,
-    }
-}
-
-fn table_list_columns() -> Vec<OutputColumn> {
-    vec![
-        column("schema", Some(SqlType::Text)),
-        column("name", Some(SqlType::Text)),
-        column("type", Some(SqlType::Text)),
-        column("ncol", Some(SqlType::BigInt)),
-        column("wr", Some(SqlType::BigInt)),
-        column("strict", Some(SqlType::BigInt)),
-    ]
-}
-
-fn index_list_columns() -> Vec<OutputColumn> {
-    vec![
-        column("seq", Some(SqlType::BigInt)),
-        column("name", Some(SqlType::Text)),
-        column("unique", Some(SqlType::BigInt)),
-        column("origin", Some(SqlType::Text)),
-        column("partial", Some(SqlType::BigInt)),
-    ]
-}
-
-fn index_info_columns() -> Vec<OutputColumn> {
-    vec![
-        column("seqno", Some(SqlType::BigInt)),
-        column("cid", Some(SqlType::BigInt)),
-        column("name", Some(SqlType::Text)),
-    ]
-}
-
-fn table_list_row(schema: &str, name: &str, columns: usize) -> Vec<Value> {
-    vec![
-        Value::Text(schema.to_owned()),
-        Value::Text(name.to_owned()),
-        Value::Text("table".to_owned()),
-        Value::BigInt(columns as i64),
-        Value::BigInt(0),
-        Value::BigInt(0),
-    ]
-}
-
-fn flag(value: &str) -> Option<bool> {
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "on" | "true" | "yes" => Some(true),
-        "0" | "off" | "false" | "no" => Some(false),
-        _ => None,
-    }
-}
-
-fn synchronous_level(value: &str) -> Option<i64> {
-    match value.to_ascii_lowercase().as_str() {
-        "0" | "off" => Some(0),
-        "1" | "normal" => Some(1),
-        "2" | "full" => Some(2),
-        "3" | "extra" => Some(3),
-        _ => None,
-    }
-}
-
-fn single(name: &str, sql_type: SqlType, value: Value) -> QueryResult {
+pub(super) fn single(name: &str, sql_type: SqlType, value: Value) -> QueryResult {
     rows_result(vec![column(name, Some(sql_type))], vec![vec![value]])
 }
 
 impl<'s> Session<'s> {
-    pub(super) fn pragma_columns(&self, pragma: &Pragma) -> Option<Vec<OutputColumn>> {
-        match pragma.name.as_str() {
-            "table_info" if pragma.argument.is_some() => Some(table_info_columns()),
-            "table_xinfo" if pragma.argument.is_some() => Some(table_xinfo_columns()),
-            "table_list" => Some(table_list_columns()),
-            "index_list" if pragma.argument.is_some() => Some(index_list_columns()),
-            "index_info" if pragma.argument.is_some() => Some(index_info_columns()),
-            "foreign_keys" | "user_version" | "synchronous" if !pragma.assigned => {
-                Some(vec![column(&pragma.name, Some(SqlType::BigInt))])
-            }
-            "journal_mode" | "encoding" => Some(vec![column(&pragma.name, Some(SqlType::Text))]),
-            _ => None,
-        }
-    }
-
-    pub(super) fn run_pragma(&mut self, pragma: &Pragma) -> SqlResult<QueryResult> {
-        let argument = pragma.argument.as_deref();
-        let state = &self.settings.sqlite;
-        let pragma_done = || QueryResult::command("PRAGMA");
-        Ok(match (pragma.name.as_str(), argument) {
-            (pragma_name @ ("table_info" | "table_xinfo"), Some(table)) => {
-                let extended = pragma_name == "table_xinfo";
-                let table = table.to_lowercase();
-                let found = self.read(|reader, _| {
-                    let Some(schema) = read_tables(reader)?
-                        .into_iter()
-                        .find(|schema| schema.name == table)
-                    else {
-                        return Ok(None);
-                    };
-                    let text = kept_create_text(reader, &schema)?;
-                    let declared = crate::sqlite_schema_text::declared_column_types(&text);
-                    Ok(Some((schema, declared)))
-                })?;
-                let rows = match found {
-                    Some((schema, declared)) => schema
-                        .columns
-                        .iter()
-                        .filter(|column| extended || column.generation.is_none())
-                        .enumerate()
-                        .map(|(index, column)| {
-                            let type_text = declared
-                                .iter()
-                                .find(|(name, _)| name.eq_ignore_ascii_case(&column.name))
-                                .map_or_else(
-                                    || sqlite_type_name(column.sql_type).to_owned(),
-                                    |(_, text)| text.clone(),
-                                );
-                            let key_position = schema
-                                .primary_key
-                                .iter()
-                                .position(|name| *name == column.name)
-                                .map_or(0, |position| position as i64 + 1);
-                            let not_null = column.not_null && key_position == 0;
-                            let mut row = vec![
-                                Value::BigInt(index as i64),
-                                Value::Text(column.name.clone()),
-                                Value::Text(type_text),
-                                Value::BigInt(i64::from(not_null)),
-                                column.default.clone().map_or(Value::Null, Value::Text),
-                                Value::BigInt(key_position),
-                            ];
-                            if extended {
-                                row.push(Value::BigInt(hidden_code(column)));
-                            }
-                            row
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                };
-                let columns = if extended {
-                    table_xinfo_columns()
-                } else {
-                    table_info_columns()
-                };
-                rows_result(columns, rows)
-            }
-            ("index_list", Some(table)) => {
-                let table = table.to_lowercase();
-                let tables = self.read(|reader, _| read_tables(reader))?;
-                let rows = tables
-                    .iter()
-                    .filter(|schema| schema.name == table)
-                    .flat_map(|schema| schema.indexes.iter().rev())
-                    .enumerate()
-                    .map(|(seq, index)| {
-                        vec![
-                            Value::BigInt(seq as i64),
-                            Value::Text(index.name.clone()),
-                            Value::BigInt(i64::from(index.unique)),
-                            Value::Text(
-                                if index.name.starts_with("sqlite_autoindex_") {
-                                    "u"
-                                } else {
-                                    "c"
-                                }
-                                .to_owned(),
-                            ),
-                            Value::BigInt(i64::from(index.predicate.is_some())),
-                        ]
-                    })
-                    .collect();
-                rows_result(index_list_columns(), rows)
-            }
-            ("index_info", Some(name)) => {
-                let tables = self.read(|reader, _| read_tables(reader))?;
-                let mut rows = Vec::new();
-                for schema in &tables {
-                    for index in schema.indexes.iter().filter(|index| index.name == name) {
-                        for (seqno, column) in index.columns.iter().enumerate() {
-                            let cid = schema
-                                .columns
-                                .iter()
-                                .position(|known| &known.name == column)
-                                .map_or(-1, |position| position as i64);
-                            let is_expression =
-                                matches!(index.expressions.get(seqno), Some(Some(_)));
-                            rows.push(vec![
-                                Value::BigInt(seqno as i64),
-                                Value::BigInt(if is_expression { -2 } else { cid }),
-                                if is_expression {
-                                    Value::Null
-                                } else {
-                                    Value::Text(column.clone())
-                                },
-                            ]);
-                        }
-                    }
-                }
-                rows_result(index_info_columns(), rows)
-            }
-            ("table_list", only) => {
-                let tables = self.read(|reader, _| read_tables(reader))?;
-                let mut rows: Vec<Vec<Value>> = tables
-                    .iter()
-                    .map(|schema| table_list_row("main", &schema.name, schema.columns.len()))
-                    .collect();
-                rows.push(table_list_row("main", "sqlite_schema", 5));
-                rows.push(table_list_row("temp", "sqlite_temp_schema", 5));
-                if let Some(only) = only {
-                    rows.retain(|row| row[1] == Value::Text(only.to_lowercase()));
-                }
-                rows_result(table_list_columns(), rows)
-            }
-            ("foreign_keys", None) => single(
-                "foreign_keys",
-                SqlType::BigInt,
-                Value::BigInt(i64::from(state.foreign_keys)),
-            ),
-            ("foreign_keys", Some(value)) => {
-                if let Some(enabled) = flag(value) {
-                    Arc::make_mut(&mut self.settings).sqlite.foreign_keys = enabled;
-                }
-                pragma_done()
-            }
-            ("user_version", None) => single(
-                "user_version",
-                SqlType::BigInt,
-                Value::BigInt(state.user_version),
-            ),
-            ("user_version", Some(value)) => {
-                let version = value
-                    .parse::<i64>()
-                    .ok()
-                    .and_then(|version| i32::try_from(version).ok())
-                    .unwrap_or(0);
-                Arc::make_mut(&mut self.settings).sqlite.user_version = i64::from(version);
-                pragma_done()
-            }
-            ("synchronous", None) => single(
-                "synchronous",
-                SqlType::BigInt,
-                Value::BigInt(state.synchronous),
-            ),
-            ("synchronous", Some(value)) => {
-                if let Some(level) = synchronous_level(value) {
-                    Arc::make_mut(&mut self.settings).sqlite.synchronous = level;
-                }
-                pragma_done()
-            }
-            ("journal_mode", value) => {
-                if let Some(mode) = value.and_then(|value| {
-                    JOURNAL_MODES
-                        .iter()
-                        .find(|mode| mode.eq_ignore_ascii_case(value))
-                }) {
-                    Arc::make_mut(&mut self.settings).sqlite.journal_mode = mode;
-                }
-                single(
-                    "journal_mode",
-                    SqlType::Text,
-                    Value::Text(self.settings.sqlite.journal_mode.to_owned()),
-                )
-            }
-            ("encoding", None) => single("encoding", SqlType::Text, Value::Text("UTF-8".into())),
-            _ => pragma_done(),
-        })
-    }
-
     pub(super) fn select_schema(
         &mut self,
         select: &Select,
@@ -720,6 +436,17 @@ impl<'s> Session<'s> {
             ["INSERT", _, count] | ["UPDATE", count] | ["DELETE", count] => count.parse().ok(),
             _ => None,
         };
+        if changed.is_some() || result.tag == "COMMIT" {
+            self.note_own_commit();
+        }
+        if matches!(result.tag.as_str(), "COMMIT" | "ROLLBACK") {
+            self.end_deferred_foreign_keys();
+        }
+        for value in result.rows.iter_mut().flatten() {
+            if matches!(value, Value::Defined(_)) {
+                *value = crate::collations::without_order(std::mem::replace(value, Value::Null));
+            }
+        }
         let state = &mut Arc::make_mut(&mut self.settings).sqlite;
         if let Some(changed) = changed {
             state.changes = changed;

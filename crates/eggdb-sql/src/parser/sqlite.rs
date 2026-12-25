@@ -1,9 +1,11 @@
 use super::{Level, Parser};
-use crate::ast::{
-    BinaryOperator, ColumnDefinition, ConflictResolution, ConflictTarget, Expr, ExprKind, Literal,
-    Name, OnDuplicate, Pragma, Statement, TableReference, UnaryOperator,
-};
 use crate::ast::InsertValue;
+use crate::ast::{
+    BinaryOperator, ColumnDefinition, ConflictResolution, ConflictTarget, Expr, ExprKind,
+    GeneratedTable, Literal, Name, OnDuplicate, Pragma, Statement, TableFunction, TableReference,
+    UnaryOperator,
+};
+use crate::collations::TextOrder;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::children_mut;
 use crate::lexer::TokenKind;
@@ -387,8 +389,10 @@ impl<'t> Parser<'t> {
                 let started_at = self.position();
                 self.at += 1;
                 if tag == "VACUUM" {
-                    if matches!(self.peek_kind(), TokenKind::Word(_) | TokenKind::QuotedIdentifier(_))
-                        && !self.is_word("into")
+                    if matches!(
+                        self.peek_kind(),
+                        TokenKind::Word(_) | TokenKind::QuotedIdentifier(_)
+                    ) && !self.is_word("into")
                     {
                         self.name()?;
                     }
@@ -406,7 +410,10 @@ impl<'t> Parser<'t> {
                         })));
                     }
                     return Ok(Some(self.sqlite_vacuum(started_at)));
-                } else if matches!(self.peek_kind(), TokenKind::Word(_) | TokenKind::QuotedIdentifier(_)) {
+                } else if matches!(
+                    self.peek_kind(),
+                    TokenKind::Word(_) | TokenKind::QuotedIdentifier(_)
+                ) {
                     self.table_name()?;
                 }
                 Statement::Ignored { tag, notice: None }
@@ -441,11 +448,15 @@ impl<'t> Parser<'t> {
         self.at += 1;
         let mut name = self.label()?.to_ascii_lowercase();
         if self.take(&TokenKind::Dot) {
-            if name != "main" {
+            if !matches!(name.as_str(), "main" | "temp")
+                && !self
+                    .sqlite_settings(|settings| settings.sqlite.attached_paths.contains_key(&name))
+            {
                 return Err(SqlError::new(
                     SqlState::INVALID_CATALOG_NAME,
                     format!("unknown database {name}"),
-                ));
+                )
+                .with_sqlite_code(1));
             }
             name = self.label()?.to_ascii_lowercase();
         }
@@ -622,9 +633,7 @@ impl<'t> Parser<'t> {
             } else if self.is_word("collate") {
                 self.at += 1;
                 let collation = self.label()?;
-                if !collation.eq_ignore_ascii_case("binary") {
-                    return Err(self.not_supported("COLLATE other than BINARY"));
-                }
+                column.sql_type = self.sqlite_column_order(column.sql_type, &collation)?;
             } else if self.starts_generation() {
                 self.generation_clause(&mut column, true)?;
             } else if ["generated", "as"].iter().any(|word| self.is_word(word)) {
@@ -907,11 +916,115 @@ impl<'t> Parser<'t> {
             "current_user" | "session_user" | "user" | "current_role" | "current_catalog"
             | "current_schema" => return self.column_or_function().map(Some),
             "current_date" | "current_time" | "current_timestamp" => {
-                return Err(self.not_supported("date and time values"));
+                self.at += 1;
+                let name = match word {
+                    "current_date" => "sqlite_date",
+                    "current_time" => "sqlite_time",
+                    _ => "sqlite_datetime",
+                };
+                sqlite_function(name, Vec::new(), position)
             }
             _ => return Ok(None),
         };
         Ok(Some(expr))
+    }
+
+    fn sqlite_table_function_name(&self) -> Option<String> {
+        let TokenKind::Word(word) = self.peek_kind() else {
+            return None;
+        };
+        let name = word.to_ascii_lowercase();
+        crate::server_functions::sqlite_columns(&name).map(|_| name)
+    }
+
+    pub(super) fn at_sqlite_table_function(&self) -> bool {
+        self.sqlite_table_function_name().is_some()
+    }
+
+    /// A table-valued function in `FROM`, whose parentheses may be left out when it has no
+    /// arguments.
+    pub(super) fn sqlite_table_function(&mut self) -> SqlResult<TableReference> {
+        if self.peek_kind_at(1) == &TokenKind::LeftParen {
+            return self.table_function();
+        }
+        let position = self.position();
+        let name = self
+            .sqlite_table_function_name()
+            .ok_or_else(|| self.unexpected())?;
+        self.at += 1;
+        let alias = if self.take_word("as") || self.at_bare_alias() {
+            Some(self.name()?.text)
+        } else {
+            None
+        };
+        let mut reference = TableReference::named(
+            Name {
+                text: name.clone(),
+                position,
+            },
+            None,
+        );
+        reference.alias = Some(alias.unwrap_or_else(|| name.clone()));
+        reference.generated = Some(Box::new(GeneratedTable::Function(TableFunction {
+            name,
+            position,
+            arguments: Vec::new(),
+            ordinality: false,
+            column_names: Vec::new(),
+            column_types: Vec::new(),
+            together: Vec::new(),
+        })));
+        Ok(reference)
+    }
+
+    /// The name a `COLLATE` names, kept as this dialect's.
+    pub(super) fn sqlite_collation(&mut self) -> SqlResult<String> {
+        let position = self.position();
+        let name = self.label()?;
+        crate::collations::sqlite_name(&name).ok_or_else(|| {
+            SqlError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("no such collation sequence: {name}"),
+            )
+            .with_sqlite_code(1)
+            .at(position)
+        })
+    }
+
+    pub(super) fn sqlite_collate(&mut self, expr: Expr) -> SqlResult<Expr> {
+        self.at += 1;
+        let position = expr.position;
+        let name = self.sqlite_collation()?;
+        Ok(Expr {
+            kind: ExprKind::Function {
+                name: "collate".to_owned(),
+                arguments: vec![expr, literal(Literal::String(name), position)],
+            },
+            position,
+        })
+    }
+
+    fn sqlite_column_order(&self, sql_type: SqlType, collation: &str) -> SqlResult<SqlType> {
+        let order = match collation.to_ascii_lowercase().as_str() {
+            "binary" => return Ok(sql_type),
+            "nocase" => TextOrder::NoCase,
+            "rtrim" => TextOrder::Rtrim,
+            other if crate::native_functions::collation_place(other).is_some() => {
+                return Err(self.not_supported("a column kept by an application's collation"));
+            }
+            _ => {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("no such collation sequence: {collation}"),
+                )
+                .with_sqlite_code(1)
+                .at(self.position()));
+            }
+        };
+        Ok(match sql_type {
+            SqlType::Dynamic(affinity) => SqlType::Dynamic(affinity.ordered_by(order)),
+            other => other,
+        })
     }
 
     fn call_arguments(&mut self) -> SqlResult<Vec<Expr>> {
@@ -974,7 +1087,9 @@ impl<'t> Parser<'t> {
             "char" => ("sqlite_char", &[]),
             "sign" => ("sqlite_sign", &[1]),
             "sqrt" => ("sqlite_sqrt", &[1]),
-            other => match crate::sqlite_math::named(other).or_else(|| crate::sqlite_json::named(other)) {
+            other => match crate::sqlite_math::named(other)
+                .or_else(|| crate::sqlite_json::named(other))
+            {
                 Some(found) => found,
                 None => return Ok(None),
             },
@@ -996,7 +1111,13 @@ impl<'t> Parser<'t> {
         }
         let expr = match internal {
             "sqlite_version" => text_value(SQLITE_COMPATIBLE_VERSION.to_owned(), position),
-            "sqlite_source_id" => text_value(format!("EggDB {} (SQLite {SQLITE_COMPATIBLE_VERSION} compatible)", env!("CARGO_PKG_VERSION")), position),
+            "sqlite_source_id" => text_value(
+                format!(
+                    "EggDB {} (SQLite {SQLITE_COMPATIBLE_VERSION} compatible)",
+                    env!("CARGO_PKG_VERSION")
+                ),
+                position,
+            ),
             "sqlite_planner_hint" => {
                 let mut arguments = arguments.into_iter();
                 let Some(value) = arguments.next() else {
@@ -1004,8 +1125,12 @@ impl<'t> Parser<'t> {
                 };
                 if let Some(probability) = arguments.next() {
                     let constant = match &probability.kind {
-                        ExprKind::Literal(crate::ast::Literal::Decimal(text)) => text.parse::<f64>().ok(),
-                        ExprKind::Literal(crate::ast::Literal::Integer(whole)) => Some(*whole as f64),
+                        ExprKind::Literal(crate::ast::Literal::Decimal(text)) => {
+                            text.parse::<f64>().ok()
+                        }
+                        ExprKind::Literal(crate::ast::Literal::Integer(whole)) => {
+                            Some(*whole as f64)
+                        }
                         _ => None,
                     };
                     if !constant.is_some_and(|probability| (0.0..=1.0).contains(&probability)) {
@@ -1153,11 +1278,10 @@ impl Parser<'_> {
         }
         self.expect(&TokenKind::RightParen)?;
         if columns.is_empty() {
-            return Err(SqlError::new(
-                SqlState::INVALID_TABLE_DEFINITION,
-                "fts5: no columns",
-            )
-            .with_sqlite_code(1));
+            return Err(
+                SqlError::new(SqlState::INVALID_TABLE_DEFINITION, "fts5: no columns")
+                    .with_sqlite_code(1),
+            );
         }
         let text = self.slice(statement_start, self.previous_end()).to_owned();
         Ok(Statement::CreateTable(crate::ast::CreateTable {

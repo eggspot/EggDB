@@ -1,7 +1,6 @@
 use crate::{
-    KeyOrder, SqliteFile, SqliteObject, SqliteRow, SqliteValue, TextEncoding, encode_record, record,
-    varint,
-    write_database,
+    KeyOrder, SqliteFile, SqliteObject, SqliteRow, SqliteValue, TextEncoding, encode_record,
+    record, varint, write_database,
 };
 
 const PAGE: usize = 4096;
@@ -62,10 +61,10 @@ fn records_use_the_smallest_serial_types() {
     );
     let wide = encode_record(&[SqliteValue::Integer(i64::MIN), SqliteValue::Real(1.5)]);
     assert_eq!(&wide[..3], &[3, 6, 7]);
-    assert_eq!(record(&wide, TextEncoding::Utf8).unwrap(), vec![
-        SqliteValue::Integer(i64::MIN),
-        SqliteValue::Real(1.5)
-    ]);
+    assert_eq!(
+        record(&wide, TextEncoding::Utf8).unwrap(),
+        vec![SqliteValue::Integer(i64::MIN), SqliteValue::Real(1.5)]
+    );
 }
 
 #[test]
@@ -119,14 +118,23 @@ fn a_written_file_reads_back_with_its_schema_and_rows() {
     let schema = file.schema().expect("a schema");
     let kinds: Vec<(&str, &str, &str)> = schema
         .iter()
-        .map(|entry| (entry.kind.as_str(), entry.name.as_str(), entry.table.as_str()))
+        .map(|entry| {
+            (
+                entry.kind.as_str(),
+                entry.name.as_str(),
+                entry.table.as_str(),
+            )
+        })
         .collect();
-    assert_eq!(kinds, vec![
-        ("table", "t", "t"),
-        ("table", "empty", "empty"),
-        ("view", "v", "v"),
-        ("trigger", "tr", "t")
-    ]);
+    assert_eq!(
+        kinds,
+        vec![
+            ("table", "t", "t"),
+            ("table", "empty", "empty"),
+            ("view", "v", "v"),
+            ("trigger", "tr", "t")
+        ]
+    );
     assert_eq!(schema[2].root_page, 0);
     let mut expected = rows;
     expected.sort_by_key(|row| row.rowid);
@@ -191,20 +199,26 @@ fn descending_keys_and_value_classes_sort_as_sqlite_does() {
         table: "t".to_owned(),
         sql: None,
         entries,
-        orders: vec![KeyOrder { descending: true }],
+        orders: vec![KeyOrder {
+            descending: true,
+            ..KeyOrder::default()
+        }],
     }];
     let bytes = write_database(&objects).expect("written");
     let root = index_root(&bytes, "d");
     let mut walked = Vec::new();
     walk_index(&bytes, root, &mut walked);
     let rowids: Vec<SqliteValue> = walked.into_iter().map(|entry| entry[1].clone()).collect();
-    assert_eq!(rowids, vec![
-        SqliteValue::Integer(5),
-        SqliteValue::Integer(1),
-        SqliteValue::Integer(2),
-        SqliteValue::Integer(4),
-        SqliteValue::Integer(3)
-    ]);
+    assert_eq!(
+        rowids,
+        vec![
+            SqliteValue::Integer(5),
+            SqliteValue::Integer(1),
+            SqliteValue::Integer(2),
+            SqliteValue::Integer(4),
+            SqliteValue::Integer(3)
+        ]
+    );
 }
 
 #[test]
@@ -259,11 +273,14 @@ fn without_rowid_rows_put_the_key_columns_back_in_place() {
     let root = index_root(&bytes, "w");
     let file = read_back(bytes);
     let rows = file.without_rowid_rows(root, 3, &[1]).expect("rows");
-    assert_eq!(rows[0].values, vec![
-        SqliteValue::Integer(10),
-        SqliteValue::Text("k1".to_owned()),
-        SqliteValue::Text("x".to_owned())
-    ]);
+    assert_eq!(
+        rows[0].values,
+        vec![
+            SqliteValue::Integer(10),
+            SqliteValue::Text("k1".to_owned()),
+            SqliteValue::Text("x".to_owned())
+        ]
+    );
     assert_eq!(rows[1].rowid, 0);
     assert!(file.without_rowid_rows(root, 3, &[3]).is_err());
     assert!(file.without_rowid_rows(root, 3, &[]).is_err());

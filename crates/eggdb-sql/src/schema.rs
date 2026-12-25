@@ -85,10 +85,32 @@ impl IndexSchema {
     /// operator class and order.
     pub(crate) fn column_options(&self, position: usize, dialect: crate::Dialect) -> String {
         let postgresql = dialect == crate::Dialect::PostgreSql;
-        let written = |names: &[Option<String>]| names.get(position).cloned().flatten().filter(|_| postgresql);
-        let collation = written(&self.collations).map_or_else(String::new, |name| format!(" COLLATE {}", quoted(&name)));
-        let class = written(&self.operator_classes).map_or_else(String::new, |name| format!(" {name}"));
-        let order = self.orders.get(position).copied().unwrap_or_default().written_in(dialect);
+        let written = |names: &[Option<String>]| {
+            names
+                .get(position)
+                .cloned()
+                .flatten()
+                .filter(|_| postgresql)
+        };
+        let collation = match self.collations.get(position).cloned().flatten() {
+            None => String::new(),
+            Some(name) => {
+                let shown = crate::collations::shown_name(&name);
+                match (shown == name, dialect) {
+                    (true, crate::Dialect::PostgreSql) => format!(" COLLATE {}", quoted(&name)),
+                    (false, crate::Dialect::Sqlite) => format!(" COLLATE {shown}"),
+                    _ => String::new(),
+                }
+            }
+        };
+        let class =
+            written(&self.operator_classes).map_or_else(String::new, |name| format!(" {name}"));
+        let order = self
+            .orders
+            .get(position)
+            .copied()
+            .unwrap_or_default()
+            .written_in(dialect);
         format!("{collation}{class}{order}")
     }
 
@@ -157,7 +179,9 @@ impl IndexSchema {
             String::new()
         };
         let deferral = self.deferral_words();
-        if postgresql && (self.without_overlaps || (self.unique && (self.primary || self.deferrable))) {
+        if postgresql
+            && (self.without_overlaps || (self.unique && (self.primary || self.deferrable)))
+        {
             let kind = match (self.primary, self.nulls_not_distinct) {
                 (true, _) => "PRIMARY KEY",
                 (false, true) => "UNIQUE NULLS NOT DISTINCT",
@@ -168,7 +192,11 @@ impl IndexSchema {
                 "ALTER TABLE {on} ADD CONSTRAINT {} {kind} ({}{}){included}{deferral};",
                 name(&self.name),
                 columns.join(", "),
-                if self.without_overlaps { " WITHOUT OVERLAPS" } else { "" }
+                if self.without_overlaps {
+                    " WITHOUT OVERLAPS"
+                } else {
+                    ""
+                }
             );
         }
         if postgresql && !self.exclusion_operators.is_empty() {
@@ -177,7 +205,10 @@ impl IndexSchema {
                 .zip(&self.exclusion_operators)
                 .map(|(part, operator)| format!("{part} WITH {operator}"))
                 .collect();
-            let condition = self.predicate.as_ref().map_or_else(String::new, |text| format!(" WHERE ({text})"));
+            let condition = self
+                .predicate
+                .as_ref()
+                .map_or_else(String::new, |text| format!(" WHERE ({text})"));
             return format!(
                 "ALTER TABLE {on} ADD CONSTRAINT {} EXCLUDE USING {} ({}){included}{condition}{deferral};",
                 name(&self.name),
@@ -192,12 +223,20 @@ impl IndexSchema {
         let condition = self.predicate.as_ref().filter(|_| keeps_condition);
         format!(
             "CREATE {}INDEX {}{} ON {on}{} ({}){included}{}{};",
-            if self.unique && (keeps_condition || self.predicate.is_none()) { "UNIQUE " } else { "" },
+            if self.unique && (keeps_condition || self.predicate.is_none()) {
+                "UNIQUE "
+            } else {
+                ""
+            },
             if if_not_exists { "IF NOT EXISTS " } else { "" },
             name(&self.name),
             self.method_clause(dialect),
             parts.join(", "),
-            if postgresql && self.nulls_not_distinct { " NULLS NOT DISTINCT" } else { "" },
+            if postgresql && self.nulls_not_distinct {
+                " NULLS NOT DISTINCT"
+            } else {
+                ""
+            },
             condition.map_or_else(String::new, |text| format!(" WHERE {text}"))
         )
     }
@@ -388,7 +427,11 @@ impl TableSchema {
                 "PRIMARY KEY ({}){}",
                 key.join(", "),
                 backing.map_or_else(String::new, |index| {
-                    format!("{}{}", index.included_clause(&quoted), index.deferral_words())
+                    format!(
+                        "{}{}",
+                        index.included_clause(&quoted),
+                        index.deferral_words()
+                    )
                 })
             ));
         }
@@ -506,7 +549,9 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
             .collect(),
         primary_key: definition
             .primary_index()
-            .map_or(definition.primary_key.as_slice(), |index| index.columns.as_slice())
+            .map_or(definition.primary_key.as_slice(), |index| {
+                index.columns.as_slice()
+            })
             .iter()
             .filter_map(|&index| definition.columns.get(index))
             .map(|column| column.name.clone())
@@ -538,7 +583,11 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
                     .iter()
                     .map(|part| part.as_ref().map(|part| part.text.clone()))
                     .collect(),
-                predicate: index.computed.predicate.as_ref().map(|part| part.text.clone()),
+                predicate: index
+                    .computed
+                    .predicate
+                    .as_ref()
+                    .map(|part| part.text.clone()),
                 included: index
                     .computed
                     .included
@@ -551,7 +600,8 @@ pub(crate) fn schema_of(definition: &TableDefinition) -> TableSchema {
                 primary: index.computed.primary,
                 without_overlaps: index.computed.without_overlaps,
                 deferrable: index.computed.deferral.is_deferrable(),
-                initially_deferred: index.computed.deferral == crate::index_expressions::Deferral::InitiallyDeferred,
+                initially_deferred: index.computed.deferral
+                    == crate::index_expressions::Deferral::InitiallyDeferred,
             })
             .collect(),
     }

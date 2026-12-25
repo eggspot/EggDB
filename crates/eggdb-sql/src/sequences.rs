@@ -62,7 +62,7 @@ fn identity_mark_key(table_id: u32) -> Vec<u8> {
     key
 }
 
-fn drawn_identity(reader: &dyn KeyValueRead, table_id: u32) -> SqlResult<Option<i64>> {
+pub(crate) fn drawn_identity(reader: &dyn KeyValueRead, table_id: u32) -> SqlResult<Option<i64>> {
     let mut found = None;
     reader.get_with(&identity_mark_key(table_id), &mut |bytes| {
         found = <[u8; 8]>::try_from(bytes).ok().map(i64::from_be_bytes);

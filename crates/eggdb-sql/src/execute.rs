@@ -970,9 +970,27 @@ fn next_hidden_row_id(reader: &dyn KeyValueRead, table: &TableDefinition) -> Sql
             Ok(false)
         },
     )?;
-    let Some(key) = last else {
+    let Some(mut key) = last else {
         return Ok(1);
     };
+    if key.get(prefix.len()).is_some_and(|first| first & 0x80 != 0) {
+        let mut after_positive = prefix.clone();
+        after_positive.extend_from_slice(&(1u64 << 63).to_be_bytes());
+        let mut positive = None;
+        reader.scan(
+            &prefix,
+            &after_positive,
+            ScanDirection::Backward,
+            &mut |key, _| {
+                positive = Some(key.to_vec());
+                Ok(false)
+            },
+        )?;
+        match positive {
+            Some(found) => key = found,
+            None => return Ok(1),
+        }
+    }
     let suffix: [u8; 8] = key
         .get(prefix.len()..)
         .and_then(|suffix| suffix.try_into().ok())
@@ -1165,11 +1183,14 @@ fn check_not_null(table: &TableDefinition, row: &[Value]) -> SqlResult<()> {
 }
 
 pub(crate) fn duplicate_key(table: &TableDefinition, row: &[Value]) -> SqlError {
-    let names: Vec<&str> = table
+    let mut names: Vec<&str> = table
         .primary_key
         .iter()
         .map(|&index| table.columns[index].name.as_str())
         .collect();
+    if names.is_empty() {
+        names.push("rowid");
+    }
     let values: Vec<String> = table
         .primary_key
         .iter()
@@ -1419,12 +1440,15 @@ fn split_row_filter(
     )
 }
 
-fn constant_address<'e>(table: &TableDefinition, late: &'e Expr) -> Option<&'e str> {
+fn constant_address<'e>(table: &TableDefinition, late: &'e Expr) -> Option<Cow<'e, str>> {
     match &late.kind {
         ExprKind::And(parts) => parts.iter().find_map(|part| constant_address(table, part)),
         ExprKind::Binary(BinaryOperator::Equal, left, right) => {
-            let is_address =
-                |expr: &Expr| crate::system_columns::is_address_slot(expr, table.columns.len());
+            let width = table.columns.len();
+            if let Some(address) = crate::system_columns::address_of_rowid(left, right, width) {
+                return Some(Cow::Owned(address));
+            }
+            let is_address = |expr: &Expr| crate::system_columns::is_address_slot(expr, width);
             let given = if is_address(left) {
                 right
             } else if is_address(right) {
@@ -1437,7 +1461,7 @@ fn constant_address<'e>(table: &TableDefinition, late: &'e Expr) -> Option<&'e s
                 | ExprKind::Constant {
                     value: Value::Text(text),
                     ..
-                } => Some(text),
+                } => Some(Cow::Borrowed(text.as_str())),
                 _ => None,
             }
         }
@@ -1456,7 +1480,7 @@ fn rows_to_change(
     let Some(address) = late.and_then(|late| constant_address(table, late)) else {
         return matching_rows(reader, table, scope, early);
     };
-    let Some(key) = crate::system_columns::row_key_at_address(table, address) else {
+    let Some(key) = crate::system_columns::row_key_at_address(table, &address) else {
         return Ok(Vec::new());
     };
     Ok(match stored_row(reader, table, &key)? {
@@ -1831,6 +1855,11 @@ pub(crate) fn insert_rows(
     crate::partition_selection::refuse_on_unpartitioned(&insert.table)?;
     let numbered = crate::partition_dml::numbered_for_partition(writer, tables, insert, &table)?;
     let insert = numbered.as_ref().unwrap_or(insert);
+    let with_rowids = crate::sqlite_rowids::split(&table, insert)?;
+    let (insert, given_rowids) = match &with_rowids {
+        Some((rest, rowids)) => (rest, rowids.as_slice()),
+        None => (insert, &[][..]),
+    };
     if crate::sequences::mentions_nextval(&table) {
         crate::sequences::load_all(writer)?;
     }
@@ -1990,7 +2019,8 @@ pub(crate) fn insert_rows(
     let mut result_rows = Vec::new();
     let mut affected = 0usize;
     let mut warnings = Vec::new();
-    for values in rows {
+    for (number, values) in rows.iter().enumerate() {
+        let given_rowid = given_rowids.get(number).copied().flatten();
         let mut row = Vec::with_capacity(table.columns.len());
         for (index, ignored) in given_ignored.iter().enumerate() {
             let given = targets
@@ -2031,6 +2061,9 @@ pub(crate) fn insert_rows(
                 &row,
                 crate::merge::CheckedRow::Proposed,
             )?;
+        }
+        if let Some(rowid) = given_rowid {
+            stored.set_next_row_id(rowid);
         }
         match stored.try_insert(writer, &mut row)? {
             None => {
@@ -2812,6 +2845,7 @@ pub(crate) fn delete_row(
         indexes::delete_entries(writer, table, &row, row_key)?;
     }
     writer.delete(row_key)?;
+    crate::sqlite_values::note_deleted(writer, table, &row)?;
     usage_counters::rows_deleted(table.id, 1);
     crate::online_rebuild::mirror_erase(writer, table, &row, row_key)?;
     Ok(row)
@@ -2849,6 +2883,7 @@ pub(crate) struct StoredRows<'a> {
     next_auto_value: Option<i64>,
     first_generated: Option<u64>,
     last_rowid: Option<i64>,
+    row_id_given: bool,
     checks: Option<&'a PreparedChecks>,
     track: bool,
     changes: Vec<RowChange>,
@@ -2871,6 +2906,12 @@ impl<'a> StoredRows<'a> {
         self.identity_insert = on;
     }
 
+    /// Gives the next row this rowid, in a table without a primary key.
+    pub(crate) fn set_next_row_id(&mut self, rowid: i64) {
+        self.next_row_id = NextRowId::Next(rowid as u64);
+        self.row_id_given = true;
+    }
+
     pub(crate) fn forget_generated_ids(&mut self) {
         self.next_row_id = NextRowId::Unknown;
         self.next_auto_value = None;
@@ -2890,6 +2931,7 @@ impl<'a> StoredRows<'a> {
             next_auto_value: None,
             first_generated: None,
             last_rowid: None,
+            row_id_given: false,
             checks: None,
             track: false,
             changes: Vec::new(),
@@ -3183,6 +3225,15 @@ impl<'a> StoredRows<'a> {
                 .checked_add(1)
                 .map_or(NextRowId::Exhausted, NextRowId::Next);
             self.key.extend_from_slice(&id.to_be_bytes());
+            if std::mem::take(&mut self.row_id_given) {
+                self.next_row_id = NextRowId::Unknown;
+                if writer.get(&self.key)?.is_some() {
+                    return Ok(Some(Conflict {
+                        index: None,
+                        row_key: self.key.clone(),
+                    }));
+                }
+            }
             if let Some(conflict) = self.unique_conflict(writer, row)? {
                 return Ok(Some(conflict));
             }
@@ -3219,6 +3270,8 @@ impl<'a> StoredRows<'a> {
         }
         if let Some(index) = self.auto_increment {
             self.last_rowid = row[index].as_integer();
+        } else if crate::constraints::current_dialect() == Dialect::Sqlite {
+            self.last_rowid = Some(crate::system_columns::sqlite_rowid(table, &self.key));
         }
         Ok(None)
     }
@@ -6060,6 +6113,7 @@ pub(crate) fn delete_rows(
             indexes::delete_entries(writer, table, row, key)?;
         }
         writer.delete_whole_row(key)?;
+        crate::sqlite_values::note_deleted(writer, table, row)?;
         crate::online_rebuild::mirror_erase(writer, table, row, key)?;
         on_deleted(row)?;
     }

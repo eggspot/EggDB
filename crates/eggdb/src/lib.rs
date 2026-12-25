@@ -87,6 +87,7 @@ mod replication;
 mod scan;
 mod shard_copy;
 pub mod sql;
+mod sqlite_link;
 pub mod table_sync;
 mod tenant_space;
 mod transaction;

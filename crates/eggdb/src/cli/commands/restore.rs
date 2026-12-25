@@ -8,6 +8,7 @@ use crate::cli::progress::ProgressLine;
 use crate::cli::render::{self, JsonObject};
 use eggdb::sql::Store as DatabaseStore;
 use eggdb::{Database, Durability, Options};
+use eggdb_platform::time::Instant;
 use eggdb_platform::{FileSystem, OsFileSystem};
 use eggdb_sql::{
     Dialect, IncludeBase, IncludeOpener, IncludeRequest, RestoreOptions, RestoreProgress,
@@ -18,7 +19,6 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
-use eggdb_platform::time::Instant;
 use std::time::Duration;
 
 const STAGING_SUFFIX: &str = ".restoring";
@@ -182,7 +182,7 @@ impl Session<'_> {
         }
         if let Some(path) = &path
             && path.is_file()
-            && crate::cli::sqlite_import::is_sqlite_file(path)
+            && super::restore_sqlite::is_sqlite_file(path)
         {
             return self.restore_sqlite(path);
         }
@@ -220,7 +220,11 @@ impl Session<'_> {
         let head =
             read_head(raw).map_err(|error| usage(format!("cannot read {dump_shown}: {error}")))?;
         let whole_dump = super::whole_dump::is_whole_dump(&head);
-        let dialect = if whole_dump { Dialect::PostgreSql } else { self.request.dialect };
+        let dialect = if whole_dump {
+            Dialect::PostgreSql
+        } else {
+            self.request.dialect
+        };
         if let Some(archive) = archive_of(&head, dialect) {
             let extension = path
                 .as_ref()
@@ -346,10 +350,14 @@ impl Session<'_> {
             ),
         };
         let entries = match sql_bytes {
-            Some(_) if report.error.is_none() => Some(super::whole_dump::load_entries(&db, &mut input)),
+            Some(_) if report.error.is_none() => {
+                Some(super::whole_dump::load_entries(&db, &mut input))
+            }
             _ => None,
         };
-        let entries_failure = entries.as_ref().and_then(|loaded| loaded.as_ref().err().cloned());
+        let entries_failure = entries
+            .as_ref()
+            .and_then(|loaded| loaded.as_ref().err().cloned());
         match report.scripts.first_mut() {
             Some(first) => first.clone_from(&dump_display),
             None => report.scripts.push(dump_display.clone()),
@@ -379,10 +387,16 @@ impl Session<'_> {
             } else if dry_run {
                 format!("A real run would stop here; {} is as it was.", self.file)
             } else {
-                format!("Its SQL part is in {}; its key-value entries are not.", self.file)
+                format!(
+                    "Its SQL part is in {}; its key-value entries are not.",
+                    self.file
+                )
             };
             return Err(Failure::database(
-                format!("cannot restore {dump_shown} into {}: {problem}. {after}", self.file),
+                format!(
+                    "cannot restore {dump_shown} into {}: {problem}. {after}",
+                    self.file
+                ),
                 Exit::DatabaseError,
             ));
         }
@@ -1258,7 +1272,10 @@ fn ignored_lines(out: &mut Output<'_>, report: &RestoreReport, dialect: Dialect)
     if ignored.owner_to > 0 {
         lines.push((
             "OWNER TO".to_owned(),
-            format!("{} (--roles restores roles, owners and grants)", statements(ignored.owner_to)),
+            format!(
+                "{} (--roles restores roles, owners and grants)",
+                statements(ignored.owner_to)
+            ),
         ));
     }
     if ignored.grant > 0 {

@@ -1,4 +1,5 @@
 use super::{NULL_IN_KEY, PRESENT, Reader, double_of_ordered, ordered_double, push_escaped_text};
+use crate::collations::TextOrder;
 use crate::error::SqlResult;
 use crate::types::Value;
 
@@ -7,7 +8,11 @@ pub(super) const TEXT_CLASS: u8 = 0x02;
 pub(super) const BLOB_CLASS: u8 = 0x03;
 const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
 
-pub(super) fn encode_dynamic_key(out: &mut Vec<u8>, value: &Value) {
+pub(super) fn encode_dynamic_key(out: &mut Vec<u8>, value: &Value, order: Option<TextOrder>) {
+    if let (Some(order), Some(text)) = (order, value.character_text()) {
+        let key = crate::collations::sort_key(text, crate::collations::Collation::of_order(order));
+        return class_key(out, TEXT_CLASS, &key);
+    }
     match value {
         Value::Null => out.push(NULL_IN_KEY),
         Value::Boolean(flag) => integer_key(out, i64::from(*flag)),

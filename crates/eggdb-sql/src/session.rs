@@ -36,6 +36,7 @@ pub(crate) mod server_actions;
 pub(crate) mod shard_move;
 mod sqlite;
 mod sqlite_copy;
+mod sqlite_pragmas;
 pub(crate) mod sqlserver;
 pub(crate) mod sqlserver_agent;
 mod sqlserver_ddl_triggers;
@@ -58,7 +59,13 @@ pub(crate) use oracle::create_text as oracle_create_text;
 pub(crate) use oracle::identifier as oracle_identifier;
 
 pub(crate) use sqlite::create_text as sqlite_create_text;
-pub(crate) use sqlite::{index_text as sqlite_index_text, view_text as sqlite_view_text};
+pub(crate) use sqlite::{
+    index_text as sqlite_index_text, sqlite_type_name, view_text as sqlite_view_text,
+};
+pub(crate) use sqlite_copy::{
+    DescribedIndex, DescribedKey, DescribedTable, SEQUENCE_TABLE, SEQUENCE_TABLE_SQL,
+    described_schema, sequence_rows, sqlite_value,
+};
 
 use crate::ast::{
     CopyDirection, CopySource, CopyStatement, DiscardTarget, Explain, MySqlStatement, Name,
@@ -2270,6 +2277,7 @@ impl<'s> Session<'s> {
         let text = rewritten.as_deref().unwrap_or(text);
         let invisible = self.invisible_columns_declared(text);
         self.prepare_invisible_columns(text);
+        self.prepare_pragma_tables(text)?;
         let _dynamic_predicates = self.prepare_dynamic_policies()?;
         let reader = self.file_reader;
         let outcome = crate::new_files::with_reader(reader, || {
@@ -2774,6 +2782,9 @@ impl<'s> Session<'s> {
     }
 
     fn enter_constraints(&self) -> crate::constraints::ContextGuard {
+        if self.sqlite() {
+            crate::sqlite_pragmas::enter(self.active_switches());
+        }
         crate::constraints::enter(
             self.dialect,
             match self.dialect {
@@ -5167,6 +5178,13 @@ impl<'s> Session<'s> {
         command: &str,
         body: impl FnOnce(&mut dyn KeyValueWrite, &mut TableCache) -> SqlResult<QueryResult>,
     ) -> SqlResult<QueryResult> {
+        if self.is_query_only() {
+            return Err(SqlError::new(
+                SqlState::READ_ONLY_SQL_TRANSACTION,
+                "attempt to write a readonly database",
+            )
+            .with_sqlite_code(8));
+        }
         if !crate::deferred_checks::lend(&mut self.deferred.pending) {
             return self.write_now(command, body);
         }
@@ -5726,6 +5744,17 @@ impl<'s> Session<'s> {
             Ok(QueryResult::command("ATTACH"))
         })?;
         self.attached.push(name.clone());
+        if self.sqlite() {
+            let shown = if crate::attached::is_memory(path) {
+                String::new()
+            } else {
+                path.to_owned()
+            };
+            Arc::make_mut(&mut self.settings)
+                .sqlite
+                .attached_paths
+                .insert(name.clone(), shown);
+        }
         let _attached = crate::attached::enter(&self.attached);
         for statement in statements {
             if let Err(error) = self.execute(&statement, &mut |_| {}) {
@@ -5752,6 +5781,10 @@ impl<'s> Session<'s> {
             )
             .at(alias.position));
         }
+        Arc::make_mut(&mut self.settings)
+            .sqlite
+            .attached_paths
+            .remove(&name);
         let schema = Name {
             text: name.clone(),
             position: alias.position,

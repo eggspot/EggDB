@@ -34,6 +34,88 @@ fn ascii_case_changed(mut text: String, case: AsciiCase) -> SqlResult<Value> {
     Ok(Value::Text(text))
 }
 
+/// The functions `PRAGMA function_list` lists beside the mathematical and JSON ones: each name's
+/// argument counts, `-1` for any, and whether it is scalar, an aggregate or a window function.
+const LISTED: [(&str, &[i64], &str); 58] = [
+    ("abs", &[1], "s"),
+    ("avg", &[1], "w"),
+    ("changes", &[0], "s"),
+    ("char", &[-1], "s"),
+    ("coalesce", &[-1], "s"),
+    ("concat", &[-1], "s"),
+    ("concat_ws", &[-1], "s"),
+    ("count", &[0, 1], "w"),
+    ("cume_dist", &[0], "w"),
+    ("current_date", &[0], "s"),
+    ("current_time", &[0], "s"),
+    ("current_timestamp", &[0], "s"),
+    ("date", &[-1], "s"),
+    ("datetime", &[-1], "s"),
+    ("dense_rank", &[0], "w"),
+    ("first_value", &[1], "w"),
+    ("format", &[-1], "s"),
+    ("glob", &[2], "s"),
+    ("group_concat", &[1, 2], "w"),
+    ("hex", &[1], "s"),
+    ("ifnull", &[2], "s"),
+    ("iif", &[3], "s"),
+    ("instr", &[2], "s"),
+    ("julianday", &[-1], "s"),
+    ("lag", &[1, 2, 3], "w"),
+    ("last_insert_rowid", &[0], "s"),
+    ("last_value", &[1], "w"),
+    ("lead", &[1, 2, 3], "w"),
+    ("length", &[1], "s"),
+    ("like", &[2, 3], "s"),
+    ("likelihood", &[2], "s"),
+    ("likely", &[1], "s"),
+    ("lower", &[1], "s"),
+    ("ltrim", &[1, 2], "s"),
+    ("max", &[1, -1], "w"),
+    ("min", &[1, -1], "w"),
+    ("nth_value", &[2], "w"),
+    ("ntile", &[1], "w"),
+    ("nullif", &[2], "s"),
+    ("percent_rank", &[0], "w"),
+    ("printf", &[-1], "s"),
+    ("quote", &[1], "s"),
+    ("random", &[0], "s"),
+    ("rank", &[0], "w"),
+    ("replace", &[3], "s"),
+    ("round", &[1, 2], "s"),
+    ("row_number", &[0], "w"),
+    ("rtrim", &[1, 2], "s"),
+    ("sign", &[1], "s"),
+    ("strftime", &[-1], "s"),
+    ("substr", &[2, 3], "s"),
+    ("sum", &[1], "w"),
+    ("time", &[-1], "s"),
+    ("total", &[1], "w"),
+    ("trim", &[1, 2], "s"),
+    ("typeof", &[1], "s"),
+    ("unixepoch", &[-1], "s"),
+    ("upper", &[1], "s"),
+];
+
+/// Every built-in function with an argument count it takes and its kind.
+pub(crate) fn function_names() -> Vec<(&'static str, i64, &'static str)> {
+    let mut names: Vec<(&'static str, i64, &'static str)> = LISTED
+        .iter()
+        .flat_map(|(name, counts, kind)| counts.iter().map(|count| (*name, *count, *kind)))
+        .collect();
+    for (name, _, counts) in crate::sqlite_math::FUNCTIONS
+        .iter()
+        .chain(&crate::sqlite_json::FUNCTIONS)
+    {
+        if counts.is_empty() {
+            names.push((name, -1, "s"));
+        }
+        names.extend(counts.iter().map(|count| (*name, *count as i64, "s")));
+    }
+    names.sort_unstable();
+    names
+}
+
 pub(crate) fn real_text(value: f64) -> Option<String> {
     if value.is_nan() {
         return None;

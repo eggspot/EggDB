@@ -617,10 +617,10 @@ to a directory instead), and unique indexes other than `_id`, which are reported
 
 An SQLite file needs no export. Either keep using it in place, or move it into an EggDB file:
 
-- `eggdb sql app.sqlite --dialect sqlite -c "..."` (and `eggdb shell app.sqlite`) open the file
-  as a copy in memory, run the statements, and write the changes back into it when the command
-  ends, through SQLite's rollback journal, so SQLite programs keep reading it (D1309). A journal
-  a crash left beside the file is rolled back first, as SQLite would.
+- `eggdb sql app.sqlite --dialect sqlite -c "..."` (and `eggdb shell app.sqlite`, or `Database::open`
+  in a program) open the file itself: every commit is written into it as SQLite writes it, in
+  rollback journal or WAL mode, so SQLite programs keep using the file at the same time. A program
+  makes a new file in SQLite's format with `Options::sqlite_file(true)`.
 - `eggdb restore --create app.eggdb app.sqlite` writes its tables, rows, indexes, views and
   triggers, and the committed pages of its `-wal` file, into a new EggDB file, and lists anything
   EggDB refused (D568). Serve it with `eggdb serve app.eggdb`; applications that link SQLite can

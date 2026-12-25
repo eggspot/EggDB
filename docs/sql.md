@@ -219,8 +219,9 @@ What it reads, on top of the statements of "What runs today":
 
 `eggdb sql --dialect sqlite`, `eggdb shell --dialect sqlite` and the embedded API
 (`eggdb::sql`, [embedded.md](embedded.md#sql)) read SQLite's SQL, as sqlite.org documents it
-(roadmap item 24, D107). It works on the same tables as the other dialects. Reading and writing
-SQLite's own file format is a later item: EggDB keeps its own file, and SQLite's SQL runs on it.
+(roadmap item 24, D107). It works on the same tables as the other dialects, in EggDB's own file or
+in an SQLite file, which opens as it is and which every commit is written into
+([cli.md](cli.md), [migrate.md](migrate.md)).
 
 ```sh
 eggdb sql --create --dialect sqlite notes.db -c "CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, stars INT DEFAULT 0)"
@@ -258,7 +259,14 @@ What it reads, on top of the statements of "What runs today":
 - **Row ids**: a column declared exactly `INTEGER PRIMARY KEY` (on the column or as the table's
   one-column key) is the row id: a NULL or missing value takes one more than the largest in
   the table; `AUTOINCREMENT` is accepted on it (and refused elsewhere, as in SQLite);
-  `last_insert_rowid()`, `changes()` and `total_changes()` report as SQLite does.
+  `last_insert_rowid()`, `changes()` and `total_changes()` report as SQLite does. `rowid`, `oid` and
+  `_rowid_` are other names of that column. In a table without one they are the row's number, in
+  queries, `WHERE`, `RETURNING` and `INSERT INTO t (rowid, ...)`; in a table whose primary key is
+  something else they are a number made from the key, the same for as long as the key is. An
+  `AUTOINCREMENT` table never gives a deleted row's number again.
+- **Collations**: `COLLATE NOCASE`, `RTRIM` and `BINARY` on a column, in an expression and on an index's
+  column. A column's collation decides its comparisons, `ORDER BY`, `GROUP BY`, `DISTINCT`, `UNIQUE` and
+  `PRIMARY KEY`; one written in the statement comes before it, and the left side's before the right's.
 - **Statements**: `CREATE TABLE [IF NOT EXISTS]` with `WITHOUT ROWID` and `STRICT` accepted,
   `REFERENCES` and `FOREIGN KEY` accepted and not enforced (SQLite's default, `PRAGMA
   foreign_keys` off), `ON CONFLICT ABORT|FAIL` in constraints; `INSERT OR
@@ -295,9 +303,18 @@ What it reads, on top of the statements of "What runs today":
   for objects made in another dialect, `sql` is generated from the definition. Views are
   listed with `rootpage` 0. `eggdb shell --dialect sqlite` prints these texts for `.schema [table]`, each
   followed by `;`, with the table's indexes and triggers.
-- **PRAGMAs**: `table_info(t)`, `table_list[(t)]`, `index_list(t)`, `index_info(i)`,
-  `foreign_keys`, `user_version`, `journal_mode`, `synchronous` and `encoding`; unknown PRAGMAs
-  do nothing, as in SQLite.
+- **PRAGMAs** that list the schema: `table_info`, `table_xinfo`, `table_list`, `index_list`,
+  `index_info`, `index_xinfo`, `foreign_key_list`, `collation_list`, `function_list`, `module_list`,
+  `pragma_list`, `database_list` and `compile_options`. Checks: `integrity_check` and `quick_check` (of an
+  SQLite file they also check its pages, b-trees and free list), `foreign_key_check[(t)]`. The file:
+  `page_count`, `page_size`, `freelist_count`, `auto_vacuum`, `incremental_vacuum(n)`, `journal_mode`,
+  `wal_checkpoint(mode)`, `encoding`, `schema_version`, `data_version`, `user_version` and
+  `application_id`, the last two kept in the database. Switches: `foreign_keys`, `defer_foreign_keys`,
+  `ignore_check_constraints`, `recursive_triggers`, `case_sensitive_like`, `query_only`,
+  `busy_timeout`, `synchronous`, `locking_mode`, and the ones that tune SQLite's own cache and memory,
+  which keep their value and change nothing else. Each that answers rows is a table too:
+  `SELECT m.name, c.name FROM sqlite_schema AS m, pragma_table_info(m.name) AS c`. Unknown PRAGMAs do
+  nothing, as in SQLite.
 - **Indexes**: `CREATE [UNIQUE] INDEX [IF NOT EXISTS] name ON t (...)`, `DROP INDEX [IF
   EXISTS] name`, `UNIQUE` columns and table constraints (indexes named
   `sqlite_autoindex_t_N`, and listed in `sqlite_schema` with their `sql`), and `EXPLAIN QUERY

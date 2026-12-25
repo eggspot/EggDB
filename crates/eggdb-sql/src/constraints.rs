@@ -391,7 +391,7 @@ impl PreparedChecks {
     pub(crate) fn of(table: &TableDefinition) -> SqlResult<Self> {
         let mut checks = Vec::with_capacity(table.checks.len());
         for (position, check) in table.checks.iter().enumerate() {
-            if !table.is_enforced(&check.name) {
+            if !table.is_enforced(&check.name) || crate::sqlite_pragmas::active().ignore_checks {
                 continue;
             }
             let expr = parse_check(check)?;
@@ -949,8 +949,12 @@ fn table_has_key(
 }
 
 fn deferred_now(child: &TableDefinition, key: &ForeignKey) -> bool {
-    key.deferrable
-        && crate::deferred_checks::is_deferred(&key.name, child.is_initially_deferred(&key.name))
+    crate::sqlite_pragmas::active().defer_foreign_keys
+        || key.deferrable
+            && crate::deferred_checks::is_deferred(
+                &key.name,
+                child.is_initially_deferred(&key.name),
+            )
 }
 
 fn check_parent(
