@@ -22,6 +22,7 @@ cfg_select! {
         target_os = "illumos",
         target_os = "solaris"
     ) => {
+        pub(crate) mod idle;
         mod poll;
         mod queue;
         mod selector;
@@ -54,6 +55,9 @@ cfg_select! {
         pub(crate) use queue::{Connecting, finished_connecting};
     }
     _ => {
+        #[cfg_attr(windows, path = "os_net_readiness/idle_windows.rs")]
+        #[cfg_attr(not(windows), path = "os_net_readiness/idle_unsupported.rs")]
+        pub(crate) mod idle;
         mod std_sockets;
         mod unsupported;
 

@@ -57,6 +57,7 @@ mod file_clone;
 mod file_identity;
 pub mod fonts;
 mod fs;
+pub mod idle_sockets;
 mod immutable;
 mod io;
 pub mod local_socket;

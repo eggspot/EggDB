@@ -1,5 +1,6 @@
 use crate::messages::{MAX_STARTUP_PACKET_BYTES, Outbox};
 use eggdb_platform::connection_limits::{LoginTicket, MemoryBudget, Reservation};
+use eggdb_platform::idle_sockets::SocketHandle;
 use eggdb_tls::{ServerConnection, SessionInfo};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -70,12 +71,7 @@ impl<'a> Wire<'a> {
     }
 
     fn next_wait(&self) -> Result<Duration, WireError> {
-        if (self.stop)()
-            || self
-                .terminate
-                .as_ref()
-                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
+        if (self.stop)() || self.is_told_to_end() {
             return Err(WireError::Stopping);
         }
         if self.login.as_ref().is_some_and(LoginTicket::is_evicted) {
@@ -109,24 +105,47 @@ impl<'a> Wire<'a> {
             filled = 1;
         }
         while filled < buffer.len() {
-            let wait = self.next_wait()?;
-            if wait != self.read_timeout {
-                self.set_read_timeout(wait)?;
-            }
-            match self.stream.read(&mut buffer[filled..]) {
-                Ok(0) => return Err(WireError::Closed),
-                Ok(count) => filled += count,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock
-                            | io::ErrorKind::TimedOut
-                            | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return Err(WireError::Io),
-            }
+            filled += self.read_some(&mut buffer[filled..])?;
         }
         Ok(())
+    }
+
+    /// Reads what there is, or nothing after a short wait.
+    fn read_some(&mut self, buffer: &mut [u8]) -> Result<usize, WireError> {
+        let wait = self.next_wait()?;
+        if wait != self.read_timeout {
+            self.set_read_timeout(wait)?;
+        }
+        match self.stream.read(buffer) {
+            Ok(0) => Err(WireError::Closed),
+            Ok(count) => Ok(count),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(0)
+            }
+            Err(_) => Err(WireError::Io),
+        }
+    }
+
+    /// Whether an administrator told the connection to end.
+    pub(crate) fn is_told_to_end(&self) -> bool {
+        self.terminate
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// The socket the client's bytes come on, when an event loop can wait for it.
+    pub(crate) fn socket(&self) -> Option<SocketHandle> {
+        match &self.stream {
+            ServerConnection::Local(stream) => SocketHandle::of_local(stream),
+            stream => stream.tcp().map(SocketHandle::of_tcp),
+        }
     }
 
     fn read_body(&mut self, length: usize) -> Result<Vec<u8>, WireError> {
@@ -153,6 +172,39 @@ impl<'a> Wire<'a> {
     pub(crate) fn read_message(&mut self, limit: usize) -> Result<(u8, Vec<u8>), WireError> {
         let mut header = [0u8; 5];
         self.read_exact(&mut header)?;
+        self.read_after_header(header, limit)
+    }
+
+    /// The next message; `None` when none has begun for `quiet`.
+    pub(crate) fn read_message_within(
+        &mut self,
+        limit: usize,
+        quiet: Option<Duration>,
+    ) -> Result<Option<(u8, Vec<u8>)>, WireError> {
+        let Some(quiet) = quiet else {
+            return self.read_message(limit).map(Some);
+        };
+        let mut header = [0u8; 5];
+        let mut filled = 0;
+        if let Some(byte) = self.peeked.take() {
+            header[0] = byte;
+            filled = 1;
+        }
+        let since = Instant::now();
+        while filled < header.len() {
+            if filled == 0 && since.elapsed() >= quiet {
+                return Ok(None);
+            }
+            filled += self.read_some(&mut header[filled..])?;
+        }
+        self.read_after_header(header, limit).map(Some)
+    }
+
+    fn read_after_header(
+        &mut self,
+        header: [u8; 5],
+        limit: usize,
+    ) -> Result<(u8, Vec<u8>), WireError> {
         let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
         if length < 4 || length - 4 > limit {
             return Err(WireError::TooLarge(length));

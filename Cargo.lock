@@ -128,7 +128,9 @@ name = "eggdb-bench"
 version = "0.5.0"
 dependencies = [
  "eggdb",
+ "eggdb-auth",
  "eggdb-mcp",
+ "eggdb-pgwire",
  "eggdb-platform",
  "eggdb-storage",
  "eggdb-tls",
@@ -402,6 +404,9 @@ version = "0.5.0"
 [[package]]
 name = "eggdb-listener"
 version = "0.5.0"
+dependencies = [
+ "eggdb-platform",
+]
 
 [[package]]
 name = "eggdb-lua"

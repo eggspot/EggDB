@@ -11,13 +11,39 @@ use crate::types::{SqlType, Value};
 
 /// The functions this module answers.
 pub(crate) const FUNCTIONS: [&str; 28] = [
-    "random_normal", "to_bin", "to_oct", "setseed", "factorial", "exp", "ln", "log", "log10", "log2", "power", "pow", "cbrt", "degrees", "radians", "pi", "sign", "mod", "div", "gcd", "lcm",
-    "width_bucket", "atan2", "atan2d", "random", "erf", "erfc", "gamma",
+    "random_normal",
+    "to_bin",
+    "to_oct",
+    "setseed",
+    "factorial",
+    "exp",
+    "ln",
+    "log",
+    "log10",
+    "log2",
+    "power",
+    "pow",
+    "cbrt",
+    "degrees",
+    "radians",
+    "pi",
+    "sign",
+    "mod",
+    "div",
+    "gcd",
+    "lcm",
+    "width_bucket",
+    "atan2",
+    "atan2d",
+    "random",
+    "erf",
+    "erfc",
+    "gamma",
 ];
 
 const TRIGONOMETRIC: [&str; 21] = [
-    "sin", "cos", "tan", "cot", "asin", "acos", "atan", "sind", "cosd", "tand", "cotd", "asind", "acosd", "atand", "sinh",
-    "cosh", "tanh", "asinh", "acosh", "atanh", "lgamma",
+    "sin", "cos", "tan", "cot", "asin", "acos", "atan", "sind", "cosd", "tand", "cotd", "asind",
+    "acosd", "atand", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "lgamma",
 ];
 
 fn known(name: &str) -> bool {
@@ -49,7 +75,9 @@ fn logarithm(value: f64, base: Option<f64>) -> SqlResult<f64> {
         return Err(logarithm_error("cannot take logarithm of zero"));
     }
     if value < 0.0 {
-        return Err(logarithm_error("cannot take logarithm of a negative number"));
+        return Err(logarithm_error(
+            "cannot take logarithm of a negative number",
+        ));
     }
     match base {
         None => Ok(value.ln()),
@@ -58,7 +86,10 @@ fn logarithm(value: f64, base: Option<f64>) -> SqlResult<f64> {
         } else {
             "cannot take logarithm of a negative number"
         })),
-        Some(base) if base == 1.0 => Err(SqlError::new(SqlState::DIVISION_BY_ZERO, "division by zero")),
+        Some(base) if base == 1.0 => Err(SqlError::new(
+            SqlState::DIVISION_BY_ZERO,
+            "division by zero",
+        )),
         Some(base) if base == 10.0 => Ok(value.log10()),
         Some(base) if base == 2.0 => Ok(value.log2()),
         Some(base) => Ok(value.ln() / base.ln()),
@@ -67,7 +98,10 @@ fn logarithm(value: f64, base: Option<f64>) -> SqlResult<f64> {
 
 fn power(base: f64, exponent: f64) -> SqlResult<f64> {
     if base == 0.0 && exponent < 0.0 {
-        return Err(SqlError::new(SqlState::INVALID_ARGUMENT_FOR_POWER, "zero raised to a negative power is undefined"));
+        return Err(SqlError::new(
+            SqlState::INVALID_ARGUMENT_FOR_POWER,
+            "zero raised to a negative power is undefined",
+        ));
     }
     if base < 0.0 && exponent.fract() != 0.0 {
         return Err(SqlError::new(
@@ -93,7 +127,11 @@ fn within_one(value: f64) -> SqlResult<f64> {
 fn exact_degrees(radians: f64) -> f64 {
     let degrees = radians.to_degrees();
     let rounded = degrees.round();
-    if (degrees - rounded).abs() < 1e-9 { rounded } else { degrees }
+    if (degrees - rounded).abs() < 1e-9 {
+        rounded
+    } else {
+        degrees
+    }
 }
 
 fn exact_unit(value: f64) -> f64 {
@@ -125,7 +163,11 @@ fn trigonometric(name: &str, x: f64) -> SqlResult<f64> {
         }
         "cotd" => {
             let reduced = x % 180.0;
-            if reduced == 0.0 { f64::INFINITY } else { exact_unit(1.0 / in_degrees(reduced).tan()) }
+            if reduced == 0.0 {
+                f64::INFINITY
+            } else {
+                exact_unit(1.0 / in_degrees(reduced).tan())
+            }
         }
         "asind" => exact_degrees(within_one(x)?.asin()),
         "acosd" => exact_degrees(within_one(x)?.acos()),
@@ -197,7 +239,11 @@ pub(crate) fn erfc(x: f64) -> f64 {
     if x.is_nan() {
         return x;
     }
-    if x < 2.5 { 1.0 - erf(x) } else { erfc_continued(x) }
+    if x < 2.5 {
+        1.0 - erf(x)
+    } else {
+        erfc_continued(x)
+    }
 }
 
 const LANCZOS: [f64; 9] = [
@@ -228,7 +274,8 @@ pub(crate) fn gamma(x: f64) -> f64 {
 
 fn log_gamma(x: f64) -> f64 {
     if x < 0.5 {
-        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin().abs()).ln() - log_gamma(1.0 - x);
+        return (std::f64::consts::PI / (std::f64::consts::PI * x).sin().abs()).ln()
+            - log_gamma(1.0 - x);
     }
     let x = x - 1.0;
     let mut sum = LANCZOS[0];
@@ -245,9 +292,13 @@ fn integer_pair(left: &Value, right: &Value) -> Option<(i64, i64)> {
 
 fn same_integer_type(left: &Value, right: &Value, result: i64) -> SqlResult<Value> {
     match (left, right) {
-        (Value::SmallInt(_), Value::SmallInt(_)) => i16::try_from(result).map(Value::SmallInt).map_err(|_| out_of_range("smallint out of range")),
+        (Value::SmallInt(_), Value::SmallInt(_)) => i16::try_from(result)
+            .map(Value::SmallInt)
+            .map_err(|_| out_of_range("smallint out of range")),
         (Value::BigInt(_), _) | (_, Value::BigInt(_)) => Ok(Value::BigInt(result)),
-        _ => i32::try_from(result).map(Value::Integer).map_err(|_| out_of_range("integer out of range")),
+        _ => i32::try_from(result)
+            .map(Value::Integer)
+            .map_err(|_| out_of_range("integer out of range")),
     }
 }
 
@@ -259,11 +310,23 @@ fn greatest_common(mut a: i64, mut b: i64) -> Option<i64> {
 }
 
 fn natural_log_dialect() -> bool {
-    matches!(crate::constraints::current_dialect(), crate::Dialect::MySql | crate::Dialect::SqlServer)
+    matches!(
+        crate::constraints::current_dialect(),
+        crate::Dialect::MySql | crate::Dialect::SqlServer
+    )
 }
 
 std::thread_local! {
     static SEEDED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether `setseed` gave this thread's `random()` a seed of its session's.
+pub(crate) fn is_seeded() -> bool {
+    SEEDED.with(std::cell::Cell::get).is_some()
+}
+
+pub(crate) fn forget_seed() {
+    SEEDED.with(|seeded| seeded.set(None));
 }
 
 fn split_mix(state: u64) -> (u64, u64) {
@@ -322,14 +385,18 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
             random_double().and_then(|first| {
                 random_double().map(|second| {
                     let radius = (-2.0 * (1.0 - first).ln()).sqrt();
-                    Value::Double(mean + deviation * radius * (std::f64::consts::TAU * second).cos())
+                    Value::Double(
+                        mean + deviation * radius * (std::f64::consts::TAU * second).cos(),
+                    )
                 })
             })
         }
         ("setseed", [seed]) => {
             let seed = number(0)?;
             if !(-1.0..=1.0).contains(&seed) {
-                return Some(Err(out_of_range(&format!("setseed parameter {seed} is out of allowed range [-1,1]"))));
+                return Some(Err(out_of_range(&format!(
+                    "setseed parameter {seed} is out of allowed range [-1,1]"
+                ))));
             }
             SEEDED.with(|seeded| seeded.set(Some(seed.to_bits())));
             Ok(Value::Null)
@@ -347,19 +414,34 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         }
         ("exp", [value]) => shaped(value, number(0)?.exp()),
         ("ln", [value]) => logarithm(number(0)?, None).and_then(|result| shaped(value, result)),
-        ("log", [value]) if natural_log_dialect() => logarithm(number(0)?, None).and_then(|result| shaped(value, result)),
-        ("log" | "log10", [value]) => logarithm(number(0)?, Some(10.0)).and_then(|result| shaped(value, result)),
-        ("log2", [value]) => logarithm(number(0)?, Some(2.0)).and_then(|result| shaped(value, result)),
+        ("log", [value]) if natural_log_dialect() => {
+            logarithm(number(0)?, None).and_then(|result| shaped(value, result))
+        }
+        ("log" | "log10", [value]) => {
+            logarithm(number(0)?, Some(10.0)).and_then(|result| shaped(value, result))
+        }
+        ("log2", [value]) => {
+            logarithm(number(0)?, Some(2.0)).and_then(|result| shaped(value, result))
+        }
         ("log", [first_value, second_value]) => {
             let (base, value, base_at, value_at) = match crate::constraints::current_dialect() {
                 crate::Dialect::SqlServer => (second_value, first_value, 1, 0),
                 _ => (first_value, second_value, 0, 1),
             };
-            let shape = if matches!(base, Value::Numeric(_)) { base } else { value };
-            logarithm(number(value_at)?, Some(number(base_at)?)).and_then(|result| shaped(shape, result))
+            let shape = if matches!(base, Value::Numeric(_)) {
+                base
+            } else {
+                value
+            };
+            logarithm(number(value_at)?, Some(number(base_at)?))
+                .and_then(|result| shaped(shape, result))
         }
         ("power" | "pow", [base, exponent]) => {
-            let shape = if matches!(exponent, Value::Numeric(_)) { exponent } else { base };
+            let shape = if matches!(exponent, Value::Numeric(_)) {
+                exponent
+            } else {
+                base
+            };
             power(number(0)?, number(1)?).and_then(|result| shaped(shape, result))
         }
         ("cbrt", [value]) => shaped(value, number(0)?.cbrt()),
@@ -367,27 +449,56 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         ("radians", [value]) => shaped(value, number(0)?.to_radians()),
         ("sign", [value]) => {
             let x = number(0)?;
-            shaped(value, if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 })
+            shaped(
+                value,
+                if x > 0.0 {
+                    1.0
+                } else if x < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                },
+            )
         }
-        ("mod", [left, right]) if integer_pair(left, right).is_some() && !matches!(left, Value::Numeric(_)) && !matches!(right, Value::Numeric(_)) => {
+        ("mod", [left, right])
+            if integer_pair(left, right).is_some()
+                && !matches!(left, Value::Numeric(_))
+                && !matches!(right, Value::Numeric(_)) =>
+        {
             let (a, b) = integer_pair(left, right)?;
             match b {
-                0 => Err(SqlError::new(SqlState::DIVISION_BY_ZERO, "division by zero")),
+                0 => Err(SqlError::new(
+                    SqlState::DIVISION_BY_ZERO,
+                    "division by zero",
+                )),
                 _ => same_integer_type(left, right, a.checked_rem(b).unwrap_or(0)),
             }
         }
         ("mod", [left, right]) => {
             let (a, b) = (number(0)?, number(1)?);
             if b == 0.0 {
-                Err(SqlError::new(SqlState::DIVISION_BY_ZERO, "division by zero"))
+                Err(SqlError::new(
+                    SqlState::DIVISION_BY_ZERO,
+                    "division by zero",
+                ))
             } else {
-                shaped(if matches!(left, Value::Numeric(_)) { left } else { right }, a % b)
+                shaped(
+                    if matches!(left, Value::Numeric(_)) {
+                        left
+                    } else {
+                        right
+                    },
+                    a % b,
+                )
             }
         }
         ("div", [left, right]) => {
             let (a, b) = (number(0)?, number(1)?);
             if b == 0.0 {
-                Err(SqlError::new(SqlState::DIVISION_BY_ZERO, "division by zero"))
+                Err(SqlError::new(
+                    SqlState::DIVISION_BY_ZERO,
+                    "division by zero",
+                ))
             } else {
                 Numeric::from_f64((a / b).trunc(), NUMERIC_DIGITS).map(Value::Numeric)
             }
@@ -409,13 +520,25 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         ("width_bucket", [operand, low, high, count]) => {
             let (operand, low, high) = (number(0)?, number(1)?, number(2)?);
             let Some(count) = count.as_integer().filter(|count| *count > 0) else {
-                return Some(Err(SqlError::new(SqlState::INVALID_ARGUMENT_FOR_WIDTH_BUCKET, "count must be greater than zero")));
+                return Some(Err(SqlError::new(
+                    SqlState::INVALID_ARGUMENT_FOR_WIDTH_BUCKET,
+                    "count must be greater than zero",
+                )));
             };
             if low == high {
-                return Some(Err(SqlError::new(SqlState::INVALID_ARGUMENT_FOR_WIDTH_BUCKET, "lower bound cannot equal upper bound")));
+                return Some(Err(SqlError::new(
+                    SqlState::INVALID_ARGUMENT_FOR_WIDTH_BUCKET,
+                    "lower bound cannot equal upper bound",
+                )));
             }
             let bucket = if low < high {
-                if operand < low { 0 } else if operand >= high { count + 1 } else { ((operand - low) / (high - low) * count as f64) as i64 + 1 }
+                if operand < low {
+                    0
+                } else if operand >= high {
+                    count + 1
+                } else {
+                    ((operand - low) / (high - low) * count as f64) as i64 + 1
+                }
             } else if operand > low {
                 0
             } else if operand <= high {
@@ -423,11 +546,17 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
             } else {
                 ((low - operand) / (low - high) * count as f64) as i64 + 1
             };
-            i32::try_from(bucket).map(Value::Integer).map_err(|_| out_of_range("integer out of range"))
+            i32::try_from(bucket)
+                .map(Value::Integer)
+                .map_err(|_| out_of_range("integer out of range"))
         }
         ("atan2" | "atan2d", [_, _]) => {
             let radians = number(0)?.atan2(number(1)?);
-            Ok(Value::Double(if name == "atan2d" { exact_degrees(radians) } else { radians }))
+            Ok(Value::Double(if name == "atan2d" {
+                exact_degrees(radians)
+            } else {
+                radians
+            }))
         }
         ("erf", [value]) => shaped(value, erf(number(0)?)),
         ("erfc", [value]) => shaped(value, erfc(number(0)?)),
@@ -437,12 +566,20 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
                 Err(out_of_range("value out of range: overflow"))
             } else {
                 let result = gamma(x);
-                if result.is_infinite() { Err(out_of_range("value out of range: overflow")) } else { Ok(Value::Double(result)) }
+                if result.is_infinite() {
+                    Err(out_of_range("value out of range: overflow"))
+                } else {
+                    Ok(Value::Double(result))
+                }
             }
         }
         ("lgamma", [_]) => {
             let x = number(0)?;
-            if x <= 0.0 && x.fract() == 0.0 { Ok(Value::Double(f64::INFINITY)) } else { Ok(Value::Double(log_gamma(x))) }
+            if x <= 0.0 && x.fract() == 0.0 {
+                Ok(Value::Double(f64::INFINITY))
+            } else {
+                Ok(Value::Double(log_gamma(x)))
+            }
         }
         (trigonometric_name, [value]) if TRIGONOMETRIC.contains(&trigonometric_name) => {
             trigonometric(trigonometric_name, number(0)?).and_then(|result| {
@@ -474,7 +611,10 @@ pub(crate) fn result_type(name: &str, first: Option<SqlType>) -> Option<SqlType>
         },
         "div" | "factorial" => SqlType::Numeric(None),
         "setseed" | "to_bin" | "to_oct" => SqlType::Text,
-        "exp" | "ln" | "log" | "log10" | "log2" | "power" | "pow" | "cbrt" | "degrees" | "radians" | "sign" | "erf" | "erfc" if numeric => {
+        "exp" | "ln" | "log" | "log10" | "log2" | "power" | "pow" | "cbrt" | "degrees"
+        | "radians" | "sign" | "erf" | "erfc"
+            if numeric =>
+        {
             SqlType::Numeric(None)
         }
         _ => SqlType::Double,
@@ -493,43 +633,106 @@ mod tests {
     fn logarithms_powers_and_their_errors() {
         assert_eq!(call("ln", &[Value::Double(1.0)]), Value::Double(0.0));
         assert_eq!(call("log", &[Value::Integer(100)]), Value::Double(2.0));
-        assert_eq!(call("log", &[Value::Double(2.0), Value::Double(8.0)]), Value::Double(3.0));
-        let Value::Double(cube) = call("log", &[Value::Double(3.0), Value::Double(27.0)]) else { panic!("double") };
+        assert_eq!(
+            call("log", &[Value::Double(2.0), Value::Double(8.0)]),
+            Value::Double(3.0)
+        );
+        let Value::Double(cube) = call("log", &[Value::Double(3.0), Value::Double(27.0)]) else {
+            panic!("double")
+        };
         assert!((cube - 3.0).abs() < 1e-14);
-        assert_eq!(call("power", &[Value::Integer(2), Value::Integer(10)]), Value::Double(1024.0));
+        assert_eq!(
+            call("power", &[Value::Integer(2), Value::Integer(10)]),
+            Value::Double(1024.0)
+        );
         assert!(function("ln", &[Value::Integer(0)]).unwrap().is_err());
-        assert!(function("power", &[Value::Integer(0), Value::Integer(-1)]).unwrap().is_err());
-        assert!(function("power", &[Value::Double(-8.0), Value::Double(0.5)]).unwrap().is_err());
+        assert!(
+            function("power", &[Value::Integer(0), Value::Integer(-1)])
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            function("power", &[Value::Double(-8.0), Value::Double(0.5)])
+                .unwrap()
+                .is_err()
+        );
         assert_eq!(call("exp", &[Value::Null]), Value::Null);
     }
 
     #[test]
     fn integers_trigonometry_and_special_functions() {
-        assert_eq!(call("mod", &[Value::Integer(7), Value::Integer(3)]), Value::Integer(1));
-        assert!(function("mod", &[Value::Integer(7), Value::Integer(0)]).unwrap().is_err());
-        assert_eq!(call("gcd", &[Value::BigInt(12), Value::BigInt(18)]), Value::BigInt(6));
-        assert_eq!(call("lcm", &[Value::Integer(4), Value::Integer(6)]), Value::Integer(12));
-        assert_eq!(call("width_bucket", &[Value::Double(5.35), Value::Double(0.024), Value::Double(10.06), Value::Integer(5)]), Value::Integer(3));
+        assert_eq!(
+            call("mod", &[Value::Integer(7), Value::Integer(3)]),
+            Value::Integer(1)
+        );
+        assert!(
+            function("mod", &[Value::Integer(7), Value::Integer(0)])
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(
+            call("gcd", &[Value::BigInt(12), Value::BigInt(18)]),
+            Value::BigInt(6)
+        );
+        assert_eq!(
+            call("lcm", &[Value::Integer(4), Value::Integer(6)]),
+            Value::Integer(12)
+        );
+        assert_eq!(
+            call(
+                "width_bucket",
+                &[
+                    Value::Double(5.35),
+                    Value::Double(0.024),
+                    Value::Double(10.06),
+                    Value::Integer(5)
+                ]
+            ),
+            Value::Integer(3)
+        );
         assert_eq!(call("sind", &[Value::Double(30.0)]), Value::Double(0.5));
         assert_eq!(call("cosd", &[Value::Double(90.0)]), Value::Double(0.0));
-        assert_eq!(call("atan2d", &[Value::Double(1.0), Value::Double(1.0)]), Value::Double(45.0));
+        assert_eq!(
+            call("atan2d", &[Value::Double(1.0), Value::Double(1.0)]),
+            Value::Double(45.0)
+        );
         assert!(function("asin", &[Value::Double(2.0)]).unwrap().is_err());
-        let Value::Double(error_function) = call("erf", &[Value::Double(1.0)]) else { panic!("double") };
+        let Value::Double(error_function) = call("erf", &[Value::Double(1.0)]) else {
+            panic!("double")
+        };
         assert!((error_function - 0.842_700_792_949_714_9).abs() < 1e-14);
-        let Value::Double(tail) = call("erfc", &[Value::Double(3.0)]) else { panic!("double") };
+        let Value::Double(tail) = call("erfc", &[Value::Double(3.0)]) else {
+            panic!("double")
+        };
         assert!((tail - 2.209_049_699_858_544e-5).abs() < 1e-18);
-        let Value::Double(factorial) = call("gamma", &[Value::Double(5.0)]) else { panic!("double") };
+        let Value::Double(factorial) = call("gamma", &[Value::Double(5.0)]) else {
+            panic!("double")
+        };
         assert!((factorial - 24.0).abs() < 1e-10);
-        let Value::Double(random) = call("random", &[]) else { panic!("double") };
+        let Value::Double(random) = call("random", &[]) else {
+            panic!("double")
+        };
         assert!((0.0..1.0).contains(&random));
         call("setseed", &[Value::Double(0.5)]);
         let first = call("random", &[]);
         call("setseed", &[Value::Double(0.5)]);
         assert_eq!(call("random", &[]), first);
         assert!(function("setseed", &[Value::Double(2.0)]).unwrap().is_err());
-        assert_eq!(call("factorial", &[Value::Integer(5)]), Value::Numeric(Numeric::from_i64(120)));
-        assert_eq!(call("to_bin", &[Value::Integer(10)]), Value::Text("1010".to_owned()));
-        assert_eq!(call("to_bin", &[Value::Integer(-1)]), Value::Text("1".repeat(32)));
-        assert_eq!(call("to_oct", &[Value::BigInt(64)]), Value::Text("100".to_owned()));
+        assert_eq!(
+            call("factorial", &[Value::Integer(5)]),
+            Value::Numeric(Numeric::from_i64(120))
+        );
+        assert_eq!(
+            call("to_bin", &[Value::Integer(10)]),
+            Value::Text("1010".to_owned())
+        );
+        assert_eq!(
+            call("to_bin", &[Value::Integer(-1)]),
+            Value::Text("1".repeat(32))
+        );
+        assert_eq!(
+            call("to_oct", &[Value::BigInt(64)]),
+            Value::Text("100".to_owned())
+        );
     }
 }

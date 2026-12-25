@@ -1,17 +1,20 @@
-use crate::backend_keys::SECRET_KEY_BYTES;
+use crate::backend_keys::{Registration, SECRET_KEY_BYTES};
 use crate::messages::{
     ColumnDescription, Format, FrontendMessage, ReportField, StartupRequest, Target, TooLarge,
     parse_message, parse_message_in, parse_sasl_initial_response, parse_startup,
 };
-use crate::server::{Shared, take_slot};
+use crate::server::{Shared, Slot, take_slot};
 use crate::types::{
     TEXT_OID, UNKNOWN_OID, decode_parameter_in, describe_columns, encode_value_in, format_at,
     oid_of, sql_type_of,
 };
 use crate::wire::{POLL_INTERVAL, Wire, WireError};
 use eggdb_auth::scram::{ScramExchange, ScramFailure, ScramVerifier};
+use eggdb_listener::parking::{PARK_AFTER, Parked};
+pub(crate) use eggdb_listener::printable;
 use eggdb_platform::connection_limits::LoginTicket;
 use eggdb_platform::connection_limits::Reservation;
+use eggdb_platform::idle_sockets::SocketHandle;
 use eggdb_sql::{
     CancelSignal, CopyChannel, CopyFormat, CopyStart, DatabaseDirectory, KeyValueStore,
     OutputColumn, Parameter, QueryResult, Session, SqlError, SqlResult, SqlState, SqlType,
@@ -19,8 +22,8 @@ use eggdb_sql::{
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
-pub(crate) use eggdb_listener::printable;
 
 /// The largest message accepted before authentication succeeds.
 pub const MAX_AUTHENTICATION_MESSAGE_BYTES: usize = 16 * 1024;
@@ -601,12 +604,15 @@ fn authenticate_externally<S: KeyValueStore>(
         return refuse_login(wire, shared, user, "the rule file rejects the user");
     }
     if matches!(method, eggdb_auth::AuthMethod::Certificate) {
-        let named = wire.tls().and_then(|info| info.peer_certificates.first()).map(|leaf| {
-            leaf.subject()
-                .common_names()
-                .iter()
-                .any(|name| name == user)
-        });
+        let named = wire
+            .tls()
+            .and_then(|info| info.peer_certificates.first())
+            .map(|leaf| {
+                leaf.subject()
+                    .common_names()
+                    .iter()
+                    .any(|name| name == user)
+            });
         let why = match named {
             None => Some("the client sent no TLS certificate"),
             Some(false) => Some("the client certificate's common name is not the user name"),
@@ -683,8 +689,12 @@ fn authenticate_externally<S: KeyValueStore>(
             Some((password, code)) => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
-                if !stored_role_verifier(store, user).is_some_and(|verifier| verifier.matches_password(password.as_bytes())) {
+                    .map_or(0, |since| {
+                        i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+                    });
+                if !stored_role_verifier(store, user)
+                    .is_some_and(|verifier| verifier.matches_password(password.as_bytes()))
+                {
                     Err("the password is not the role's".to_owned())
                 } else if eggdb_sql::mfa::check_totp(store, user, code, now) {
                     Ok(())
@@ -692,7 +702,9 @@ fn authenticate_externally<S: KeyValueStore>(
                     Err("the one-time code is wrong, out of date or already used".to_owned())
                 }
             }
-            None => Err("password+totp takes the password, a colon and the one-time code".to_owned()),
+            None => {
+                Err("password+totp takes the password, a colon and the one-time code".to_owned())
+            }
         },
         eggdb_auth::AuthMethod::ApiKey => {
             if eggdb_sql::api_keys::check_api_key(store, user, &secret) {
@@ -739,7 +751,9 @@ fn authenticate_gss<S: KeyValueStore>(
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
     let mut random_failed = false;
     let mut random = |bytes: &mut [u8]| {
         random_failed |= eggdb_platform::secure_random::fill(bytes).is_err();
@@ -755,11 +769,20 @@ fn authenticate_gss<S: KeyValueStore>(
             wire,
             shared,
             user,
-            &format!("the Kerberos principal {} logs in as \"{}\", not as this user", printable(&accepted.principal()), printable(&named)),
+            &format!(
+                "the Kerberos principal {} logs in as \"{}\", not as this user",
+                printable(&accepted.principal()),
+                printable(&named)
+            ),
         );
     }
     if !may_log_in(store, user) {
-        return refuse_login(wire, shared, user, "no stored role with LOGIN has this name");
+        return refuse_login(
+            wire,
+            shared,
+            user,
+            "no stored role with LOGIN has this name",
+        );
     }
     if let Some(reply) = &accepted.reply {
         wire.outbox.authentication_gss_continue(reply);
@@ -776,7 +799,9 @@ fn json_text(text: &str) -> String {
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            control if (control as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", control as u32)),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32))
+            }
             other => out.push(other),
         }
     }
@@ -830,7 +855,8 @@ fn authenticate_oauth<S: KeyValueStore>(
             json_text(discovery),
             json_text(scope)
         );
-        wire.outbox.authentication_sasl_continue(challenge.as_bytes());
+        wire.outbox
+            .authentication_sasl_continue(challenge.as_bytes());
         if wire.flush().is_err() {
             return AuthenticationOutcome::Refused;
         }
@@ -839,7 +865,9 @@ fn authenticate_oauth<S: KeyValueStore>(
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        });
     let checked = match eggdb_auth::jwt::verify(&token, keys, policy, now) {
         Ok(named) if named == user => Ok(()),
         Ok(named) => Err(format!("the token names user \"{}\"", printable(&named))),
@@ -1052,17 +1080,130 @@ pub(crate) struct Connection<'a, 's> {
     exported_snapshot: bool,
 }
 
-pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
+/// What a connection's turn on a thread ended with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn {
+    /// The client left, or the connection was ended.
+    Over,
+    /// The client has been quiet for a while and nothing ties the session to this thread.
+    Quiet,
+}
+
+/// A logged-in connection with the database it holds.
+pub(crate) struct Served<'a, A> {
+    connection: ManuallyDrop<Connection<'a, 'a>>,
+    store: *mut A,
+    startup: Startup,
+    peer: String,
+    connected: Instant,
+    logs_end: bool,
+    _registration: Option<Registration<'a>>,
+    _slot: Slot<'a>,
+    _open: eggdb_platform::activity::OpenConnection,
+}
+
+/// Every part of a connection but its session can change threads; one that cannot stops this
+/// from compiling.
+const _: () = {
+    const fn moves<T: Send>() {}
+    moves::<Wire<'static>>();
+    moves::<&'static Shared<'static>>();
+    moves::<HashMap<String, PreparedEntry>>();
+    moves::<HashMap<String, Portal>>();
+    moves::<Reservation<'static>>();
+    moves::<Option<Lost>>();
+    moves::<CancelSignal>();
+    moves::<Option<eggdb_sql::IdleLimit>>();
+    moves::<eggdb_sql::session_activity::ActivityHandle>();
+    moves::<Startup>();
+    moves::<Option<Registration<'static>>>();
+    moves::<Slot<'static>>();
+};
+
+/// A connection between two threads.
+pub(crate) struct Traveling<'a, A>(Served<'a, A>);
+
+// SAFETY: `Served::into_traveling` is the only way to make one, and it takes only a connection
+// whose session says that it may change threads: no transaction is open, so nothing of the store's
+// that belongs to a thread is held, and nothing of the session's is on the thread. The store and
+// the directory it borrows are `Sync`, and the constant above checks every other part.
+unsafe impl<A: Send + Sync> Send for Traveling<'_, A> {}
+
+impl<'a, A: Send + Sync> Traveling<'a, A> {
+    pub(crate) fn arrived(self) -> Served<'a, A> {
+        self.0
+    }
+
+    /// The socket its client's next message comes on, and when it is given up.
+    pub(crate) fn waits_for(&self) -> Option<(SocketHandle, Option<Instant>)> {
+        let wire = &self.0.connection.wire;
+        Some((wire.socket()?, wire.deadline))
+    }
+}
+
+impl<A: Send + Sync> Parked for Traveling<'_, A> {
+    fn asks_to_run(&self) -> bool {
+        let connection = &self.0.connection;
+        connection.wire.is_told_to_end()
+            || (connection.listening
+                && connection
+                    .shared
+                    .notifications
+                    .has_waiting(connection.process_id))
+    }
+}
+
+impl<'a, A: Send + Sync> Served<'a, A> {
+    /// Answers the client until it leaves, or, when `parks`, has been quiet for a while.
+    pub(crate) fn take_turn(&mut self, parks: bool) -> Turn {
+        self.connection.run(parks)
+    }
+
+    pub(crate) fn into_traveling(self) -> Result<Traveling<'a, A>, Self> {
+        if self.connection.session.may_change_threads() {
+            Ok(Traveling(self))
+        } else {
+            Err(self)
+        }
+    }
+}
+
+impl<A> Drop for Served<'_, A> {
+    fn drop(&mut self) {
+        if self.logs_end {
+            (self.connection.shared.log)(&format!(
+                "{}  disconnection: session time {:.3} s  user={} database={}",
+                self.peer,
+                self.connected.elapsed().as_secs_f64(),
+                printable(&self.startup.user),
+                printable(&self.startup.database)
+            ));
+        }
+        self.connection
+            .shared
+            .notifications
+            .remove(self.connection.process_id);
+        // SAFETY: the connection is taken out only here, and nothing uses it afterwards.
+        let connection = unsafe { ManuallyDrop::take(&mut self.connection) };
+        connection.close();
+        eggdb_sql::forget_session_of_thread();
+        // SAFETY: `store` came from `Box::into_raw` in `log_in` and is given back once; the session
+        // that borrowed it is gone.
+        drop(unsafe { Box::from_raw(self.store) });
+    }
+}
+
+/// Logs a client in and gives the connection it then has; `None` when it was refused or left.
+pub(crate) fn log_in<'a, D: DatabaseDirectory>(
     mut wire: Wire<'a>,
     shared: &'a Shared<'a>,
-    directory: &D,
+    directory: &'a D,
     process_id: i32,
     login: LoginTicket<'a>,
-) {
+    open: eggdb_platform::activity::OpenConnection,
+) -> Option<Served<'a, D::Attached<'a>>> {
     wire.login = Some(login);
-    let Some(startup) = read_startup(&mut wire, shared) else {
-        return;
-    };
+    let startup = read_startup(&mut wire, shared)?;
     let chosen = directory.attach(&startup.database);
     let fallback = match &chosen {
         Some(_) => None,
@@ -1073,9 +1214,7 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
                 .and_then(|name| directory.attach(name))
         }),
     };
-    let Some(roles_store) = chosen.as_ref().or(fallback.as_ref()) else {
-        return;
-    };
+    let roles_store = chosen.as_ref().or(fallback.as_ref())?;
     let own_user = startup.user == shared.config.user;
     let method = match (&shared.config.auth_rules, own_user) {
         (Some(rules), false) => rules
@@ -1088,7 +1227,9 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
     let outcome = match method {
         eggdb_auth::AuthMethod::ScramSha256 => {
             if let Ok(reader) = roles_store.begin_read() {
-                shared.throttle.wait_at_least(eggdb_sql::failed_sign_in_delay(&reader));
+                shared
+                    .throttle
+                    .wait_at_least(eggdb_sql::failed_sign_in_delay(&reader));
             }
             let stored_role = (!own_user)
                 .then(|| stored_role_verifier(roles_store, &startup.user))
@@ -1109,9 +1250,9 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
         accepted,
     );
     if !accepted {
-        return;
+        return None;
     }
-    let Some(_connection) = take_slot(&shared.connections, shared.config.max_connections) else {
+    let Some(slot) = take_slot(&shared.connections, shared.config.max_connections) else {
         (shared.log)(&format!(
             "{}  connection refused: {} connections are open (--max-connections)",
             wire.peer(),
@@ -1122,7 +1263,7 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
             SqlState::TOO_MANY_CONNECTIONS,
             "sorry, too many clients already",
         );
-        return;
+        return None;
     };
     wire.login = None;
     wire.deadline = None;
@@ -1148,14 +1289,15 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
                 served.join(", ")
             ),
         );
-        return;
+        return None;
     };
-    let mut session = Session::new(&store);
+    let store = HeldStore::new(store);
+    let mut session = Session::new(store.borrowed());
     session.set_served_databases(directory);
     if is_stored_role {
         if let Err(error) = session.identify_role(&startup.user, &startup.database) {
             fatal(&mut wire, error.state(), error.message());
-            return;
+            return None;
         }
     } else {
         session.identify(&startup.user, &startup.database);
@@ -1176,7 +1318,7 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
                         SqlState::FEATURE_NOT_SUPPORTED,
                         "only logical replication connections (replication=database) are served, and only by a server started with --pg-replication",
                     );
-                    return;
+                    return None;
                 }
             }
             protocol if protocol.starts_with("_pq_.") => {
@@ -1191,13 +1333,13 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
             && name.eq_ignore_ascii_case(DIALECT_PARAMETER)
         {
             fatal(&mut wire, error.state(), error.message());
-            return;
+            return None;
         }
     }
     session.remember_connection_settings();
     if let Err(error) = session.fire_login_event_triggers() {
         fatal(&mut wire, error.state(), error.message());
-        return;
+        return None;
     }
     if startup.minor > 0 || !unrecognized_options.is_empty() {
         wire.outbox
@@ -1212,7 +1354,7 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
     let keyed = eggdb_platform::secure_random::fill(&mut secret_key).is_ok();
     wire.outbox
         .backend_key_data(process_id, i32::from_be_bytes(secret_key));
-    let _registration = keyed.then(|| {
+    let registration = keyed.then(|| {
         shared
             .backend_keys
             .register(process_id, secret_key, cancel.clone())
@@ -1264,19 +1406,52 @@ pub(crate) fn serve_connection<'a, D: DatabaseDirectory>(
     let logs_end = connection.session.is_turned_on("log_disconnections");
     let connected = Instant::now();
     connection.ready_for_query();
-    if connection.wire.flush().is_ok() {
-        connection.run();
+    let is_connected = connection.wire.flush().is_ok();
+    let served = Served {
+        connection: ManuallyDrop::new(connection),
+        store: store.into_raw(),
+        startup,
+        peer,
+        connected,
+        logs_end,
+        _registration: registration,
+        _slot: slot,
+        _open: open,
+    };
+    is_connected.then_some(served)
+}
+
+/// The database of a connection while it logs in, at a place that does not change when the
+/// connection moves.
+struct HeldStore<A>(*mut A);
+
+impl<A> HeldStore<A> {
+    fn new(store: A) -> Self {
+        Self(Box::into_raw(Box::new(store)))
     }
-    if logs_end {
-        (shared.log)(&format!(
-            "{peer}  disconnection: session time {:.3} s  user={} database={}",
-            connected.elapsed().as_secs_f64(),
-            printable(&startup.user),
-            printable(&startup.database)
-        ));
+
+    /// The store for as long as the connection keeps it: `Served` closes the session before it
+    /// gives the store up, and a session of a login that fails ends before this value.
+    fn borrowed<'a>(&self) -> &'a A
+    where
+        A: 'a,
+    {
+        // SAFETY: the pointer came from `Box::into_raw` and stays valid until the session made
+        // over it has ended, as said above; nobody changes the store through another reference.
+        unsafe { &*self.0 }
     }
-    shared.notifications.remove(process_id);
-    let _ = connection.session.close();
+
+    fn into_raw(self) -> *mut A {
+        ManuallyDrop::new(self).0
+    }
+}
+
+impl<A> Drop for HeldStore<A> {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `Box::into_raw` and is given back once: `into_raw` keeps
+        // this from running.
+        drop(unsafe { Box::from_raw(self.0) });
+    }
 }
 
 impl<'a, 's> Connection<'a, 's> {
@@ -1331,7 +1506,12 @@ impl<'a, 's> Connection<'a, 's> {
         fatal(&mut self.wire, limit.state, limit.message);
     }
 
-    fn run(&mut self) {
+    fn close(self) {
+        let _ = self.session.close();
+    }
+
+    fn run(&mut self, parks: bool) -> Turn {
+        let mut quiet_since = Instant::now();
         loop {
             self.wire.release_message_reservation();
             if self.wire.deadline.is_none() {
@@ -1341,17 +1521,32 @@ impl<'a, 's> Connection<'a, 's> {
                     .config
                     .idle_timeout
                     .map(eggdb_sql::IdleLimit::session);
-                self.idle_limit = own.into_iter().chain(server).min_by_key(|limit| limit.after);
+                self.idle_limit = own
+                    .into_iter()
+                    .chain(server)
+                    .min_by_key(|limit| limit.after);
                 self.wire.deadline = self
                     .idle_limit
                     .and_then(|limit| Instant::now().checked_add(limit.after));
             }
+            let may_park = parks && self.idle && self.session.may_change_threads();
             if self.idle && self.listening && matches!(self.wire.wait_for_message(), Ok(false)) {
                 self.deliver_while_idle();
+                if may_park && quiet_since.elapsed() >= PARK_AFTER {
+                    return Turn::Quiet;
+                }
                 continue;
             }
-            let (tag, body) = match self.wire.read_message(MAX_MESSAGE_BYTES) {
-                Ok(message) => message,
+            let quiet_limit = may_park.then_some(PARK_AFTER);
+            let (tag, body) = match self
+                .wire
+                .read_message_within(MAX_MESSAGE_BYTES, quiet_limit)
+            {
+                Ok(Some(message)) => {
+                    quiet_since = Instant::now();
+                    message
+                }
+                Ok(None) => return Turn::Quiet,
                 Err(WireError::Stopping) => {
                     self.shared
                         .ended_by_stop
@@ -1361,7 +1556,7 @@ impl<'a, 's> Connection<'a, 's> {
                         SqlState::ADMIN_SHUTDOWN,
                         "terminating connection due to administrator command",
                     );
-                    return;
+                    return Turn::Over;
                 }
                 Err(WireError::TooLarge(length)) => {
                     fatal(
@@ -1369,18 +1564,18 @@ impl<'a, 's> Connection<'a, 's> {
                         SqlState::PROTOCOL_VIOLATION,
                         &format!("invalid message length {length}"),
                     );
-                    return;
+                    return Turn::Over;
                 }
                 Err(WireError::OverBudget(length)) => {
                     let error = over_budget(length);
                     fatal(&mut self.wire, error.state(), error.message());
-                    return;
+                    return Turn::Over;
                 }
                 Err(WireError::TimedOut) => {
                     self.end_idle_session();
-                    return;
+                    return Turn::Over;
                 }
-                Err(WireError::Closed | WireError::Io) => return,
+                Err(WireError::Closed | WireError::Io) => return Turn::Over,
             };
             self.wire.deadline = None;
             let encoding = self.session.client_encoding();
@@ -1389,7 +1584,7 @@ impl<'a, 's> Connection<'a, 's> {
                 Ok(message) => message,
                 Err(error) => {
                     fatal(&mut self.wire, SqlState::PROTOCOL_VIOLATION, &error.0);
-                    return;
+                    return Turn::Over;
                 }
             };
             drop(body);
@@ -1479,13 +1674,20 @@ impl<'a, 's> Connection<'a, 's> {
                     let called =
                         self.function_call(function, &argument_formats, &arguments, result_format);
                     let succeeded = match called {
-                        Ok(value) => match self.wire.outbox.function_call_response(value.as_deref()) {
-                            Ok(()) => true,
-                            Err(error) => {
-                                report_error(&mut self.wire, Severity::Error, &too_large(error), None);
-                                false
+                        Ok(value) => {
+                            match self.wire.outbox.function_call_response(value.as_deref()) {
+                                Ok(()) => true,
+                                Err(error) => {
+                                    report_error(
+                                        &mut self.wire,
+                                        Severity::Error,
+                                        &too_large(error),
+                                        None,
+                                    );
+                                    false
+                                }
                             }
-                        },
+                        }
                         Err(error) => {
                             report_error(&mut self.wire, Severity::Error, &error, None);
                             false
@@ -1508,7 +1710,7 @@ impl<'a, 's> Connection<'a, 's> {
                 }
             };
             if !keep_going || !self.still_connected() {
-                return;
+                return Turn::Over;
             }
         }
     }
@@ -1674,7 +1876,11 @@ impl<'a, 's> Connection<'a, 's> {
     fn log_statement(&self, text: &str) {
         if self.session.logs_statement(text) {
             let shown: String = text.chars().take(LOGGED_STATEMENT_CHARS).collect();
-            (self.shared.log)(&format!("{}  statement: {}", self.wire.peer(), printable(&shown)));
+            (self.shared.log)(&format!(
+                "{}  statement: {}",
+                self.wire.peer(),
+                printable(&shown)
+            ));
         }
     }
 
@@ -1682,7 +1888,11 @@ impl<'a, 's> Connection<'a, 's> {
         if !self.session.logs_failed_statements() {
             return;
         }
-        let shown: String = text.unwrap_or_default().chars().take(LOGGED_STATEMENT_CHARS).collect();
+        let shown: String = text
+            .unwrap_or_default()
+            .chars()
+            .take(LOGGED_STATEMENT_CHARS)
+            .collect();
         (self.shared.log)(&format!(
             "{}  error {}: {}  statement: {}",
             self.wire.peer(),
@@ -1799,7 +2009,11 @@ impl<'a, 's> Connection<'a, 's> {
         let mut value = None;
         self.session.execute(&call, &mut |result| {
             if result.columns.is_some() {
-                value = result.rows.into_iter().next().and_then(|row| row.into_iter().next());
+                value = result
+                    .rows
+                    .into_iter()
+                    .next()
+                    .and_then(|row| row.into_iter().next());
             }
         })?;
         let zone = self.session.time_zone();
@@ -1953,7 +2167,10 @@ impl<'a, 's> Connection<'a, 's> {
             return;
         }
         for row in rows {
-            let values: Vec<Option<Vec<u8>>> = row.into_iter().map(|value| value.map(String::into_bytes)).collect();
+            let values: Vec<Option<Vec<u8>>> = row
+                .into_iter()
+                .map(|value| value.map(String::into_bytes))
+                .collect();
             if self.wire.outbox.data_row(&values).is_err() {
                 return;
             }
@@ -1962,44 +2179,83 @@ impl<'a, 's> Connection<'a, 's> {
     }
 
     fn export_slot_snapshot(&mut self) -> Result<Option<String>, SqlError> {
-        self.session.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", &mut |_| {})?;
+        self.session.execute(
+            "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            &mut |_| {},
+        )?;
         self.exported_snapshot = true;
         let mut name = None;
-        self.session.execute("SELECT pg_export_snapshot()", &mut |result| {
-            name = result.rows.first().and_then(|row| row.first()).and_then(eggdb_sql::Value::to_text);
-        })?;
+        self.session
+            .execute("SELECT pg_export_snapshot()", &mut |result| {
+                name = result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .and_then(eggdb_sql::Value::to_text);
+            })?;
         Ok(name)
     }
 
-    fn replication_command(&mut self, command: crate::walsender::ReplicationCommand, text: &str) -> bool {
+    fn replication_command(
+        &mut self,
+        command: crate::walsender::ReplicationCommand,
+        text: &str,
+    ) -> bool {
         use crate::walsender::ReplicationCommand;
         self.release_exported_snapshot();
         let outcome: Result<(), SqlError> = match command {
             ReplicationCommand::IdentifySystem => {
-                let row = crate::walsender::identify_row(&mut self.session, &self.shared.config.database);
-                self.text_rows(&["systemid", "timeline", "xlogpos", "dbname"], vec![row], "IDENTIFY_SYSTEM");
+                let row =
+                    crate::walsender::identify_row(&mut self.session, &self.shared.config.database);
+                self.text_rows(
+                    &["systemid", "timeline", "xlogpos", "dbname"],
+                    vec![row],
+                    "IDENTIFY_SYSTEM",
+                );
                 Ok(())
             }
-            ReplicationCommand::CreateSlot { name, export_snapshot } => (|| {
-                let snapshot = if export_snapshot { self.export_slot_snapshot()? } else { None };
+            ReplicationCommand::CreateSlot {
+                name,
+                export_snapshot,
+            } => (|| {
+                let snapshot = if export_snapshot {
+                    self.export_slot_snapshot()?
+                } else {
+                    None
+                };
                 let lsn = self.session.create_logical_slot(&name)?;
                 let row = crate::walsender::slot_row(&name, lsn, snapshot);
-                self.text_rows(&["slot_name", "consistent_point", "snapshot_name", "output_plugin"], vec![row], "CREATE_REPLICATION_SLOT");
+                self.text_rows(
+                    &[
+                        "slot_name",
+                        "consistent_point",
+                        "snapshot_name",
+                        "output_plugin",
+                    ],
+                    vec![row],
+                    "CREATE_REPLICATION_SLOT",
+                );
                 Ok(())
             })(),
-            ReplicationCommand::DropSlot { name } => self.session.drop_logical_slot(&name).map(|()| {
-                self.wire.outbox.command_complete("DROP_REPLICATION_SLOT");
-            }),
-            ReplicationCommand::StartReplication { slot, lsn, options } => match crate::walsender::output_options(&options) {
-                Ok(output) => match crate::walsender::publication_names(&options)
-                    .map_err(|message| SqlError::new(SqlState::INVALID_PARAMETER_VALUE, message))
-                    .and_then(|names| self.session.publication_filter(&names))
-                {
-                    Ok(filter) => return self.stream_changes(&slot, lsn, &filter, &output),
-                    Err(error) => Err(error),
-                },
-                Err(message) => Err(SqlError::new(SqlState::FEATURE_NOT_SUPPORTED, message)),
-            },
+            ReplicationCommand::DropSlot { name } => {
+                self.session.drop_logical_slot(&name).map(|()| {
+                    self.wire.outbox.command_complete("DROP_REPLICATION_SLOT");
+                })
+            }
+            ReplicationCommand::StartReplication { slot, lsn, options } => {
+                match crate::walsender::output_options(&options) {
+                    Ok(output) => match crate::walsender::publication_names(&options)
+                        .map_err(|message| {
+                            SqlError::new(SqlState::INVALID_PARAMETER_VALUE, message)
+                        })
+                        .and_then(|names| self.session.publication_filter(&names))
+                    {
+                        Ok(filter) => return self.stream_changes(&slot, lsn, &filter, &output),
+                        Err(error) => Err(error),
+                    },
+                    Err(message) => Err(SqlError::new(SqlState::FEATURE_NOT_SUPPORTED, message)),
+                }
+            }
         };
         if let Err(error) = outcome {
             if self.exported_snapshot {
@@ -2011,12 +2267,21 @@ impl<'a, 's> Connection<'a, 's> {
         self.wire.flush().is_ok()
     }
 
-    fn stream_changes(&mut self, slot: &str, start: u64, filter: &eggdb_sql::PublicationFilter, output: &crate::walsender::OutputOptions) -> bool {
-        use crate::walsender::{keepalive, sequence_of, status_positions, transaction_messages, xlog_data};
-        let held = self
-            .session
-            .use_logical_slot(slot)
-            .and_then(|held| self.session.logical_slot_position(slot).map(|confirmed| (held, confirmed)));
+    fn stream_changes(
+        &mut self,
+        slot: &str,
+        start: u64,
+        filter: &eggdb_sql::PublicationFilter,
+        output: &crate::walsender::OutputOptions,
+    ) -> bool {
+        use crate::walsender::{
+            keepalive, sequence_of, status_positions, transaction_messages, xlog_data,
+        };
+        let held = self.session.use_logical_slot(slot).and_then(|held| {
+            self.session
+                .logical_slot_position(slot)
+                .map(|confirmed| (held, confirmed))
+        });
         let (_held, confirmed) = match held {
             Ok(found) => found,
             Err(error) => {
@@ -2039,9 +2304,17 @@ impl<'a, 's> Connection<'a, 's> {
                     let mut bytes = 0u64;
                     for transaction in &transactions {
                         let published = crate::walsender::published(transaction, filter, output);
-                        for (lsn, message) in published.iter().flat_map(|kept| transaction_messages(kept, &mut described, output)) {
+                        for (lsn, message) in published
+                            .iter()
+                            .flat_map(|kept| transaction_messages(kept, &mut described, output))
+                        {
                             bytes = bytes.saturating_add(message.len() as u64);
-                            if self.wire.outbox.copy_data(&xlog_data(lsn, &message)).is_err() {
+                            if self
+                                .wire
+                                .outbox
+                                .copy_data(&xlog_data(lsn, &message))
+                                .is_err()
+                            {
                                 return false;
                             }
                         }
@@ -2054,7 +2327,8 @@ impl<'a, 's> Connection<'a, 's> {
                     if !transactions.is_empty() || caught_up != was_caught_up {
                         was_caught_up = caught_up;
                         self.activity.sent(sent.saturating_mul(16), caught_up);
-                        self.session.count_decoded(slot, transactions.len() as u64, bytes);
+                        self.session
+                            .count_decoded(slot, transactions.len() as u64, bytes);
                     }
                 }
                 Err(error) => {
@@ -2065,7 +2339,13 @@ impl<'a, 's> Connection<'a, 's> {
             }
             if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
                 last_keepalive = Instant::now();
-                if self.wire.outbox.copy_data(&keepalive(sent.saturating_mul(16), false)).is_err() || self.wire.flush().is_err() {
+                if self
+                    .wire
+                    .outbox
+                    .copy_data(&keepalive(sent.saturating_mul(16), false))
+                    .is_err()
+                    || self.wire.flush().is_err()
+                {
                     return false;
                 }
             }
@@ -2075,8 +2355,11 @@ impl<'a, 's> Connection<'a, 's> {
             match read {
                 Ok((b'd', body)) => {
                     if let Some(status) = status_positions(&body) {
-                        self.activity.replied(status.written, status.flushed, status.applied);
-                        let _ = self.session.confirm_logical_slot(slot, sequence_of(status.flushed));
+                        self.activity
+                            .replied(status.written, status.flushed, status.applied);
+                        let _ = self
+                            .session
+                            .confirm_logical_slot(slot, sequence_of(status.flushed));
                     }
                 }
                 Ok((b'c', _)) => {
@@ -2127,7 +2410,11 @@ impl<'a, 's> Connection<'a, 's> {
             ));
         }
         let kept_bytes = statement_held_bytes(&name, &query, parameter_oids.len());
-        let held_bytes = if name.is_empty() { kept_bytes } else { kept_bytes.saturating_mul(2) };
+        let held_bytes = if name.is_empty() {
+            kept_bytes
+        } else {
+            kept_bytes.saturating_mul(2)
+        };
         let prepared = self
             .session
             .prepare(&query, &declared_types)
@@ -2135,7 +2422,8 @@ impl<'a, 's> Connection<'a, 's> {
         self.hold(replaced.unwrap_or(0), held_bytes)
             .map_err(|error| (error, None))?;
         if !name.is_empty() {
-            self.session.protocol_statement_prepared(&name, &query, &declared_types);
+            self.session
+                .protocol_statement_prepared(&name, &query, &declared_types);
         }
         self.statements.insert(
             name,
@@ -2644,4 +2932,3 @@ mod tests {
         );
     }
 }
-

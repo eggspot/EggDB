@@ -1,7 +1,10 @@
 //! The pieces EggDB's protocol servers share around their listeners (D122): the rule that a
 //! server without TLS listens only on loopback addresses, a counter of connection slots, the
 //! throttle that slows password guessing, and the text escaping that keeps a client's words
-//! from forging log lines.
+//! from forging log lines. [`parking`] is the event loop idle connections wait in, so that only
+//! connections with something to do hold a thread.
+
+pub mod parking;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -73,7 +76,10 @@ impl AuthenticationThrottle {
 
     /// Makes every failed login wait at least `delay`.
     pub fn wait_at_least(&self, delay: Duration) {
-        self.least_delay_ms.store(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX), Ordering::Relaxed);
+        self.least_delay_ms.store(
+            u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     /// Counts one more failed login and returns how long its connection waits before it answers.
@@ -96,7 +102,9 @@ impl AuthenticationThrottle {
         DELAY_PER_RECENT_FAILURE
             .saturating_mul(count)
             .min(LONGEST_FAILURE_DELAY)
-            .max(Duration::from_millis(self.least_delay_ms.load(Ordering::Relaxed)))
+            .max(Duration::from_millis(
+                self.least_delay_ms.load(Ordering::Relaxed),
+            ))
     }
 }
 
@@ -156,7 +164,10 @@ mod tests {
     #[test]
     fn only_loopback_addresses_listen_without_tls() {
         let outside: SocketAddr = "0.0.0.0:0".parse().unwrap();
-        assert!(matches!(listen(outside, false), Err(ListenError::NotLoopback(_))));
+        assert!(matches!(
+            listen(outside, false),
+            Err(ListenError::NotLoopback(_))
+        ));
         assert!(listen_on_loopback("127.0.0.1:0".parse().unwrap()).is_ok());
     }
 

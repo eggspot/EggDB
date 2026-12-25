@@ -9,7 +9,9 @@ publish = false
 
 [dependencies]
 eggdb = { path = "../eggdb" }
+eggdb-auth = { path = "../eggdb-auth" }
 eggdb-mcp = { path = "../eggdb-mcp" }
+eggdb-pgwire = { path = "../eggdb-pgwire" }
 eggdb-platform = { path = "../eggdb-platform" }
 eggdb-storage = { path = "../eggdb-storage" }
 eggdb-tls = { path = "../eggdb-tls" }

@@ -1,7 +1,10 @@
 use crate::backend_keys::BackendKeys;
-use crate::connection::{refuse_too_many, serve_connection};
+use crate::connection::{Served, Traveling, Turn, log_in, refuse_too_many};
 use crate::wire::Wire;
 use eggdb_auth::scram::ScramVerifier;
+use eggdb_listener::parking::{Crew, ParkingLot};
+pub(crate) use eggdb_listener::{AuthenticationThrottle, Slot, take_slot};
+pub use eggdb_listener::{ListenError, listen, listen_on_loopback};
 use eggdb_platform::connection_limits::{
     LoginSlots, LoginTicket, MAX_LOGINS_IN_PROGRESS, MemoryBudget,
 };
@@ -12,8 +15,6 @@ use std::io;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-pub use eggdb_listener::{ListenError, listen, listen_on_loopback};
-pub(crate) use eggdb_listener::{AuthenticationThrottle, Slot, take_slot};
 
 /// The connections a server serves at once unless told otherwise.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 64;
@@ -84,8 +85,9 @@ pub(crate) struct Shared<'a> {
 }
 
 /// Serves the PostgreSQL wire protocol v3 on `listener` over `store` until `stop` returns true:
-/// one thread per connection, each with its own SQL session, at most
-/// [`ServerConfig::max_connections`] at once. Every client authenticates with SCRAM-SHA-256 as
+/// each connection has its own SQL session and a thread while it works, and once its client has been
+/// quiet for a second it waits in one event loop with all the others; at most
+/// [`ServerConfig::max_connections`] are served at once. Every client authenticates with SCRAM-SHA-256 as
 /// [`ServerConfig::user`]. When `stop` turns true the server accepts no more connections, lets
 /// each finish the message it is running, ends it with `57P01 admin_shutdown`, rolls back any
 /// open block, and returns once every connection has ended, with the number of authenticated
@@ -176,7 +178,46 @@ pub fn serve_directory<D: DatabaseDirectory + Sync>(
     };
     let refusing = AtomicUsize::new(0);
     let next_process_id = AtomicU32::new(1);
+    let crew = Crew::default();
+    let (lot, attendant) = match ParkingLot::open() {
+        Ok((lot, attendant)) => (Some(lot), Some(attendant)),
+        Err(error) => {
+            log(&format!(
+                "every connection keeps a thread, since none can wait together: {error}"
+            ));
+            (None, None)
+        }
+    };
     std::thread::scope(|scope| {
+        let workers = Workers {
+            shared: &shared,
+            directory,
+            crew: &crew,
+            lot: lot.as_ref(),
+            scope,
+        };
+        let mut has_attendant = false;
+        if let Some(attendant) = attendant
+            && let Some(lot) = &lot
+        {
+            let started = std::thread::Builder::new()
+                .name("eggdb-pg-idle".into())
+                .spawn_scoped(scope, move || {
+                    attendant.attend(lot, stop, &|connection| {
+                        workers.start(Job::Resume(connection))
+                    });
+                });
+            match started {
+                Ok(_) => has_attendant = true,
+                Err(error) => log(&format!(
+                    "starting the thread of idle connections failed: {error}"
+                )),
+            }
+        }
+        let workers = Workers {
+            lot: lot.as_ref().filter(|_| has_attendant),
+            ..workers
+        };
         while !stop() {
             let Some(stream) = accept_next(listener, local, log) else {
                 std::thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -192,19 +233,11 @@ pub fn serve_directory<D: DatabaseDirectory + Sync>(
                 shared.logins.admit(peer_ip(&stream))
             };
             match login {
-                Some(login) => {
-                    let started = std::thread::Builder::new()
-                        .name(format!("eggdb-pg-{process_id}"))
-                        .stack_size(eggdb_sql::SESSION_STACK_BYTES)
-                        .spawn_scoped(scope, move || {
-                            eggdb_sql::set_thread_stack_size(eggdb_sql::SESSION_STACK_BYTES);
-                            eggdb_platform::prefer_performance_cores_for_current_thread();
-                            run_connection(stream, shared, directory, process_id, login);
-                        });
-                    if let Err(error) = started {
-                        log(&format!("starting a connection thread failed: {error}"));
-                    }
-                }
+                Some(login) => workers.start(Job::New {
+                    stream,
+                    process_id,
+                    login,
+                }),
                 None => {
                     if full {
                         log(&format!(
@@ -268,19 +301,113 @@ fn peer_ip(stream: &ServerConnection) -> Option<std::net::IpAddr> {
     }
 }
 
-fn run_connection<'a, D: DatabaseDirectory>(
-    stream: ServerConnection,
+/// What a worker thread does next.
+enum Job<'a, A> {
+    New {
+        stream: ServerConnection,
+        process_id: u32,
+        login: LoginTicket<'a>,
+    },
+    Resume(Traveling<'a, A>),
+}
+
+type JobOf<'a, D> = Job<'a, <D as DatabaseDirectory>::Attached<'a>>;
+type LotOf<'a, D> = ParkingLot<Traveling<'a, <D as DatabaseDirectory>::Attached<'a>>>;
+
+/// The threads connections run on.
+struct Workers<'scope, 'a, D: DatabaseDirectory> {
     shared: &'a Shared<'a>,
-    directory: &D,
-    process_id: u32,
-    login: LoginTicket<'a>,
-) {
-    let _open = eggdb_platform::activity::connection_opened();
-    let deadline = Instant::now() + shared.config.authentication_timeout;
-    let Ok(wire) = Wire::new(stream, shared.stop, Some(deadline)) else {
-        return;
-    };
-    serve_connection(wire, shared, directory, process_id as i32, login);
+    directory: &'a D,
+    crew: &'a Crew<JobOf<'a, D>>,
+    lot: Option<&'a LotOf<'a, D>>,
+    scope: &'scope std::thread::Scope<'scope, 'a>,
+}
+
+impl<D: DatabaseDirectory> Clone for Workers<'_, '_, D> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<D: DatabaseDirectory> Copy for Workers<'_, '_, D> {}
+
+impl<'scope, 'a, D: DatabaseDirectory + Sync> Workers<'scope, 'a, D> {
+    /// Gives `job` to a worker that waits for one, or to a new thread.
+    fn start(self, job: JobOf<'a, D>) {
+        let Err(job) = self.crew.hand_over(job) else {
+            return;
+        };
+        let started = std::thread::Builder::new()
+            .name("eggdb-pg".into())
+            .stack_size(eggdb_sql::SESSION_STACK_BYTES)
+            .spawn_scoped(self.scope, move || {
+                eggdb_sql::set_thread_stack_size(eggdb_sql::SESSION_STACK_BYTES);
+                eggdb_platform::prefer_performance_cores_for_current_thread();
+                let mut job = Some(job);
+                while let Some(next) = job {
+                    self.run(next);
+                    job = self.crew.next(self.shared.stop);
+                }
+            });
+        if let Err(error) = started {
+            (self.shared.log)(&format!("starting a connection thread failed: {error}"));
+        }
+    }
+
+    fn run(self, job: JobOf<'a, D>) {
+        let served = match job {
+            Job::New {
+                stream,
+                process_id,
+                login,
+            } => self.logged_in(stream, process_id, login),
+            Job::Resume(connection) => Some(connection.arrived()),
+        };
+        if let Some(served) = served {
+            self.serve(served);
+        }
+    }
+
+    fn logged_in(
+        self,
+        stream: ServerConnection,
+        process_id: u32,
+        login: LoginTicket<'a>,
+    ) -> Option<Served<'a, D::Attached<'a>>> {
+        let open = eggdb_platform::activity::connection_opened();
+        let deadline = Instant::now() + self.shared.config.authentication_timeout;
+        let wire = Wire::new(stream, self.shared.stop, Some(deadline)).ok()?;
+        log_in(
+            wire,
+            self.shared,
+            self.directory,
+            process_id as i32,
+            login,
+            open,
+        )
+    }
+
+    /// Answers a client until it leaves or its connection is parked.
+    fn serve(self, mut served: Served<'a, D::Attached<'a>>) {
+        loop {
+            if served.take_turn(self.lot.is_some()) == Turn::Over {
+                return;
+            }
+            let Some(lot) = self.lot else {
+                continue;
+            };
+            served = match served.into_traveling() {
+                Err(stays) => stays,
+                Ok(traveling) => match traveling.waits_for() {
+                    None => traveling.arrived(),
+                    Some((socket, deadline)) => match lot.park(traveling, socket, deadline) {
+                        Ok(()) => return,
+                        Err(back) => back.arrived(),
+                    },
+                },
+            };
+        }
+    }
 }
 
 fn refuse_connection(stream: ServerConnection, shared: &Shared<'_>) {

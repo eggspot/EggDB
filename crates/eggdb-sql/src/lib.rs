@@ -654,6 +654,7 @@ use session::server_actions;
 pub use session::shard_move::{set_database_move_hook, set_shard_move_hook, set_tenant_move_hook};
 pub use session::subscriptions::{SubscribedTable, Subscription};
 pub use session::switchover::set_switchover_hook;
+pub use session::threads::forget_session_of_thread;
 pub use session::{
     BatchStep, IdleLimit, InfoMessage, NamedParameter, OneStatementError, OneStatementRefusal,
     OutputColumn, Parameter, ParameterDeclaration, PlsqlParameter, PlsqlProcedure,

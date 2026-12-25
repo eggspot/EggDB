@@ -44,6 +44,7 @@ mod mcp;
 mod measure;
 mod net;
 mod page_cache;
+mod quiet_connections;
 mod retrieval;
 mod sql_bulk_write;
 mod sql_order;
@@ -62,7 +63,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator::new();
 type Counted = fn(&CountingAllocator) -> Result<Vec<Metric>, String>;
 type Uncounted = fn() -> Result<Vec<Metric>, String>;
 
-const COUNTED: [(&str, Counted); 47] = [
+const COUNTED: [(&str, Counted); 48] = [
     (page_cache::HIT, page_cache::hit),
     (page_cache::MISS, page_cache::miss),
     (page_cache::COMMIT, page_cache::commit),
@@ -113,6 +114,7 @@ const COUNTED: [(&str, Counted); 47] = [
     (sql_bulk_write::ORACLE, sql_bulk_write::oracle),
     (sql_bulk_write::SQLSERVER, sql_bulk_write::sqlserver),
     (retrieval::HYBRID, retrieval::hybrid),
+    (quiet_connections::QUERY, quiet_connections::query),
     (wasm::FIBONACCI, wasm::fibonacci),
     (wasm::PRIMES, wasm::primes),
     (wasm::WAVE, wasm::wave),

@@ -43,6 +43,7 @@ mod sqlserver_partitions;
 mod sqlserver_security;
 pub(crate) mod subscriptions;
 pub(crate) mod switchover;
+pub(crate) mod threads;
 mod transaction_settings;
 mod triggers;
 mod tsql;

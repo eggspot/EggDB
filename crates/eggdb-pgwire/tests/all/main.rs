@@ -6,6 +6,7 @@ mod copy;
 mod hostile_messages;
 mod limits;
 mod oracle_procedures;
+mod parked_connections;
 mod protocol;
 mod roles_and_databases;
 mod tls;

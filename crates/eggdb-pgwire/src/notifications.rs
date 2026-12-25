@@ -64,6 +64,13 @@ impl NotificationHub {
         delivered
     }
 
+    /// Whether something was sent to the connection that it has not given its client yet.
+    pub(crate) fn has_waiting(&self, process_id: i32) -> bool {
+        self.locked()
+            .get(&process_id)
+            .is_some_and(|listener| !listener.waiting.is_empty())
+    }
+
     pub(crate) fn waiting(&self, process_id: i32) -> Vec<Delivered> {
         self.locked()
             .get_mut(&process_id)

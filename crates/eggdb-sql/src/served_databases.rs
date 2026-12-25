@@ -88,7 +88,7 @@ pub trait ServedDatabases: Sync {
 /// connected, which keeps the database from being dropped under it.
 pub trait DatabaseDirectory: ServedDatabases {
     /// The store a connection holds while its session runs on one database.
-    type Attached<'d>: KeyValueStore
+    type Attached<'d>: KeyValueStore + Send + Sync
     where
         Self: 'd;
 
@@ -187,7 +187,10 @@ pub(crate) enum DatabaseStatement {
         if_not_exists: bool,
         template: Option<Name>,
     },
-    Drop { names: Vec<Name>, if_exists: bool },
+    Drop {
+        names: Vec<Name>,
+        if_exists: bool,
+    },
 }
 
 impl DatabaseStatement {
@@ -248,7 +251,9 @@ pub(crate) fn run(
                     SqlState::INVALID_CATALOG_NAME,
                     format!(
                         "template database \"{}\" does not exist",
-                        template.as_ref().map_or("", |template| template.text.as_str())
+                        template
+                            .as_ref()
+                            .map_or("", |template| template.text.as_str())
                     ),
                 )
                 .at(name.position)),
@@ -472,7 +477,13 @@ mod tests {
         }
 
         fn create_from(&self, name: &str, template: &str) -> Result<(), ServedDatabaseError> {
-            if !self.databases.lock().unwrap().iter().any(|(known, _)| known == template) {
+            if !self
+                .databases
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(known, _)| known == template)
+            {
                 return Err(ServedDatabaseError::Missing);
             }
             self.create(name)
@@ -525,9 +536,16 @@ mod tests {
         let mut session = Session::new(&store);
         session.identify("eggdb", "main");
         session.set_served_databases(&served);
-        run(&mut session, "CREATE DATABASE acme TEMPLATE tenant_template").unwrap();
+        run(
+            &mut session,
+            "CREATE DATABASE acme TEMPLATE tenant_template",
+        )
+        .unwrap();
         assert!(listed(&mut session).contains("acme"));
-        assert_eq!(code(&mut session, "CREATE DATABASE other TEMPLATE = missing"), "3D000");
+        assert_eq!(
+            code(&mut session, "CREATE DATABASE other TEMPLATE = missing"),
+            "3D000"
+        );
     }
 
     #[test]
