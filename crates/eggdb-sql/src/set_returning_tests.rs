@@ -98,28 +98,37 @@ fn a_limit_over_a_function_that_needs_every_row_still_sees_every_row() {
 }
 
 #[test]
-fn placements_that_do_not_run_yet_are_0a000() {
+fn sets_are_refused_where_postgresql_refuses_them() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);
     run(&mut session, "CREATE TABLE t (n integer PRIMARY KEY)").unwrap();
     run(&mut session, "INSERT INTO t VALUES (1), (2)").unwrap();
     for sql in [
-        "SELECT * FROM upper('x')",
-        "SELECT generate_series(1, 2) + 1",
-        "SELECT n FROM t ORDER BY generate_series(1, 2)",
-        "SELECT n FROM t GROUP BY generate_series(1, 2)",
+        "SELECT CASE WHEN n > 0 THEN generate_series(1, 2) END FROM t",
+        "SELECT coalesce(generate_series(1, 2), 0)",
+        "SELECT sum(generate_series(1, 2))",
+        "SELECT n FROM t WHERE generate_series(1, 2) = n",
+        "SELECT n FROM t GROUP BY n HAVING generate_series(1, 2) = 1",
+        "SELECT n FROM t LIMIT generate_series(1, 2)",
+        "SELECT * FROM t a JOIN t b ON generate_series(1, 2) = 1",
         "SELECT * FROM generate_series(1, unnest(ARRAY[3]))",
-        "SELECT * FROM generate_series(1.5, 3)",
         "UPDATE t SET n = generate_series(1, 2)",
     ] {
         assert_eq!(state(&mut session, sql), "0A000", "{sql}");
     }
     assert_eq!(
-        run(&mut session, "SELECT (SELECT generate_series(1, t.n)) AS g FROM t WHERE n = 1").unwrap(),
+        run(
+            &mut session,
+            "SELECT (SELECT generate_series(1, t.n)) AS g FROM t WHERE n = 1"
+        )
+        .unwrap(),
         "g\n1\nSELECT 1"
     );
     assert_eq!(
-        state(&mut session, "SELECT (SELECT generate_series(1, t.n)) FROM t"),
+        state(
+            &mut session,
+            "SELECT (SELECT generate_series(1, t.n)) FROM t"
+        ),
         "21000"
     );
     assert_eq!(
@@ -252,7 +261,11 @@ fn a_function_names_an_earlier_sibling_and_an_outer_query_but_no_later_sibling()
         "SELECT t2.y, (SELECT count(*) FROM t2, generate_series(t1.x, t2.y) g) FROM t1, t2 ORDER BY 1",
         "SELECT t2.y, (SELECT count(*) FROM t2, generate_series(t1.x, y) g) FROM t1, t2 ORDER BY 1",
     ] {
-        assert_eq!(run(&mut session, sql).unwrap(), "y|count\n2|5\n3|5\nSELECT 2", "{sql}");
+        assert_eq!(
+            run(&mut session, sql).unwrap(),
+            "y|count\n2|5\n3|5\nSELECT 2",
+            "{sql}"
+        );
     }
     assert_eq!(
         state(
@@ -441,5 +454,155 @@ fn foreign_sources_stay_off_until_the_program_allows_them() {
     assert_eq!(
         state(&mut session, "SELECT * FROM eggdb_foreign(1)"),
         "42883"
+    );
+}
+
+fn checked(session: &mut Session<'_>, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        assert_eq!(run(session, sql).unwrap(), *expected, "{sql}");
+    }
+}
+
+#[test]
+fn a_set_multiplies_rows_inside_expressions_and_in_order_by_and_group_by() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(&mut session, "CREATE TABLE t (n integer PRIMARY KEY)").unwrap();
+    run(&mut session, "INSERT INTO t VALUES (1), (2)").unwrap();
+    checked(
+        &mut session,
+        &[
+            ("SELECT generate_series(1, 2) + 1 AS n", "n\n2\n3\nSELECT 2"),
+            (
+                "SELECT n FROM t ORDER BY generate_series(1, 2), n",
+                "n\n1\n2\n1\n2\nSELECT 4",
+            ),
+            (
+                "SELECT n, count(*) FROM t GROUP BY n, generate_series(1, 2) ORDER BY n",
+                "n|count\n1|1\n1|1\n2|1\n2|1\nSELECT 4",
+            ),
+            (
+                "SELECT generate_series(1, generate_series(1, 3)) AS a, generate_series(2, 4) AS b",
+                "a|b\n1|2\n1|3\n2|3\n1|4\n2|4\n3|4\nSELECT 6",
+            ),
+            (
+                "SELECT DISTINCT ON (n % 2) n, row_number() OVER (ORDER BY n) AS r \
+                 FROM generate_series(1, 4) n ORDER BY n % 2, n DESC",
+                "n|r\n4|4\n3|3\nSELECT 2",
+            ),
+            (
+                "SELECT a.*, row_number() OVER () AS r, b.* FROM (VALUES (1, 2)) a(x, y), (VALUES (3)) b(z)",
+                "x|y|r|z\n1|2|1|3\nSELECT 1",
+            ),
+            ("SELECT * FROM upper('x')", "upper\nX\nSELECT 1"),
+            (
+                "SELECT * FROM generate_series(1.5, 3) g",
+                "g\n1.5\n2.5\nSELECT 2",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn user_functions_that_return_sets_run_in_select_lists_and_beside_each_other_in_from() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(&mut session, "CREATE TABLE t (n integer PRIMARY KEY)").unwrap();
+    run(&mut session, "INSERT INTO t VALUES (1), (2)").unwrap();
+    run(
+        &mut session,
+        "CREATE FUNCTION upto(last integer) RETURNS SETOF integer LANGUAGE sql \
+         AS $$ SELECT generate_series(1, last) $$",
+    )
+    .unwrap();
+    checked(
+        &mut session,
+        &[
+            (
+                "SELECT n, upto(n) AS u FROM t ORDER BY n, u",
+                "n|u\n1|1\n2|1\n2|2\nSELECT 3",
+            ),
+            ("SELECT upto(2) + 10 AS u", "u\n11\n12\nSELECT 2"),
+            (
+                "SELECT upto(2) AS a, upto(3) AS b",
+                "a|b\n1|1\n2|2\nNULL|3\nSELECT 3",
+            ),
+            (
+                "SELECT (SELECT sum(u) FROM (SELECT upto(t.n) AS u) s) AS total FROM t ORDER BY n",
+                "total\n1\n3\nSELECT 2",
+            ),
+            (
+                "SELECT * FROM ROWS FROM (upto(2), upto(1)) AS r(a, b)",
+                "a|b\n1|1\n2|NULL\nSELECT 2",
+            ),
+            (
+                "SELECT n, g, u FROM t, ROWS FROM (generate_series(1, t.n), upto(2)) AS r(g, u) ORDER BY n, u",
+                "n|g|u\n1|1|1\n1|NULL|2\n2|1|1\n2|2|2\nSELECT 4",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn functions_in_from_run_side_by_side() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    checked(
+        &mut session,
+        &[
+            (
+                "SELECT * FROM ROWS FROM (generate_series(1, 3), unnest(ARRAY['a', 'b'])) \
+                 WITH ORDINALITY AS r(n, t, i)",
+                "n|t|i\n1|a|1\n2|b|2\n3|NULL|3\nSELECT 3",
+            ),
+            (
+                "SELECT * FROM unnest(ARRAY[1, 2], ARRAY['x']) AS u(a, b)",
+                "a|b\n1|x\n2|NULL\nSELECT 2",
+            ),
+            (
+                "SELECT * FROM ROWS FROM (generate_series(1, 0), generate_series(1, 0)) AS r(a, b)",
+                "a|b\nSELECT 0",
+            ),
+            (
+                "SELECT * FROM ROWS FROM (generate_series(1, 2)) AS g",
+                "g\n1\n2\nSELECT 2",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn an_insert_of_one_row_with_a_set_stores_a_row_for_each_value() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    run(
+        &mut session,
+        "CREATE TABLE t (n integer PRIMARY KEY, name text)",
+    )
+    .unwrap();
+    run(
+        &mut session,
+        "INSERT INTO t VALUES (generate_series(5, 7), 'x')",
+    )
+    .unwrap();
+    run(
+        &mut session,
+        "CREATE TABLE d (id integer PRIMARY KEY, born date)",
+    )
+    .unwrap();
+    run(&mut session, "INSERT INTO d SELECT n, '2026-12-26' FROM t").unwrap();
+    checked(
+        &mut session,
+        &[
+            ("SELECT * FROM t WHERE n > 5", "n|name\n6|x\n7|x\nSELECT 2"),
+            (
+                "SELECT count(*), min(born) FROM d",
+                "count|min\n3|2026-12-26\nSELECT 1",
+            ),
+        ],
+    );
+    assert_eq!(
+        state(&mut session, "INSERT INTO d SELECT 9, 'soon' FROM t"),
+        "22007"
     );
 }

@@ -22,14 +22,15 @@ pub(crate) mod polymorphic;
 mod sqlserver;
 
 pub(crate) use calls::{
-    DEFAULT_ARGUMENT, Prefetch, ROUTINE_CALL, call_in_row, call_procedure,
-    call_procedure_nonatomic, call_procedure_outputs, called_name,
-    correlated_table_function_columns, correlated_table_function_rows, default_argument,
-    default_value, evaluate, exprs_call_marked_routine, insert_calls_marked_routine,
-    is_default_argument, marked_call, is_routine_call, mentions_routine_call, positional_call, prepare_delete, prepare_insert, prepare_merge,
-    prepare_oracle_table_function, prepare_query, prepare_select, prepare_update,
-    query_calls_marked_routine, run_do, run_do_nonatomic, select_calls_marked_routine,
-    select_calls_volatile, select_may_write, untyped_arguments,
+    DEFAULT_ARGUMENT, Prefetch, ROUTINE_CALL, SET_ROUTINE_CALL, call_in_row, call_procedure,
+    call_procedure_nonatomic, call_procedure_outputs, call_set_in_row, called_name,
+    called_name_in_full, correlated_table_function_columns, correlated_table_function_rows,
+    default_argument, default_value, evaluate, evaluate_set, exprs_call_marked_routine,
+    insert_calls_marked_routine, is_default_argument, is_routine_call, marked_call,
+    mentions_routine_call, name_set_calls, positional_call, prepare_delete, prepare_insert,
+    prepare_merge, prepare_oracle_table_function, prepare_query, prepare_select, prepare_update,
+    query_calls_marked_routine, returned_type, run_do, run_do_nonatomic,
+    select_calls_marked_routine, select_calls_volatile, select_may_write, untyped_arguments,
 };
 
 pub(crate) const MAX_ROUTINE_TEXT: usize = 1 << 20;
@@ -213,7 +214,10 @@ impl RoutineDefinition {
             match word(at).as_str() {
                 "as" => return None,
                 "return" => {
-                    return Some(format!("RETURN {}", self.body.strip_prefix("SELECT ").unwrap_or(&self.body)));
+                    return Some(format!(
+                        "RETURN {}",
+                        self.body.strip_prefix("SELECT ").unwrap_or(&self.body)
+                    ));
                 }
                 "begin" if word(at + 1) == "atomic" => {
                     return Some(format!("BEGIN ATOMIC\n {}\nEND", self.body.trim()));
@@ -636,7 +640,10 @@ fn check_returns(
             ));
         }
         RoutineReturns::One(ReturnType::EventTrigger)
-            if !matches!(definition.language, RoutineLanguage::PlPgSql | RoutineLanguage::Script(_)) =>
+            if !matches!(
+                definition.language,
+                RoutineLanguage::PlPgSql | RoutineLanguage::Script(_)
+            ) =>
         {
             return Err(SqlError::new(
                 SqlState::INVALID_FUNCTION_DEFINITION,
@@ -655,8 +662,12 @@ fn check_returns(
 }
 
 fn check_body(definition: &RoutineDefinition, body_position: Option<usize>) -> SqlResult<()> {
-    if !matches!(definition.language, RoutineLanguage::Wasm | RoutineLanguage::Script(_))
-        && definition.body.contains(crate::wasm_routines::SYMBOL_SEPARATOR)
+    if !matches!(
+        definition.language,
+        RoutineLanguage::Wasm | RoutineLanguage::Script(_)
+    ) && definition
+        .body
+        .contains(crate::wasm_routines::SYMBOL_SEPARATOR)
     {
         return Err(SqlError::not_supported(
             "a routine in a loadable object file (AS 'file', 'symbol') is not supported yet",
@@ -905,7 +916,12 @@ pub(crate) fn drop_routines(
             .at(target.name.position));
         }
         let overloads = stored(&*writer, &located.name)?.len();
-        let classes = crate::operator_classes::classes_ordered_by(&*writer, &located.name, &located.identity, overloads)?;
+        let classes = crate::operator_classes::classes_ordered_by(
+            &*writer,
+            &located.name,
+            &located.identity,
+            overloads,
+        )?;
         if let Some(class) = classes.first()
             && !drop.cascade
         {
@@ -1097,7 +1113,12 @@ pub(crate) fn alter_routine(
             ),
         ));
     }
-    let classes = crate::operator_classes::classes_ordered_by(&*writer, &located.name, &located.identity, from.len())?;
+    let classes = crate::operator_classes::classes_ordered_by(
+        &*writer,
+        &located.name,
+        &located.identity,
+        from.len(),
+    )?;
     to.push(from.remove(at));
     save(writer, &located.name, &from)?;
     save(writer, &new_name, &to)?;

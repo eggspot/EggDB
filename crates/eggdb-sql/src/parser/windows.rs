@@ -167,8 +167,16 @@ impl Parser<'_> {
 
     /// The `FILTER` and `OVER` that may follow an aggregate, with `present` as one more
     /// condition on its rows.
-    pub(super) fn filtered_clauses(&mut self, aggregate: Expr, present: Option<Expr>) -> SqlResult<Expr> {
-        let written = if self.filter_follows() { Some(self.aggregate_filter()?) } else { None };
+    pub(super) fn filtered_clauses(
+        &mut self,
+        aggregate: Expr,
+        present: Option<Expr>,
+    ) -> SqlResult<Expr> {
+        let written = if self.filter_follows() {
+            Some(self.aggregate_filter()?)
+        } else {
+            None
+        };
         let position = aggregate.position;
         let filter = match (written, present) {
             (Some(written), Some(present)) => Some(Expr {
@@ -198,7 +206,9 @@ impl Parser<'_> {
             let ExprKind::Function { name, arguments } = expr.kind else {
                 return Err(self.unexpected());
             };
-            return Ok(crate::window::user_aggregate_call(name, arguments, filter, window, position));
+            return Ok(crate::window::user_aggregate_call(
+                name, arguments, filter, window, position,
+            ));
         }
         Ok(match filter {
             Some(condition) => Expr {
@@ -280,8 +290,9 @@ impl Parser<'_> {
             if let WindowReference::Inline(definition) = &window
                 && !definition.order.is_empty()
             {
-                return Err(SqlError::syntax("ORDER BY not allowed here", position)
-                    .with_oracle_code(30487));
+                return Err(
+                    SqlError::syntax("ORDER BY not allowed here", position).with_oracle_code(30487)
+                );
             }
             return Ok(crate::window::call(WindowCall {
                 function: WindowFunction::Aggregate(function),
@@ -738,15 +749,6 @@ impl Parser<'_> {
                 direct.len() + order.len(),
                 name.position,
             ));
-        }
-        if let Some(fraction) = direct.first()
-            && matches!(&fraction.kind, ExprKind::Function { name, .. } if name == "array_constructor")
-        {
-            return Err(SqlError::not_supported(format!(
-                "{} over an array of fractions is not supported yet",
-                name.text
-            ))
-            .at(fraction.position));
         }
         let item = order.remove(0);
         let value = match direct.pop() {

@@ -617,7 +617,8 @@ impl Parser<'_> {
             };
             order_by.push(match own_operator {
                 Some(symbol) => {
-                    let nulls = nulls_first.map_or("", |first| if first { "first" } else { "last" });
+                    let nulls =
+                        nulls_first.map_or("", |first| if first { "first" } else { "last" });
                     OrderItem {
                         expr: crate::operator_classes::order_by_operator(expr, symbol, nulls),
                         descending: false,
@@ -658,7 +659,9 @@ impl Parser<'_> {
                 SqlState::WRONG_OBJECT_TYPE,
                 format!("operator {symbol} is not a valid ordering operator"),
             )
-            .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families.")
+            .with_hint(
+                "Ordering operators must be \"<\" or \">\" members of btree operator families.",
+            )
             .at(position)),
             _ => Ok((expr, false, Some(symbol))),
         }
@@ -885,6 +888,7 @@ impl Parser<'_> {
             kind: ExprKind::Subquery(Box::new(Subquery {
                 test,
                 query,
+                outer_aggregates: Vec::new(),
                 state: SubqueryState::Unprepared,
                 dialect: self.dialect,
             })),

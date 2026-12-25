@@ -30,7 +30,11 @@ pub(crate) const POPULATE: [&str; 4] = [
 /// one composite value.
 /// Whether `jsonb_populate_record` would take the document.
 pub(crate) const POPULATE_VALID: &str = "jsonb_populate_record_valid";
-pub(crate) const SCALAR_POPULATE: [&str; 3] = ["json_populate_record", "jsonb_populate_record", POPULATE_VALID];
+pub(crate) const SCALAR_POPULATE: [&str; 3] = [
+    "json_populate_record",
+    "jsonb_populate_record",
+    POPULATE_VALID,
+];
 
 /// `json(b)_populate_record(base, document)` in an expression or a select list: the base row
 /// (a composite type's or a record's) with each field the document's object names filled from
@@ -38,7 +42,9 @@ pub(crate) const SCALAR_POPULATE: [&str; 3] = ["json_populate_record", "jsonb_po
 /// The empty row of a table's row type, from the `*row_type*` marker the name resolver filled
 /// with the table's column names and typed NULLs.
 fn table_row_shape(arguments: &[Expr]) -> Option<crate::hstore_functions::RecordShape> {
-    let columns = arguments.get(1..).filter(|columns| !columns.is_empty() && columns.len() % 2 == 0)?;
+    let columns = arguments
+        .get(1..)
+        .filter(|columns| !columns.is_empty() && columns.len() % 2 == 0)?;
     let mut names = Vec::new();
     let mut types = Vec::new();
     for pair in columns.chunks(2) {
@@ -75,7 +81,9 @@ pub(crate) fn populate_scalar(
     }
     match populated(evaluator, "jsonb_populate_record", arguments) {
         Ok(_) => Ok(Value::Boolean(true)),
-        Err(error) if error.state().code().starts_with("22") || error.state().code().starts_with("23") => {
+        Err(error)
+            if error.state().code().starts_with("22") || error.state().code().starts_with("23") =>
+        {
             Ok(Value::Boolean(false))
         }
         Err(error) => Err(error),
@@ -87,14 +95,15 @@ fn populated(evaluator: &Evaluator<'_>, name: &str, arguments: &[Expr]) -> SqlRe
         return Err(row_type_required(name));
     };
     let mut shape = match &base.kind {
-        ExprKind::Function { name: marker, arguments } if marker == ROW_TYPE => {
-            table_row_shape(arguments).ok_or_else(|| {
-                SqlError::not_supported(format!(
-                    "{name} on a table's row type whose columns this statement could not read"
-                ))
-                .at(base.position)
-            })?
-        }
+        ExprKind::Function {
+            name: marker,
+            arguments,
+        } if marker == ROW_TYPE => table_row_shape(arguments).ok_or_else(|| {
+            SqlError::not_supported(format!(
+                "{name} on a table's row type whose columns this statement could not read"
+            ))
+            .at(base.position)
+        })?,
         _ => {
             let record_type = crate::typing::static_type(base, evaluator.scope);
             let record = evaluator.eval(base, record_type)?;
@@ -103,7 +112,11 @@ fn populated(evaluator: &Evaluator<'_>, name: &str, arguments: &[Expr]) -> SqlRe
     };
     let document = evaluator.eval(document, None)?;
     let names_kept = |shape: crate::hstore_functions::RecordShape| {
-        let names = if shape.anonymous { shape.names } else { Vec::new() };
+        let names = if shape.anonymous {
+            shape.names
+        } else {
+            Vec::new()
+        };
         crate::records::record_value(shape.type_oid, shape.fields, names)
     };
     let text = match &document {
@@ -112,7 +125,10 @@ fn populated(evaluator: &Evaluator<'_>, name: &str, arguments: &[Expr]) -> SqlRe
         other => {
             return Err(SqlError::new(
                 SqlState::UNDEFINED_FUNCTION,
-                format!("function {name}(record, {}) does not exist", other.type_name()),
+                format!(
+                    "function {name}(record, {}) does not exist",
+                    other.type_name()
+                ),
             ));
         }
     };
@@ -121,7 +137,12 @@ fn populated(evaluator: &Evaluator<'_>, name: &str, arguments: &[Expr]) -> SqlRe
     let Json::Object(members) = &parsed.value else {
         return Err(not_an_object(name, &parsed.value));
     };
-    for ((field_name, sql_type), field) in shape.names.iter().zip(&shape.types).zip(shape.fields.iter_mut()) {
+    for ((field_name, sql_type), field) in shape
+        .names
+        .iter()
+        .zip(&shape.types)
+        .zip(shape.fields.iter_mut())
+    {
         if let Some((_, node)) = members.iter().rev().find(|(key, _)| key == field_name) {
             *field = crate::json_to_record::field(text, node, *sql_type, binary)?;
         }
@@ -1003,6 +1024,7 @@ pub(crate) fn table_function(call: TableCall) -> TableFunction {
         ordinality: false,
         column_names: call.names,
         column_types: Vec::new(),
+        together: Vec::new(),
         position,
     }
 }
@@ -1166,13 +1188,17 @@ pub(crate) fn fill_row_type(
     for (at, (name, sql_type)) in row_type.iter().enumerate() {
         function.arguments.push(typed_null(*sql_type, position));
         function.column_names.push(Name {
-            text: aliases.get(at).map_or_else(|| name.clone(), |alias| alias.text.clone()),
+            text: aliases
+                .get(at)
+                .map_or_else(|| name.clone(), |alias| alias.text.clone()),
             position,
         });
     }
     if !aliases.is_empty() {
         for (name, _) in row_type {
-            function.arguments.push(literal(Literal::String(name), position));
+            function
+                .arguments
+                .push(literal(Literal::String(name), position));
         }
     }
     Ok(())
@@ -1462,7 +1488,13 @@ impl TableRun<'_> {
                     next.push(
                         left.iter()
                             .zip(right)
-                            .map(|(mine, theirs)| if theirs.is_null() { mine.clone() } else { theirs.clone() })
+                            .map(|(mine, theirs)| {
+                                if theirs.is_null() {
+                                    mine.clone()
+                                } else {
+                                    theirs.clone()
+                                }
+                            })
                             .collect(),
                     );
                 }
@@ -1628,7 +1660,10 @@ mod tests {
         assert!(TablePlan::decode("99999999999999999999:x").is_err());
         assert!(TablePlan::decode("1:$0;1;9;").is_err());
         let joined = TablePlan {
-            join: PlanJoin { inner: true, cross: true },
+            join: PlanJoin {
+                inner: true,
+                cross: true,
+            },
             ..plan_with_no_columns()
         };
         assert_eq!(TablePlan::decode(&joined.encode()).ok(), Some(joined));
@@ -1693,8 +1728,14 @@ mod tests {
             path: "$".to_owned(),
             on_error: Behavior::Error,
             columns: vec![
-                TableColumn::Nested { path: "$.a[*]".to_owned(), columns: vec![TableColumn::Ordinality] },
-                TableColumn::Nested { path: "$.b[*]".to_owned(), columns: vec![TableColumn::Ordinality] },
+                TableColumn::Nested {
+                    path: "$.a[*]".to_owned(),
+                    columns: vec![TableColumn::Ordinality],
+                },
+                TableColumn::Nested {
+                    path: "$.b[*]".to_owned(),
+                    columns: vec![TableColumn::Ordinality],
+                },
             ],
             join,
         };
@@ -1723,21 +1764,68 @@ mod tests {
         let both = r#"{"a": [10, 20], "b": [30]}"#;
         assert_eq!(
             sibling_rows(both, PlanJoin::default()),
-            vec![vec![number(1), Value::Null], vec![number(2), Value::Null], vec![Value::Null, number(1)]]
+            vec![
+                vec![number(1), Value::Null],
+                vec![number(2), Value::Null],
+                vec![Value::Null, number(1)]
+            ]
         );
         assert_eq!(
-            sibling_rows(both, PlanJoin { inner: false, cross: true }),
+            sibling_rows(
+                both,
+                PlanJoin {
+                    inner: false,
+                    cross: true
+                }
+            ),
             vec![vec![number(1), number(1)], vec![number(2), number(1)]]
         );
         let only_a = r#"{"a": [10], "b": []}"#;
         assert_eq!(
-            sibling_rows(only_a, PlanJoin { inner: false, cross: true }),
+            sibling_rows(
+                only_a,
+                PlanJoin {
+                    inner: false,
+                    cross: true
+                }
+            ),
             vec![vec![number(1), Value::Null]]
         );
-        assert!(sibling_rows(only_a, PlanJoin { inner: true, cross: true }).is_empty());
-        assert_eq!(sibling_rows(only_a, PlanJoin { inner: true, cross: false }).len(), 1);
-        assert!(sibling_rows(r#"{"a": [], "b": []}"#, PlanJoin { inner: true, cross: false }).is_empty());
-        assert_eq!(sibling_rows(r#"{"a": [], "b": []}"#, PlanJoin::default()).len(), 1);
+        assert!(
+            sibling_rows(
+                only_a,
+                PlanJoin {
+                    inner: true,
+                    cross: true
+                }
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            sibling_rows(
+                only_a,
+                PlanJoin {
+                    inner: true,
+                    cross: false
+                }
+            )
+            .len(),
+            1
+        );
+        assert!(
+            sibling_rows(
+                r#"{"a": [], "b": []}"#,
+                PlanJoin {
+                    inner: true,
+                    cross: false
+                }
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            sibling_rows(r#"{"a": [], "b": []}"#, PlanJoin::default()).len(),
+            1
+        );
     }
 
     #[test]

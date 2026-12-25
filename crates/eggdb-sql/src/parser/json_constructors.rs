@@ -1,5 +1,7 @@
 use super::Parser;
-use crate::ast::{AggregateFunction, Expr, ExprKind, Literal, Name, Subquery, SubqueryState, SubqueryTest};
+use crate::ast::{
+    AggregateFunction, Expr, ExprKind, Literal, Name, Subquery, SubqueryState, SubqueryTest,
+};
 use crate::error::SqlResult;
 use crate::lexer::TokenKind;
 use crate::type_functions::{JSON_PRESENT_ARRAY, JSON_PRESENT_OBJECT};
@@ -13,8 +15,18 @@ const VARIANTS: [(&str, &str, bool, bool); 8] = [
     ("jsonb_object_agg_strict", "jsonb_object_agg", true, false),
     ("json_object_agg_unique", "json_object_agg", false, true),
     ("jsonb_object_agg_unique", "jsonb_object_agg", false, true),
-    ("json_object_agg_unique_strict", "json_object_agg", true, true),
-    ("jsonb_object_agg_unique_strict", "jsonb_object_agg", true, true),
+    (
+        "json_object_agg_unique_strict",
+        "json_object_agg",
+        true,
+        true,
+    ),
+    (
+        "jsonb_object_agg_unique_strict",
+        "jsonb_object_agg",
+        true,
+        true,
+    ),
 ];
 
 fn call(name: &str, arguments: Vec<Expr>, position: usize) -> Expr {
@@ -62,7 +74,9 @@ impl Parser<'_> {
             return Ok(None);
         }
         let position = name.position;
-        if let Some((_, plain, strict, unique)) = VARIANTS.iter().find(|(written, ..)| *written == name.text) {
+        if let Some((_, plain, strict, unique)) =
+            VARIANTS.iter().find(|(written, ..)| *written == name.text)
+        {
             let binary = plain.starts_with("jsonb");
             let built = match *unique {
                 true => plain.replace("jsonb", "json"),
@@ -71,7 +85,11 @@ impl Parser<'_> {
             let aggregate = self.json_aggregate(&built, position)?;
             let object = self.json_aggregate_clauses(aggregate, *strict)?;
             let object = refusing_repeated_names(object, *unique);
-            return Ok(Some(if binary && *unique { cast(object, Some(SqlType::Jsonb)) } else { object }));
+            return Ok(Some(if binary && *unique {
+                cast(object, Some(SqlType::Jsonb))
+            } else {
+                object
+            }));
         }
         match name.text.as_str() {
             "json_object" => self.json_object(position).map(Some),
@@ -84,13 +102,20 @@ impl Parser<'_> {
                 let aggregate = Expr {
                     kind: ExprKind::Aggregate {
                         function: AggregateFunction::JsonObjectAgg,
-                        argument: Some(Box::new(call("object_agg_arguments", vec![key, value], position))),
+                        argument: Some(Box::new(call(
+                            "object_agg_arguments",
+                            vec![key, value],
+                            position,
+                        ))),
                         distinct: false,
                     },
                     position,
                 };
                 let object = self.json_aggregate_clauses(aggregate, clauses.absent)?;
-                Ok(Some(cast(refusing_repeated_names(object, clauses.unique), clauses.returning)))
+                Ok(Some(cast(
+                    refusing_repeated_names(object, clauses.unique),
+                    clauses.returning,
+                )))
             }
             "json_arrayagg" => {
                 self.at += 1;
@@ -130,7 +155,8 @@ impl Parser<'_> {
         let position = aggregate.position;
         let present = match &aggregate.kind {
             ExprKind::Aggregate {
-                argument: Some(argument), ..
+                argument: Some(argument),
+                ..
             } if strict => {
                 let value = crate::aggregate::member_value(argument);
                 Some(Expr {
@@ -232,7 +258,11 @@ impl Parser<'_> {
         }
         let clauses = self.json_clauses(false, true)?;
         self.expect(&TokenKind::RightParen)?;
-        let name = if clauses.absent { JSON_PRESENT_OBJECT } else { "json_build_object" };
+        let name = if clauses.absent {
+            JSON_PRESENT_OBJECT
+        } else {
+            "json_build_object"
+        };
         let object = refusing_repeated_names(call(name, members, position), clauses.unique);
         Ok(cast(object, clauses.returning))
     }
@@ -254,7 +284,11 @@ impl Parser<'_> {
         }
         let clauses = self.json_clauses(true, false)?;
         self.expect(&TokenKind::RightParen)?;
-        let name = if clauses.absent { JSON_PRESENT_ARRAY } else { "json_build_array" };
+        let name = if clauses.absent {
+            JSON_PRESENT_ARRAY
+        } else {
+            "json_build_array"
+        };
         Ok(cast(call(name, values, position), clauses.returning))
     }
 
@@ -269,6 +303,7 @@ impl Parser<'_> {
             kind: ExprKind::Subquery(Box::new(Subquery {
                 test: SubqueryTest::Array,
                 query,
+                outer_aggregates: Vec::new(),
                 state: SubqueryState::Unprepared,
                 dialect: self.dialect,
             })),
@@ -278,7 +313,10 @@ impl Parser<'_> {
             true => call("array_remove", vec![array, null(position)], position),
             false => array,
         };
-        Ok(cast(call("to_json", vec![present], position), clauses.returning))
+        Ok(cast(
+            call("to_json", vec![present], position),
+            clauses.returning,
+        ))
     }
 }
 

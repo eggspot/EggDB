@@ -1,7 +1,7 @@
 use crate::ast::{
-    ExpandedItem, ExpansionKey, Expr, ExprKind, FromClause, GeneratedTable, JoinCondition, Literal,
-    Name, OrderItem, Query, Select, SelectItem, SelectListExpansion, TableFunction, TableReference,
-    ValuesList,
+    DerivedTable, ExpandedItem, ExpansionKey, Expr, ExprKind, FromClause, GeneratedTable,
+    InsertSource, InsertValue, Join, JoinCondition, JoinKind, Literal, Name, Query, Select,
+    SelectItem, SelectListExpansion, SetCall, TableFunction, TableReference, ValuesList,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{Evaluator, Scope, children, first_aggregate};
@@ -291,11 +291,15 @@ fn text_search_type(_: &[Option<SqlType>]) -> SqlResult<SqlType> {
 }
 
 fn token_type_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
-    crate::text_search::token_type_rows(values, &mut |record| sink(crate::json_functions::record_text(&record)))
+    crate::text_search::token_type_rows(values, &mut |record| {
+        sink(crate::json_functions::record_text(&record))
+    })
 }
 
 fn parse_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
-    crate::text_search::parse_rows(values, &mut |record| sink(crate::json_functions::record_text(&record)))
+    crate::text_search::parse_rows(values, &mut |record| {
+        sink(crate::json_functions::record_text(&record))
+    })
 }
 
 fn geo_dump_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
@@ -311,7 +315,9 @@ fn geo_dump_points_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) ->
 }
 
 fn debug_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
-    crate::text_search::debug_rows(values, &mut |record| sink(crate::json_functions::record_text(&record)))
+    crate::text_search::debug_rows(values, &mut |record| {
+        sink(crate::json_functions::record_text(&record))
+    })
 }
 
 fn hstore_each_rows(values: &[Value], _: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
@@ -357,7 +363,8 @@ fn record_columns(name: &str) -> Vec<OutputColumn> {
             })
             .collect();
     }
-    if name == crate::event_triggers::DDL_COMMANDS || name == crate::event_triggers::DROPPED_OBJECTS {
+    if name == crate::event_triggers::DDL_COMMANDS || name == crate::event_triggers::DROPPED_OBJECTS
+    {
         let columns: &[(&str, SqlType)] = if name == crate::event_triggers::DDL_COMMANDS {
             &crate::event_triggers::DDL_COMMANDS_COLUMNS
         } else {
@@ -384,7 +391,9 @@ fn record_columns(name: &str) -> Vec<OutputColumn> {
         crate::text_search::TOKEN_TYPES_FUNCTION => Some(&crate::text_search::TOKEN_TYPE_COLUMNS),
         crate::text_search::PARSE_FUNCTION => Some(&crate::text_search::PARSE_COLUMNS),
         crate::text_search::DEBUG_FUNCTION => Some(&crate::text_search::DEBUG_COLUMNS),
-        crate::geo_functions::DUMP | crate::geo_functions::DUMP_POINTS => Some(&crate::geo_functions::DUMP_COLUMNS),
+        crate::geo_functions::DUMP | crate::geo_functions::DUMP_POINTS => {
+            Some(&crate::geo_functions::DUMP_COLUMNS)
+        }
         _ => None,
     };
     if let Some(columns) = text_search_columns {
@@ -710,10 +719,13 @@ pub(crate) const VALUES_LABEL: &str = "*VALUES*";
 pub(crate) fn named(name: &str) -> Option<&'static SetReturningFunction> {
     FUNCTIONS
         .iter()
+        .chain([&GIVEN, &ROUTINE])
         .find(|function| function.name == name)
         .or_else(|| {
             crate::server_functions::named(name)?;
-            server_functions().iter().find(|function| function.name == name)
+            server_functions()
+                .iter()
+                .find(|function| function.name == name)
         })
 }
 
@@ -729,7 +741,8 @@ fn server_functions() -> &'static [SetReturningFunction] {
                 rows: no_rows,
                 fields: matches!(
                     function.shape,
-                    crate::server_functions::Shape::Record { .. } | crate::server_functions::Shape::Given
+                    crate::server_functions::Shape::Record { .. }
+                        | crate::server_functions::Shape::Given
                 ),
             })
             .collect()
@@ -752,6 +765,40 @@ static SCALAR: SetReturningFunction = SetReturningFunction {
     fields: false,
 };
 
+/// The internal call that returns its arguments after the first as rows: what a user function that
+/// returns a set gave when it ran before the query. The first is a NULL of their type.
+pub(crate) const GIVEN_SET: &str = "*given_set*";
+
+/// The name of the table of functions that run in lock-step, `ROWS FROM (...)`.
+pub(crate) const ROWS_FROM: &str = "*rows from*";
+
+static GIVEN: SetReturningFunction = SetReturningFunction {
+    name: GIVEN_SET,
+    result_type: given_type,
+    rows: given_rows_of_set,
+    fields: false,
+};
+
+fn given_type(types: &[Option<SqlType>]) -> SqlResult<SqlType> {
+    Ok(types.first().copied().flatten().unwrap_or(SqlType::Text))
+}
+
+fn given_rows_of_set(
+    values: &[Value],
+    _sql_type: SqlType,
+    sink: &mut RowSink<'_>,
+) -> SqlResult<()> {
+    values.iter().skip(1).cloned().try_for_each(sink)
+}
+
+/// A user function that returns a set, called for each row of a query.
+static ROUTINE: SetReturningFunction = SetReturningFunction {
+    name: crate::routines::SET_ROUTINE_CALL,
+    result_type: given_type,
+    rows: no_rows,
+    fields: false,
+};
+
 fn scalar_rows(values: &[Value], _sql_type: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
     values.iter().cloned().try_for_each(sink)
 }
@@ -764,7 +811,12 @@ impl SetReturningFunction {
         }
     }
 
-    fn write_rows(&self, values: &[Value], sql_type: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
+    fn write_rows(
+        &self,
+        values: &[Value],
+        sql_type: SqlType,
+        sink: &mut RowSink<'_>,
+    ) -> SqlResult<()> {
         crate::server_functions::value_rows(self.name, values, sink)
             .unwrap_or_else(|| (self.rows)(values, sql_type, sink))
     }
@@ -804,26 +856,45 @@ fn wide_series_type(types: &[Option<SqlType>]) -> Option<SqlResult<SqlType>> {
     let known = || types.iter().flatten();
     if known().any(|sql_type| matches!(sql_type, SqlType::Numeric(_))) {
         let numbers = known().all(|sql_type| {
-            matches!(sql_type, SqlType::Numeric(_) | SqlType::SmallInt | SqlType::Integer | SqlType::BigInt)
+            matches!(
+                sql_type,
+                SqlType::Numeric(_) | SqlType::SmallInt | SqlType::Integer | SqlType::BigInt
+            )
         });
-        return Some(if numbers { Ok(SqlType::Numeric(None)) } else { Err(does_not_exist("generate_series", types)) });
+        return Some(if numbers {
+            Ok(SqlType::Numeric(None))
+        } else {
+            Err(does_not_exist("generate_series", types))
+        });
     }
     let ends = types.get(..2)?;
-    let zoned = ends.iter().flatten().any(|sql_type| matches!(sql_type, SqlType::TimestampTz(_)));
-    let timed = zoned || ends.iter().flatten().any(|sql_type| matches!(sql_type, SqlType::Timestamp(_) | SqlType::Date));
+    let zoned = ends
+        .iter()
+        .flatten()
+        .any(|sql_type| matches!(sql_type, SqlType::TimestampTz(_)));
+    let timed = zoned
+        || ends
+            .iter()
+            .flatten()
+            .any(|sql_type| matches!(sql_type, SqlType::Timestamp(_) | SqlType::Date));
     if !timed {
         return None;
     }
-    let fits = ends
-        .iter()
-        .flatten()
-        .all(|sql_type| matches!(sql_type, SqlType::Timestamp(_) | SqlType::TimestampTz(_) | SqlType::Date))
-        && matches!(types.get(2), Some(None | Some(SqlType::Interval(_))));
+    let fits = ends.iter().flatten().all(|sql_type| {
+        matches!(
+            sql_type,
+            SqlType::Timestamp(_) | SqlType::TimestampTz(_) | SqlType::Date
+        )
+    }) && matches!(types.get(2), Some(None | Some(SqlType::Interval(_))));
     Some(if !fits {
         Err(does_not_exist("generate_series", types))
     } else if zoned {
         Ok(SqlType::TimestampTz(None))
-    } else if ends.iter().flatten().all(|sql_type| matches!(sql_type, SqlType::Date)) {
+    } else if ends
+        .iter()
+        .flatten()
+        .all(|sql_type| matches!(sql_type, SqlType::Date))
+    {
         Ok(SqlType::TimestampTz(None))
     } else {
         Ok(SqlType::Timestamp(None))
@@ -840,7 +911,10 @@ fn series_argument_type(series: SqlType, index: usize) -> SqlType {
 }
 
 fn zero_step() -> SqlError {
-    SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "step size cannot equal zero")
+    SqlError::new(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "step size cannot equal zero",
+    )
 }
 
 /// A series whose values are found with SQL's own operators: each is the one before plus the
@@ -849,9 +923,17 @@ fn stepped_rows(values: &[Value], sql_type: SqlType, sink: &mut RowSink<'_>) -> 
     let numeric = matches!(sql_type, SqlType::Numeric(_));
     let end = |value: &Value| conformed(value.clone(), sql_type);
     let (start, stop, step) = match values {
-        [start, stop] => (end(start)?, end(stop)?, Value::Numeric(crate::numeric::Numeric::from_i64(1))),
+        [start, stop] => (
+            end(start)?,
+            end(stop)?,
+            Value::Numeric(crate::numeric::Numeric::from_i64(1)),
+        ),
         [start, stop, step] if numeric => (end(start)?, end(stop)?, end(step)?),
-        [start, stop, step] => (end(start)?, end(stop)?, conformed(step.clone(), SqlType::INTERVAL)?),
+        [start, stop, step] => (
+            end(start)?,
+            end(stop)?,
+            conformed(step.clone(), SqlType::INTERVAL)?,
+        ),
         _ => return Ok(()),
     };
     if start.is_null() || stop.is_null() || step.is_null() {
@@ -908,7 +990,10 @@ fn series_type(types: &[Option<SqlType>]) -> SqlResult<SqlType> {
 }
 
 fn series_rows(values: &[Value], sql_type: SqlType, sink: &mut RowSink<'_>) -> SqlResult<()> {
-    if matches!(sql_type, SqlType::Numeric(_) | SqlType::Timestamp(_) | SqlType::TimestampTz(_)) {
+    if matches!(
+        sql_type,
+        SqlType::Numeric(_) | SqlType::Timestamp(_) | SqlType::TimestampTz(_)
+    ) {
         return stepped_rows(values, sql_type, sink);
     }
     let number = |value: &Value| value.as_integer().map(i128::from);
@@ -1023,13 +1108,39 @@ fn value_types(values: &[Value], declared: &[Option<SqlType>]) -> Vec<Option<Sql
         .collect()
 }
 
-fn returns_a_set_in_expressions(name: &str) -> bool {
+pub(crate) fn returns_a_set_in_expressions(name: &str) -> bool {
     named(name).is_some() && !crate::sql_json::SCALAR_POPULATE.contains(&name)
 }
 
 pub(crate) fn mentions_set_returning(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Function { name, .. } if returns_a_set_in_expressions(name))
         || children(expr).into_iter().any(mentions_set_returning)
+}
+
+/// The source of an `INSERT ... VALUES`: a single row that calls a set-returning function gives as
+/// many rows as the function does, so it is a `SELECT` of the row's expressions.
+pub(crate) fn inserted_rows(mut rows: Vec<Vec<InsertValue>>) -> InsertSource {
+    let calls_a_set = |value: &InsertValue| matches!(value, InsertValue::Expr(expr) if mentions_set_returning(expr));
+    let is_expression = |value: &InsertValue| matches!(value, InsertValue::Expr(_));
+    let [row] = rows.as_slice() else {
+        return InsertSource::Values(rows);
+    };
+    if !row.iter().any(calls_a_set) || !row.iter().all(is_expression) {
+        return InsertSource::Values(rows);
+    }
+    let items: Vec<Expr> = rows
+        .drain(..)
+        .flatten()
+        .filter_map(|value| match value {
+            InsertValue::Expr(expr) => Some(expr),
+            InsertValue::Default => None,
+        })
+        .collect();
+    let position = items.first().map_or(0, |expr| expr.position);
+    InsertSource::Query(Box::new(Query::of_select(
+        crate::triggers::constant_select(items),
+        position,
+    )))
 }
 
 fn first_set_returning(expr: &Expr) -> Option<&Expr> {
@@ -1039,23 +1150,8 @@ fn first_set_returning(expr: &Expr) -> Option<&Expr> {
     children(expr).into_iter().find_map(first_set_returning)
 }
 
-fn is_top_level_call(expr: &Expr) -> bool {
+fn is_set_call(expr: &Expr) -> bool {
     matches!(&expr.kind, ExprKind::Function { name, .. } if returns_a_set_in_expressions(name))
-}
-
-fn selected_call(expr: &Expr) -> Option<(&Expr, Option<&str>)> {
-    if is_top_level_call(expr) {
-        return Some((expr, None));
-    }
-    if let ExprKind::Function { name, arguments } = &expr.kind
-        && name == crate::records::FIELD_FUNCTION
-        && let [call, field] = arguments.as_slice()
-        && is_top_level_call(call)
-        && let ExprKind::Literal(Literal::String(field)) = &field.kind
-    {
-        return Some((call, Some(field)));
-    }
-    None
 }
 
 fn refuse_in(expr: &Expr, clause: &str) -> SqlResult<()> {
@@ -1069,23 +1165,16 @@ fn refuse_in(expr: &Expr, clause: &str) -> SqlResult<()> {
     }
 }
 
-fn refuse_nested(expr: &Expr) -> SqlResult<()> {
-    if let Some(aggregate) = first_aggregate(expr)
-        && let Some(found) = first_set_returning(aggregate)
-    {
-        return Err(SqlError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "aggregate function calls cannot contain set-returning function calls",
-        )
-        .with_hint("You might be able to move the set-returning function into a LATERAL FROM item.")
-        .at(found.position));
-    }
+const MOVE_TO_FROM: &str =
+    "You might be able to move the set-returning function into a LATERAL FROM item.";
+
+fn refuse_sets_within(expr: &Expr, message: &str) -> SqlResult<()> {
     match first_set_returning(expr) {
-        Some(found) => Err(SqlError::not_supported(
-            "a set-returning function inside an expression is not supported yet",
-        )
-        .with_hint("Call it alone as a select-list item, or in FROM.")
-        .at(found.position)),
+        Some(found) => Err(
+            SqlError::new(SqlState::FEATURE_NOT_SUPPORTED, message.to_owned())
+                .with_hint(MOVE_TO_FROM)
+                .at(found.position),
+        ),
         None => Ok(()),
     }
 }
@@ -1101,6 +1190,7 @@ pub(crate) fn select_mentions_set_returning(select: &Select) -> bool {
             .order_by
             .iter()
             .any(|item| mentions_set_returning(&item.expr))
+        || select.distinct_on.iter().any(mentions_set_returning)
         || select.from.as_ref().is_some_and(|from| {
             from.joins.iter().any(|join| {
                 matches!(&join.condition, JoinCondition::On(on) if mentions_set_returning(on))
@@ -1117,21 +1207,11 @@ pub(crate) fn select_mentions_window(select: &Select) -> bool {
         || select.group_by.iter().any(mentions)
         || select.having.iter().any(mentions)
         || select.order_by.iter().any(|item| mentions(&item.expr))
+        || select.distinct_on.iter().any(mentions)
 }
 
 pub(crate) fn select_needs_expansion(select: &Select) -> bool {
     select_mentions_set_returning(select) || select_mentions_window(select)
-}
-
-fn refuse_window(expr: &Expr, place: &str) -> SqlResult<()> {
-    match crate::window::first_call(expr) {
-        Some(found) => Err(SqlError::not_supported(format!(
-            "a window function {place} is not supported yet"
-        ))
-        .with_hint("Compute it in a derived table and use its column here.")
-        .at(found.position)),
-        None => Ok(()),
-    }
 }
 
 fn forbid_window(expr: &Expr, clause: &str) -> SqlResult<()> {
@@ -1145,73 +1225,64 @@ fn forbid_window(expr: &Expr, clause: &str) -> SqlResult<()> {
     }
 }
 
-fn check_windows(expr: &Expr) -> SqlResult<()> {
+fn check_calls(expr: &Expr) -> SqlResult<()> {
     if crate::window::is_call(expr) {
         crate::window::check_call(expr)?;
-        return children(expr).into_iter().try_for_each(refuse_nested);
+        return children(expr).into_iter().try_for_each(|child| {
+            refuse_sets_within(
+                child,
+                "window function calls cannot contain set-returning function calls",
+            )
+        });
     }
-    if is_top_level_call(expr) {
-        return refuse_nested(expr);
+    match &expr.kind {
+        ExprKind::Aggregate {
+            argument: Some(argument),
+            ..
+        } => {
+            refuse_sets_within(
+                argument,
+                "aggregate function calls cannot contain set-returning function calls",
+            )?;
+            return match crate::window::first_call(argument) {
+                Some(found) => Err(SqlError::new(
+                    SqlState::GROUPING_ERROR,
+                    "aggregate function calls cannot contain window function calls",
+                )
+                .at(found.position)),
+                None => Ok(()),
+            };
+        }
+        ExprKind::Case { .. } => {
+            refuse_sets_within(expr, "set-returning functions are not allowed in CASE")?
+        }
+        ExprKind::Function { name, .. } if name == "coalesce" => {
+            refuse_sets_within(expr, "set-returning functions are not allowed in COALESCE")?;
+        }
+        _ => {}
     }
-    if let ExprKind::Aggregate {
-        argument: Some(argument),
-        ..
-    } = &expr.kind
-        && let Some(found) = crate::window::first_call(argument)
-    {
-        return Err(SqlError::new(
-            SqlState::GROUPING_ERROR,
-            "aggregate function calls cannot contain window function calls",
-        )
-        .at(found.position));
-    }
-    children(expr).into_iter().try_for_each(check_windows)
+    children(expr).into_iter().try_for_each(check_calls)
 }
 
-pub(crate) fn check_placement(select: &Select) -> SqlResult<()> {
-    let windows = select_mentions_window(select);
-    let mut calls = 0;
-    for item in &select.items {
-        let SelectItem::Expr { expr, .. } = item else {
-            continue;
-        };
-        if let Some((call, _)) = selected_call(expr) {
-            calls += 1;
-            for argument in children(call) {
-                refuse_nested(argument)?;
-                refuse_window(argument, "inside an argument of a set-returning function")?;
-            }
-        } else if crate::window::first_call(expr).is_some() {
-            check_windows(expr)?;
-        } else {
-            refuse_nested(expr)?;
-        }
-    }
+fn check_placement(select: &Select) -> SqlResult<()> {
+    let listed = select.items.iter().filter_map(|item| match item {
+        SelectItem::Expr { expr, .. } => Some(expr),
+        SelectItem::Wildcard { .. } => None,
+    });
+    listed
+        .chain(select.order_by.iter().map(|item| &item.expr))
+        .chain(select.distinct_on.iter())
+        .try_for_each(check_calls)?;
     if let Some(filter) = &select.filter {
         refuse_in(filter, "WHERE")?;
         forbid_window(filter, "WHERE")?;
     }
     for key in &select.group_by {
-        refuse_in(key, "GROUP BY")?;
         forbid_window(key, "GROUP BY")?;
     }
     if let Some(having) = &select.having {
         refuse_in(having, "HAVING")?;
         forbid_window(having, "HAVING")?;
-    }
-    for item in &select.order_by {
-        refuse_in(&item.expr, "ORDER BY")?;
-        if windows {
-            check_windows(&item.expr)?;
-        } else if calls > 0
-            && let Some(aggregate) = first_aggregate(&item.expr)
-        {
-            return Err(SqlError::not_supported(
-                "an aggregate in the ORDER BY of a select list with a set-returning function is not supported yet",
-            )
-            .with_hint("Name the aggregate in the select list and order by its output column.")
-            .at(aggregate.position));
-        }
     }
     for expr in select.limit.iter().chain(select.offset.iter()) {
         refuse_in(expr, "LIMIT")?;
@@ -1228,15 +1299,232 @@ pub(crate) fn check_placement(select: &Select) -> SqlResult<()> {
     Ok(())
 }
 
-fn computed_item(item: &SelectItem) -> Option<usize> {
-    match item {
-        SelectItem::Expr { expr, .. } if selected_call(expr).is_some() => Some(expr.position),
-        SelectItem::Expr { expr, .. } => crate::window::first_call(expr).map(|call| call.position),
-        SelectItem::Wildcard { .. } => None,
+/// Puts the select-list items that `GROUP BY` names by position, or by the name of an item with a
+/// set-returning call, in their place, since the expansion moves the items.
+fn settle_group_keys(select: &mut Select) -> SqlResult<()> {
+    let Select {
+        items, group_by, ..
+    } = select;
+    for key in group_by {
+        let item = match &key.kind {
+            ExprKind::Literal(Literal::Integer(number)) => {
+                let at = usize::try_from(*number)
+                    .ok()
+                    .and_then(|number| number.checked_sub(1))
+                    .filter(|&at| at < items.len());
+                let has_star = items
+                    .iter()
+                    .take(at.unwrap_or(items.len()).saturating_add(1))
+                    .any(|item| matches!(item, SelectItem::Wildcard { .. }));
+                match at {
+                    _ if has_star => None,
+                    Some(at) => items.get(at),
+                    None => {
+                        return Err(SqlError::new(
+                            SqlState::INVALID_COLUMN_REFERENCE,
+                            format!("GROUP BY position {number} is not in select list"),
+                        )
+                        .at(key.position));
+                    }
+                }
+            }
+            ExprKind::Column {
+                qualifier: None,
+                name,
+            } => items.iter().find(|item| match item {
+                SelectItem::Expr { expr, alias } => {
+                    mentions_set_returning(expr)
+                        && match alias {
+                            Some(alias) => alias == name,
+                            None => crate::eval::output_name(expr) == *name,
+                        }
+                }
+                SelectItem::Wildcard { .. } => false,
+            }),
+            _ => None,
+        };
+        let Some(SelectItem::Expr { expr, .. }) = item else {
+            continue;
+        };
+        *key = match &expr.kind {
+            ExprKind::Literal(Literal::Integer(_)) => Expr {
+                kind: ExprKind::Cast {
+                    expr: Box::new(expr.clone()),
+                    sql_type: SqlType::BigInt,
+                },
+                position: expr.position,
+            },
+            _ => expr.clone(),
+        };
+    }
+    Ok(())
+}
+
+const GROUPED_SETS: &str = "\u{1}grouped sets";
+
+struct GroupedSet {
+    shape: Expr,
+    column: String,
+}
+
+fn with_grouped_sets(expr: &Expr, sets: &[GroupedSet]) -> SqlResult<Expr> {
+    if !mentions_set_returning(expr) {
+        return Ok(expr.clone());
+    }
+    let shape = crate::aggregate::shape_of(expr);
+    match sets.iter().find(|set| set.shape == shape) {
+        Some(set) => Ok(Expr {
+            kind: ExprKind::Column {
+                qualifier: Some(GROUPED_SETS.to_owned()),
+                name: set.column.clone(),
+            },
+            position: expr.position,
+        }),
+        None => crate::aggregate::rebuild(expr, &mut |child| with_grouped_sets(child, sets)),
     }
 }
 
+/// Moves the `GROUP BY` keys that call set-returning functions into a `LATERAL` item, so the rows
+/// are multiplied before they are grouped, all of the keys in lock-step.
+fn expand_grouped_sets(select: &mut Select) -> SqlResult<()> {
+    let mut sets: Vec<GroupedSet> = Vec::new();
+    let mut items = Vec::new();
+    let mut names = Vec::new();
+    let mut position = 0;
+    for key in &select.group_by {
+        let Some(call) = first_set_returning(key) else {
+            continue;
+        };
+        if let Some(aggregate) = first_aggregate(key) {
+            return Err(SqlError::new(
+                SqlState::GROUPING_ERROR,
+                "aggregate functions are not allowed in GROUP BY",
+            )
+            .at(aggregate.position));
+        }
+        forbid_window(key, "GROUP BY")?;
+        let shape = crate::aggregate::shape_of(key);
+        if sets.iter().any(|set| set.shape == shape) {
+            continue;
+        }
+        position = call.position;
+        let column = format!(
+            "{}grouped set {}",
+            crate::temp_tables::HIDDEN_COLUMN_MARKER,
+            sets.len()
+        );
+        items.push(SelectItem::Expr {
+            expr: key.clone(),
+            alias: Some(format!("set {}", sets.len())),
+        });
+        names.push(Name {
+            text: column.clone(),
+            position,
+        });
+        sets.push(GroupedSet { shape, column });
+    }
+    if sets.is_empty() {
+        return Ok(());
+    }
+    for item in &mut select.items {
+        if let SelectItem::Expr { expr, alias } = item
+            && mentions_set_returning(expr)
+        {
+            alias.get_or_insert_with(|| crate::eval::output_name(expr));
+            *expr = with_grouped_sets(expr, &sets)?;
+        }
+    }
+    let others = select
+        .group_by
+        .iter_mut()
+        .chain(select.having.iter_mut())
+        .chain(select.distinct_on.iter_mut())
+        .chain(select.order_by.iter_mut().map(|item| &mut item.expr));
+    for expr in others {
+        *expr = with_grouped_sets(expr, &sets)?;
+    }
+    let query = Query::of_select(
+        Select {
+            distinct: false,
+            items,
+            from: None,
+            filter: None,
+            group_by: Vec::new(),
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            source_row_limit: None,
+            locking: None,
+            grouping_sets: None,
+            distinct_on: Vec::new(),
+        },
+        position,
+    );
+    let table = TableReference {
+        name: Name {
+            text: GROUPED_SETS.to_owned(),
+            position,
+        },
+        alias: Some(GROUPED_SETS.to_owned()),
+        derived: Some(Box::new(DerivedTable {
+            query,
+            column_names: names,
+            dialect: crate::constraints::current_dialect(),
+            lateral: select.from.is_some(),
+            hierarchy: None,
+            barrier: false,
+        })),
+        generated: None,
+        only: false,
+        partition_selection: None,
+        system_time: None,
+    };
+    match &mut select.from {
+        Some(from) => from.joins.push(Join {
+            kind: JoinKind::Cross,
+            table,
+            condition: JoinCondition::Always,
+            lateral_keys: None,
+        }),
+        None => {
+            select.from = Some(FromClause {
+                first: table,
+                joins: Vec::new(),
+            });
+        }
+    }
+    Ok(())
+}
+
+const VOLATILE_FUNCTIONS: [&str; 9] = [
+    "random",
+    "random_normal",
+    "gen_random_uuid",
+    "uuidv4",
+    "uuidv7",
+    "clock_timestamp",
+    "timeofday",
+    "nextval",
+    "pg_sleep",
+];
+
+fn mentions_volatile(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Aggregate { .. } | ExprKind::Subquery(_) => false,
+        ExprKind::Function { name, .. } if VOLATILE_FUNCTIONS.contains(&name.as_str()) => true,
+        _ => children(expr).into_iter().any(mentions_volatile),
+    }
+}
+
+fn computed_at(expr: &Expr) -> Option<usize> {
+    first_set_returning(expr)
+        .or_else(|| crate::window::first_call(expr))
+        .map(|call| call.position)
+}
+
 const WINDOW_SLOTS: usize = usize::MAX / 2;
+const SET_SLOTS: usize = usize::MAX / 4 * 3;
 
 fn lost_window(position: usize) -> SqlError {
     SqlError::new(
@@ -1246,60 +1534,105 @@ fn lost_window(position: usize) -> SqlError {
     .at(position)
 }
 
+fn slot(index: usize, position: usize) -> Expr {
+    Expr {
+        kind: ExprKind::Slot {
+            index,
+            sql_type: None,
+        },
+        position,
+    }
+}
+
 #[derive(Default)]
 struct Decomposition {
     inputs: Vec<Expr>,
     windows: Vec<(crate::window::WindowSpec, Vec<Expr>)>,
+    sets: Vec<SetCall>,
+    runs_volatile_per_row: bool,
+}
+
+fn level_above(arguments: &[Expr], sets: &[SetCall]) -> usize {
+    fn highest(expr: &Expr, sets: &[SetCall]) -> usize {
+        if let ExprKind::Slot { index, .. } = &expr.kind {
+            return index
+                .checked_sub(SET_SLOTS)
+                .and_then(|at| sets.get(at))
+                .map_or(0, |set| set.level + 1);
+        }
+        children(expr)
+            .into_iter()
+            .map(|child| highest(child, sets))
+            .max()
+            .unwrap_or(0)
+    }
+    arguments
+        .iter()
+        .map(|argument| highest(argument, sets))
+        .max()
+        .unwrap_or(0)
 }
 
 fn decompose(expr: &Expr, parts: &mut Decomposition) -> SqlResult<Expr> {
+    let at = expr.position;
     if crate::window::is_call(expr) {
-        let at = expr.position;
         let (spec, keys) = crate::window::split(expr.clone()).ok_or_else(|| lost_window(at))?;
         parts.windows.push((spec, keys));
-        return Ok(Expr {
-            kind: ExprKind::Slot {
-                index: WINDOW_SLOTS + parts.windows.len() - 1,
-                sql_type: None,
-            },
+        return Ok(slot(WINDOW_SLOTS + parts.windows.len() - 1, at));
+    }
+    if let ExprKind::Function { name, arguments } = &expr.kind
+        && returns_a_set_in_expressions(name)
+    {
+        let arguments = arguments
+            .iter()
+            .map(|argument| decompose(argument, parts))
+            .collect::<SqlResult<Vec<_>>>()?;
+        let level = level_above(&arguments, &parts.sets);
+        parts.sets.push(SetCall {
+            function: name.clone(),
+            arguments,
+            level,
             position: at,
         });
+        return Ok(slot(SET_SLOTS + parts.sets.len() - 1, at));
     }
-    if crate::window::first_call(expr).is_none() {
-        if matches!(
-            expr.kind,
-            ExprKind::Literal(_)
-                | ExprKind::Constant { .. }
-                | ExprKind::SessionValue { .. }
-                | ExprKind::CurrentSetting { .. }
-        ) {
-            return Ok(expr.clone());
-        }
+    if matches!(
+        expr.kind,
+        ExprKind::Literal(_)
+            | ExprKind::Constant { .. }
+            | ExprKind::SessionValue { .. }
+            | ExprKind::CurrentSetting { .. }
+    ) {
+        return Ok(expr.clone());
+    }
+    let stays_whole =
+        computed_at(expr).is_none() && !(parts.runs_volatile_per_row && mentions_volatile(expr));
+    if stays_whole {
         parts.inputs.push(expr.clone());
-        return Ok(Expr {
-            kind: ExprKind::Slot {
-                index: parts.inputs.len() - 1,
-                sql_type: None,
-            },
-            position: expr.position,
-        });
+        return Ok(slot(parts.inputs.len() - 1, at));
     }
     crate::aggregate::rebuild(expr, &mut |child| decompose(child, parts))
 }
 
-fn renumbered(expr: &Expr, inputs: usize) -> SqlResult<Expr> {
-    if let ExprKind::Slot { index, sql_type } = &expr.kind
-        && *index >= WINDOW_SLOTS
-    {
+fn renumbered(expr: &Expr, inputs: usize, windows: usize) -> SqlResult<Expr> {
+    if let ExprKind::Slot { index, sql_type } = &expr.kind {
+        let index = match (
+            index.checked_sub(SET_SLOTS),
+            index.checked_sub(WINDOW_SLOTS),
+        ) {
+            (Some(set), _) => inputs + windows + set,
+            (None, Some(window)) => inputs + window,
+            (None, None) => *index,
+        };
         return Ok(Expr {
             kind: ExprKind::Slot {
-                index: inputs + (*index - WINDOW_SLOTS),
+                index,
                 sql_type: *sql_type,
             },
             position: expr.position,
         });
     }
-    crate::aggregate::rebuild(expr, &mut |child| renumbered(child, inputs))
+    crate::aggregate::rebuild(expr, &mut |child| renumbered(child, inputs, windows))
 }
 
 fn typed_slots(expr: &Expr, types: &[Option<SqlType>]) -> SqlResult<Expr> {
@@ -1315,29 +1648,35 @@ fn typed_slots(expr: &Expr, types: &[Option<SqlType>]) -> SqlResult<Expr> {
     crate::aggregate::rebuild(expr, &mut |child| typed_slots(child, types))
 }
 
+const RUN_END: &str = "\u{1}end of *";
+
+struct Output {
+    name: String,
+    shape: Option<Expr>,
+    key: ExpansionKey,
+}
+
 #[derive(Default)]
 struct ExpansionBuilder {
     inner_items: Vec<SelectItem>,
     items: Vec<ExpandedItem>,
     label: Option<String>,
-    run: Option<Option<usize>>,
-    unknown_runs: usize,
-    names: Vec<(String, usize, usize)>,
+    run: Option<usize>,
+    star_ends: Vec<usize>,
+    outputs: Vec<Output>,
+    multiplies_rows: bool,
+    keeps_shapes: bool,
 }
 
 impl ExpansionBuilder {
     fn close_run(&mut self) {
         if let Some(width) = self.run.take() {
-            if width.is_none() {
-                self.unknown_runs += 1;
-            }
-            self.items.push(ExpandedItem::Columns(width));
+            self.items.push(ExpandedItem::Columns(Some(width)));
         }
     }
 
-    fn name_output(&mut self, name: &str) {
-        self.label.get_or_insert_with(|| name.to_owned());
-        self.names.push((name.to_owned(), self.items.len(), 0));
+    fn is_computed(&self, expr: &Expr) -> bool {
+        computed_at(expr).is_some() || self.multiplies_rows && mentions_volatile(expr)
     }
 
     fn push_window(&mut self, expr: Expr, output_name: String) -> SqlResult<()> {
@@ -1356,16 +1695,28 @@ impl ExpansionBuilder {
         Ok(())
     }
 
-    fn push_computed(&mut self, expr: &Expr, output_name: String) -> SqlResult<()> {
-        let mut parts = Decomposition::default();
-        let decomposed = decompose(expr, &mut parts)?;
-        let inputs = parts.inputs.len();
-        let expr = renumbered(&decomposed, inputs)?;
-        let mut windows = Vec::with_capacity(parts.windows.len());
+    fn push_computed(&mut self, expr: Expr, output_name: String) -> SqlResult<()> {
+        if crate::window::is_call(&expr) {
+            return self.push_window(expr, output_name);
+        }
+        let mut parts = Decomposition {
+            runs_volatile_per_row: self.multiplies_rows,
+            ..Decomposition::default()
+        };
+        let decomposed = decompose(&expr, &mut parts)?;
+        let (inputs, window_count) = (parts.inputs.len(), parts.windows.len());
+        let expr = renumbered(&decomposed, inputs, window_count)?;
+        let mut windows = Vec::with_capacity(window_count);
         let mut keys_of_windows = Vec::new();
         for (spec, keys) in parts.windows {
             windows.push((spec, keys.len()));
             keys_of_windows.extend(keys);
+        }
+        let mut sets = parts.sets;
+        for set in &mut sets {
+            for argument in &mut set.arguments {
+                *argument = renumbered(argument, inputs, window_count)?;
+            }
         }
         self.inner_items.extend(
             parts
@@ -1378,166 +1729,190 @@ impl ExpansionBuilder {
             expr,
             inputs,
             windows,
+            sets,
             output_name,
         });
         Ok(())
     }
 
     fn add(&mut self, item: SelectItem) -> SqlResult<()> {
-        match item {
-            SelectItem::Expr { expr, alias } if selected_call(&expr).is_some() => {
+        let (expr, alias) = match item {
+            SelectItem::Expr { expr, alias } => (expr, alias),
+            star => {
                 self.close_run();
-                let at = expr.position;
-                let field = selected_call(&expr).and_then(|(_, field)| field.map(str::to_owned));
-                let call = match (expr.kind, &field) {
-                    (ExprKind::Function { mut arguments, .. }, Some(_))
-                        if !arguments.is_empty() =>
-                    {
-                        arguments.swap_remove(0)
-                    }
-                    (kind, _) => Expr { kind, position: at },
-                };
-                let ExprKind::Function { name, arguments } = call.kind else {
-                    return Ok(());
-                };
-                let output_name = alias
-                    .or_else(|| field.clone())
-                    .unwrap_or_else(|| name.clone());
-                self.name_output(&output_name);
-                self.items.push(ExpandedItem::SetReturning {
-                    function: name,
-                    arguments: arguments.len(),
-                    output_name,
-                    position: at,
-                    field,
-                });
-                self.inner_items
-                    .extend(arguments.into_iter().map(|argument| SelectItem::Expr {
-                        expr: argument,
-                        alias: None,
-                    }));
+                self.items.push(ExpandedItem::Columns(None));
+                self.inner_items.push(star);
+                self.star_ends.push(self.inner_items.len());
+                return Ok(());
             }
-            SelectItem::Expr { expr, alias } if crate::window::is_call(&expr) => {
-                self.close_run();
-                let output_name = alias.unwrap_or_else(|| crate::eval::output_name(&expr));
-                self.name_output(&output_name);
-                self.push_window(expr, output_name)?;
-            }
-            SelectItem::Expr { expr, alias } if crate::window::first_call(&expr).is_some() => {
-                self.close_run();
-                let output_name = alias.unwrap_or_else(|| crate::eval::output_name(&expr));
-                self.name_output(&output_name);
-                self.push_computed(&expr, output_name)?;
-            }
-            other => {
-                let width = match &other {
-                    SelectItem::Wildcard { .. } => None,
-                    SelectItem::Expr { expr, alias } => {
-                        if let Some(Some(offset)) = self.run.or(Some(Some(0))) {
-                            let name = alias
-                                .clone()
-                                .unwrap_or_else(|| crate::eval::output_name(expr));
-                            self.names.push((name, self.items.len(), offset));
-                        }
-                        Some(1)
-                    }
-                };
-                self.run = Some(match (self.run.take(), width) {
-                    (None, width) => width,
-                    (Some(Some(known)), Some(more)) => Some(known + more),
-                    _ => None,
-                });
-                self.inner_items.push(other);
-            }
+        };
+        let name = alias
+            .clone()
+            .unwrap_or_else(|| crate::eval::output_name(&expr));
+        let computed = self.is_computed(&expr);
+        if computed {
+            self.close_run();
+            self.label.get_or_insert_with(|| name.clone());
         }
+        let offset = self.run.unwrap_or(0);
+        self.outputs.push(Output {
+            name: name.clone(),
+            shape: self.keeps_shapes.then(|| crate::aggregate::shape_of(&expr)),
+            key: ExpansionKey::Output {
+                item: self.items.len(),
+                offset,
+            },
+        });
+        if computed {
+            return self.push_computed(expr, name);
+        }
+        self.run = Some(offset + 1);
+        self.inner_items.push(SelectItem::Expr { expr, alias });
         Ok(())
     }
 
-    fn hidden_key(&mut self, expr: Expr) -> SqlResult<ExpansionKey> {
-        self.close_run();
-        let item = self.items.len();
-        if crate::window::is_call(&expr) {
-            self.push_window(expr, String::new())?;
-        } else if crate::window::first_call(&expr).is_some() {
-            self.push_computed(&expr, String::new())?;
+    fn named_output(&self, expr: &Expr) -> Option<ExpansionKey> {
+        match &expr.kind {
+            ExprKind::Literal(Literal::Integer(number)) => Some(ExpansionKey::Ordinal {
+                number: *number,
+                position: expr.position,
+            }),
+            ExprKind::Column {
+                qualifier: None,
+                name,
+            } => self
+                .outputs
+                .iter()
+                .find(|output| output.name == *name)
+                .map(|output| output.key),
+            _ => None,
+        }
+    }
+
+    fn key_for(&mut self, expr: Expr) -> SqlResult<ExpansionKey> {
+        if let Some(named) = self.named_output(&expr) {
+            return Ok(named);
+        }
+        let shape = crate::aggregate::shape_of(&expr);
+        if let Some(output) = self
+            .outputs
+            .iter()
+            .find(|output| output.shape.as_ref() == Some(&shape))
+        {
+            return Ok(output.key);
+        }
+        let key = ExpansionKey::Output {
+            item: self.items.len(),
+            offset: 0,
+        };
+        self.outputs.push(Output {
+            name: String::new(),
+            shape: Some(shape),
+            key,
+        });
+        if self.is_computed(&expr) {
+            self.push_computed(expr, String::new())?;
         } else {
             self.items.push(ExpandedItem::Columns(Some(1)));
             self.inner_items
                 .push(SelectItem::Expr { expr, alias: None });
         }
-        Ok(ExpansionKey::Output { item, offset: 0 })
+        Ok(key)
     }
 
-    fn add_order(
-        &mut self,
-        order: Vec<OrderItem>,
-    ) -> SqlResult<Vec<(ExpansionKey, crate::types::SortDirection)>> {
-        let mut keys = Vec::with_capacity(order.len());
-        for item in order {
-            let direction = crate::types::SortDirection::of(&item);
-            let named = match &item.expr.kind {
-                ExprKind::Column {
-                    qualifier: None,
-                    name,
-                } => self
-                    .names
-                    .iter()
-                    .find(|(output, ..)| output == name)
-                    .map(|&(_, item, offset)| ExpansionKey::Output { item, offset }),
-                _ => None,
-            };
-            let key = match (&item.expr.kind, named) {
-                (ExprKind::Literal(Literal::Integer(number)), _) => ExpansionKey::Ordinal {
-                    number: *number,
-                    position: item.expr.position,
-                },
-                (_, Some(named)) => named,
-                _ => self.hidden_key(item.expr)?,
-            };
-            keys.push((key, direction));
+    fn inner_items(self) -> (Vec<SelectItem>, Vec<ExpandedItem>) {
+        let mut inner = self.inner_items;
+        if self.star_ends.len() > 1 {
+            for &at in self.star_ends.iter().rev() {
+                inner.insert(
+                    at,
+                    SelectItem::Expr {
+                        expr: Expr {
+                            kind: ExprKind::Literal(Literal::Null),
+                            position: 0,
+                        },
+                        alias: Some(RUN_END.to_owned()),
+                    },
+                );
+            }
         }
-        Ok(keys)
+        (inner, self.items)
     }
 }
 
+/// Turns a select list with window or set-returning calls into a query for what the calls need
+/// and an expansion of its rows, which also sorts them and drops duplicates by `DISTINCT ON` when
+/// the keys are not all output columns.
 pub(crate) fn expand_select_list(select: &mut Select) -> SqlResult<()> {
-    let windows = select_mentions_window(select);
-    let position = select.items.iter().find_map(computed_item).or_else(|| {
-        select
-            .order_by
-            .iter()
-            .find_map(|item| crate::window::first_call(&item.expr).map(|call| call.position))
-    });
+    settle_group_keys(select)?;
+    expand_grouped_sets(select)?;
+    check_placement(select)?;
+    let position = select
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SelectItem::Expr { expr, .. } => computed_at(expr),
+            SelectItem::Wildcard { .. } => None,
+        })
+        .or_else(|| {
+            select
+                .order_by
+                .iter()
+                .map(|item| &item.expr)
+                .chain(select.distinct_on.iter())
+                .find_map(computed_at)
+        });
     let Some(position) = position else {
         return Ok(());
     };
-    if let Some(on) = select.distinct_on.first() {
-        return Err(SqlError::not_supported(
-            "DISTINCT ON with a window or set-returning function in the select list is not supported yet",
-        )
-        .at(on.position));
-    }
-    let mut builder = ExpansionBuilder::default();
+    let mut builder = ExpansionBuilder {
+        multiplies_rows: select_mentions_set_returning(select),
+        keeps_shapes: !select.order_by.is_empty() || !select.distinct_on.is_empty(),
+        ..ExpansionBuilder::default()
+    };
+    let sorts_here = select_mentions_window(select) || !select.distinct_on.is_empty();
     for item in std::mem::take(&mut select.items) {
         builder.add(item)?;
     }
     builder.close_run();
     let visible = builder.items.len();
-    let order = if windows {
-        builder.add_order(std::mem::take(&mut select.order_by))?
-    } else {
-        Vec::new()
-    };
-    let hidden = builder.items.len() - visible;
-    if builder.unknown_runs > 1 {
-        return Err(SqlError::not_supported(
-            "a set-returning or window function between two * items in a select list is not supported yet",
-        )
-        .at(position));
+    let sorts_here = sorts_here
+        || select
+            .order_by
+            .iter()
+            .any(|item| builder.named_output(&item.expr).is_none());
+    let mut order = Vec::new();
+    let mut distinct_on = Vec::new();
+    if sorts_here {
+        for item in std::mem::take(&mut select.order_by) {
+            let direction = crate::types::SortDirection::of(&item);
+            let at = item.expr.position;
+            order.push((builder.key_for(item.expr)?, direction));
+            if select.distinct && builder.items.len() > visible {
+                return Err(SqlError::new(
+                    SqlState::INVALID_COLUMN_REFERENCE,
+                    "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                )
+                .at(at));
+            }
+        }
+        for expr in std::mem::take(&mut select.distinct_on) {
+            if matches!(&expr.kind, ExprKind::Literal(literal) if !matches!(literal, Literal::Integer(_) | Literal::Null))
+            {
+                return Err(SqlError::syntax(
+                    "non-integer constant in DISTINCT ON",
+                    expr.position,
+                ));
+            }
+            distinct_on.push(builder.key_for(expr)?);
+        }
     }
+    let hidden = builder.items.len() - visible;
+    let label = builder.label.take().unwrap_or_default();
+    let (inner_items, items) = builder.inner_items();
     let inner = Select {
         distinct: false,
-        items: builder.inner_items,
+        items: inner_items,
         from: select.from.take(),
         filter: select.filter.take(),
         group_by: std::mem::take(&mut select.group_by),
@@ -1557,7 +1932,7 @@ pub(crate) fn expand_select_list(select: &mut Select) -> SqlResult<()> {
     select.from = Some(FromClause {
         first: TableReference {
             name: Name {
-                text: builder.label.unwrap_or_default(),
+                text: label,
                 position,
             },
             alias: None,
@@ -1565,8 +1940,9 @@ pub(crate) fn expand_select_list(select: &mut Select) -> SqlResult<()> {
             generated: Some(Box::new(GeneratedTable::Expansion(Box::new(
                 SelectListExpansion {
                     query: Query::of_select(inner, position),
-                    items: builder.items,
+                    items,
                     order,
+                    distinct_on,
                     hidden,
                     position,
                 },
@@ -1603,6 +1979,18 @@ impl GeneratedRows {
             rows: Vec::new(),
             charge: WorkMemory::new(),
         }
+    }
+
+    pub(crate) fn of(columns: Vec<OutputColumn>, rows: Vec<Vec<Value>>) -> SqlResult<Self> {
+        let mut charge = WorkMemory::new();
+        for row in &rows {
+            charge.charge_row(row)?;
+        }
+        Ok(Self {
+            columns,
+            rows,
+            charge,
+        })
     }
 }
 
@@ -1717,7 +2105,9 @@ pub(crate) fn table_function_columns(
     let sql_type = if is_scalar(found) {
         crate::typing::static_type(&scalar_call(function), scope).unwrap_or(SqlType::Text)
     } else {
-        found.type_for(&types).map_err(|error| error.at_if_unplaced(function.position))?
+        found
+            .type_for(&types)
+            .map_err(|error| error.at_if_unplaced(function.position))?
     };
     Ok(function_columns(
         function,
@@ -1813,7 +2203,9 @@ pub(crate) fn bind_function(
             }
         })
         .collect();
-    let sql_type = found.type_for(&types).map_err(|error| error.at_if_unplaced(function.position))?;
+    let sql_type = found
+        .type_for(&types)
+        .map_err(|error| error.at_if_unplaced(function.position))?;
     Ok(BoundFunction {
         found,
         values,
@@ -1934,7 +2326,12 @@ impl BoundFunction {
                     &mut numbered,
                 )
             } else if !self.defined_types.is_empty() {
-                crate::server_functions::given_rows(self.found.name, &self.values, &self.defined_types, &mut numbered)
+                crate::server_functions::given_rows(
+                    self.found.name,
+                    &self.values,
+                    &self.defined_types,
+                    &mut numbered,
+                )
             } else if crate::sql_json::defines_columns(self.found.name) {
                 crate::sql_json::rows(
                     self.found.name,
@@ -1944,7 +2341,12 @@ impl BoundFunction {
                     &mut numbered,
                 )
             } else if self.found.name == crate::xml_path::TABLE {
-                crate::xml_path::rows(&self.values, &self.defined_names, &self.types, &mut numbered)
+                crate::xml_path::rows(
+                    &self.values,
+                    &self.defined_names,
+                    &self.types,
+                    &mut numbered,
+                )
             } else if unnests_vector(self.found.name, &self.types) {
                 crate::text_search::unnest_rows(&self.values, &mut numbered)
             } else {
@@ -1952,16 +2354,17 @@ impl BoundFunction {
             };
             return produced.map_err(|error| error.at_if_unplaced(self.position));
         }
-        self.found.write_rows(&self.values, self.sql_type, &mut |value| {
-            ordinal += 1;
-            let value = conformed(value, self.sql_type)?;
-            store(if self.ordinality {
-                vec![value, Value::BigInt(ordinal)]
-            } else {
-                vec![value]
+        self.found
+            .write_rows(&self.values, self.sql_type, &mut |value| {
+                ordinal += 1;
+                let value = conformed(value, self.sql_type)?;
+                store(if self.ordinality {
+                    vec![value, Value::BigInt(ordinal)]
+                } else {
+                    vec![value]
+                })
             })
-        })
-        .map_err(|error| error.at_if_unplaced(self.position))
+            .map_err(|error| error.at_if_unplaced(self.position))
     }
 }
 
@@ -2073,55 +2476,9 @@ pub(crate) fn values_rows(
     })
 }
 
-struct ResolvedFunction {
-    found: &'static SetReturningFunction,
-    declared: Vec<Option<SqlType>>,
-    sql_type: Option<SqlType>,
-    position: usize,
-}
-
-impl ResolvedFunction {
-    fn output_type(&mut self, arguments: &[Value]) -> SqlResult<SqlType> {
-        if let Some(found) = self.sql_type {
-            return Ok(found);
-        }
-        let resolved = self
-            .found
-            .type_for(&value_types(arguments, &self.declared))
-            .map_err(|error| error.at_if_unplaced(self.position))?;
-        self.sql_type = Some(resolved);
-        Ok(resolved)
-    }
-
-    fn values(&mut self, arguments: &[Value], pending: &mut WorkMemory) -> SqlResult<Vec<Value>> {
-        let output_type = self.output_type(arguments)?;
-        let arguments: Vec<Value> = arguments
-            .iter()
-            .enumerate()
-            .map(|(index, value)| {
-                if self.found.name == "generate_series" {
-                    conformed(value.clone(), series_argument_type(output_type, index))
-                } else {
-                    Ok(value.clone())
-                }
-            })
-            .collect::<SqlResult<_>>()?;
-        let mut values = Vec::new();
-        self.found.write_rows(&arguments, output_type, &mut |value| {
-            let value = conformed(value, output_type)?;
-            pending.charge(crate::memory::held_bytes(&value).saturating_add(16))?;
-            values.push(value);
-            Ok(())
-        })
-        .map_err(|error| error.at_if_unplaced(self.position))?;
-        Ok(values)
-    }
-}
-
 fn input_width(item: &ExpandedItem) -> Option<usize> {
     match item {
         ExpandedItem::Columns(width) => *width,
-        ExpandedItem::SetReturning { arguments, .. } => Some(*arguments),
         ExpandedItem::Window { keys, .. } => Some(*keys),
         ExpandedItem::Computed {
             inputs, windows, ..
@@ -2129,30 +2486,219 @@ fn input_width(item: &ExpandedItem) -> Option<usize> {
     }
 }
 
-fn item_spans(items: &[ExpandedItem], total: usize) -> Vec<std::ops::Range<usize>> {
+fn item_spans(items: &[ExpandedItem], columns: &[OutputColumn]) -> Vec<std::ops::Range<usize>> {
+    let total = columns.len();
     let known: usize = items.iter().filter_map(input_width).sum();
-    let unknown = total.saturating_sub(known);
+    let marked = items
+        .iter()
+        .filter(|item| input_width(item).is_none())
+        .count()
+        > 1;
     let mut spans = Vec::with_capacity(items.len());
     let mut at = 0usize;
     for item in items {
-        let width = input_width(item).unwrap_or(unknown);
+        let known_width = input_width(item);
+        let width = match known_width {
+            Some(width) => width,
+            None if marked => columns
+                .iter()
+                .skip(at)
+                .position(|column| column.name == RUN_END)
+                .unwrap_or(total.saturating_sub(at)),
+            None => total.saturating_sub(known),
+        };
         let end = at.saturating_add(width).min(total);
         spans.push(at..end);
-        at = end;
+        at = end + usize::from(marked && known_width.is_none());
     }
     spans
 }
 
+struct PreparedSet {
+    found: &'static SetReturningFunction,
+    arguments: Vec<Expr>,
+    declared: Vec<Option<SqlType>>,
+    sql_type: std::cell::Cell<Option<SqlType>>,
+    level: usize,
+    position: usize,
+}
+
+impl PreparedSet {
+    fn of(
+        call: &SetCall,
+        types: &[Option<SqlType>],
+        correlation: &crate::subquery::Correlation<'_>,
+    ) -> SqlResult<Self> {
+        let found = named(&call.function).ok_or_else(|| {
+            SqlError::not_supported(format!(
+                "the set-returning function {}() is not supported yet",
+                call.function
+            ))
+        })?;
+        let arguments = call
+            .arguments
+            .iter()
+            .map(|argument| typed_slots(argument, types))
+            .collect::<SqlResult<Vec<_>>>()?;
+        let declared = argument_types(&arguments, Scope::empty());
+        let is_known = arguments
+            .iter()
+            .zip(&declared)
+            .all(|(argument, declared)| declared.is_some() || is_unknown_literal(argument));
+        let sql_type = if found.name == crate::routines::SET_ROUTINE_CALL {
+            crate::routines::called_name_in_full(&arguments)
+                .map(|name| correlation.set_routine_type(&name))
+                .transpose()?
+                .flatten()
+        } else if is_known {
+            Some(
+                found
+                    .type_for(&declared)
+                    .map_err(|error| error.at_if_unplaced(call.position))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            found,
+            arguments,
+            declared,
+            sql_type: std::cell::Cell::new(sql_type),
+            level: call.level,
+            position: call.position,
+        })
+    }
+
+    fn values(
+        &self,
+        local: &[Value],
+        correlation: &crate::subquery::Correlation<'_>,
+        pending: &mut WorkMemory,
+    ) -> SqlResult<Vec<Value>> {
+        let evaluator = Evaluator {
+            scope: Scope::empty(),
+            row: local,
+            correlation: Some(correlation),
+        };
+        if self.found.name == crate::routines::SET_ROUTINE_CALL {
+            let values = crate::routines::evaluate_set(&evaluator, &self.arguments)
+                .map_err(|error| error.at_if_unplaced(self.position))?;
+            for value in &values {
+                pending.charge(crate::memory::held_bytes(value).saturating_add(16))?;
+            }
+            if self.sql_type.get().is_none() {
+                self.sql_type.set(values.iter().find_map(Value::sql_type));
+            }
+            return Ok(values);
+        }
+        let mut arguments = Vec::with_capacity(self.arguments.len());
+        for argument in &self.arguments {
+            arguments.push(evaluator.eval(argument, None)?);
+        }
+        let output_type = match self.sql_type.get() {
+            Some(known) => known,
+            None => {
+                let types: Vec<Option<SqlType>> = value_types(&arguments, &self.declared)
+                    .into_iter()
+                    .zip(&self.arguments)
+                    .map(|(sql_type, argument)| {
+                        if is_unknown_literal(argument) {
+                            None
+                        } else {
+                            sql_type
+                        }
+                    })
+                    .collect();
+                let resolved = self
+                    .found
+                    .type_for(&types)
+                    .map_err(|error| error.at_if_unplaced(self.position))?;
+                self.sql_type.set(Some(resolved));
+                resolved
+            }
+        };
+        if self.found.name == "generate_series" {
+            for (index, value) in arguments.iter_mut().enumerate() {
+                let given = std::mem::replace(value, Value::Null);
+                *value = conformed(given, series_argument_type(output_type, index))?;
+            }
+        }
+        crate::server_functions::prepare(self.found.name, &arguments, correlation.reader())
+            .map_err(|error| error.at_if_unplaced(self.position))?;
+        let mut values = Vec::new();
+        self.found
+            .write_rows(&arguments, output_type, &mut |value| {
+                let value = conformed(value, output_type)?;
+                pending.charge(crate::memory::held_bytes(&value).saturating_add(16))?;
+                values.push(value);
+                Ok(())
+            })
+            .map_err(|error| error.at_if_unplaced(self.position))?;
+        Ok(values)
+    }
+}
+
+struct ComputedItem {
+    expr: Expr,
+    inputs: usize,
+    windows: Vec<crate::window::WindowResult>,
+    sets: Vec<PreparedSet>,
+    types: Vec<Option<SqlType>>,
+}
+
+impl ComputedItem {
+    fn set_slot(&self, set: usize) -> usize {
+        self.inputs + self.windows.len() + set
+    }
+
+    /// The values the item's expression reads for one row, with NULL where its set-returning
+    /// calls put theirs.
+    fn local(&self, inputs: &[Value], row_at: usize) -> Vec<Value> {
+        let mut local = Vec::with_capacity(self.set_slot(self.sets.len()));
+        local.extend_from_slice(inputs.get(..self.inputs).unwrap_or(&[]));
+        local.extend(
+            self.windows
+                .iter()
+                .map(|result| result.values.get(row_at).cloned().unwrap_or(Value::Null)),
+        );
+        local.resize(self.set_slot(self.sets.len()), Value::Null);
+        local
+    }
+
+    fn sql_type(&self) -> SqlResult<Option<SqlType>> {
+        let mut types = self.types.clone();
+        for (at, set) in self.sets.iter().enumerate() {
+            if let Some(known) = types.get_mut(self.set_slot(at)) {
+                *known = set.sql_type.get();
+            }
+        }
+        if let ExprKind::Function { name, arguments } = &self.expr.kind
+            && name == crate::records::FIELD_FUNCTION
+            && let [record, field] = arguments.as_slice()
+            && let ExprKind::Slot { index, .. } = &record.kind
+            && let ExprKind::Literal(Literal::String(field)) = &field.kind
+            && let Some(set) = index
+                .checked_sub(self.set_slot(0))
+                .and_then(|at| self.sets.get(at))
+            && set.found.name == crate::records::EXPAND_ARRAY_FUNCTION
+        {
+            return Ok(crate::records::expanded_field_type(
+                set.declared.first().copied().flatten(),
+                field,
+            ));
+        }
+        if let ExprKind::Slot { index, .. } = &self.expr.kind {
+            return Ok(types.get(*index).copied().flatten());
+        }
+        let typed = typed_slots(&self.expr, &types)?;
+        Ok(crate::typing::static_type(&typed, Scope::empty()))
+    }
+}
+
 enum PreparedItem {
     Columns,
-    SetReturning(ResolvedFunction, Option<String>),
     Window(crate::window::WindowResult),
-    Computed {
-        expr: Expr,
-        inputs: usize,
-        results: Vec<crate::window::WindowResult>,
-        sql_type: Option<SqlType>,
-    },
+    Computed(ComputedItem),
 }
 
 fn span_rows(rows: &[Vec<Value>], span: &std::ops::Range<usize>) -> Vec<Vec<Value>> {
@@ -2179,37 +2725,6 @@ fn prepare_item(
 ) -> SqlResult<PreparedItem> {
     Ok(match item {
         ExpandedItem::Columns(_) => PreparedItem::Columns,
-        ExpandedItem::SetReturning {
-            function,
-            position,
-            field,
-            ..
-        } => {
-            let found = named(function).ok_or_else(|| {
-                SqlError::not_supported(format!(
-                    "the set-returning function {function}() is not supported yet"
-                ))
-            })?;
-            let declared = span_types(columns, span);
-            let sql_type = if declared.iter().all(Option::is_some) {
-                Some(
-                    found
-                        .type_for(&declared)
-                        .map_err(|error| error.at_if_unplaced(*position))?,
-                )
-            } else {
-                None
-            };
-            PreparedItem::SetReturning(
-                ResolvedFunction {
-                    found,
-                    declared,
-                    sql_type,
-                    position: *position,
-                },
-                field.clone(),
-            )
-        }
         ExpandedItem::Window { spec, .. } => PreparedItem::Window(crate::window::evaluate_with(
             spec,
             &span_rows(rows, span),
@@ -2220,9 +2735,11 @@ fn prepare_item(
             expr,
             inputs,
             windows,
+            sets,
             ..
         } => {
             let mut types = span_types(columns, &(span.start..span.start + inputs));
+            types.resize(*inputs, None);
             let mut results = Vec::with_capacity(windows.len());
             let mut at = span.start + inputs;
             for (spec, keys) in windows {
@@ -2237,16 +2754,101 @@ fn prepare_item(
                 results.push(result);
                 at += keys;
             }
-            let typed = typed_slots(expr, &types)?;
-            let sql_type = crate::typing::static_type(&typed, Scope::empty());
-            PreparedItem::Computed {
-                expr: typed,
-                inputs: *inputs,
-                results,
-                sql_type,
+            let mut prepared = Vec::with_capacity(sets.len());
+            for call in sets {
+                let set = PreparedSet::of(call, &types, correlation)?;
+                types.push(set.sql_type.get());
+                prepared.push(set);
             }
+            PreparedItem::Computed(ComputedItem {
+                expr: typed_slots(expr, &types)?,
+                inputs: *inputs,
+                windows: results,
+                sets: prepared,
+                types,
+            })
         }
     })
+}
+
+/// Makes the output rows of one row of the inner query. The set-returning calls whose arguments
+/// call none run in lock-step first, the shorter ones padded with NULL; the calls around them
+/// run the same way for each of the rows that makes, and so on outwards.
+struct Expander<'e> {
+    items: &'e [PreparedItem],
+    spans: &'e [std::ops::Range<usize>],
+    levels: usize,
+    correlation: &'e crate::subquery::Correlation<'e>,
+}
+
+impl Expander<'_> {
+    fn expand(
+        &self,
+        level: usize,
+        (row, row_at): (&[Value], usize),
+        locals: &mut [Vec<Value>],
+        collector: &mut RowCollector,
+    ) -> SqlResult<()> {
+        if level >= self.levels {
+            return collector.push(self.output(row, row_at, locals)?);
+        }
+        let mut pending = WorkMemory::new();
+        let mut produced: Vec<(usize, usize, std::vec::IntoIter<Value>)> = Vec::new();
+        let mut longest = 0;
+        for (item_at, item) in self.items.iter().enumerate() {
+            let PreparedItem::Computed(item) = item else {
+                continue;
+            };
+            for (set_at, set) in item.sets.iter().enumerate() {
+                if set.level != level {
+                    continue;
+                }
+                let local = locals.get(item_at).map_or(&[][..], Vec::as_slice);
+                let values = set.values(local, self.correlation, &mut pending)?;
+                longest = longest.max(values.len());
+                produced.push((item_at, item.set_slot(set_at), values.into_iter()));
+            }
+        }
+        for _ in 0..longest {
+            crate::cancel::check()?;
+            for (item_at, slot, values) in &mut produced {
+                if let Some(held) = locals
+                    .get_mut(*item_at)
+                    .and_then(|local| local.get_mut(*slot))
+                {
+                    *held = values.next().unwrap_or(Value::Null);
+                }
+            }
+            self.expand(level + 1, (row, row_at), locals, collector)?;
+        }
+        Ok(())
+    }
+
+    fn output(&self, row: &[Value], row_at: usize, locals: &[Vec<Value>]) -> SqlResult<Vec<Value>> {
+        let mut output = Vec::with_capacity(row.len().max(self.items.len()));
+        for ((item, span), local) in self.items.iter().zip(self.spans).zip(locals) {
+            match item {
+                PreparedItem::Columns => {
+                    output.extend_from_slice(row.get(span.clone()).unwrap_or(&[]));
+                }
+                PreparedItem::Window(result) => {
+                    output.push(result.values.get(row_at).cloned().unwrap_or(Value::Null));
+                }
+                PreparedItem::Computed(item) => output.push(match &item.expr.kind {
+                    ExprKind::Slot { index, .. } => {
+                        local.get(*index).cloned().unwrap_or(Value::Null)
+                    }
+                    _ => Evaluator {
+                        scope: Scope::empty(),
+                        row: local,
+                        correlation: Some(self.correlation),
+                    }
+                    .eval(&item.expr, None)?,
+                }),
+            }
+        }
+        Ok(output)
+    }
 }
 
 fn output_starts(items: &[ExpandedItem], spans: &[std::ops::Range<usize>]) -> Vec<usize> {
@@ -2262,37 +2864,37 @@ fn output_starts(items: &[ExpandedItem], spans: &[std::ops::Range<usize>]) -> Ve
     starts
 }
 
-fn sorted_by_keys(
-    expansion: &SelectListExpansion,
-    spans: &[std::ops::Range<usize>],
+fn key_column(
+    key: &ExpansionKey,
+    clause: &str,
+    starts: &[usize],
     visible: usize,
-    rows: Vec<Vec<Value>>,
-) -> SqlResult<Vec<Vec<Value>>> {
-    let starts = output_starts(&expansion.items, spans);
-    let mut columns = Vec::with_capacity(expansion.order.len());
-    let mut directions = Vec::with_capacity(expansion.order.len());
-    for (key, direction) in &expansion.order {
-        let column =
-            match *key {
-                ExpansionKey::Ordinal { number, position } => usize::try_from(number)
-                    .ok()
-                    .filter(|&number| number >= 1 && number <= visible)
-                    .map(|number| number - 1)
-                    .ok_or_else(|| {
-                        SqlError::new(
-                            SqlState::INVALID_COLUMN_REFERENCE,
-                            format!("ORDER BY position {number} is not in select list"),
-                        )
-                        .at(position)
-                    })?,
-                ExpansionKey::Output { item, offset } => starts
-                    .get(item)
-                    .map(|start| start + offset)
-                    .ok_or_else(|| lost_window(expansion.position))?,
-            };
-        columns.push(column);
-        directions.push(*direction);
+    expansion_at: usize,
+) -> SqlResult<usize> {
+    match *key {
+        ExpansionKey::Ordinal { number, position } => usize::try_from(number)
+            .ok()
+            .filter(|&number| number >= 1 && number <= visible)
+            .map(|number| number - 1)
+            .ok_or_else(|| {
+                SqlError::new(
+                    SqlState::INVALID_COLUMN_REFERENCE,
+                    format!("{clause} position {number} is not in select list"),
+                )
+                .at(position)
+            }),
+        ExpansionKey::Output { item, offset } => starts
+            .get(item)
+            .map(|start| start + offset)
+            .ok_or_else(|| lost_window(expansion_at)),
     }
+}
+
+fn sorted_by_columns(
+    columns: &[usize],
+    directions: &[crate::types::SortDirection],
+    rows: Vec<Vec<Value>>,
+) -> Vec<Vec<Value>> {
     let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = rows
         .into_iter()
         .map(|row| {
@@ -2303,9 +2905,80 @@ fn sorted_by_keys(
             (keys, row)
         })
         .collect();
-    keyed
-        .sort_by(|left, right| crate::types::compare_in_directions(&directions, &left.0, &right.0));
-    Ok(keyed.into_iter().map(|(_, row)| row).collect())
+    keyed.sort_by(|left, right| crate::types::compare_in_directions(directions, &left.0, &right.0));
+    keyed.into_iter().map(|(_, row)| row).collect()
+}
+
+fn first_of_each(columns: &[usize], rows: &mut Vec<Vec<Value>>) {
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|row| {
+        let mut key = Vec::new();
+        for &column in columns {
+            crate::types::equality_key(&mut key, row.get(column).unwrap_or(&Value::Null));
+        }
+        seen.insert(key)
+    });
+}
+
+/// Whether the columns of `DISTINCT ON` are the leading columns of `ORDER BY`, in any order.
+fn leads_the_order(distinct_on: &[usize], order: &[usize]) -> bool {
+    let leading = order
+        .iter()
+        .take_while(|column| distinct_on.contains(column))
+        .count();
+    leading == order.len()
+        || distinct_on
+            .iter()
+            .all(|column| order.iter().take(leading).any(|ordered| ordered == column))
+}
+
+fn arranged(
+    expansion: &SelectListExpansion,
+    starts: &[usize],
+    visible: usize,
+    mut rows: Vec<Vec<Value>>,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let mut order = Vec::with_capacity(expansion.order.len());
+    let mut directions = Vec::with_capacity(expansion.order.len());
+    for (key, direction) in &expansion.order {
+        order.push(key_column(
+            key,
+            "ORDER BY",
+            starts,
+            visible,
+            expansion.position,
+        )?);
+        directions.push(*direction);
+    }
+    let distinct_on = expansion
+        .distinct_on
+        .iter()
+        .map(|key| key_column(key, "DISTINCT ON", starts, visible, expansion.position))
+        .collect::<SqlResult<Vec<usize>>>()?;
+    if !distinct_on.is_empty() && !leads_the_order(&distinct_on, &order) {
+        return Err(SqlError::new(
+            SqlState::INVALID_COLUMN_REFERENCE,
+            "SELECT DISTINCT ON expressions must match initial ORDER BY expressions",
+        )
+        .at(expansion.position));
+    }
+    if order.is_empty() && !distinct_on.is_empty() {
+        order.clone_from(&distinct_on);
+        directions.resize(
+            order.len(),
+            crate::types::SortDirection {
+                descending: false,
+                nulls_first: false,
+            },
+        );
+    }
+    if !order.is_empty() {
+        rows = sorted_by_columns(&order, &directions, rows);
+    }
+    if !distinct_on.is_empty() {
+        first_of_each(&distinct_on, &mut rows);
+    }
+    Ok(rows)
 }
 
 pub(crate) fn expanded(
@@ -2314,131 +2987,77 @@ pub(crate) fn expanded(
     correlation: &crate::subquery::Correlation<'_>,
 ) -> SqlResult<GeneratedRows> {
     let inner_columns = inner.columns.unwrap_or_default();
-    let spans = item_spans(&expansion.items, inner_columns.len());
+    let spans = item_spans(&expansion.items, &inner_columns);
     let mut prepared: Vec<PreparedItem> = Vec::with_capacity(expansion.items.len());
     for (item, span) in expansion.items.iter().zip(&spans) {
-        prepared.push(prepare_item(item, span, &inner_columns, &inner.rows, correlation)?);
+        prepared.push(prepare_item(
+            item,
+            span,
+            &inner_columns,
+            &inner.rows,
+            correlation,
+        )?);
     }
-    let sets_rows = prepared
+    let levels = prepared
         .iter()
-        .any(|item| matches!(item, PreparedItem::SetReturning(..)));
+        .filter_map(|item| match item {
+            PreparedItem::Computed(item) => item.sets.iter().map(|set| set.level + 1).max(),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let expander = Expander {
+        items: &prepared,
+        spans: &spans,
+        levels,
+        correlation,
+    };
     let mut collector = RowCollector::new();
     for (row_at, row) in inner.rows.iter().enumerate() {
-        let mut pending = WorkMemory::new();
-        let mut fixed: Vec<Vec<Value>> = Vec::with_capacity(prepared.len());
-        let mut produced: Vec<Option<Vec<Value>>> = Vec::with_capacity(prepared.len());
-        let mut longest = usize::from(!sets_rows);
-        for (item, span) in prepared.iter_mut().zip(&spans) {
-            let values = row.get(span.clone()).unwrap_or(&[]);
-            match item {
-                PreparedItem::Columns => {
-                    fixed.push(values.to_vec());
-                    produced.push(None);
+        let mut locals: Vec<Vec<Value>> = prepared
+            .iter()
+            .zip(&spans)
+            .map(|(item, span)| match item {
+                PreparedItem::Computed(item) => {
+                    item.local(row.get(span.clone()).unwrap_or(&[]), row_at)
                 }
-                PreparedItem::SetReturning(function, field) => {
-                    crate::server_functions::prepare(function.found.name, values, correlation.reader())?;
-                    let mut generated = function.values(values, &mut pending)?;
-                    if let Some(field) = field {
-                        for value in &mut generated {
-                            let record = std::mem::replace(value, Value::Null);
-                            *value = crate::records::field(&record, field)?;
-                        }
-                    }
-                    longest = longest.max(generated.len());
-                    fixed.push(Vec::new());
-                    produced.push(Some(generated));
-                }
-                PreparedItem::Window(result) => {
-                    fixed.push(vec![
-                        result.values.get(row_at).cloned().unwrap_or(Value::Null),
-                    ]);
-                    produced.push(None);
-                }
-                PreparedItem::Computed {
-                    expr,
-                    inputs,
-                    results,
-                    ..
-                } => {
-                    let mut local: Vec<Value> = values.get(..*inputs).unwrap_or(&[]).to_vec();
-                    local.extend(
-                        results.iter().map(|result| {
-                            result.values.get(row_at).cloned().unwrap_or(Value::Null)
-                        }),
-                    );
-                    let evaluator = Evaluator {
-                        scope: Scope::empty(),
-                        row: &local,
-                        correlation: Some(correlation),
-                    };
-                    fixed.push(vec![evaluator.eval(expr, None)?]);
-                    produced.push(None);
-                }
-            }
-        }
-        for index in 0..longest {
-            let mut expanded = Vec::with_capacity(row.len());
-            for (values, fixed) in produced.iter().zip(&fixed) {
-                match values {
-                    Some(values) => {
-                        expanded.push(values.get(index).cloned().unwrap_or(Value::Null));
-                    }
-                    None => expanded.extend_from_slice(fixed),
-                }
-            }
-            collector.push(expanded)?;
-        }
+                _ => Vec::new(),
+            })
+            .collect();
+        expander.expand(0, (row, row_at), &mut locals, &mut collector)?;
     }
     let mut columns: Vec<OutputColumn> = Vec::with_capacity(inner_columns.len());
     for ((item, span), prepared) in expansion.items.iter().zip(&spans).zip(&prepared) {
         match (item, prepared) {
-            (ExpandedItem::Columns(_), _) => columns.extend(
+            (ExpandedItem::Window { output_name, .. }, PreparedItem::Window(result)) => {
+                columns.push(OutputColumn {
+                    name: output_name.clone(),
+                    sql_type: result.sql_type,
+                });
+            }
+            (ExpandedItem::Computed { output_name, .. }, PreparedItem::Computed(item)) => {
+                columns.push(OutputColumn {
+                    name: output_name.clone(),
+                    sql_type: item.sql_type()?,
+                });
+            }
+            _ => columns.extend(
                 inner_columns
                     .get(span.clone())
                     .unwrap_or(&[])
                     .iter()
                     .cloned(),
             ),
-            (ExpandedItem::SetReturning { output_name, .. }, prepared) => {
-                columns.push(OutputColumn {
-                    name: output_name.clone(),
-                    sql_type: match prepared {
-                        PreparedItem::SetReturning(function, Some(field)) => {
-                            crate::records::expanded_field_type(
-                                function.declared.first().copied().flatten(),
-                                field,
-                            )
-                        }
-                        PreparedItem::SetReturning(function, None) => {
-                            Some(function.sql_type.unwrap_or(SqlType::Integer))
-                        }
-                        _ => Some(SqlType::Integer),
-                    },
-                });
-            }
-            (ExpandedItem::Window { output_name, .. }, prepared) => columns.push(OutputColumn {
-                name: output_name.clone(),
-                sql_type: match prepared {
-                    PreparedItem::Window(result) => result.sql_type,
-                    _ => None,
-                },
-            }),
-            (ExpandedItem::Computed { output_name, .. }, prepared) => {
-                columns.push(OutputColumn {
-                    name: output_name.clone(),
-                    sql_type: match prepared {
-                        PreparedItem::Computed { sql_type, .. } => *sql_type,
-                        _ => None,
-                    },
-                });
-            }
         }
     }
-    let (mut rows, charge) = collector.finish();
+    let (rows, charge) = collector.finish();
     let visible = columns.len().saturating_sub(expansion.hidden);
-    if !expansion.order.is_empty() {
-        rows = sorted_by_keys(expansion, &spans, visible, rows)?;
-    }
+    let mut rows = arranged(
+        expansion,
+        &output_starts(&expansion.items, &spans),
+        visible,
+        rows,
+    )?;
     if expansion.hidden > 0 {
         for row in &mut rows {
             row.truncate(visible);
@@ -2455,7 +3074,11 @@ pub(crate) fn expanded(
 pub(crate) fn expressions(generated: &GeneratedTable) -> Vec<&Expr> {
     match generated {
         GeneratedTable::Values(list) => list.rows.iter().flatten().collect(),
-        GeneratedTable::Function(function) => function.arguments.iter().collect(),
+        GeneratedTable::Function(function) => function
+            .arguments
+            .iter()
+            .chain(function.together.iter().flat_map(|other| &other.arguments))
+            .collect(),
         GeneratedTable::Expansion(_)
         | GeneratedTable::Catalog(_)
         | GeneratedTable::Variable(_)
@@ -2467,7 +3090,16 @@ pub(crate) fn expressions(generated: &GeneratedTable) -> Vec<&Expr> {
 pub(crate) fn expressions_mut(generated: &mut GeneratedTable) -> Vec<&mut Expr> {
     match generated {
         GeneratedTable::Values(list) => list.rows.iter_mut().flatten().collect(),
-        GeneratedTable::Function(function) => function.arguments.iter_mut().collect(),
+        GeneratedTable::Function(function) => function
+            .arguments
+            .iter_mut()
+            .chain(
+                function
+                    .together
+                    .iter_mut()
+                    .flat_map(|other| &mut other.arguments),
+            )
+            .collect(),
         GeneratedTable::Expansion(_)
         | GeneratedTable::Catalog(_)
         | GeneratedTable::Variable(_)
@@ -2477,15 +3109,19 @@ pub(crate) fn expressions_mut(generated: &mut GeneratedTable) -> Vec<&mut Expr> 
 }
 
 pub(crate) fn refuse_nested_in_from(generated: &GeneratedTable) -> SqlResult<()> {
-    for expr in expressions(generated) {
-        if let Some(found) = first_set_returning(expr) {
-            return Err(SqlError::not_supported(
-                "a set-returning function in the arguments of a FROM item is not supported yet",
-            )
-            .at(found.position));
+    let message = match generated {
+        GeneratedTable::Values(_) => "set-returning functions are not allowed in VALUES",
+        _ => "set-returning functions must appear at top level of FROM",
+    };
+    match expressions(generated)
+        .into_iter()
+        .find_map(first_set_returning)
+    {
+        Some(found) => {
+            Err(SqlError::new(SqlState::FEATURE_NOT_SUPPORTED, message).at(found.position))
         }
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn generate_rows(

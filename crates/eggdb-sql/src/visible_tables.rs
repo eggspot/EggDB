@@ -776,7 +776,10 @@ impl NarrowedWrites {
             .cloned()
             .collect();
         let mut tied = Vec::new();
-        for index in maintained.iter().filter(|index| index.unique || index.is_exclusion()) {
+        for index in maintained
+            .iter()
+            .filter(|index| index.unique || index.is_exclusion())
+        {
             tied.extend(kept_among(&index.columns_read(full)));
         }
         for key in &full.foreign_keys {
@@ -1040,18 +1043,17 @@ fn narrowed_insert(
             reason: FOREIGN_KEY_HIDDEN,
         }));
     }
-    if writes
-        .maintained
-        .iter()
-        .any(|index| {
-            if index.is_unique_key() {
-                unchecked(&index.columns)
-            } else {
-                (index.unique || index.is_exclusion())
-                    && index.columns_read(full).iter().any(|at| writes.hidden.contains(at))
-            }
-        })
-    {
+    if writes.maintained.iter().any(|index| {
+        if index.is_unique_key() {
+            unchecked(&index.columns)
+        } else {
+            (index.unique || index.is_exclusion())
+                && index
+                    .columns_read(full)
+                    .iter()
+                    .any(|at| writes.hidden.contains(at))
+        }
+    }) {
         return Ok(Err(Refusal::HiddenInsert {
             table,
             reason: UNIQUE_HIDDEN,
@@ -2033,7 +2035,7 @@ fn has_subquery(expr: &Expr) -> bool {
 
 fn called_names(expr: &Expr, called: &mut Vec<String>) {
     if let ExprKind::Function { name, arguments } = &expr.kind {
-        if name == crate::routines::ROUTINE_CALL {
+        if name == crate::routines::ROUTINE_CALL || name == crate::routines::SET_ROUTINE_CALL {
             if let Some(Expr {
                 kind: ExprKind::Literal(crate::ast::Literal::String(routine)),
                 ..
@@ -2364,13 +2366,28 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
         let mut added = Vec::new();
         for index in &writes.maintained {
             let old = match &row.old {
-                Some(old) => crate::indexes::entry_keys(&self.inner, &narrowed.full, index, old, key)?,
+                Some(old) => {
+                    crate::indexes::entry_keys(&self.inner, &narrowed.full, index, old, key)?
+                }
                 None => Vec::new(),
             };
-            crate::operator_classes::record_labels(&mut self.inner, &narrowed.full, index, &row.new)?;
-            let new = crate::indexes::entry_keys(&self.inner, &narrowed.full, index, &row.new, key)?;
-            gone.extend(old.iter().filter(|entry| new.binary_search(entry).is_err()).cloned());
-            added.extend(new.into_iter().filter(|entry| old.binary_search(entry).is_err()));
+            crate::operator_classes::record_labels(
+                &mut self.inner,
+                &narrowed.full,
+                index,
+                &row.new,
+            )?;
+            let new =
+                crate::indexes::entry_keys(&self.inner, &narrowed.full, index, &row.new, key)?;
+            gone.extend(
+                old.iter()
+                    .filter(|entry| new.binary_search(entry).is_err())
+                    .cloned(),
+            );
+            added.extend(
+                new.into_iter()
+                    .filter(|entry| old.binary_search(entry).is_err()),
+            );
         }
         for entry in gone {
             self.inner.delete(&entry)?;
@@ -2391,7 +2408,9 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
             return Ok(());
         };
         if let Some(bytes) = self.inner.get(&table_key(&name))? {
-            crate::online_rebuild::refuse_while_rebuilding(&TableDefinition::decode(&name, &bytes)?)?;
+            crate::online_rebuild::refuse_while_rebuilding(&TableDefinition::decode(
+                &name, &bytes,
+            )?)?;
         }
         Ok(())
     }
@@ -2418,7 +2437,13 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
         let row = row_of_width(&stored, &narrowed.full.columns)?;
         let mut entries: Vec<Vec<u8>> = Vec::new();
         for index in &writes.maintained {
-            entries.extend(crate::indexes::entry_keys(&self.inner, &narrowed.full, index, &row, key)?);
+            entries.extend(crate::indexes::entry_keys(
+                &self.inner,
+                &narrowed.full,
+                index,
+                &row,
+                key,
+            )?);
         }
         confined.inserted_here.remove(key);
         confined.deleted_whole.insert(key.to_vec(), stored);
@@ -2450,7 +2475,13 @@ impl<W: KeyValueWrite> VisibleWrite<W> {
         let row = row_of_width(&stored, &narrowed.full.columns)?;
         let mut entries: Vec<Vec<u8>> = Vec::new();
         for index in &writes.maintained {
-            entries.extend(crate::indexes::entry_keys(&self.inner, &narrowed.full, index, &row, key)?);
+            entries.extend(crate::indexes::entry_keys(
+                &self.inner,
+                &narrowed.full,
+                index,
+                &row,
+                key,
+            )?);
         }
         confined.inserted_here.remove(key);
         for entry in entries {

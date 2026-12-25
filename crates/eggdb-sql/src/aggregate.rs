@@ -161,6 +161,9 @@ pub(crate) fn rebuild(
             if let Some(operand) = rebuilt.test.operand_mut() {
                 *operand = child(operand)?;
             }
+            for aggregate in &mut rebuilt.outer_aggregates {
+                *aggregate = child(aggregate)?;
+            }
             ExprKind::Subquery(rebuilt)
         }
         ExprKind::Unary(operator, operand) => ExprKind::Unary(*operator, Box::new(child(operand)?)),
@@ -330,7 +333,10 @@ fn without_positions(text: &str) -> String {
 /// What makes two correlated subqueries of one query the same grouping expression: the same text
 /// over the same outer columns, wherever each stands.
 fn correlated_shape(subquery: &crate::ast::Subquery, reads: &[usize]) -> Expr {
-    let text = without_positions(&format!("{:?} {:?} {reads:?}", subquery.test, subquery.query));
+    let text = without_positions(&format!(
+        "{:?} {:?} {reads:?}",
+        subquery.test, subquery.query
+    ));
     Expr {
         kind: ExprKind::Function {
             name: "*subquery shape*".to_owned(),
@@ -438,10 +444,12 @@ fn result_type(function: AggregateFunction, argument: Option<SqlType>) -> Option
         },
         AggregateFunction::JsonAgg | AggregateFunction::JsonObjectAgg => Some(SqlType::Json),
         AggregateFunction::JsonbAgg | AggregateFunction::JsonbObjectAgg => Some(SqlType::Jsonb),
-        AggregateFunction::ArrayAgg => argument.and_then(|sql_type| match sql_type.without_modifier() {
-            SqlType::Array(element) => Some(SqlType::Array(element)),
-            other => crate::arrays::ArrayElement::of(other).map(SqlType::Array),
-        }),
+        AggregateFunction::ArrayAgg => {
+            argument.and_then(|sql_type| match sql_type.without_modifier() {
+                SqlType::Array(element) => Some(SqlType::Array(element)),
+                other => crate::arrays::ArrayElement::of(other).map(SqlType::Array),
+            })
+        }
         AggregateFunction::BoolAnd | AggregateFunction::BoolOr | AggregateFunction::Every => {
             Some(SqlType::Boolean)
         }
@@ -530,6 +538,38 @@ fn argument_type(
     }
 }
 
+/// The type of what the aggregate `expr` returns over the columns of `scope`.
+pub(crate) fn aggregate_type(expr: &Expr, scope: Scope<'_>) -> Option<SqlType> {
+    let ExprKind::Aggregate {
+        function, argument, ..
+    } = &expr.kind
+    else {
+        return None;
+    };
+    let argument = argument.as_deref();
+    let input = argument.and_then(|argument| argument_type(*function, argument, scope));
+    let result = result_type(*function, input);
+    if argument.is_some_and(|argument| takes_several_fractions(*function, argument, scope)) {
+        return result
+            .and_then(|sql_type| crate::arrays::ArrayElement::of(sql_type.without_modifier()))
+            .map(SqlType::Array);
+    }
+    result
+}
+
+fn takes_several_fractions(function: AggregateFunction, argument: &Expr, scope: Scope<'_>) -> bool {
+    if !matches!(
+        function,
+        AggregateFunction::PercentileCont | AggregateFunction::PercentileDisc
+    ) {
+        return false;
+    }
+    unfiltered(argument)
+        .and_then(|argument| joined_parts(ordered_parts(argument).0))
+        .and_then(|(_, fraction)| crate::typing::static_type(fraction, scope))
+        .is_some_and(|sql_type| matches!(sql_type, SqlType::Array(_)))
+}
+
 fn check_pair_types(
     function: AggregateFunction,
     argument: &Expr,
@@ -610,10 +650,9 @@ fn check_argument_type(function: AggregateFunction, sql_type: SqlType) -> SqlRes
         {
             Err(crate::arrays::unsupported_element(sql_type))
         }
-        AggregateFunction::ApproxPercentileCont if !sql_type.is_numeric() => Err(undefined_aggregate(
-            function,
-            &format!("double precision ORDER BY {}", name()),
-        )),
+        AggregateFunction::ApproxPercentileCont if !sql_type.is_numeric() => Err(
+            undefined_aggregate(function, &format!("double precision ORDER BY {}", name())),
+        ),
         AggregateFunction::PercentileCont
             if !sql_type.is_numeric() && !matches!(sql_type, SqlType::Interval { .. }) =>
         {
@@ -707,10 +746,24 @@ impl Analyzer<'_> {
         let ExprKind::Subquery(mut subquery) = rebuilt.kind else {
             return Ok(rebuilt);
         };
+        let width = self.scope.width();
+        let aggregate_slots: Vec<Option<usize>> = subquery
+            .outer_aggregates
+            .iter()
+            .map(|aggregate| match aggregate.kind {
+                ExprKind::Slot { index, .. } => Some(index),
+                _ => None,
+            })
+            .collect();
         if let SubqueryState::Correlated { reads, grouped, .. } = &mut subquery.state {
             let mut map = Vec::with_capacity(reads.len());
             for &offset in reads.iter() {
-                let slot = if let Some(index) =
+                let aggregate_slot = offset
+                    .checked_sub(width)
+                    .and_then(|at| aggregate_slots.get(at).copied().flatten());
+                let slot = if let Some(index) = aggregate_slot {
+                    index
+                } else if let Some(index) =
                     self.key_offsets.iter().position(|key| *key == Some(offset))
                 {
                     index
@@ -911,13 +964,10 @@ impl Analyzer<'_> {
                         self.calls.len() - 1
                     }
                 };
-                let argument_type = argument
-                    .as_deref()
-                    .and_then(|argument| argument_type(*function, argument, self.scope));
                 Ok(Expr {
                     kind: ExprKind::Slot {
                         index: self.group_column_slot(GroupColumn::Aggregate(call)),
-                        sql_type: result_type(*function, argument_type),
+                        sql_type: aggregate_type(expr, self.scope),
                     },
                     position: expr.position,
                 })
@@ -1039,7 +1089,9 @@ pub(crate) fn analyze(select: &Select, scope: Scope<'_>) -> SqlResult<Grouping> 
         outputs
             .iter()
             .map(|output| &output.expr)
-            .filter(|expr| first_aggregate(expr).is_none() && crate::window::first_call(expr).is_none())
+            .filter(|expr| {
+                first_aggregate(expr).is_none() && crate::window::first_call(expr).is_none()
+            })
             .cloned()
             .collect()
     } else {
@@ -1271,12 +1323,12 @@ impl Call {
             | AggregateFunction::JsonbAgg
             | AggregateFunction::JsonObjectAgg
             | AggregateFunction::JsonbObjectAgg => Accumulator::JsonParts(None),
-            AggregateFunction::ArrayAgg | AggregateFunction::RangeAgg | AggregateFunction::RangeIntersectAgg => {
-                Accumulator::Collected {
-                    values: Vec::new(),
-                    bytes: 0,
-                }
-            }
+            AggregateFunction::ArrayAgg
+            | AggregateFunction::RangeAgg
+            | AggregateFunction::RangeIntersectAgg => Accumulator::Collected {
+                values: Vec::new(),
+                bytes: 0,
+            },
             AggregateFunction::BoolAnd | AggregateFunction::BoolOr | AggregateFunction::Every => {
                 Accumulator::Truth(None)
             }
@@ -1389,12 +1441,34 @@ impl Call {
                 .and_then(|(at, _)| inputs.into_iter().nth(at))
                 .map_or(Value::Null, |input| input.value));
         }
-        let fraction = match inputs.first().and_then(|input| input.extra.as_ref()) {
-            None | Some(Value::Null) => return Ok(Value::Null),
-            Some(value) => value
-                .as_float()
-                .ok_or_else(|| undefined_aggregate(self.function, &value.type_name()))?,
-        };
+        match inputs.first().and_then(|input| input.extra.as_ref()) {
+            None => Ok(Value::Null),
+            Some(Value::Array(fractions)) => {
+                let values = fractions
+                    .items
+                    .iter()
+                    .map(|fraction| self.percentile(&inputs, fraction))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                let input_type = self
+                    .argument_type
+                    .or_else(|| inputs.first().and_then(|input| input.value.sql_type()));
+                crate::arrays::from_rows(
+                    values,
+                    result_type(self.function, input_type).map(SqlType::without_modifier),
+                )
+            }
+            Some(fraction) => self.percentile(&inputs, fraction),
+        }
+    }
+
+    /// The value at `fraction` of the sorted `inputs`.
+    fn percentile(&self, inputs: &[OrderedInput], fraction: &Value) -> SqlResult<Value> {
+        if fraction.is_null() || inputs.is_empty() {
+            return Ok(Value::Null);
+        }
+        let fraction = fraction
+            .as_float()
+            .ok_or_else(|| undefined_aggregate(self.function, &fraction.type_name()))?;
         if !(0.0..=1.0).contains(&fraction) {
             return Err(SqlError::new(
                 SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
@@ -1406,9 +1480,8 @@ impl Call {
             let wanted = (fraction * count as f64).ceil() as usize;
             let at = wanted.saturating_sub(1).min(count - 1);
             return Ok(inputs
-                .into_iter()
-                .nth(at)
-                .map_or(Value::Null, |input| input.value));
+                .get(at)
+                .map_or(Value::Null, |input| input.value.clone()));
         }
         let place = fraction * (count - 1) as f64;
         let lower = place.floor() as usize;
@@ -1417,13 +1490,12 @@ impl Call {
         let (Some(low), Some(high)) = (value_at(lower), value_at(upper)) else {
             return Ok(Value::Null);
         };
-        if let (Value::Interval(_), Value::Interval(_)) = (low, high) {
+        if let (Value::Interval(low), Value::Interval(high)) = (low, high) {
             if lower == upper {
-                return Ok(low.clone());
+                return Ok(Value::Interval(*low));
             }
-            return Err(SqlError::not_supported(
-                "percentile_cont between two interval values is not supported yet",
-            ));
+            let part = high.checked_sub(*low)?.multiply(place - lower as f64)?;
+            return Ok(Value::Interval(low.checked_add(part)?));
         }
         let (Some(low), Some(high)) = (low.as_float(), high.as_float()) else {
             return Err(undefined_aggregate(self.function, &low.type_name()));
@@ -1638,11 +1710,9 @@ fn add_to_sum(sum: &mut Sum, value: &Value) -> SqlResult<()> {
             Sum::Money(total) => *total,
             _ => 0,
         };
-        *sum = Sum::Money(
-            total
-                .checked_add(cents)
-                .ok_or_else(|| SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "money out of range"))?,
-        );
+        *sum = Sum::Money(total.checked_add(cents).ok_or_else(|| {
+            SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "money out of range")
+        })?);
         return Ok(());
     }
     if let Value::Numeric(number) = value {
@@ -1743,9 +1813,15 @@ impl Call {
             }
             Accumulator::Collected { values, .. } if values.is_empty() => Value::Null,
             Accumulator::Collected { values, .. }
-                if matches!(self.function, AggregateFunction::RangeAgg | AggregateFunction::RangeIntersectAgg) =>
+                if matches!(
+                    self.function,
+                    AggregateFunction::RangeAgg | AggregateFunction::RangeIntersectAgg
+                ) =>
             {
-                crate::ranges::multiranges::aggregate(self.function == AggregateFunction::RangeIntersectAgg, values)?
+                crate::ranges::multiranges::aggregate(
+                    self.function == AggregateFunction::RangeIntersectAgg,
+                    values,
+                )?
             }
             Accumulator::Collected { values, .. } => {
                 crate::arrays::from_rows(values, self.argument_type.map(SqlType::without_modifier))?
@@ -2109,7 +2185,15 @@ impl Grouping {
             }
             if call.function == AggregateFunction::Native {
                 if let Some(argument) = argument {
-                    Self::step_native(call, argument, group, number, evaluator, memory, distinct_key)
+                    Self::step_native(
+                        call,
+                        argument,
+                        group,
+                        number,
+                        evaluator,
+                        memory,
+                        distinct_key,
+                    )
                     .map_err(|error| error.at_if_unplaced(call.position))?;
                 }
                 continue;

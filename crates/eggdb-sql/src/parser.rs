@@ -1,47 +1,37 @@
 mod asof;
 mod assigned_parts;
-mod returning;
-mod pg_objects;
-mod two_phase;
-mod vacuum;
-mod extended_statistics;
-mod match_recognize;
-mod foreign_tables;
-mod sqlserver_security;
-mod sqlserver_ddl_triggers;
-mod sqlserver_partitions;
-mod qualify;
-mod oracle_system_triggers;
+mod column_lists;
 mod constraints;
 mod copy;
 mod create_table_as;
 mod cursors;
-mod event_triggers;
-mod system_time;
-mod system_versioning;
 mod databases;
+mod event_triggers;
+mod extended_statistics;
+mod foreign_tables;
 mod generated;
 mod group_concat;
-pub(crate) mod mysql_match;
-mod sqlserver_fulltext;
 mod grouping_sets;
 mod hierarchy;
 mod indexes;
 mod join_groups;
 mod joined_dml;
 mod json_constructors;
-mod column_lists;
+mod match_recognize;
 mod merge;
 mod multitable_insert;
 mod mysql;
 mod mysql_dates;
 mod mysql_events;
 mod mysql_load;
-mod mysql_sequences;
+pub(crate) mod mysql_match;
 mod mysql_routines;
+mod mysql_sequences;
 mod oracle;
 mod oracle_outer_joins;
+mod oracle_system_triggers;
 mod partitions;
+mod pg_objects;
 mod plpgsql;
 mod plsql;
 mod plsql_goto;
@@ -49,31 +39,43 @@ mod plsql_primary;
 mod plsql_routines;
 mod plsql_triggers;
 mod postgresql;
-mod query;
 mod publications;
+mod qualify;
+mod query;
+mod returning;
 mod roles;
 mod routines;
 mod row_security;
 mod schemas;
 mod select_into;
 mod sql_json;
-mod sqlserver_xml;
-mod text_search;
-mod xml_table;
 mod sqlite;
 mod sqlserver;
 mod sqlserver_batch;
+mod sqlserver_ddl_triggers;
+mod sqlserver_fulltext;
 mod sqlserver_functions;
 mod sqlserver_logic;
+mod sqlserver_partitions;
 mod sqlserver_routines;
+mod sqlserver_security;
+mod sqlserver_xml;
+mod system_time;
+mod system_versioning;
+mod text_search;
 mod triggers;
+mod two_phase;
 mod types;
+mod vacuum;
 mod windows;
 mod xml;
+mod xml_table;
 
 pub(crate) use mysql_routines::mysql_program;
 pub use oracle::ORACLE_COMPATIBLE_VERSION;
-pub(crate) use oracle::{database_link_schema, dialect_table_name, is_reserved as is_oracle_reserved, oracle_table_name};
+pub(crate) use oracle::{
+    database_link_schema, dialect_table_name, is_reserved as is_oracle_reserved, oracle_table_name,
+};
 pub(crate) use plpgsql::plpgsql_program;
 pub(crate) use plsql::{plsql_package_program, plsql_program};
 pub(crate) use routines::with_routine_settings_changed;
@@ -82,8 +84,8 @@ pub(crate) use sqlserver::{
     is_reserved as is_sqlserver_reserved, kept_default as sqlserver_kept_default,
     not_supported as sqlserver_not_supported,
     parameter_declarations as sqlserver_parameter_declarations,
-    procedure_routine_name as sqlserver_procedure_routine_name,
-    sqlserver_function_call, starts_statement as sqlserver_starts_statement,
+    procedure_routine_name as sqlserver_procedure_routine_name, sqlserver_function_call,
+    starts_statement as sqlserver_starts_statement,
 };
 
 pub(crate) use schemas::Nesting;
@@ -91,10 +93,10 @@ pub use sqlite::SQLITE_COMPATIBLE_VERSION;
 pub(crate) use sqlite::is_schema_table;
 
 use crate::ast::{
-    AggregateFunction, BinaryOperator, ColumnDefinition, CreateTable, Delete, DerivedTable, DiscardTarget, Expr,
-    ExprKind, FromClause, IndexSpec, Insert, InsertSource, InsertValue, Join, JoinCondition,
-    JoinKind, JoinedTables, Literal, Name, OnDuplicate, Overriding, Query, Select, SelectItem, Statement,
-    TableReference, TruthTest, UnaryOperator, Update,
+    AggregateFunction, BinaryOperator, ColumnDefinition, CreateTable, Delete, DerivedTable,
+    DiscardTarget, Expr, ExprKind, FromClause, IndexSpec, Insert, InsertSource, InsertValue, Join,
+    JoinCondition, JoinKind, JoinedTables, Literal, Name, OnDuplicate, Overriding, Query, Select,
+    SelectItem, Statement, TableReference, TruthTest, UnaryOperator, Update,
 };
 use crate::ast::{CharacteristicsTarget, ConflictResolution, TransactionCharacteristics};
 use crate::dialect::Dialect;
@@ -407,6 +409,8 @@ const INTERNAL_FUNCTIONS: [&str; 47] = [
     crate::row_values::ROW_MEMBERSHIP,
     crate::triggers::RAISE_FUNCTION,
     crate::routines::ROUTINE_CALL,
+    crate::routines::SET_ROUTINE_CALL,
+    crate::set_returning::GIVEN_SET,
     crate::operator_classes::ORDER_BY_OPERATOR,
     crate::operator_classes::ORDER_LABEL,
     "regclass_cast",
@@ -1033,7 +1037,10 @@ impl<'t> Parser<'t> {
             }
             if crate::attached::is_attached(&name.text) {
                 return Ok(Name {
-                    text: crate::schemas::written_qualified(&name.text.to_ascii_lowercase(), &table.text),
+                    text: crate::schemas::written_qualified(
+                        &name.text.to_ascii_lowercase(),
+                        &table.text,
+                    ),
                     position: name.position,
                 });
             }
@@ -1127,7 +1134,11 @@ impl<'t> Parser<'t> {
             "refresh" if self.postgresql() && self.is_word_at(1, "materialized") => {
                 self.refresh_materialized_view()
             }
-            "import" if self.postgresql() && self.is_word_at(1, "foreign") && self.is_word_at(2, "schema") => {
+            "import"
+                if self.postgresql()
+                    && self.is_word_at(1, "foreign")
+                    && self.is_word_at(2, "schema") =>
+            {
                 self.import_foreign_schema()
             }
             "create" if self.at_event_trigger() => self.create_event_trigger(),
@@ -1135,16 +1146,28 @@ impl<'t> Parser<'t> {
             "alter" if self.at_event_trigger() => self.alter_event_trigger(),
             "create" if self.at_pg_object() => self.create_pg_object(),
             "drop" if self.postgresql() && self.is_word_at(1, "extension") => self.drop_extension(),
-            "alter" if self.postgresql() && self.is_word_at(1, "extension") => self.alter_extension(),
+            "alter" if self.postgresql() && self.is_word_at(1, "extension") => {
+                self.alter_extension()
+            }
             "drop" if self.at_pg_object() => self.drop_pg_object(),
             "security" if self.postgresql() && self.is_word_at(1, "label") => self.security_label(),
-            "alter" if self.postgresql() && self.is_word_at(1, "tablespace") => self.alter_tablespace(),
+            "alter" if self.postgresql() && self.is_word_at(1, "tablespace") => {
+                self.alter_tablespace()
+            }
             "alter" if self.postgresql() && self.is_word_at(1, "system") => self.alter_system(),
-            "alter" if self.postgresql() && self.is_word_at(1, "operator") && self.is_word_at(2, "family") => {
+            "alter"
+                if self.postgresql()
+                    && self.is_word_at(1, "operator")
+                    && self.is_word_at(2, "family") =>
+            {
                 self.alter_operator_family()
             }
-            "alter" if self.postgresql() && self.is_word_at(1, "collation") => self.alter_collation(),
-            "alter" if self.postgresql() && self.at_alter_foreign_data() => self.alter_foreign_data(),
+            "alter" if self.postgresql() && self.is_word_at(1, "collation") => {
+                self.alter_collation()
+            }
+            "alter" if self.postgresql() && self.at_alter_foreign_data() => {
+                self.alter_foreign_data()
+            }
             "create" => self.create(),
             "drop" => self.drop(),
             "merge" if self.postgresql() => self.postgresql_merge(),
@@ -1358,7 +1381,13 @@ impl<'t> Parser<'t> {
             return Ok(None);
         }
         let of_names = self.postgresql() && crate::settings::is_list_of_names(name);
-        let listed = |name: &str| if of_names { crate::pg_keywords::quote_ident(name) } else { name.to_owned() };
+        let listed = |name: &str| {
+            if of_names {
+                crate::pg_keywords::quote_ident(name)
+            } else {
+                name.to_owned()
+            }
+        };
         let mut parts = Vec::new();
         loop {
             let negative = self.take_operator("-");
@@ -1645,7 +1674,8 @@ impl<'t> Parser<'t> {
 
     pub(super) fn only_table_name(&mut self) -> SqlResult<(Name, bool)> {
         let parenthesized = self.peek_kind_at(1) == &TokenKind::LeftParen;
-        let only = (self.postgresql() || (self.oracle() && parenthesized)) && self.take_word("only");
+        let only =
+            (self.postgresql() || (self.oracle() && parenthesized)) && self.take_word("only");
         if only && self.take(&TokenKind::LeftParen) {
             let name = self.table_name()?;
             self.expect(&TokenKind::RightParen)?;
@@ -1942,7 +1972,11 @@ impl<'t> Parser<'t> {
         })
     }
 
-    pub(super) fn setting_value_now(&self, setting: &str, missing_ok: bool) -> SqlResult<Option<String>> {
+    pub(super) fn setting_value_now(
+        &self,
+        setting: &str,
+        missing_ok: bool,
+    ) -> SqlResult<Option<String>> {
         let wanted = Settings::name_of(setting);
         if let Some(change) = self
             .setting_changes
@@ -2003,7 +2037,9 @@ impl<'t> Parser<'t> {
         }
         if known == "pg_client_encoding" {
             self.expect(&TokenKind::RightParen)?;
-            let value = self.setting_value_now("client_encoding", false)?.unwrap_or_default();
+            let value = self
+                .setting_value_now("client_encoding", false)?
+                .unwrap_or_default();
             return Ok(Some(Expr {
                 kind: ExprKind::SessionValue {
                     name: "pg_client_encoding",
@@ -2191,8 +2227,7 @@ impl<'t> Parser<'t> {
         if self.postgresql() && self.is_word("domain") {
             return self.create_domain();
         }
-        let unlogged =
-            self.postgresql() && self.is_word("unlogged") && self.is_word_at(1, "table");
+        let unlogged = self.postgresql() && self.is_word("unlogged") && self.is_word_at(1, "table");
         if unlogged {
             self.at += 1;
         }
@@ -2286,8 +2321,8 @@ impl<'t> Parser<'t> {
         let mut indexes = Vec::new();
         let mut constraints = Vec::new();
         let mut integer_columns = Vec::new();
-        let no_columns = !has_list
-            || (self.postgresql() && matches!(self.peek_kind(), TokenKind::RightParen));
+        let no_columns =
+            !has_list || (self.postgresql() && matches!(self.peek_kind(), TokenKind::RightParen));
         while !no_columns {
             if self.is_word("primary") || self.is_word("constraint") {
                 let position = self.position();
@@ -2539,7 +2574,10 @@ impl<'t> Parser<'t> {
     }
 
     pub(super) fn nulls_distinctness(&mut self) -> SqlResult<bool> {
-        if !self.postgresql() || !self.is_word("nulls") || !(self.is_word_at(1, "not") || self.is_word_at(1, "distinct")) {
+        if !self.postgresql()
+            || !self.is_word("nulls")
+            || !(self.is_word_at(1, "not") || self.is_word_at(1, "distinct"))
+        {
             return Ok(false);
         }
         self.at += 1;
@@ -2646,7 +2684,11 @@ impl<'t> Parser<'t> {
                 None => self.sql_type()?,
             },
         };
-        let implicit_check = if serial.is_none() && !untyped { self.mysql_column_check.take() } else { None };
+        let implicit_check = if serial.is_none() && !untyped {
+            self.mysql_column_check.take()
+        } else {
+            None
+        };
         let vector_dimensions = self.vector_dimensions.take();
         let bit_length = self.bit_length.take();
         let geometry_typmod = self.geometry_typmod.take();
@@ -2676,12 +2718,17 @@ impl<'t> Parser<'t> {
         if let Some(dimensions) = vector_dimensions {
             column
                 .constraints
-                .push(crate::vector_type::dimensions_check(&column.name, dimensions));
+                .push(crate::vector_type::dimensions_check(
+                    &column.name,
+                    dimensions,
+                ));
         }
         if let Some(length) = bit_length
             && crate::bit_strings::is_bit_type(column.sql_type)
         {
-            column.constraints.push(crate::bit_strings::length_check(&column.name, length));
+            column
+                .constraints
+                .push(crate::bit_strings::length_check(&column.name, length));
         }
         if let Some((subtype, srid)) = geometry_typmod
             && let Some(check) = crate::geometry_type::typmod_check(&column.name, &subtype, srid)?
@@ -2733,9 +2780,13 @@ impl<'t> Parser<'t> {
                 self.oracle_enabled_constraint()?;
             } else if self.take_word("not") {
                 self.expect_word("null")?;
-                let states = self.oracle().then(|| self.oracle_constraint_state_list()).transpose()?;
+                let states = self
+                    .oracle()
+                    .then(|| self.oracle_constraint_state_list())
+                    .transpose()?;
                 column.not_null = states.is_none_or(|states| states.enabled);
-                let no_inherit = self.postgresql() && self.is_word("no") && self.is_word_at(1, "inherit");
+                let no_inherit =
+                    self.postgresql() && self.is_word("no") && self.is_word_at(1, "inherit");
                 if no_inherit {
                     self.at += 2;
                 }
@@ -2785,8 +2836,8 @@ impl<'t> Parser<'t> {
                 } else {
                     (written.to_owned(), Dialect::PostgreSql)
                 };
-                let (expr, source, dialect) =
-                    crate::foreign_expressions::unwrapped(&expr)?.unwrap_or((expr, source, dialect));
+                let (expr, source, dialect) = crate::foreign_expressions::unwrapped(&expr)?
+                    .unwrap_or((expr, source, dialect));
                 column.default = Some((expr, source));
                 column.default_dialect = dialect;
             } else if self.oracle() && self.is_word("generated") {
@@ -3256,8 +3307,12 @@ impl<'t> Parser<'t> {
             "refcursor" if self.postgresql() => {
                 SqlType::Catalog(crate::pg_catalog::CatalogType::RefCursor)
             }
-            "jsonpath" if self.postgresql() => SqlType::Defined(crate::types::DefinedType::JSONPATH),
-            "tsvector" if self.postgresql() => SqlType::Defined(crate::types::DefinedType::TSVECTOR),
+            "jsonpath" if self.postgresql() => {
+                SqlType::Defined(crate::types::DefinedType::JSONPATH)
+            }
+            "tsvector" if self.postgresql() => {
+                SqlType::Defined(crate::types::DefinedType::TSVECTOR)
+            }
             "tsquery" if self.postgresql() => SqlType::Defined(crate::types::DefinedType::TSQUERY),
             "varchar" => SqlType::Varchar(self.varchar_length(token.start)?),
             "character" | "char" if self.is_word("varying") => {
@@ -3321,15 +3376,24 @@ impl<'t> Parser<'t> {
             "bit" if self.postgresql() => {
                 let varying = self.take_word("varying");
                 let length = self.varchar_length(token.start)?;
-                self.bit_length = if varying { length } else { Some(length.unwrap_or(1)) };
+                self.bit_length = if varying {
+                    length
+                } else {
+                    Some(length.unwrap_or(1))
+                };
                 SqlType::Defined(if varying {
                     crate::types::DefinedType::VARBIT
                 } else {
                     crate::types::DefinedType::BIT
                 })
             }
-            "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle" if self.postgresql() => {
-                SqlType::Defined(crate::types::DefinedType::builtin_base_named(word).ok_or_else(|| self.unexpected())?)
+            "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle"
+                if self.postgresql() =>
+            {
+                SqlType::Defined(
+                    crate::types::DefinedType::builtin_base_named(word)
+                        .ok_or_else(|| self.unexpected())?,
+                )
             }
             "varbit" if self.postgresql() => {
                 self.bit_length = self.varchar_length(token.start)?;
@@ -3337,7 +3401,9 @@ impl<'t> Parser<'t> {
             }
             "cidr" if self.postgresql() => SqlType::Defined(crate::types::DefinedType::CIDR),
             "macaddr" if self.postgresql() => SqlType::Defined(crate::types::DefinedType::MACADDR),
-            "macaddr8" if self.postgresql() => SqlType::Defined(crate::types::DefinedType::MACADDR8),
+            "macaddr8" if self.postgresql() => {
+                SqlType::Defined(crate::types::DefinedType::MACADDR8)
+            }
             "money" | "inet" | "cidr" | "xml" | "bit" | "point" => {
                 return Err(
                     SqlError::not_supported(format!("type {word} is not supported yet"))
@@ -3514,7 +3580,11 @@ impl<'t> Parser<'t> {
                 self.take_word("restrict");
             }
             return Ok(Statement::MaterializedView(
-                crate::ast::MaterializedViewCommand::Drop { names, if_exists, cascade },
+                crate::ast::MaterializedViewCommand::Drop {
+                    names,
+                    if_exists,
+                    cascade,
+                },
             ));
         }
         if (self.postgresql() || self.mysql()) && self.is_word("sequence") {
@@ -3575,7 +3645,8 @@ impl<'t> Parser<'t> {
                 None if matches!(
                     reference.generated.as_deref(),
                     Some(crate::ast::GeneratedTable::Values(_))
-                ) => {
+                ) =>
+                {
                     self.count_query()?;
                     let mut lateral = self.with_column_names(reference, Vec::new());
                     if let Some(derived) = &mut lateral.derived {
@@ -3596,8 +3667,14 @@ impl<'t> Parser<'t> {
         if self.at_xml_table() {
             return self.xml_table();
         }
-        if self.postgresql() && self.is_word("ts_stat") && self.peek_kind_at(1) == &TokenKind::LeftParen {
+        if self.postgresql()
+            && self.is_word("ts_stat")
+            && self.peek_kind_at(1) == &TokenKind::LeftParen
+        {
             return self.ts_stat();
+        }
+        if self.postgresql() && self.at_rows_from() {
+            return self.rows_from();
         }
         if self.postgresql() && self.at_table_function() {
             return self.table_function();
@@ -3667,28 +3744,33 @@ impl<'t> Parser<'t> {
         }
         let name_start = self.peek().start;
         let (name, only) = self.only_table_name()?;
-        let name = if self.oracle() { self.database_link_table(name)? } else { name };
+        let name = if self.oracle() {
+            self.database_link_table(name)?
+        } else {
+            name
+        };
         let name_text = self.slice(name_start, self.previous_end());
         let partition_selection = self.partition_selection()?;
         let system_time = self.system_time_clause()?;
         if self.at_match_recognize() {
             return self.match_recognize(&name_text);
         }
-        let alias = if !self.is_word("tablesample") && (self.take_word("as") || self.at_bare_alias()) {
-            Some(self.name()?.text)
-        } else {
-            None
-        };
-        let column_names = if takes_column_names
-            && alias.is_some()
-            && self.peek_kind() == &TokenKind::LeftParen
-        {
-            self.name_list()?
-        } else {
-            Vec::new()
-        };
+        let alias =
+            if !self.is_word("tablesample") && (self.take_word("as") || self.at_bare_alias()) {
+                Some(self.name()?.text)
+            } else {
+                None
+            };
+        let column_names =
+            if takes_column_names && alias.is_some() && self.peek_kind() == &TokenKind::LeftParen {
+                self.name_list()?
+            } else {
+                Vec::new()
+            };
         if self.is_word("tablesample") && !self.sqlite() {
-            let sampled_alias = alias.clone().unwrap_or_else(|| crate::schemas::base_name(&name.text).to_owned());
+            let sampled_alias = alias
+                .clone()
+                .unwrap_or_else(|| crate::schemas::base_name(&name.text).to_owned());
             let mut sampled = self.table_sample(&name_text, &sampled_alias)?;
             if let Some(derived) = &mut sampled.derived
                 && !column_names.is_empty()
@@ -3711,7 +3793,11 @@ impl<'t> Parser<'t> {
         Ok(self.with_column_names(reference, column_names))
     }
 
-    fn with_column_names(&self, mut table: TableReference, column_names: Vec<Name>) -> TableReference {
+    fn with_column_names(
+        &self,
+        mut table: TableReference,
+        column_names: Vec<Name>,
+    ) -> TableReference {
         let position = table.name.position;
         let alias = table.alias.take();
         let name = Name {
@@ -3739,14 +3825,17 @@ impl<'t> Parser<'t> {
     fn table_sample(&mut self, table: &str, alias: &str) -> SqlResult<TableReference> {
         self.at += 1;
         let by_postgresql = matches!(self.dialect, Dialect::PostgreSql);
-        let method = if self.take_word("bernoulli") || self.take_word("system") || self.sqlserver() {
+        let method = if self.take_word("bernoulli") || self.take_word("system") || self.sqlserver()
+        {
             SampleMethod::Percent
         } else if by_postgresql && self.take_word("system_rows") {
             SampleMethod::Rows
         } else if by_postgresql && self.take_word("system_time") {
             SampleMethod::Time
         } else {
-            return Err(self.not_supported("TABLESAMPLE methods other than BERNOULLI, SYSTEM, SYSTEM_ROWS and SYSTEM_TIME"));
+            return Err(self.not_supported(
+                "TABLESAMPLE methods other than BERNOULLI, SYSTEM, SYSTEM_ROWS and SYSTEM_TIME",
+            ));
         };
         self.expect(&TokenKind::LeftParen)?;
         let start = self.peek().start;
@@ -3903,7 +3992,7 @@ impl<'t> Parser<'t> {
                     break;
                 }
             }
-            InsertSource::Values(rows)
+            self.inserted_rows(rows)
         } else if self.is_word("select")
             || self.is_word("with")
             || self.at_table_query_at(0)
@@ -3977,7 +4066,10 @@ impl<'t> Parser<'t> {
             if self.peek_kind() == &TokenKind::LeftParen {
                 for (column, value) in self.column_list_assignment()? {
                     assignments.push((column.clone(), value));
-                    written.push(joined_dml::WrittenColumn { table: None, column });
+                    written.push(joined_dml::WrittenColumn {
+                        table: None,
+                        column,
+                    });
                 }
                 if self.take(&TokenKind::Comma) {
                     continue;
@@ -4023,7 +4115,9 @@ impl<'t> Parser<'t> {
                 clause.into,
             ),
             None => {
-                let others = from.as_ref().map(|joined| returning::labels_in(&joined.tables));
+                let others = from
+                    .as_ref()
+                    .map(|joined| returning::labels_in(&joined.tables));
                 (self.returning(&table, others.unwrap_or_default())?, None)
             }
         };
@@ -4086,7 +4180,9 @@ impl<'t> Parser<'t> {
                 clause.into,
             ),
             None => {
-                let others = using.as_ref().map(|joined| returning::labels_in(&joined.tables));
+                let others = using
+                    .as_ref()
+                    .map(|joined| returning::labels_in(&joined.tables));
                 (self.returning(&table, others.unwrap_or_default())?, None)
             }
         };
@@ -4343,7 +4439,8 @@ impl<'t> Parser<'t> {
             if self.at_asof_join() {
                 self.check_joined_table_count(joins.len() + 1)?;
                 let left_label =
-                    joined_dml::label_of(joins.last().map_or(&first, |join| &join.table)).to_owned();
+                    joined_dml::label_of(joins.last().map_or(&first, |join| &join.table))
+                        .to_owned();
                 let join = self.asof_join(&left_label)?;
                 joins.push(join);
                 continue;
@@ -4412,7 +4509,10 @@ impl<'t> Parser<'t> {
                 }
             }
         }
-        Ok(crate::join_groups::with_separate_items(FromClause { first, joins }))
+        Ok(crate::join_groups::with_separate_items(FromClause {
+            first,
+            joins,
+        }))
     }
 
     fn is_clause_end(&self) -> bool {
@@ -4806,28 +4906,32 @@ impl<'t> Parser<'t> {
             let symbol = (*symbol).to_owned();
             self.at += 1;
             let operand = self.expression_above(Level::Additive)?;
-            return Ok(crate::operator_functions::prefix(&symbol, operand, position));
+            return Ok(crate::operator_functions::prefix(
+                &symbol, operand, position,
+            ));
         }
         if self.postgresql()
             && let Some((schema, symbol)) = self.explicit_prefix_operator()
         {
             let operand = self.expression_above(Level::Additive)?;
-            return Ok(match schema.is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA) {
-                true => crate::operator_functions::prefix(&symbol, operand, position),
-                false => Expr {
-                    kind: ExprKind::Function {
-                        name: crate::pg_objects::USER_PREFIX_OPERATOR.to_owned(),
-                        arguments: vec![
-                            Expr {
-                                kind: ExprKind::Literal(Literal::String(symbol)),
-                                position,
-                            },
-                            operand,
-                        ],
+            return Ok(
+                match schema.is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA) {
+                    true => crate::operator_functions::prefix(&symbol, operand, position),
+                    false => Expr {
+                        kind: ExprKind::Function {
+                            name: crate::pg_objects::USER_PREFIX_OPERATOR.to_owned(),
+                            arguments: vec![
+                                Expr {
+                                    kind: ExprKind::Literal(Literal::String(symbol)),
+                                    position,
+                                },
+                                operand,
+                            ],
+                        },
+                        position,
                     },
-                    position,
                 },
-            });
+            );
         }
         let operator = if self.take_operator("-") {
             UnaryOperator::Minus
@@ -4969,7 +5073,9 @@ impl<'t> Parser<'t> {
                     return Ok(Self::binary(left, operator, right));
                 }
                 if self.mysql()
-                    && let Some(operator @ (BinaryOperator::JsonField | BinaryOperator::JsonFieldText)) = self.json_operator()
+                    && let Some(
+                        operator @ (BinaryOperator::JsonField | BinaryOperator::JsonFieldText),
+                    ) = self.json_operator()
                 {
                     self.at += 1;
                     let right = self.expression_above(Level::Additive)?;
@@ -5181,7 +5287,9 @@ impl<'t> Parser<'t> {
 
     fn compared_with_null(&self, left: &Expr, right: &Expr) -> Option<Expr> {
         let settings = self.settings?;
-        settings.replaced_value("transform_null_equals").filter(|value| *value == "on")?;
+        settings
+            .replaced_value("transform_null_equals")
+            .filter(|value| *value == "on")?;
         let is_null = |side: &Expr| matches!(side.kind, ExprKind::Literal(Literal::Null));
         let tested = match (is_null(left), is_null(right)) {
             (_, true) => left,
@@ -5677,9 +5785,10 @@ impl<'t> Parser<'t> {
                             .at(position),
                     )
                 }
-                "inet" | "cidr" | "macaddr" | "macaddr8" | "money" | "varbit" | "point" | "line" | "lseg" | "box"
-                | "path" | "polygon" | "circle"
-                    if self.postgresql() && matches!(self.peek_kind_at(1), TokenKind::String(_)) =>
+                "inet" | "cidr" | "macaddr" | "macaddr8" | "money" | "varbit" | "point"
+                | "line" | "lseg" | "box" | "path" | "polygon" | "circle"
+                    if self.postgresql()
+                        && matches!(self.peek_kind_at(1), TokenKind::String(_)) =>
                 {
                     let sql_type = self.sql_type()?;
                     self.bit_length = None;
@@ -5838,7 +5947,12 @@ impl<'t> Parser<'t> {
                 }
                 self.expect(&TokenKind::RightParen)?;
             }
-            return crate::sqlserver_spatial::static_call(&first.text, &method.text, arguments, method.position);
+            return crate::sqlserver_spatial::static_call(
+                &first.text,
+                &method.text,
+                arguments,
+                method.position,
+            );
         }
         if self.sqlserver()
             && first.text.eq_ignore_ascii_case("hierarchyid")
@@ -5910,7 +6024,10 @@ impl<'t> Parser<'t> {
             if self.sqlserver()
                 && self.peek_kind() != &TokenKind::LeftParen
                 && self.peek_kind() != &TokenKind::Dot
-                && matches!(column.text.to_ascii_lowercase().as_str(), "stx" | "sty" | "stsrid")
+                && matches!(
+                    column.text.to_ascii_lowercase().as_str(),
+                    "stx" | "sty" | "stsrid"
+                )
                 && let Some(function) = crate::sqlserver_spatial::property_function(&column.text)
             {
                 let target = Expr {
@@ -6299,7 +6416,10 @@ impl<'t> Parser<'t> {
         if (self.postgresql() || self.oracle())
             && let Some(function) = AggregateFunction::bivariate_named(&name.text)
             && (self.oracle()
-                || !matches!(function, AggregateFunction::CorrS | AggregateFunction::CorrK))
+                || !matches!(
+                    function,
+                    AggregateFunction::CorrS | AggregateFunction::CorrK
+                ))
         {
             return self.bivariate_aggregate(&name, function);
         }
@@ -6406,7 +6526,12 @@ impl<'t> Parser<'t> {
             && self.peek_kind() == &TokenKind::LeftParen
         {
             let renamed = Name {
-                text: if name.text == "json_arrayagg" { "jsonb_agg" } else { "jsonb_object_agg" }.to_owned(),
+                text: if name.text == "json_arrayagg" {
+                    "jsonb_agg"
+                } else {
+                    "jsonb_object_agg"
+                }
+                .to_owned(),
                 position: name.position,
             };
             if let Some(expr) = self.postgresql_function(&renamed)? {
@@ -6419,9 +6544,7 @@ impl<'t> Parser<'t> {
         {
             return Ok(expr);
         }
-        if self.postgresql()
-            && name.text == "st_asmvt"
-            && self.peek_kind() == &TokenKind::LeftParen
+        if self.postgresql() && name.text == "st_asmvt" && self.peek_kind() == &TokenKind::LeftParen
         {
             return self.st_as_mvt(name);
         }
@@ -6902,7 +7025,9 @@ impl<'t> Parser<'t> {
             position,
         };
         Ok(match bit_length {
-            Some(length) if crate::bit_strings::is_bit_type(sql_type) => crate::bit_strings::fitted_cast(cast, length),
+            Some(length) if crate::bit_strings::is_bit_type(sql_type) => {
+                crate::bit_strings::fitted_cast(cast, length)
+            }
             _ => cast,
         })
     }
@@ -7123,7 +7248,10 @@ fn placed_arguments(
         let Some(at) = parameters.iter().position(|known| *known == parameter.text) else {
             return Err(SqlError::new(
                 SqlState::UNDEFINED_FUNCTION,
-                format!("function {}() has no argument named \"{}\"", function.text, parameter.text),
+                format!(
+                    "function {}() has no argument named \"{}\"",
+                    function.text, parameter.text
+                ),
             )
             .at(parameter.position));
         };

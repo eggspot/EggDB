@@ -429,7 +429,9 @@ impl<'t> Parser<'t> {
             return Err(self.not_supported("SYS_CONTEXT with arguments other than text constants"));
         };
         if !namespace.trim().eq_ignore_ascii_case("userenv") {
-            let value = crate::plsql::with_session(|session| session.context_value(&namespace, &parameter)).flatten();
+            let value =
+                crate::plsql::with_session(|session| session.context_value(&namespace, &parameter))
+                    .flatten();
             return Ok(match value {
                 Some(value) => Expr {
                     kind: ExprKind::SessionValue {
@@ -494,7 +496,9 @@ impl<'t> Parser<'t> {
                 self.expect_word("using")?;
                 let package = self.table_name()?.text;
                 if self.is_word("initialized") || self.is_word("accessed") {
-                    return Err(self.not_supported("contexts initialized externally or globally, or accessed globally"));
+                    return Err(self.not_supported(
+                        "contexts initialized externally or globally, or accessed globally",
+                    ));
                 }
                 Statement::OracleContext(crate::ast::OracleContextCommand::Create {
                     namespace,
@@ -513,7 +517,8 @@ impl<'t> Parser<'t> {
                     || (self.is_word_at(1, "or")
                         && self.is_word_at(2, "replace")
                         && (self.is_word_at(3, "synonym")
-                            || (self.is_word_at(3, "public") && self.is_word_at(4, "synonym")))) =>
+                            || (self.is_word_at(3, "public")
+                                && self.is_word_at(4, "synonym")))) =>
             {
                 self.at += 1;
                 let replace = self.is_word("or");
@@ -1575,7 +1580,9 @@ impl<'t> Parser<'t> {
             position,
         };
         match crate::row_security::dynamic_predicate(schema, object, policy) {
-            crate::row_security::DynamicPredicate::Predicate(predicate) => self.oracle_predicate_expression(&predicate),
+            crate::row_security::DynamicPredicate::Predicate(predicate) => {
+                self.oracle_predicate_expression(&predicate)
+            }
             crate::row_security::DynamicPredicate::Unrestricted => Ok(constant(true)),
             crate::row_security::DynamicPredicate::Unknown => Ok(constant(false)),
         }
@@ -1620,7 +1627,9 @@ impl<'t> Parser<'t> {
             self.expect_word("as")?;
             let sql_type = self.cast_type()?;
             if self.peek_kind() == &TokenKind::Comma {
-                return Err(SqlError::not_supported("VALIDATE_CONVERSION with a format model").at(position));
+                return Err(
+                    SqlError::not_supported("VALIDATE_CONVERSION with a format model").at(position),
+                );
             }
             self.expect(&TokenKind::RightParen)?;
             return Ok(Some(crate::oracle_functions::type_carrying_call(
@@ -2113,9 +2122,7 @@ impl Parser<'_> {
                 states.validated = true;
             } else if self.take_word("novalidate") {
                 states.validated = false;
-            } else if self.take_word("rely")
-                || self.take_word("norely")
-            {
+            } else if self.take_word("rely") || self.take_word("norely") {
             } else if self.is_word("using") && self.is_word_at(1, "index") {
                 self.at += 2;
                 if let Some(index) = self.oracle_using_index()? {
@@ -2220,6 +2227,7 @@ impl Parser<'_> {
                     ordinality: false,
                     column_names: Vec::new(),
                     column_types: Vec::new(),
+                    together: Vec::new(),
                     position,
                 }))),
                 only: false,
@@ -2263,6 +2271,7 @@ impl Parser<'_> {
                 ordinality: false,
                 column_names: Vec::new(),
                 column_types: Vec::new(),
+                together: Vec::new(),
                 position,
             }))),
             only: false,
@@ -2336,7 +2345,10 @@ const DATABASE_LINK_SCHEMA_PREFIX: &str = "eggdb_dblink_";
 
 /// The local schema a database link's remote tables are imported into.
 pub(crate) fn database_link_schema(link: &str) -> String {
-    format!("{DATABASE_LINK_SCHEMA_PREFIX}{}", link.to_ascii_lowercase().replace('.', "_"))
+    format!(
+        "{DATABASE_LINK_SCHEMA_PREFIX}{}",
+        link.to_ascii_lowercase().replace('.', "_")
+    )
 }
 
 /// The source URL a database link's `USING` string names; Oracle connect strings are refused,
@@ -2359,7 +2371,11 @@ pub(crate) fn database_link_source(using: &str, user: Option<&str>) -> SqlResult
     }
     let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
     if authority.contains('@') {
-        if authority.split('@').next().is_some_and(|account| account.contains(':')) {
+        if authority
+            .split('@')
+            .next()
+            .is_some_and(|account| account.contains(':'))
+        {
             return Err(SqlError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 "keep the password out of the link's URL: the eggdb program reads it from EGGDB_FOREIGN_PASSFILE",
@@ -2400,11 +2416,13 @@ impl Parser<'_> {
         }
         name.text = name.text.to_ascii_lowercase();
         if !creating {
-            return Ok(Statement::ForeignData(Box::new(crate::foreign_tables::ForeignDataCommand::DropServer {
-                names: vec![name],
-                if_exists: false,
-                cascade: true,
-            })));
+            return Ok(Statement::ForeignData(Box::new(
+                crate::foreign_tables::ForeignDataCommand::DropServer {
+                    names: vec![name],
+                    if_exists: false,
+                    cascade: true,
+                },
+            )));
         }
         let mut user = None;
         if self.take_word("connect") {
@@ -2422,12 +2440,14 @@ impl Parser<'_> {
         };
         let source = database_link_source(using, user.as_deref())?;
         self.at += 1;
-        Ok(Statement::ForeignData(Box::new(crate::foreign_tables::ForeignDataCommand::CreateServer {
-            name,
-            wrapper: "oracle_dblink".to_owned(),
-            options: vec![("source".to_owned(), source)],
-            if_not_exists: false,
-        })))
+        Ok(Statement::ForeignData(Box::new(
+            crate::foreign_tables::ForeignDataCommand::CreateServer {
+                name,
+                wrapper: "oracle_dblink".to_owned(),
+                options: vec![("source".to_owned(), source)],
+                if_not_exists: false,
+            },
+        )))
     }
 
     pub(super) fn database_link_table(&mut self, table: Name) -> SqlResult<Name> {
@@ -2440,7 +2460,10 @@ impl Parser<'_> {
         let schema = database_link_schema(link);
         self.at += 1;
         Ok(Name {
-            text: crate::schemas::written_qualified(&schema, crate::schemas::base_name(&table.text)),
+            text: crate::schemas::written_qualified(
+                &schema,
+                crate::schemas::base_name(&table.text),
+            ),
             position: table.position,
         })
     }

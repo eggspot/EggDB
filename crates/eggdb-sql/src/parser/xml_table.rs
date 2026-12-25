@@ -100,9 +100,16 @@ impl Parser<'_> {
         let mut arguments = vec![
             document,
             literal(Literal::String(row_path), position),
-            literal(Literal::String(plan.join(crate::xml_path::PLAN_SEPARATOR)), position),
+            literal(
+                Literal::String(plan.join(crate::xml_path::PLAN_SEPARATOR)),
+                position,
+            ),
         ];
-        arguments.extend(types.into_iter().map(|sql_type| typed_null(sql_type, position)));
+        arguments.extend(
+            types
+                .into_iter()
+                .map(|sql_type| typed_null(sql_type, position)),
+        );
         arguments.extend(defaults);
         Ok(TableReference {
             name: Name {
@@ -117,6 +124,7 @@ impl Parser<'_> {
                 ordinality: false,
                 column_names: names,
                 column_types: Vec::new(),
+                together: Vec::new(),
                 position,
             }))),
             only: false,

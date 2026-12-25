@@ -836,20 +836,48 @@ fn repeated_output_names_follow_each_dialect() {
 }
 
 #[test]
-fn aggregates_over_only_outer_columns_are_refused_in_every_dialect() {
+fn aggregates_over_only_outer_columns_belong_to_the_outer_query_in_every_dialect() {
     let store = MemoryStore::default();
     let mut session = Session::new(&store);
     last(
         &mut session,
         "CREATE TABLE t (a integer, b integer); INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL); CREATE TABLE u (c integer); INSERT INTO u VALUES (1)",
     );
+    for (sql, expected) in [
+        ("SELECT (SELECT sum(t.b)) AS s FROM t", "s\n30\nSELECT 1"),
+        (
+            "SELECT (SELECT max(t.b) FROM u) AS m FROM t",
+            "m\n20\nSELECT 1",
+        ),
+        (
+            "SELECT a % 2 AS odd, (SELECT sum(t.b) + max(c) FROM u) AS s FROM t GROUP BY a % 2 ORDER BY 1",
+            "odd|s\n0|21\n1|11\nSELECT 2",
+        ),
+        (
+            "SELECT (SELECT (SELECT sum(t.b)) FROM u) AS s FROM t",
+            "s\n30\nSELECT 1",
+        ),
+        (
+            "SELECT (SELECT c FROM u WHERE c < sum(t.b)) AS c FROM t",
+            "c\n1\nSELECT 1",
+        ),
+        (
+            "SELECT a % 2 AS odd FROM t GROUP BY a % 2 HAVING (SELECT count(t.b) FROM u) > 0 ORDER BY 1",
+            "odd\n0\n1\nSELECT 2",
+        ),
+        (
+            "SELECT (SELECT x.s FROM (SELECT 1 AS s) x WHERE x.s < sum(t.b) ORDER BY sum(t.b) LIMIT 1) AS s FROM t",
+            "s\n1\nSELECT 1",
+        ),
+    ] {
+        assert_eq!(last(&mut session, sql), expected, "{sql}");
+    }
     for sql in [
-        "SELECT (SELECT sum(t.b)) FROM t",
-        "SELECT (SELECT max(t.b) FROM u) FROM t",
         "SELECT a FROM t WHERE b = (SELECT max(t.b) FROM u)",
         "SELECT a, (SELECT count(t.b) FROM u) FROM t",
+        "SELECT * FROM t, LATERAL (SELECT sum(t.b)) s",
     ] {
-        assert_eq!(code(&mut session, sql), "0A000", "{sql}");
+        assert_eq!(code(&mut session, sql), "42803", "{sql}");
     }
     assert_eq!(
         last(
@@ -865,27 +893,9 @@ fn aggregates_over_only_outer_columns_are_refused_in_every_dialect() {
         ),
         "a\n1\nSELECT 1"
     );
-    for (dialect, sql, expected) in [
-        (
-            Dialect::MySql,
-            "SELECT (SELECT SUM(t.b) FROM u) FROM t",
-            "42000 1235",
-        ),
-        (
-            Dialect::Sqlite,
-            "SELECT (SELECT sum(t.b) FROM u) FROM t",
-            "0A000",
-        ),
-        (
-            Dialect::Oracle,
-            "SELECT (SELECT SUM(t.b) FROM u) FROM t",
-            "0A000 3001",
-        ),
-    ] {
+    for dialect in [Dialect::MySql, Dialect::Sqlite, Dialect::Oracle] {
         let mut other = Session::with_dialect(&store, dialect);
-        assert!(
-            code(&mut other, sql).starts_with(expected),
-            "{dialect:?}: {sql}"
-        );
+        let output = last(&mut other, "SELECT (SELECT SUM(t.b) FROM u) AS s FROM t");
+        assert_eq!(output.lines().nth(1), Some("30"), "{dialect:?}");
     }
 }

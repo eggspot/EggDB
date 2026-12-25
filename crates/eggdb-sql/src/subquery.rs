@@ -6,7 +6,9 @@ use crate::ast::{
 use crate::dialect::Dialect;
 use crate::encoding::{TableDefinition, encode_row};
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::eval::{Evaluator, MergedNames, Scope, Source, Sources, and, children, children_mut, compare_truth, or};
+use crate::eval::{
+    Evaluator, MergedNames, Scope, Source, Sources, and, children, children_mut, compare_truth, or,
+};
 use crate::execute::{self, TableCache};
 use crate::hash_index::SeededIntegerHash;
 use crate::join;
@@ -309,6 +311,20 @@ fn more_than_one_row() -> SqlError {
 }
 
 pub(crate) fn evaluate(evaluator: &Evaluator<'_>, subquery: &Subquery) -> SqlResult<Value> {
+    let is_grouped = matches!(
+        &subquery.state,
+        SubqueryState::Correlated {
+            grouped: Some(_),
+            ..
+        }
+    );
+    if !is_grouped && let Some(aggregate) = subquery.outer_aggregates.first() {
+        return Err(SqlError::new(
+            SqlState::GROUPING_ERROR,
+            "aggregate functions are not allowed in this part of the query around a subquery",
+        )
+        .at(aggregate.position));
+    }
     let rows = match &subquery.state {
         SubqueryState::Rows(rows) => Arc::clone(rows),
         SubqueryState::Correlated {
@@ -447,6 +463,9 @@ struct Outer<'a> {
     next: Option<&'a Outer<'a>>,
     row: Option<&'a [Value]>,
     read: &'a RefCell<Vec<usize>>,
+    /// The aggregates subqueries name that belong to this query. The value of the `n`-th comes
+    /// after the query's columns in the row a subquery sees.
+    aggregates: &'a RefCell<Vec<Expr>>,
 }
 
 impl Outer<'_> {
@@ -487,10 +506,12 @@ struct KeptScope {
     tables: Vec<(String, TableDefinition, usize)>,
     merged: Vec<usize>,
     merged_names: Vec<(String, Vec<usize>)>,
+    aggregates: Vec<Expr>,
 }
 
 impl KeptScope {
-    fn of(scope: Scope<'_>) -> Self {
+    fn of(level: &Outer<'_>) -> Self {
+        let scope = level.scope;
         let (merged, merged_names) = match scope {
             Scope::Many(sources) => (
                 sources.merged.clone(),
@@ -510,6 +531,7 @@ impl KeptScope {
                 .collect(),
             merged,
             merged_names,
+            aggregates: level.aggregates.borrow().clone(),
         }
     }
 
@@ -555,11 +577,7 @@ impl Surrounding {
             at = scope.parent;
         }
         Self {
-            scopes: outer
-                .levels()
-                .into_iter()
-                .map(|level| KeptScope::of(level.scope))
-                .collect(),
+            scopes: outer.levels().into_iter().map(KeptScope::of).collect(),
             ctes: names,
         }
     }
@@ -567,27 +585,29 @@ impl Surrounding {
 
 type KnownRun<'r> = dyn FnMut(Option<&Outer<'_>>) -> SqlResult<QueryResult> + 'r;
 
+struct KnownLevel<'k> {
+    sources: Sources<'k>,
+    row: &'k [Value],
+    aggregates: RefCell<Vec<Expr>>,
+}
+
 fn with_known_rows(
-    levels: &[(Sources<'_>, &[Value])],
+    levels: &[KnownLevel<'_>],
     read: &RefCell<Vec<usize>>,
     next: Option<&Outer<'_>>,
     run: &mut KnownRun<'_>,
 ) -> SqlResult<QueryResult> {
-    let Some(((sources, row), nearer)) = levels.split_last() else {
+    let Some((level, nearer)) = levels.split_last() else {
         return run(next);
     };
     let outer = Outer {
-        scope: Scope::Many(sources),
+        scope: Scope::Many(&level.sources),
         next,
-        row: Some(row),
+        row: Some(level.row),
         read,
+        aggregates: &level.aggregates,
     };
     with_known_rows(nearer, read, Some(&outer), run)
-}
-
-fn mentions_inner_column(expr: &Expr) -> bool {
-    matches!(expr.kind, ExprKind::Column { .. })
-        || children(expr).into_iter().any(mentions_inner_column)
 }
 
 pub(crate) struct Template {
@@ -749,7 +769,9 @@ fn plain_row_items(select: &Select, width: usize) -> Option<Vec<&Expr>> {
         .items
         .iter()
         .map(|item| match item {
-            SelectItem::Expr { expr, .. } if !mentions_outer(expr) && !mentions_subquery(expr) => Some(expr),
+            SelectItem::Expr { expr, .. } if !mentions_outer(expr) && !mentions_subquery(expr) => {
+                Some(expr)
+            }
             _ => None,
         })
         .collect()
@@ -786,7 +808,9 @@ fn key_query(query: &Query, shape: LookupShape) -> Option<KeyQueries> {
         return None;
     };
     let limits_kept = match shape {
-        LookupShape::Members | LookupShape::RowMembers(_) => query.limit.is_none() && select.limit.is_none(),
+        LookupShape::Members | LookupShape::RowMembers(_) => {
+            query.limit.is_none() && select.limit.is_none()
+        }
         LookupShape::Existence | LookupShape::Aggregate => {
             at_least_one_row(query.limit.as_ref()) && at_least_one_row(select.limit.as_ref())
         }
@@ -1008,7 +1032,10 @@ fn lookup_over_every_inner_row(
             }
             LookupShape::RowMembers(_) => {
                 let fields: Vec<Value> = row.into_iter().skip(width).collect();
-                grouped.entry(key).or_default().push(crate::records::anonymous(fields));
+                grouped
+                    .entry(key)
+                    .or_default()
+                    .push(crate::records::anonymous(fields));
             }
         }
     }
@@ -1026,7 +1053,11 @@ fn lookup_over_every_inner_row(
             existence(0)?,
         ),
         LookupShape::Members | LookupShape::Aggregate | LookupShape::RowMembers(_) => {
-            let sql_type = if matches!(shape, LookupShape::RowMembers(_)) { None } else { sql_type };
+            let sql_type = if matches!(shape, LookupShape::RowMembers(_)) {
+                None
+            } else {
+                sql_type
+            };
             let mut groups = HashMap::with_capacity(grouped.len());
             for (key, values) in grouped {
                 groups.insert(key, group_rows(sql_type, values)?);
@@ -1149,9 +1180,39 @@ impl<'a> Correlation<'a> {
         crate::routines::call_in_row(self.reader, &mut tables, name, names, values, untyped)
     }
 
+    /// The values the user function `name` gives, any number of them.
+    pub(crate) fn call_set_routine(
+        &self,
+        name: &str,
+        names: &[Option<String>],
+        values: Vec<Value>,
+        untyped: &[bool],
+    ) -> SqlResult<Vec<Value>> {
+        let mut tables = self
+            .tables
+            .try_borrow_mut()
+            .map_err(|_| internal("a routine call found the statement's tables in use"))?;
+        crate::routines::call_set_in_row(self.reader, &mut tables, name, names, values, untyped)
+    }
+
+    /// The type of what the user function `name` gives, when its declaration settles it.
+    pub(crate) fn set_routine_type(&self, name: &str) -> SqlResult<Option<SqlType>> {
+        let mut tables = self
+            .tables
+            .try_borrow_mut()
+            .map_err(|_| internal("a routine's type found the statement's tables in use"))?;
+        crate::routines::returned_type(self.reader, &mut tables, name)
+    }
+
+    /// Whether the query runs once for each row of a query around it.
+    pub(crate) fn runs_for_outer_rows(&self) -> bool {
+        !self.enclosing.is_empty()
+    }
+
     /// The place of `value` among the values this query sorts by the comparison `function`.
     pub(crate) fn order_label(&self, function: &str, value: Value) -> SqlResult<Vec<u8>> {
-        let in_use = |_| internal("a sort by a user's operator found the statement's tables in use");
+        let in_use =
+            |_| internal("a sort by a user's operator found the statement's tables in use");
         let mut tables = self.tables.try_borrow_mut().map_err(in_use)?;
         let mut labels = self.sort_labels.try_borrow_mut().map_err(in_use)?;
         labels.label(self.reader, &mut tables, function, value)
@@ -1238,17 +1299,29 @@ impl<'a> Correlation<'a> {
             parent: None,
         };
         let rows = std::iter::once(row).chain(self.enclosing.iter().map(Vec::as_slice));
-        let levels: Vec<(Sources<'_>, &[Value])> = surrounding
+        let levels: Vec<KnownLevel<'_>> = surrounding
             .scopes
             .iter()
             .zip(rows.chain(std::iter::repeat(&[][..])))
-            .map(|(scope, row)| (scope.sources(), row))
+            .map(|(scope, row)| KnownLevel {
+                sources: scope.sources(),
+                row,
+                aggregates: RefCell::new(scope.aggregates.clone()),
+            })
             .collect();
         let read = RefCell::new(Vec::new());
         with_known_rows(&levels, &read, None, &mut |outer| {
             let ran = match self.tables.try_borrow_mut() {
-                Ok(mut tables) => run_query_within(&env, &mut tables, &template.query, outer, Some(&ctes)),
-                Err(_) => run_query_within(&env, &mut TableCache::default(), &template.query, outer, Some(&ctes)),
+                Ok(mut tables) => {
+                    run_query_within(&env, &mut tables, &template.query, outer, Some(&ctes))
+                }
+                Err(_) => run_query_within(
+                    &env,
+                    &mut TableCache::default(),
+                    &template.query,
+                    outer,
+                    Some(&ctes),
+                ),
             };
             ran.map(|(result, _)| result)
         })
@@ -1298,19 +1371,131 @@ impl<'a> Correlation<'a> {
 }
 
 fn deferred_function_columns(
-    env: &Env<'_>,
+    reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     function: &TableFunction,
     label: &str,
     alias_given: bool,
 ) -> SqlResult<Vec<OutputColumn>> {
-    if crate::set_returning::named(&function.name).is_none()
-        && let Some(columns) =
-            crate::routines::correlated_table_function_columns(env.reader, tables, function)?
+    if !function.together.is_empty() {
+        return columns_together(reader, tables, function, alias_given.then_some(label));
+    }
+    if crate::set_returning::named(&function.name).is_some() {
+        return crate::set_returning::table_function_columns(
+            function,
+            label,
+            alias_given,
+            Scope::empty(),
+        );
+    }
+    if let Some(columns) =
+        crate::routines::correlated_table_function_columns(reader, tables, function)?
     {
         return Ok(columns);
     }
-    crate::set_returning::table_function_columns(function, label, alias_given, Scope::empty())
+    let mut columns =
+        crate::set_returning::table_function_columns(function, label, alias_given, Scope::empty())?;
+    if let Some(sql_type) = crate::routines::returned_type(reader, tables, &function.name)?
+        && let Some(first) = columns.first_mut()
+    {
+        first.sql_type = Some(sql_type);
+    }
+    Ok(columns)
+}
+
+/// The columns of `ROWS FROM (...)`: those of each function, then the row's number. The alias
+/// names the column of a lone function.
+fn columns_together(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    function: &TableFunction,
+    alias: Option<&str>,
+) -> SqlResult<Vec<OutputColumn>> {
+    let alias = alias.filter(|_| function.together.len() == 1);
+    let mut columns = Vec::new();
+    for part in &function.together {
+        let name = crate::schemas::base_name(&part.name);
+        columns.extend(deferred_function_columns(
+            reader,
+            tables,
+            part,
+            alias.unwrap_or(name),
+            true,
+        )?);
+    }
+    if function.ordinality {
+        columns.push(OutputColumn {
+            name: "ordinality".to_owned(),
+            sql_type: Some(SqlType::BigInt),
+        });
+    }
+    Ok(columns)
+}
+
+/// The rows of `ROWS FROM (...)`: the functions' rows side by side, with NULLs after the last row
+/// of a shorter one.
+fn rows_together(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    function: &TableFunction,
+    evaluator: &Evaluator<'_>,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let mut memory = WorkMemory::new();
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut width = 0;
+    for part in &function.together {
+        let label = crate::schemas::base_name(&part.name);
+        let next_width =
+            width + deferred_function_columns(reader, tables, part, label, true)?.len();
+        let mut at = 0;
+        generate_function(reader, tables, part, evaluator, &mut |own| {
+            memory.charge_row(&own)?;
+            if at == rows.len() {
+                rows.push(vec![Value::Null; width]);
+            }
+            if let Some(row) = rows.get_mut(at) {
+                row.extend(own);
+            }
+            at += 1;
+            Ok(())
+        })?;
+        for row in &mut rows {
+            row.resize(next_width, Value::Null);
+        }
+        width = next_width;
+    }
+    if function.ordinality {
+        for (number, row) in rows.iter_mut().enumerate() {
+            row.push(Value::BigInt(i64::try_from(number + 1).unwrap_or(i64::MAX)));
+        }
+    }
+    Ok(rows)
+}
+
+fn generate_function(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    function: &TableFunction,
+    evaluator: &Evaluator<'_>,
+    store: &mut dyn FnMut(Vec<Value>) -> SqlResult<()>,
+) -> SqlResult<()> {
+    if !function.together.is_empty() {
+        return rows_together(reader, tables, function, evaluator)?
+            .into_iter()
+            .try_for_each(store);
+    }
+    if crate::set_returning::named(&function.name).is_none()
+        && crate::routines::resolve(reader, tables, &function.name)?.is_some()
+    {
+        return crate::routines::correlated_table_function_rows(
+            reader, tables, function, evaluator,
+        )?
+        .into_iter()
+        .try_for_each(store);
+    }
+    let bound = crate::set_returning::bind_function(function, evaluator)?;
+    bound.prepare(reader)?;
+    bound.generate(store)
 }
 
 fn generate_from(
@@ -1321,18 +1506,8 @@ fn generate_from(
     store: &mut dyn FnMut(Vec<Value>) -> SqlResult<()>,
 ) -> SqlResult<()> {
     match generated {
-        GeneratedTable::Function(function)
-            if crate::set_returning::named(&function.name).is_none()
-                && crate::routines::resolve(reader, tables, &function.name)?.is_some() =>
-        {
-            crate::routines::correlated_table_function_rows(reader, tables, function, evaluator)?
-                .into_iter()
-                .try_for_each(store)
-        }
-        GeneratedTable::Function(function) if crate::server_functions::reads_store(&function.name) => {
-            let bound = crate::set_returning::bind_function(function, evaluator)?;
-            bound.prepare(reader)?;
-            bound.generate(store)
+        GeneratedTable::Function(function) => {
+            generate_function(reader, tables, function, evaluator, store)
         }
         _ => crate::set_returning::generate_rows(generated, evaluator, store),
     }
@@ -1655,7 +1830,11 @@ pub(crate) fn explain_prepared_query(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     query: &Query,
-    explain: &mut dyn FnMut(&dyn KeyValueRead, &mut TableCache, &Select) -> SqlResult<crate::execute::ExplainedQuery>,
+    explain: &mut dyn FnMut(
+        &dyn KeyValueRead,
+        &mut TableCache,
+        &Select,
+    ) -> SqlResult<crate::execute::ExplainedQuery>,
 ) -> SqlResult<crate::execute::ExplainedQuery> {
     let names = TempTableNames::default();
     let env = Env {
@@ -1845,7 +2024,9 @@ fn run_query(
     ctes: Option<&CteScope<'_>>,
 ) -> SqlResult<QueryResult> {
     match (ctes, windowed_limit(query)) {
-        (None, Some((limit, offset))) => run_in_generated_windows(env, tables, query, limit, offset),
+        (None, Some((limit, offset))) => {
+            run_in_generated_windows(env, tables, query, limit, offset)
+        }
         _ => run_query_once(env, tables, query, ctes),
     }
 }
@@ -1863,7 +2044,11 @@ fn names_no_column(expr: &Expr) -> bool {
 /// query's output over consecutive windows of the function's rows is its output, and the
 /// function stops being read once the windows have given enough rows.
 fn windowed_limit(query: &Query) -> Option<(u64, u64)> {
-    if !query.with.is_empty() || !query.order_by.is_empty() || query.limit.is_some() || query.offset.is_some() {
+    if !query.with.is_empty()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+    {
         return None;
     }
     let SetExpr::Select(select) = &query.body else {
@@ -1879,7 +2064,10 @@ fn windowed_limit(query: &Query) -> Option<(u64, u64)> {
         && from.joins.iter().all(|join| {
             matches!(
                 join.kind,
-                crate::ast::JoinKind::Inner | crate::ast::JoinKind::Cross | crate::ast::JoinKind::Comma | crate::ast::JoinKind::Left
+                crate::ast::JoinKind::Inner
+                    | crate::ast::JoinKind::Cross
+                    | crate::ast::JoinKind::Comma
+                    | crate::ast::JoinKind::Left
             )
         })
         && (select.filter.is_some() || !from.joins.is_empty())
@@ -1939,7 +2127,8 @@ fn run_in_generated_windows(
         skip = skip.saturating_add(take);
         take = take.saturating_mul(2).min(MOST_WINDOW_ROWS);
     }
-    let mut result = first.ok_or_else(|| SqlError::new(SqlState::INTERNAL_ERROR, "no window ran"))?;
+    let mut result =
+        first.ok_or_else(|| SqlError::new(SqlState::INTERNAL_ERROR, "no window ran"))?;
     let kept: Vec<Vec<Value>> = found
         .into_iter()
         .skip(usize::try_from(offset).unwrap_or(usize::MAX))
@@ -2338,7 +2527,15 @@ fn recursive_table(
         MOST_RECURSION_STEPS
     };
     if env.columns_only && parent.is_some() {
-        correlated |= recursive_term_names_outer(env, tables, table, &step_query, &working_columns, parent, ctes)?;
+        correlated |= recursive_term_names_outer(
+            env,
+            tables,
+            table,
+            &step_query,
+            &working_columns,
+            parent,
+            ctes,
+        )?;
     }
     let mut steps = 0usize;
     while !working.is_empty() {
@@ -2441,8 +2638,14 @@ fn recursive_term_names_outer(
         parent: ctes,
     };
     let overlay = Overlay::new(env.reader, &temp);
-    run_query_within(&env.with_reader(&overlay), tables, step_query, parent, Some(&visible))
-        .map(|(_, correlated)| correlated)
+    run_query_within(
+        &env.with_reader(&overlay),
+        tables,
+        step_query,
+        parent,
+        Some(&visible),
+    )
+    .map(|(_, correlated)| correlated)
 }
 
 fn first_time(
@@ -2472,8 +2675,8 @@ fn prepare_select(
 ) -> SqlResult<bool> {
     let mut correlated_from = false;
     let generation_window = GENERATION_WINDOW.with(Cell::take);
+    crate::routines::name_set_calls(env.reader, tables, select)?;
     if crate::set_returning::select_needs_expansion(select) {
-        crate::set_returning::check_placement(select)?;
         crate::set_returning::expand_select_list(select)?;
     }
     if select.filter.is_some() && reads_derived_tables(select) {
@@ -2497,14 +2700,20 @@ fn prepare_select(
     if select.filter.is_some() {
         crate::foreign_pushdown::push_filters_into_foreign_read(select);
     }
-    if select.from.as_ref().is_some_and(|from| !from.joins.is_empty()) && ctes.is_none() {
+    if select
+        .from
+        .as_ref()
+        .is_some_and(|from| !from.joins.is_empty())
+        && ctes.is_none()
+    {
         crate::join_order::order_inner_joins(env.reader, select)?;
     }
     let most_generated_rows = rows_a_lone_function_needs(select);
     if let Some(from) = &mut select.from {
         for index in 0..=from.joins.len() {
             if is_lateral(env, tables, prepared, from, index, ctes) {
-                correlated_from |= prepare_lateral(env, tables, from, index, parent, ctes, prepared)?;
+                correlated_from |=
+                    prepare_lateral(env, tables, from, index, parent, ctes, prepared)?;
                 continue;
             }
             let checked = std::iter::once(&from.first)
@@ -2590,7 +2799,9 @@ fn prepare_select(
             .items
             .iter()
             .filter_map(|item| match item {
-                SelectItem::Expr { alias: Some(alias), .. } => Some(alias.clone()),
+                SelectItem::Expr {
+                    alias: Some(alias), ..
+                } => Some(alias.clone()),
                 SelectItem::Expr { expr, .. } => Some(crate::eval::output_name(expr)),
                 SelectItem::Wildcard { .. } => None,
             })
@@ -2628,7 +2839,10 @@ fn prepare_select(
 /// do not have from its own select list, which comes before the queries around it.
 fn names_an_output(expr: &Expr, outputs: &[String], scope: Scope<'_>) -> bool {
     match &expr.kind {
-        ExprKind::Column { qualifier: None, name } => {
+        ExprKind::Column {
+            qualifier: None,
+            name,
+        } => {
             outputs.contains(name)
                 && scope
                     .column(None, name, expr.position)
@@ -2654,7 +2868,13 @@ fn prepare_reference(
     if let Some(derived) = reference.derived.take() {
         let (result, correlated) = {
             let overlay = Overlay::new(env.reader, &prepared.temp);
-            run_query_within(&env.with_reader(&overlay), tables, &derived.query, surroundings.parent, ctes)?
+            run_query_within(
+                &env.with_reader(&overlay),
+                tables,
+                &derived.query,
+                surroundings.parent,
+                ctes,
+            )?
         };
         let result = match &derived.hierarchy {
             Some(hierarchy) => crate::hierarchy::expanded(hierarchy, result)?,
@@ -2721,7 +2941,9 @@ fn rows_a_lone_function_needs(select: &Select) -> Option<u64> {
 fn literal_row_count(expr: &Expr) -> Option<u64> {
     match expr.kind {
         ExprKind::Literal(Literal::Integer(count)) => u64::try_from(count).ok(),
-        _ if is_fixed_count(expr) => crate::execute::row_count(Some(expr), "LIMIT").ok().flatten(),
+        _ if is_fixed_count(expr) => crate::execute::row_count(Some(expr), "LIMIT")
+            .ok()
+            .flatten(),
         _ => None,
     }
 }
@@ -2731,7 +2953,9 @@ fn is_fixed_count(expr: &Expr) -> bool {
         ExprKind::Literal(_) | ExprKind::Constant { .. } => true,
         ExprKind::Cast { expr, .. } | ExprKind::Unary(_, expr) => is_fixed_count(expr),
         ExprKind::Binary(
-            crate::ast::BinaryOperator::Add | crate::ast::BinaryOperator::Subtract | crate::ast::BinaryOperator::Multiply,
+            crate::ast::BinaryOperator::Add
+            | crate::ast::BinaryOperator::Subtract
+            | crate::ast::BinaryOperator::Multiply,
             left,
             right,
         ) => is_fixed_count(left) && is_fixed_count(right),
@@ -2751,7 +2975,9 @@ impl Sibling {
                 .table
                 .as_deref()
                 .and_then(crate::temp_tables::temp_definition)
-                .is_some_and(|definition| crate::temp_tables::part_labels(&definition).contains(&qualifier))
+                .is_some_and(|definition| {
+                    crate::temp_tables::part_labels(&definition).contains(&qualifier)
+                })
     }
 }
 
@@ -3083,11 +3309,13 @@ fn lateral_rows(
         }),
     };
     let read = RefCell::new(Vec::new());
+    let aggregates = RefCell::new(Vec::new());
     let outer = Outer {
         scope,
         next: parent,
         row: None,
         read: &read,
+        aggregates: &aggregates,
     };
     let farther = parent.map(Outer::read_counts).unwrap_or_default();
     let mut inner = Prepared::new();
@@ -3105,7 +3333,8 @@ fn lateral_rows(
                 columns_only: true,
                 ..outer_env
             };
-            let (shape, _) = run_query_within(&shape_env, tables, &source.query, Some(&outer), ctes)?;
+            let (shape, _) =
+                run_query_within(&shape_env, tables, &source.query, Some(&outer), ctes)?;
             (None, shape.columns.unwrap_or_default())
         }
         attempt => {
@@ -3122,6 +3351,13 @@ fn lateral_rows(
             (Some(query), columns)
         }
     };
+    if let Some(aggregate) = aggregates.borrow().first() {
+        return Err(SqlError::new(
+            SqlState::GROUPING_ERROR,
+            "aggregate functions are not allowed in FROM clause of their own query level",
+        )
+        .at(aggregate.position));
+    }
     let correlated = parent.is_some_and(|parent| !parent.unknown_reads_since(&farther).is_empty());
     if correlated && !env.columns_only {
         return Err(needs_outer_row());
@@ -3214,7 +3450,8 @@ fn lateral_rows(
                 names: &names,
                 ..outer_env
             };
-            let (result, _) = run_query_within(&run_env, tables, &source.query, Some(&known), ctes)?;
+            let (result, _) =
+                run_query_within(&run_env, tables, &source.query, Some(&known), ctes)?;
             for row in result.rows {
                 let mut keyed = tuple.clone();
                 keyed.extend(row);
@@ -3458,10 +3695,20 @@ fn prepare_generated(
         GeneratedTable::Expansion(expansion) => {
             let (inner, correlated) = {
                 let overlay = Overlay::new(env.reader, &prepared.temp);
-                run_query_within(&env.with_reader(&overlay), tables, &expansion.query, parent, ctes)?
+                run_query_within(
+                    &env.with_reader(&overlay),
+                    tables,
+                    &expansion.query,
+                    parent,
+                    ctes,
+                )?
             };
             names_outer = correlated;
-            Filling::Rows(crate::set_returning::expanded(expansion, inner, &Correlation::new(env, &[]))?)
+            Filling::Rows(crate::set_returning::expanded(
+                expansion,
+                inner,
+                &Correlation::new(env, &[]),
+            )?)
         }
         GeneratedTable::Catalog(relation) => Filling::Rows(crate::pg_catalog::generated_rows(
             env.reader,
@@ -3520,13 +3767,29 @@ fn prepare_generated(
             match &generated {
                 GeneratedTable::Function(function) if correlated || env.columns_only => {
                     Filling::Rows(crate::set_returning::GeneratedRows::empty(
-                        deferred_function_columns(env, tables, function, &label, alias_given)?,
+                        deferred_function_columns(
+                            env.reader,
+                            tables,
+                            function,
+                            &label,
+                            alias_given,
+                        )?,
                     ))
                 }
                 GeneratedTable::Values(list) if correlated || env.columns_only => {
                     Filling::Rows(crate::set_returning::GeneratedRows::empty(
                         crate::set_returning::values_columns(list, Scope::empty())?,
                     ))
+                }
+                GeneratedTable::Function(function) if !function.together.is_empty() => {
+                    let columns = columns_together(
+                        env.reader,
+                        tables,
+                        function,
+                        alias_given.then_some(label.as_str()),
+                    )?;
+                    let rows = rows_together(env.reader, tables, function, &evaluator)?;
+                    Filling::Rows(crate::set_returning::GeneratedRows::of(columns, rows)?)
                 }
                 GeneratedTable::Function(function) => {
                     let bound = crate::set_returning::bind_function(function, &evaluator)?;
@@ -3570,14 +3833,18 @@ fn prepare_generated(
         position,
     };
     let temp = match streamed {
-        Some(function) => prepared.temp.add_streamed(env.names, shape, |store| match generation_window {
-            Some((skip, take)) => {
-                let was_last = function.generate_window(skip, take, store)?;
-                WINDOW_WAS_LAST.with(|last| last.set(was_last));
-                Ok(())
-            }
-            None => function.generate_at_most(most_generated_rows, store),
-        })?,
+        Some(function) => {
+            prepared
+                .temp
+                .add_streamed(env.names, shape, |store| match generation_window {
+                    Some((skip, take)) => {
+                        let was_last = function.generate_window(skip, take, store)?;
+                        WINDOW_WAS_LAST.with(|last| last.set(was_last));
+                        Ok(())
+                    }
+                    None => function.generate_at_most(most_generated_rows, store),
+                })?
+        }
         None => prepared.temp.add(env.names, shape, rows)?,
     };
     drop(charge);
@@ -3649,17 +3916,15 @@ fn rewrite(
             argument: Some(argument),
             ..
         } => {
+            if let Some(parent) = parent
+                && let Some(depth) = query_of_aggregate(argument, scope, parent)
+            {
+                *expr = value_of_outer_aggregate(expr, parent, depth, correlated)?;
+                return Ok(());
+            }
             rewrite(
                 env, tables, argument, scope, parent, ctes, templates, correlated,
-            )?;
-            if parent.is_some() && mentions_outer(argument) && !mentions_inner_column(argument) {
-                return Err(SqlError::not_supported(
-                    "an aggregate over only the outer query's columns inside a subquery is not supported yet",
-                )
-                .with_hint("Compute the aggregate in the outer query, or name a column of the subquery's own tables in it.")
-                .at(expr.position));
-            }
-            Ok(())
+            )
         }
         ExprKind::Subquery(subquery) => {
             if let Some(operand) = subquery.test.operand_mut() {
@@ -3668,14 +3933,22 @@ fn rewrite(
                 )?;
             }
             let read = RefCell::new(Vec::new());
+            let aggregates = RefCell::new(Vec::new());
             let outer = Outer {
                 scope,
                 next: parent,
                 row: None,
                 read: &read,
+                aggregates: &aggregates,
             };
             if prepare_subquery(env, tables, subquery, &outer, ctes, templates)? {
                 *correlated = true;
+            }
+            subquery.outer_aggregates = aggregates.into_inner();
+            for aggregate in &mut subquery.outer_aggregates {
+                rewrite(
+                    env, tables, aggregate, scope, parent, ctes, templates, correlated,
+                )?;
             }
             Ok(())
         }
@@ -3688,6 +3961,78 @@ fn rewrite(
             Ok(())
         }
     }
+}
+
+/// How many queries out an aggregate over `argument` belongs: to the nearest query that has one of
+/// the columns it names. `None` is the subquery's own.
+fn query_of_aggregate(argument: &Expr, scope: Scope<'_>, parent: &Outer<'_>) -> Option<usize> {
+    if mentions_query(argument) {
+        return None;
+    }
+    let mut columns = Vec::new();
+    column_references(argument, &mut columns);
+    let levels = parent.levels();
+    let mut nearest: Option<usize> = None;
+    for (qualifier, name, position) in columns {
+        match scope.column(qualifier, name, position) {
+            Err(error) if is_missing(&error) => {}
+            _ => return None,
+        }
+        let found = levels
+            .iter()
+            .position(|level| level.scope.column(qualifier, name, position).is_ok())?;
+        nearest = Some(nearest.map_or(found + 1, |known| known.min(found + 1)));
+    }
+    nearest
+}
+
+fn mentions_query(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Subquery(_)) || children(expr).into_iter().any(mentions_query)
+}
+
+/// The value of an aggregate that belongs to the query `depth` out, as a column after that
+/// query's own.
+fn value_of_outer_aggregate(
+    aggregate: &Expr,
+    parent: &Outer<'_>,
+    depth: usize,
+    correlated: &mut bool,
+) -> SqlResult<Expr> {
+    let levels = parent.levels();
+    let level = depth
+        .checked_sub(1)
+        .and_then(|at| levels.get(at))
+        .ok_or_else(|| internal("the query an aggregate belongs to is missing"))?;
+    let shape = crate::aggregate::shape_of(aggregate);
+    let mut known = level.aggregates.borrow_mut();
+    let at = known
+        .iter()
+        .position(|other| crate::aggregate::shape_of(other) == shape)
+        .unwrap_or_else(|| {
+            known.push(aggregate.clone());
+            known.len() - 1
+        });
+    let index = level.scope.width() + at;
+    level.read.borrow_mut().push(index);
+    let sql_type = crate::aggregate::aggregate_type(aggregate, level.scope);
+    let kind = match level.row {
+        Some(row) => ExprKind::Constant {
+            value: row.get(index).cloned().unwrap_or(Value::Null),
+            sql_type,
+        },
+        None => {
+            *correlated = true;
+            ExprKind::OuterColumn {
+                index,
+                sql_type,
+                depth,
+            }
+        }
+    };
+    Ok(Expr {
+        kind,
+        position: aggregate.position,
+    })
 }
 
 fn row_cap(subquery: &Subquery) -> Option<i64> {

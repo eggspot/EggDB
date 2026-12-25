@@ -1,7 +1,8 @@
 use super::{Level, Parser};
 use crate::ast::{
-    AggregateFunction, BinaryOperator, Expr, ExprKind, FromClause, GeneratedTable, Literal, Name,
-    Query, Select, SelectItem, SetExpr, SubqueryTest, TableFunction, TableReference, ValuesList,
+    AggregateFunction, BinaryOperator, Expr, ExprKind, FromClause, GeneratedTable, InsertSource,
+    InsertValue, Literal, Name, Query, Select, SelectItem, SetExpr, SubqueryTest, TableFunction,
+    TableReference, ValuesList,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
@@ -70,13 +71,21 @@ impl Parser<'_> {
         self.expect(&TokenKind::LeftParen)?;
         let query = match self.peek_kind() {
             TokenKind::String(text) => text.trim().trim_end_matches(';').to_owned(),
-            _ => return Err(SqlError::syntax("ts_stat takes its query as a string literal", position)),
+            _ => {
+                return Err(SqlError::syntax(
+                    "ts_stat takes its query as a string literal",
+                    position,
+                ));
+            }
         };
         self.at += 1;
         let weights = if self.take(&TokenKind::Comma) {
             let weights_position = self.position();
             let TokenKind::String(text) = self.peek_kind() else {
-                return Err(SqlError::syntax("ts_stat takes its weights as a string literal", weights_position));
+                return Err(SqlError::syntax(
+                    "ts_stat takes its weights as a string literal",
+                    weights_position,
+                ));
             };
             let weights = ts_stat_weights(text).map_err(|error| error.at(weights_position))?;
             self.at += 1;
@@ -85,7 +94,11 @@ impl Parser<'_> {
             None
         };
         self.expect(&TokenKind::RightParen)?;
-        let alias = if self.take_word("as") || self.at_bare_alias() { self.name()?.text } else { "ts_stat".to_owned() };
+        let alias = if self.take_word("as") || self.at_bare_alias() {
+            self.name()?.text
+        } else {
+            "ts_stat".to_owned()
+        };
         let alias = alias.replace('"', "\"\"");
         let text = match weights {
             None => format!(
@@ -225,8 +238,13 @@ impl Parser<'_> {
             Some(schema) => format!("{schema}.{name}"),
             None => name.clone(),
         };
-        let in_catalog = schema.as_deref().is_none_or(|schema| schema == "pg_catalog");
-        if in_catalog && !ACCEPTED_COLLATIONS.contains(&name.as_str()) && crate::collations::named(&name).is_some() {
+        let in_catalog = schema
+            .as_deref()
+            .is_none_or(|schema| schema == "pg_catalog");
+        if in_catalog
+            && !ACCEPTED_COLLATIONS.contains(&name.as_str())
+            && crate::collations::named(&name).is_some()
+        {
             let at = expr.position;
             let literal = Expr {
                 kind: ExprKind::Literal(Literal::String(name)),
@@ -266,14 +284,24 @@ impl Parser<'_> {
     pub(super) fn subscript(&mut self, array: Expr) -> SqlResult<Expr> {
         let position = array.position;
         let (array, earlier) = match array.kind {
-            ExprKind::Function { name, arguments } if name == "array_subscript" && arguments.len() >= 2 => {
+            ExprKind::Function { name, arguments }
+                if name == "array_subscript" && arguments.len() >= 2 =>
+            {
                 let mut arguments = arguments.into_iter();
-                let base = arguments.next().unwrap_or(Expr { kind: ExprKind::Literal(crate::ast::Literal::Null), position });
+                let base = arguments.next().unwrap_or(Expr {
+                    kind: ExprKind::Literal(crate::ast::Literal::Null),
+                    position,
+                });
                 (base, EarlierSubscripts::Elements(arguments.collect()))
             }
-            ExprKind::Function { name, arguments } if name == "array_slice" && arguments.len() >= 3 => {
+            ExprKind::Function { name, arguments }
+                if name == "array_slice" && arguments.len() >= 3 =>
+            {
                 let mut arguments = arguments.into_iter();
-                let base = arguments.next().unwrap_or(Expr { kind: ExprKind::Literal(crate::ast::Literal::Null), position });
+                let base = arguments.next().unwrap_or(Expr {
+                    kind: ExprKind::Literal(crate::ast::Literal::Null),
+                    position,
+                });
                 (base, EarlierSubscripts::Ranges(arguments.collect()))
             }
             kind => (Expr { kind, position }, EarlierSubscripts::None),
@@ -283,7 +311,10 @@ impl Parser<'_> {
             position,
         };
         let as_ranges = |indexes: Vec<Expr>| -> Vec<Expr> {
-            indexes.into_iter().flat_map(|index| [one(), index]).collect()
+            indexes
+                .into_iter()
+                .flat_map(|index| [one(), index])
+                .collect()
         };
         let dimension = 1 + match &earlier {
             EarlierSubscripts::None => 0,
@@ -304,13 +335,23 @@ impl Parser<'_> {
             return Ok(match earlier {
                 EarlierSubscripts::Ranges(mut bounds) => {
                     bounds.extend([one(), index]);
-                    function("array_slice", std::iter::once(array).chain(bounds).collect(), position)
+                    function(
+                        "array_slice",
+                        std::iter::once(array).chain(bounds).collect(),
+                        position,
+                    )
                 }
                 EarlierSubscripts::Elements(mut indexes) => {
                     indexes.push(index);
-                    function("array_subscript", std::iter::once(array).chain(indexes).collect(), position)
+                    function(
+                        "array_subscript",
+                        std::iter::once(array).chain(indexes).collect(),
+                        position,
+                    )
                 }
-                EarlierSubscripts::None => function("array_subscript", vec![array, index], position),
+                EarlierSubscripts::None => {
+                    function("array_subscript", vec![array, index], position)
+                }
             });
         }
         let high = if self.peek_kind() == &TokenKind::RightBracket {
@@ -323,15 +364,31 @@ impl Parser<'_> {
             kind: ExprKind::Literal(crate::ast::Literal::Integer(dimension as i64)),
             position,
         };
-        let low = low.unwrap_or_else(|| function("array_lower", vec![array.clone(), this_dimension()], position));
-        let high = high.unwrap_or_else(|| function("array_upper", vec![array.clone(), this_dimension()], position));
+        let low = low.unwrap_or_else(|| {
+            function(
+                "array_lower",
+                vec![array.clone(), this_dimension()],
+                position,
+            )
+        });
+        let high = high.unwrap_or_else(|| {
+            function(
+                "array_upper",
+                vec![array.clone(), this_dimension()],
+                position,
+            )
+        });
         let mut bounds = match earlier {
             EarlierSubscripts::None => Vec::new(),
             EarlierSubscripts::Elements(indexes) => as_ranges(indexes),
             EarlierSubscripts::Ranges(bounds) => bounds,
         };
         bounds.extend([low, high]);
-        Ok(function("array_slice", std::iter::once(array).chain(bounds).collect(), position))
+        Ok(function(
+            "array_slice",
+            std::iter::once(array).chain(bounds).collect(),
+            position,
+        ))
     }
 
     pub(super) fn array_constructor(&mut self) -> SqlResult<Expr> {
@@ -456,6 +513,106 @@ impl Parser<'_> {
         }
     }
 
+    pub(super) fn at_rows_from(&self) -> bool {
+        self.is_word("rows")
+            && self.is_word_at(1, "from")
+            && self.peek_kind_at(2) == &TokenKind::LeftParen
+    }
+
+    /// `ROWS FROM (function(...) [AS (column type, ...)], ...) [WITH ORDINALITY] [alias]`.
+    pub(super) fn rows_from(&mut self) -> SqlResult<TableReference> {
+        let position = self.position();
+        self.at += 2;
+        self.expect(&TokenKind::LeftParen)?;
+        let mut together = Vec::new();
+        loop {
+            let start = self.position();
+            if !self.at_table_function() {
+                return Err(self.unexpected());
+            }
+            let reference = self.table_function()?;
+            match reference.generated.map(|generated| *generated) {
+                Some(GeneratedTable::Function(function))
+                    if reference.alias.is_none() && !function.ordinality =>
+                {
+                    if function.together.is_empty() {
+                        together.push(function);
+                    } else {
+                        together.extend(function.together);
+                    }
+                }
+                _ => {
+                    return Err(SqlError::syntax(
+                        "a function of ROWS FROM takes no alias or WITH ORDINALITY of its own",
+                        start,
+                    ));
+                }
+            }
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        self.functions_together(together, position)
+    }
+
+    /// The table of functions that run in lock-step, with what follows them: `WITH ORDINALITY`,
+    /// an alias and the names of its columns.
+    fn functions_together(
+        &mut self,
+        together: Vec<TableFunction>,
+        position: usize,
+    ) -> SqlResult<TableReference> {
+        let ordinality = self.is_word("with") && self.is_word_at(1, "ordinality");
+        if ordinality {
+            self.at += 2;
+        }
+        let alias = if self.take_word("as") || self.at_bare_alias() {
+            Some(self.name()?.text)
+        } else {
+            None
+        };
+        let column_names = if alias.is_some() && self.peek_kind() == &TokenKind::LeftParen {
+            self.name_list()?
+        } else {
+            Vec::new()
+        };
+        let first = together
+            .first()
+            .map(|function| crate::schemas::base_name(&function.name).to_owned())
+            .unwrap_or_default();
+        Ok(TableReference {
+            name: Name {
+                text: alias.clone().unwrap_or(first),
+                position,
+            },
+            alias,
+            derived: None,
+            generated: Some(Box::new(GeneratedTable::Function(TableFunction {
+                name: crate::set_returning::ROWS_FROM.to_owned(),
+                arguments: Vec::new(),
+                ordinality,
+                column_names,
+                column_types: Vec::new(),
+                together,
+                position,
+            }))),
+            only: false,
+            partition_selection: None,
+            system_time: None,
+        })
+    }
+
+    /// The rows of `VALUES` in an `INSERT`. A single row that calls a set-returning function
+    /// gives as many rows as the function does, so it becomes a `SELECT`.
+    pub(super) fn inserted_rows(&self, rows: Vec<Vec<InsertValue>>) -> InsertSource {
+        if self.postgresql() {
+            crate::set_returning::inserted_rows(rows)
+        } else {
+            InsertSource::Values(rows)
+        }
+    }
+
     pub(super) fn table_function(&mut self) -> SqlResult<TableReference> {
         let position = self.position();
         let schema = if self.peek_kind_at(1) == &TokenKind::Dot {
@@ -496,6 +653,21 @@ impl Parser<'_> {
         if !named.is_empty() {
             arguments = self.table_function_arguments(&name, arguments, named)?;
         }
+        if name.text == "unnest" && arguments.len() > 1 {
+            let together = arguments
+                .into_iter()
+                .map(|argument| TableFunction {
+                    name: name.text.clone(),
+                    position: argument.position,
+                    arguments: vec![argument],
+                    ordinality: false,
+                    column_names: Vec::new(),
+                    column_types: Vec::new(),
+                    together: Vec::new(),
+                })
+                .collect();
+            return self.functions_together(together, position);
+        }
         let ordinality = self.is_word("with") && self.is_word_at(1, "ordinality");
         if ordinality {
             self.at += 2;
@@ -522,7 +694,9 @@ impl Parser<'_> {
             let (names, placeholders) = self.column_definition_list()?;
             arguments.extend(placeholders);
             names
-        } else if let Some(path) = literal_path.filter(|_| crate::file_readers::reads_files(&name.text)) {
+        } else if let Some(path) =
+            literal_path.filter(|_| crate::file_readers::reads_files(&name.text))
+        {
             let discovered = crate::file_readers::discovered_columns(&name.text, &path)?;
             let mut names = Vec::with_capacity(discovered.len());
             for (column, sql_type) in discovered {
@@ -536,7 +710,10 @@ impl Parser<'_> {
                     },
                     position,
                 });
-                names.push(Name { text: column, position });
+                names.push(Name {
+                    text: column,
+                    position,
+                });
             }
             names
         } else if self.at_column_definition_list() {
@@ -566,6 +743,7 @@ impl Parser<'_> {
                 ordinality,
                 column_names,
                 column_types,
+                together: Vec::new(),
                 position,
             }))),
             only: false,
@@ -577,7 +755,10 @@ impl Parser<'_> {
     /// Whether a parenthesis with a name and its type comes next, not only names.
     fn at_column_definition_list(&self) -> bool {
         self.peek_kind() == &TokenKind::LeftParen
-            && !matches!(self.peek_kind_at(2), TokenKind::Comma | TokenKind::RightParen)
+            && !matches!(
+                self.peek_kind_at(2),
+                TokenKind::Comma | TokenKind::RightParen
+            )
     }
 
     fn column_definitions(&mut self) -> SqlResult<(Vec<Name>, Vec<SqlType>)> {
@@ -727,18 +908,20 @@ impl Parser<'_> {
         let argument = self.expression()?;
         self.expect(&TokenKind::RightParen)?;
         let named = match &argument.kind {
-            ExprKind::Function { name, arguments } if name == "collate" => arguments.get(1).and_then(|collation| {
-                match &collation.kind {
-                    ExprKind::Literal(crate::ast::Literal::String(collation)) => Some(collation.clone()),
+            ExprKind::Function { name, arguments } if name == "collate" => arguments
+                .get(1)
+                .and_then(|collation| match &collation.kind {
+                    ExprKind::Literal(crate::ast::Literal::String(collation)) => {
+                        Some(collation.clone())
+                    }
                     _ => None,
-                }
-            }),
+                }),
             _ => None,
         };
         let kind = match named {
-            Some(collation) => {
-                ExprKind::Literal(crate::ast::Literal::String(crate::pg_keywords::quote_ident(&collation)))
-            }
+            Some(collation) => ExprKind::Literal(crate::ast::Literal::String(
+                crate::pg_keywords::quote_ident(&collation),
+            )),
             None => ExprKind::Function {
                 name: "pg_collation_for".to_owned(),
                 arguments: vec![argument],

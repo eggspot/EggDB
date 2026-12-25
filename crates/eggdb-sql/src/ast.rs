@@ -533,10 +533,15 @@ impl MergeStatement {
     pub(crate) fn clause_exprs(&self) -> Vec<&Expr> {
         let mut exprs = vec![&self.on];
         for clause in self.matched.iter().chain(&self.by_source) {
-            exprs.extend(clause.assignments.iter().filter_map(|(_, value)| match value {
-                InsertValue::Expr(expr) => Some(expr),
-                InsertValue::Default => None,
-            }));
+            exprs.extend(
+                clause
+                    .assignments
+                    .iter()
+                    .filter_map(|(_, value)| match value {
+                        InsertValue::Expr(expr) => Some(expr),
+                        InsertValue::Default => None,
+                    }),
+            );
             exprs.extend(&clause.condition);
             exprs.extend(&clause.delete_condition);
         }
@@ -552,10 +557,15 @@ impl MergeStatement {
     pub(crate) fn clause_exprs_mut(&mut self) -> Vec<&mut Expr> {
         let mut exprs = vec![&mut self.on];
         for clause in self.matched.iter_mut().chain(&mut self.by_source) {
-            exprs.extend(clause.assignments.iter_mut().filter_map(|(_, value)| match value {
-                InsertValue::Expr(expr) => Some(expr),
-                InsertValue::Default => None,
-            }));
+            exprs.extend(
+                clause
+                    .assignments
+                    .iter_mut()
+                    .filter_map(|(_, value)| match value {
+                        InsertValue::Expr(expr) => Some(expr),
+                        InsertValue::Default => None,
+                    }),
+            );
             exprs.extend(&mut clause.condition);
             exprs.extend(&mut clause.delete_condition);
         }
@@ -1367,7 +1377,8 @@ impl IndexSpec {
         self.nulls_not_distinct = false;
         self.method = crate::encoding::IndexMethod::Gist;
         self.sort_options = crate::encoding::SortOptions::default();
-        self.computed.operators = crate::index_expressions::operators_without_overlaps(self.columns.len());
+        self.computed.operators =
+            crate::index_expressions::operators_without_overlaps(self.columns.len());
         self.computed.without_overlaps = true;
     }
 }
@@ -1972,6 +1983,9 @@ pub(crate) struct TableFunction {
     pub(crate) column_names: Vec<Name>,
     /// The types of `column_names`, when the caller gave them: `AS t(a int, b text)`.
     pub(crate) column_types: Vec<SqlType>,
+    /// The functions of a `ROWS FROM (...)` list, which run in lock-step; `name` and `arguments`
+    /// are then unused.
+    pub(crate) together: Vec<TableFunction>,
     pub(crate) position: usize,
 }
 
@@ -1980,6 +1994,7 @@ pub(crate) struct SelectListExpansion {
     pub(crate) query: Query,
     pub(crate) items: Vec<ExpandedItem>,
     pub(crate) order: Vec<(ExpansionKey, crate::types::SortDirection)>,
+    pub(crate) distinct_on: Vec<ExpansionKey>,
     pub(crate) hidden: usize,
     pub(crate) position: usize,
 }
@@ -1993,13 +2008,6 @@ pub(crate) enum ExpansionKey {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ExpandedItem {
     Columns(Option<usize>),
-    SetReturning {
-        function: String,
-        arguments: usize,
-        output_name: String,
-        position: usize,
-        field: Option<String>,
-    },
     Window {
         spec: crate::window::WindowSpec,
         keys: usize,
@@ -2009,8 +2017,20 @@ pub(crate) enum ExpandedItem {
         expr: Expr,
         inputs: usize,
         windows: Vec<(crate::window::WindowSpec, usize)>,
+        sets: Vec<SetCall>,
         output_name: String,
     },
+}
+
+/// A set-returning call of a select-list item. Its arguments read the item's inputs, then its
+/// window results, then the values of the calls before it; `level` is how many calls deep its
+/// arguments go.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SetCall {
+    pub(crate) function: String,
+    pub(crate) arguments: Vec<Expr>,
+    pub(crate) level: usize,
+    pub(crate) position: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2159,6 +2179,8 @@ pub(crate) struct SetOperation {
 pub(crate) struct Subquery {
     pub(crate) test: SubqueryTest,
     pub(crate) query: Query,
+    /// The aggregates the subquery names that belong to the query around it.
+    pub(crate) outer_aggregates: Vec<Expr>,
     pub(crate) state: SubqueryState,
     pub(crate) dialect: Dialect,
 }

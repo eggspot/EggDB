@@ -120,7 +120,11 @@ impl<'a> Scope<'a> {
                     .collect(),
             );
         }
-        if let Some(merged) = self.merged_names().iter().find(|merged| merged.label == label) {
+        if let Some(merged) = self
+            .merged_names()
+            .iter()
+            .find(|merged| merged.label == label)
+        {
             return Some(
                 merged
                     .offsets
@@ -192,7 +196,8 @@ impl<'a> Scope<'a> {
     pub(crate) fn is_hidden(&self, offset: usize) -> bool {
         self.source_of(offset).is_some_and(|(source, index)| {
             let name = &source.table.columns[index].name;
-            crate::temp_tables::is_hidden_column(name) || crate::invisible_columns::is_invisible(&source.table.name, name)
+            crate::temp_tables::is_hidden_column(name)
+                || crate::invisible_columns::is_invisible(&source.table.name, name)
         })
     }
 
@@ -225,7 +230,9 @@ impl<'a> Scope<'a> {
                 if let Some(qualifier) = qualifier
                     && qualifier != source.label
                 {
-                    if let Some(found) = crate::temp_tables::part_index(source.table, qualifier, name, position) {
+                    if let Some(found) =
+                        crate::temp_tables::part_index(source.table, qualifier, name, position)
+                    {
                         return found.map(|index| source.offset + index);
                     }
                     return Err(missing_table(qualifier, position));
@@ -248,7 +255,11 @@ impl Sources<'_> {
     fn column(&self, qualifier: Option<&str>, name: &str, position: usize) -> SqlResult<usize> {
         if let Some(qualifier) = qualifier {
             let Some(source) = self.list.iter().find(|source| source.label == qualifier) else {
-                if let Some(merged) = self.merged_names.iter().find(|merged| merged.label == qualifier) {
+                if let Some(merged) = self
+                    .merged_names
+                    .iter()
+                    .find(|merged| merged.label == qualifier)
+                {
                     let scope = Scope::Many(self);
                     return merged
                         .offsets
@@ -414,10 +425,9 @@ pub(crate) fn check_columns(expr: &Expr, scope: Scope<'_>) -> SqlResult<()> {
         | ExprKind::CurrentSetting { .. }
         | ExprKind::OuterColumn { .. }
         | ExprKind::Constant { .. } => Ok(()),
-        ExprKind::Subquery(subquery) => subquery
-            .test
-            .operand()
-            .map_or(Ok(()), |operand| check_columns(operand, scope)),
+        ExprKind::Subquery(_) => children(expr)
+            .into_iter()
+            .try_for_each(|child| check_columns(child, scope)),
     }
 }
 
@@ -439,7 +449,9 @@ fn name_and_whether_it_names_a_value(expr: &Expr) -> (String, bool) {
             match arguments.first().map(name_and_whether_it_names_a_value) {
                 Some((name, true)) => (name, true),
                 _ => (
-                    if crate::bit_strings::fitted_type(arguments) == SqlType::Defined(crate::types::DefinedType::VARBIT) {
+                    if crate::bit_strings::fitted_type(arguments)
+                        == SqlType::Defined(crate::types::DefinedType::VARBIT)
+                    {
                         "varbit"
                     } else {
                         "bit"
@@ -482,20 +494,27 @@ fn name_and_whether_it_names_a_value(expr: &Expr) -> (String, bool) {
             ("?column?".into(), false)
         }
         ExprKind::Function { name, arguments }
-            if name == crate::pg_objects::USER_CAST || name == crate::user_expressions::BUILT_IN_CHOICE =>
+            if name == crate::pg_objects::USER_CAST
+                || name == crate::user_expressions::BUILT_IN_CHOICE =>
         {
             arguments
                 .iter()
                 .find(|argument| !matches!(argument.kind, ExprKind::Literal(_)))
-                .map_or_else(|| ("?column?".into(), false), name_and_whether_it_names_a_value)
+                .map_or_else(
+                    || ("?column?".into(), false),
+                    name_and_whether_it_names_a_value,
+                )
         }
         ExprKind::Function { name, .. }
-            if name == crate::user_expressions::OPERATOR_CHOICE || name == crate::operator_classes::ORDER_LABEL =>
+            if name == crate::user_expressions::OPERATOR_CHOICE
+                || name == crate::operator_classes::ORDER_LABEL =>
         {
             ("?column?".into(), false)
         }
         ExprKind::Function { name, arguments }
-            if name == crate::routines::ROUTINE_CALL || name == crate::user_aggregates::FOLD_FUNCTION =>
+            if name == crate::routines::ROUTINE_CALL
+                || name == crate::routines::SET_ROUTINE_CALL
+                || name == crate::user_aggregates::FOLD_FUNCTION =>
         {
             (crate::routines::called_name(arguments), true)
         }
@@ -793,7 +812,9 @@ impl Evaluator<'_> {
                 if *name == crate::oracle_functions::VALIDATE_CONVERSION {
                     return match converted {
                         Ok(_) => Ok(Value::Integer(1)),
-                        Err(error) if error.state().code().starts_with("22") => Ok(Value::Integer(0)),
+                        Err(error) if error.state().code().starts_with("22") => {
+                            Ok(Value::Integer(0))
+                        }
                         Err(error) => Err(error),
                     };
                 }
@@ -845,19 +866,29 @@ impl Evaluator<'_> {
         match self.eval(expr, Some(SqlType::Boolean))? {
             Value::Null => Ok(None),
             Value::Boolean(flag) => Ok(Some(flag)),
-            Value::Double(number) if crate::constraints::current_dialect() == crate::Dialect::MySql => {
+            Value::Double(number)
+                if crate::constraints::current_dialect() == crate::Dialect::MySql =>
+            {
                 Ok(Some(number != 0.0))
             }
-            Value::Real(number) if crate::constraints::current_dialect() == crate::Dialect::MySql => {
+            Value::Real(number)
+                if crate::constraints::current_dialect() == crate::Dialect::MySql =>
+            {
                 Ok(Some(number != 0.0))
             }
-            Value::SmallInt(number) if crate::constraints::current_dialect() == crate::Dialect::MySql => {
+            Value::SmallInt(number)
+                if crate::constraints::current_dialect() == crate::Dialect::MySql =>
+            {
                 Ok(Some(number != 0))
             }
-            Value::Integer(number) if crate::constraints::current_dialect() == crate::Dialect::MySql => {
+            Value::Integer(number)
+                if crate::constraints::current_dialect() == crate::Dialect::MySql =>
+            {
                 Ok(Some(number != 0))
             }
-            Value::BigInt(number) if crate::constraints::current_dialect() == crate::Dialect::MySql => {
+            Value::BigInt(number)
+                if crate::constraints::current_dialect() == crate::Dialect::MySql =>
+            {
                 Ok(Some(number != 0))
             }
             other => Err(SqlError::new(
@@ -1016,10 +1047,9 @@ impl Evaluator<'_> {
             };
         }
         if let Some(cents) = crate::money::cents_of(&value) {
-            return cents
-                .checked_neg()
-                .map(crate::money::value)
-                .ok_or_else(|| SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "money out of range"));
+            return cents.checked_neg().map(crate::money::value).ok_or_else(|| {
+                SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "money out of range")
+            });
         }
         match value {
             Value::Null => Ok(Value::Null),
@@ -1094,8 +1124,10 @@ impl Evaluator<'_> {
                 if !is_unknown_literal(left) {
                     let left_value = self.eval(left, None)?;
                     if matches!(left_value, Value::Array(_))
-                        && let Some(result) =
-                            crate::intarray::matches_query(&left_value, &self.eval(right, Some(SqlType::Text))?)
+                        && let Some(result) = crate::intarray::matches_query(
+                            &left_value,
+                            &self.eval(right, Some(SqlType::Text))?,
+                        )
                     {
                         return result;
                     }
@@ -1181,8 +1213,11 @@ impl Evaluator<'_> {
                     return result;
                 }
                 if matches!(operator, BinaryOperator::Add | BinaryOperator::Subtract)
-                    && let Some(result) =
-                        crate::log_positions::arithmetic(operator == BinaryOperator::Subtract, &left, &right)
+                    && let Some(result) = crate::log_positions::arithmetic(
+                        operator == BinaryOperator::Subtract,
+                        &left,
+                        &right,
+                    )
                 {
                     return result;
                 }
@@ -1192,8 +1227,10 @@ impl Evaluator<'_> {
                 let (left, right) = self.pair(left, right)?;
                 let contains = operator == BinaryOperator::JsonContains;
                 if matches!(left, Value::Defined(_))
-                    && let Some(result) =
-                        crate::text_search::query_operator(operator.symbol(), &[left.clone(), right.clone()])
+                    && let Some(result) = crate::text_search::query_operator(
+                        operator.symbol(),
+                        &[left.clone(), right.clone()],
+                    )
                 {
                     return result;
                 }
@@ -1241,7 +1278,9 @@ impl Evaluator<'_> {
                 };
                 match (container, contained) {
                     (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (Value::Array(have), Value::Array(want)) => Ok(Value::Boolean(crate::arrays::contains(have, want))),
+                    (Value::Array(have), Value::Array(want)) => {
+                        Ok(Value::Boolean(crate::arrays::contains(have, want)))
+                    }
                     (Value::Jsonb(have), Value::Jsonb(want)) => {
                         let have = json::parse(have, true)?;
                         let want = json::parse(want, true)?;
@@ -1281,16 +1320,25 @@ impl Evaluator<'_> {
                     return crate::hstore_functions::fetch(&document, &selector);
                 }
                 if operator == BinaryOperator::JsonField
-                    && crate::contrib_types::of_kind(&document, crate::contrib_types::ContribKind::Cube).is_some()
+                    && crate::contrib_types::of_kind(
+                        &document,
+                        crate::contrib_types::ContribKind::Cube,
+                    )
+                    .is_some()
                 {
                     let index = self.eval(right, None)?;
                     if let Some(result) = crate::cube::coordinate_operator(&document, &index) {
                         return result;
                     }
                 }
-                if matches!(operator, BinaryOperator::JsonField | BinaryOperator::JsonFieldText)
-                    && let Some(result) = crate::mysql_json::arrow(&document, &selector, operator == BinaryOperator::JsonFieldText)
-                {
+                if matches!(
+                    operator,
+                    BinaryOperator::JsonField | BinaryOperator::JsonFieldText
+                ) && let Some(result) = crate::mysql_json::arrow(
+                    &document,
+                    &selector,
+                    operator == BinaryOperator::JsonFieldText,
+                ) {
                     return result;
                 }
                 json_select(operator, &document, &selector)
@@ -1315,7 +1363,9 @@ impl Evaluator<'_> {
         ) {
             return joined.map(Concatenated::scalar);
         }
-        if let Some(joined) = crate::bit_strings::concatenated(&left_operand.value, &right_operand.value) {
+        if let Some(joined) =
+            crate::bit_strings::concatenated(&left_operand.value, &right_operand.value)
+        {
             return joined.map(Concatenated::scalar);
         }
         if matches!(left_operand.value, Value::Defined(_))
@@ -1326,7 +1376,8 @@ impl Evaluator<'_> {
         {
             return joined.map(Concatenated::scalar);
         }
-        if let Some(joined) = crate::ltree::concatenated(&left_operand.value, &right_operand.value) {
+        if let Some(joined) = crate::ltree::concatenated(&left_operand.value, &right_operand.value)
+        {
             return joined.map(Concatenated::scalar);
         }
         let jsonb_pair = match (&left_operand.value, &right_operand.value) {
@@ -1715,7 +1766,9 @@ impl Evaluator<'_> {
                 return crate::records::construct(self.arguments(arguments)?);
             }
             crate::records::FIELD_FUNCTION => return self.field_selection(arguments),
-            crate::assigned_parts::ASSIGNED_PART => return crate::assigned_parts::assigned(self, arguments),
+            crate::assigned_parts::ASSIGNED_PART => {
+                return crate::assigned_parts::assigned(self, arguments);
+            }
             name if crate::row_values::is_internal_call(name) => {
                 return crate::row_values::evaluate_internal_call(self, name, arguments);
             }
@@ -1750,7 +1803,11 @@ impl Evaluator<'_> {
                 let (Some(symbol), Some(operands)) = (arguments.first(), arguments.get(1..)) else {
                     return Err(crate::pg_objects::missing_operator(arguments));
                 };
-                return crate::operator_functions::run_looked_up(symbol, self, &self.arguments(operands)?);
+                return crate::operator_functions::run_looked_up(
+                    symbol,
+                    self,
+                    &self.arguments(operands)?,
+                );
             }
             crate::pg_objects::USER_CAST => return crate::pg_objects::user_cast(self, arguments),
             crate::user_expressions::OPERATOR_CHOICE => {
@@ -1875,7 +1932,7 @@ impl Evaluator<'_> {
         let unknown = || {
             if crate::set_returning::named(name).is_some() {
                 return SqlError::not_supported("set-returning functions are not allowed here")
-                    .with_hint("Call it alone as a select-list item of a SELECT, or in FROM.");
+                    .with_hint("Call it in the select list of a SELECT, or in FROM.");
             }
             let types: Vec<String> = values.iter().map(Value::type_name).collect();
             SqlError::new(
@@ -1917,7 +1974,10 @@ impl Evaluator<'_> {
             return Ok(crate::sqlserver_ddl_triggers::event_data());
         }
         if name == crate::oracle_system_triggers::ATTRIBUTE_FUNCTION {
-            let attribute = values.first().and_then(Value::character_text).unwrap_or_default();
+            let attribute = values
+                .first()
+                .and_then(Value::character_text)
+                .unwrap_or_default();
             return Ok(crate::oracle_system_triggers::attribute(attribute, &[]));
         }
         if name == crate::oracle_system_triggers::SERVER_ERROR
@@ -2024,7 +2084,9 @@ impl Evaluator<'_> {
         }
         if let Some(function) = crate::large_objects::function_named(name) {
             return match self.correlation {
-                Some(correlation) => crate::large_objects::read_call(correlation.reader(), function, &values),
+                Some(correlation) => {
+                    crate::large_objects::read_call(correlation.reader(), function, &values)
+                }
                 None => Err(SqlError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     format!("{function} takes values that do not depend on the row here"),
@@ -2188,7 +2250,11 @@ impl Evaluator<'_> {
                     return Ok(Value::Null);
                 };
                 Ok(crate::collations::value(
-                    crate::collations::case_mapped(&collated.text, collated.collation, name == "upper"),
+                    crate::collations::case_mapped(
+                        &collated.text,
+                        collated.collation,
+                        name == "upper",
+                    ),
                     collated.collation,
                 ))
             }
@@ -2215,10 +2281,12 @@ impl Evaluator<'_> {
             _ => match (crate::ranges::constructor(name), self.correlation) {
                 (Some(oid), _) => crate::ranges::construct_from_values(oid, &values),
                 (None, _) if crate::type_functions::is_function(name) => {
-                    crate::type_functions::call(self, name, &values).unwrap_or_else(|| Err(unknown()))
+                    crate::type_functions::call(self, name, &values)
+                        .unwrap_or_else(|| Err(unknown()))
                 }
                 (None, _) if crate::operator_functions::is_function(name) => {
-                    crate::operator_functions::call(self, name, &values).unwrap_or_else(|| Err(unknown()))
+                    crate::operator_functions::call(self, name, &values)
+                        .unwrap_or_else(|| Err(unknown()))
                 }
                 (None, Some(correlation)) if crate::set_returning::named(name).is_none() => {
                     correlation.call_routine(
@@ -2275,7 +2343,11 @@ fn declared_argument_types(name: &str) -> Option<&'static [Option<SqlType>]> {
     const INTERVAL: Option<SqlType> = Some(SqlType::INTERVAL);
     Some(match name {
         "encode" | "convert_from" => &[Some(SqlType::Bytea), Some(SqlType::Text)],
-        "convert" => &[Some(SqlType::Bytea), Some(SqlType::Text), Some(SqlType::Text)],
+        "convert" => &[
+            Some(SqlType::Bytea),
+            Some(SqlType::Text),
+            Some(SqlType::Text),
+        ],
         "convert_to" => &[Some(SqlType::Text), Some(SqlType::Text)],
         "pg_char_to_encoding" => &[Some(SqlType::Text)],
         "pg_encoding_max_length" => &[Some(SqlType::Integer)],
@@ -2986,7 +3058,9 @@ fn mysql_text_number(text: &str) -> (f64, bool) {
             end += 1;
         }
     }
-    let has_digits = trimmed[digits_start..end].bytes().any(|byte| byte.is_ascii_digit());
+    let has_digits = trimmed[digits_start..end]
+        .bytes()
+        .any(|byte| byte.is_ascii_digit());
     if has_digits && matches!(bytes.get(end), Some(b'e' | b'E')) {
         let mut exponent = end + 1;
         if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
@@ -3049,7 +3123,8 @@ pub(crate) fn arithmetic(
         return result;
     }
     if (matches!(left, Value::Defined(_)) || matches!(right, Value::Defined(_)))
-        && let Some(result) = crate::network_types::by_symbol(operator.symbol(), &[left.clone(), right.clone()])
+        && let Some(result) =
+            crate::network_types::by_symbol(operator.symbol(), &[left.clone(), right.clone()])
     {
         return result;
     }
@@ -3070,7 +3145,10 @@ pub(crate) fn arithmetic(
         let right = mysql_numeric_operand(right).unwrap_or_else(|| right.clone());
         return arithmetic(operator, &left, &right);
     }
-    if mysql_divides_to_null(operator, right) && !matches!(left, Value::Null) && !crate::mysql_errors::strict_write() {
+    if mysql_divides_to_null(operator, right)
+        && !matches!(left, Value::Null)
+        && !crate::mysql_errors::strict_write()
+    {
         crate::mysql_errors::warn_division_by_zero();
         return Ok(Value::Null);
     }

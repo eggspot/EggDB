@@ -566,6 +566,7 @@ impl Parser<'_> {
                 ordinality: false,
                 column_names: Vec::new(),
                 column_types: Vec::new(),
+                together: Vec::new(),
                 position,
             }))),
             only: false,

@@ -198,15 +198,13 @@ fn distinct_on_in_a_grouped_query_takes_an_expression_of_the_select_list() {
         ),
         "?column?|count\n0|2\n1|1\n3|1\n4|1\n5|1\nSELECT 5"
     );
-    let error = run(
-        &mut session,
-        "SELECT DISTINCT ON (max(amount)) customer FROM orders GROUP BY customer ORDER BY max(amount)",
-    )
-    .expect_err("an aggregate outside the select list");
-    assert_eq!(error.state().code(), "0A000");
     assert_eq!(
-        error.message(),
-        "DISTINCT ON an expression outside the select list of a grouped query"
+        last(
+            &mut session,
+            "SELECT DISTINCT ON (count(*)) customer FROM orders \
+             WHERE customer IS NOT NULL GROUP BY customer ORDER BY count(*), customer"
+        ),
+        "customer\ncy\nann\nSELECT 2"
     );
 }
 

@@ -63,6 +63,7 @@ const CHANGING_FUNCTIONS: &[&str] = &[
     "changes",
     "total_changes",
     crate::routines::ROUTINE_CALL,
+    crate::routines::SET_ROUTINE_CALL,
 ];
 const IMMUTABLE_POSTGRESQL_FUNCTIONS: &[&str] = &[
     "abs",
@@ -982,7 +983,10 @@ fn function_is_immutable(name: &str, arguments: &[Option<SqlType>]) -> bool {
     }
 }
 
-pub(crate) fn mysql_key_columns(table: &TableDefinition, key: &PartitionKey) -> Option<Vec<String>> {
+pub(crate) fn mysql_key_columns(
+    table: &TableDefinition,
+    key: &PartitionKey,
+) -> Option<Vec<String>> {
     let mut found = Vec::new();
     for part in &key.parts {
         match part {
@@ -1001,7 +1005,12 @@ pub(crate) fn mysql_key_columns(table: &TableDefinition, key: &PartitionKey) -> 
     Some(
         found
             .into_iter()
-            .filter_map(|position| table.columns.get(position).map(|column| column.name.clone()))
+            .filter_map(|position| {
+                table
+                    .columns
+                    .get(position)
+                    .map(|column| column.name.clone())
+            })
             .collect(),
     )
 }
@@ -2080,10 +2089,19 @@ pub(crate) fn bound_definition(bound: &PartitionBound, numeric: &[bool]) -> Stri
 
 /// The SQL that is true for the keys `bound` holds, for key columns written as `parts` with
 /// the casts `casts` after a text value.
-fn bound_condition(bound: &PartitionBound, parts: &[String], numeric: &[bool], casts: &[String]) -> Option<String> {
+fn bound_condition(
+    bound: &PartitionBound,
+    parts: &[String],
+    numeric: &[bool],
+    casts: &[String],
+) -> Option<String> {
     let literal = |at: usize, text: &BoundText| {
         let plain = numeric.get(at).copied().unwrap_or(false);
-        let cast = if plain { "" } else { casts.get(at).map_or("", String::as_str) };
+        let cast = if plain {
+            ""
+        } else {
+            casts.get(at).map_or("", String::as_str)
+        };
         format!("{}{cast}", bound_literal(text, plain))
     };
     match bound {
@@ -2107,7 +2125,10 @@ fn bound_condition(bound: &PartitionBound, parts: &[String], numeric: &[bool], c
             })
         }
         PartitionBound::Range { from, to } => {
-            let mut conditions: Vec<String> = parts.iter().map(|part| format!("({part} IS NOT NULL)")).collect();
+            let mut conditions: Vec<String> = parts
+                .iter()
+                .map(|part| format!("({part} IS NOT NULL)"))
+                .collect();
             conditions.extend(edge_condition(from, 0, parts, '>', &literal).text());
             conditions.extend(edge_condition(to, 0, parts, '<', &literal).text());
             Some(format!("({})", conditions.join(" AND ")))
@@ -2143,7 +2164,11 @@ fn edge_condition(
     literal: &dyn Fn(usize, &BoundText) -> String,
 ) -> EdgeCondition {
     let (Some(value), Some(part)) = (edge.get(at), parts.get(at)) else {
-        return if side == '>' { EdgeCondition::Always } else { EdgeCondition::Never };
+        return if side == '>' {
+            EdgeCondition::Always
+        } else {
+            EdgeCondition::Never
+        };
     };
     match (value, side) {
         (BoundText::MinValue, '>') | (BoundText::MaxValue, '<') => return EdgeCondition::Always,
@@ -2154,7 +2179,9 @@ fn edge_condition(
     EdgeCondition::When(match edge_condition(edge, at + 1, parts, side, literal) {
         EdgeCondition::Always => format!("({part} {side}= {value})"),
         EdgeCondition::Never => format!("({part} {side} {value})"),
-        EdgeCondition::When(rest) => format!("(({part} {side} {value}) OR (({part} = {value}) AND {rest}))"),
+        EdgeCondition::When(rest) => {
+            format!("(({part} {side} {value}) OR (({part} = {value}) AND {rest}))")
+        }
     })
 }
 
@@ -2171,7 +2198,12 @@ pub(crate) fn constraint_text(
     let parts: Vec<String> = key.parts.iter().map(part_definition).collect();
     let numeric = numeric_key_columns(parent, key);
     let casts: Vec<String> = key_types(parent, key)
-        .map(|types| types.iter().map(|sql_type| format!("::{}", sql_type.name())).collect())
+        .map(|types| {
+            types
+                .iter()
+                .map(|sql_type| format!("::{}", sql_type.name()))
+                .collect()
+        })
         .unwrap_or_default();
     match bound {
         PartitionBound::Hash { modulus, remainder } => Some(format!(
@@ -2218,7 +2250,13 @@ pub(crate) fn hash_accepts(
     let typed = key
         .iter()
         .zip(&types)
-        .map(|(value, sql_type)| crate::types::convert(value.clone(), *sql_type, crate::types::Conversion::Assignment))
+        .map(|(value, sql_type)| {
+            crate::types::convert(
+                value.clone(),
+                *sql_type,
+                crate::types::Conversion::Assignment,
+            )
+        })
         .collect::<SqlResult<Vec<Value>>>()?;
     Ok(TypedBound::Hash { modulus, remainder }.holds(&typed))
 }

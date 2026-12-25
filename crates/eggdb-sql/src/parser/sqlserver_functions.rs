@@ -659,9 +659,10 @@ impl Parser<'_> {
         }
         match self.peek_kind_at(1) {
             TokenKind::LeftParen => match self.peek_kind_at(2) {
-                TokenKind::Word(word) => {
-                    !matches!(word.as_str(), "partition" | "order" | "rows" | "range" | "groups")
-                }
+                TokenKind::Word(word) => !matches!(
+                    word.as_str(),
+                    "partition" | "order" | "rows" | "range" | "groups"
+                ),
                 TokenKind::QuotedIdentifier(_) => true,
                 _ => false,
             },
@@ -711,7 +712,8 @@ impl Parser<'_> {
             )
             .at(name.position));
         }
-        self.treated_window_call(function, arguments, treatment, name).map(Some)
+        self.treated_window_call(function, arguments, treatment, name)
+            .map(Some)
     }
 
     pub(super) fn sqlserver_call(&mut self, name: &Name) -> SqlResult<Option<Expr>> {
@@ -1057,6 +1059,7 @@ impl Parser<'_> {
                 ordinality: ordinal,
                 column_names: Vec::new(),
                 column_types: Vec::new(),
+                together: Vec::new(),
                 position,
             }))),
             only: false,
@@ -1127,6 +1130,7 @@ impl Parser<'_> {
                 ordinality: false,
                 column_names: Vec::new(),
                 column_types: Vec::new(),
+                together: Vec::new(),
                 position,
             }))),
             only: false,
@@ -1225,6 +1229,7 @@ impl Parser<'_> {
                 ordinality: false,
                 column_names: Vec::new(),
                 column_types: Vec::new(),
+                together: Vec::new(),
                 position,
             }))),
             only: false,

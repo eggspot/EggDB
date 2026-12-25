@@ -239,7 +239,11 @@ pub(crate) fn classify(
         } => dropped(DestructiveKind::DropType, names, true),
         Statement::Truncate(truncate) => Some(DestructiveStatement::new(
             DestructiveKind::Truncate,
-            truncate.tables.iter().map(|table| shown(&table.name)).collect(),
+            truncate
+                .tables
+                .iter()
+                .map(|table| shown(&table.name))
+                .collect(),
             truncate.cascade,
         )),
         Statement::Delete(delete) => deleted(delete, keys),
@@ -834,7 +838,10 @@ fn listed_user_functions(
 
 fn user_functions(expr: &Expr, catalog: &mut CatalogLookup<'_>, functions: &mut CalledFunctions) {
     match &expr.kind {
-        ExprKind::Function { name, arguments } if name == crate::routines::ROUTINE_CALL => {
+        ExprKind::Function { name, arguments }
+            if name == crate::routines::ROUTINE_CALL
+                || name == crate::routines::SET_ROUTINE_CALL =>
+        {
             if let Some(Expr {
                 kind: ExprKind::Literal(Literal::String(called)),
                 ..
@@ -1106,7 +1113,8 @@ fn altered(table: &Name, actions: &[AlterAction]) -> Option<DestructiveStatement
                     .join(", "),
                 false,
             ),
-            AlterAction::TruncatePartitions(partitions) | AlterAction::TruncateSubpartitions(partitions) => (
+            AlterAction::TruncatePartitions(partitions)
+            | AlterAction::TruncateSubpartitions(partitions) => (
                 DestructiveKind::Truncate,
                 partitions
                     .iter()

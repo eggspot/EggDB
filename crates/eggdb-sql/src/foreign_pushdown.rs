@@ -11,7 +11,10 @@ enum RemoteDialect {
 }
 
 fn dialect_of(source: &str) -> Option<RemoteDialect> {
-    if source.starts_with("postgresql://") || source.starts_with("postgres://") || source.starts_with("eggdb://") {
+    if source.starts_with("postgresql://")
+        || source.starts_with("postgres://")
+        || source.starts_with("eggdb://")
+    {
         Some(RemoteDialect::PostgreSql)
     } else if source.starts_with("mysql://") {
         Some(RemoteDialect::MySql)
@@ -33,7 +36,13 @@ fn quoted(dialect: RemoteDialect, name: &str) -> String {
 fn remote_literal(dialect: RemoteDialect, literal: &Literal) -> Option<String> {
     match literal {
         Literal::Integer(number) => Some(number.to_string()),
-        Literal::Decimal(text) if text.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'e' | b'E' | b'+')) => Some(text.clone()),
+        Literal::Decimal(text)
+            if text.bytes().all(|byte| {
+                byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'e' | b'E' | b'+')
+            }) =>
+        {
+            Some(text.clone())
+        }
         Literal::String(text) => Some(format!("'{}'", text.replace('\'', "''"))),
         Literal::Boolean(value) => Some(match (dialect, value) {
             (RemoteDialect::SqlServer, true) => "1".to_owned(),
@@ -101,25 +110,42 @@ fn remote_condition(dialect: RemoteDialect, condition: &Expr, row: &str) -> Opti
         ExprKind::Binary(operator, left, right) => {
             let (column, literal, operator) = match (row_column(left, row), literal_of(right)) {
                 (Some(column), Some(literal)) => (column, literal, *operator),
-                _ => (row_column(right, row)?, literal_of(left)?, mirrored(operator)?),
+                _ => (
+                    row_column(right, row)?,
+                    literal_of(left)?,
+                    mirrored(operator)?,
+                ),
             };
             let text = operator_text(&operator)?;
             if operator != BinaryOperator::Equal && !is_number(literal) {
                 return None;
             }
-            Some(format!("{} {text} {}", quoted(dialect, column), remote_literal(dialect, literal)?))
+            Some(format!(
+                "{} {text} {}",
+                quoted(dialect, column),
+                remote_literal(dialect, literal)?
+            ))
         }
         ExprKind::IsNull { expr, negated } => {
             let column = row_column(expr, row)?;
-            Some(format!("{} IS {}NULL", quoted(dialect, column), if *negated { "NOT " } else { "" }))
+            Some(format!(
+                "{} IS {}NULL",
+                quoted(dialect, column),
+                if *negated { "NOT " } else { "" }
+            ))
         }
-        ExprKind::InList { expr, list, negated: false } => {
+        ExprKind::InList {
+            expr,
+            list,
+            negated: false,
+        } => {
             let column = row_column(expr, row)?;
             let values = list
                 .iter()
                 .map(|item| literal_of(item).and_then(|literal| remote_literal(dialect, literal)))
                 .collect::<Option<Vec<_>>>()?;
-            (!values.is_empty() && values.len() <= 1_000).then(|| format!("{} IN ({})", quoted(dialect, column), values.join(", ")))
+            (!values.is_empty() && values.len() <= 1_000)
+                .then(|| format!("{} IN ({})", quoted(dialect, column), values.join(", ")))
         }
         _ => None,
     }
@@ -199,25 +225,46 @@ mod tests {
     fn field(column: &str) -> Expr {
         at(ExprKind::Binary(
             BinaryOperator::JsonFieldText,
-            Box::new(at(ExprKind::Column { qualifier: Some("r".to_owned()), name: "o".to_owned() })),
+            Box::new(at(ExprKind::Column {
+                qualifier: Some("r".to_owned()),
+                name: "o".to_owned(),
+            })),
             Box::new(at(ExprKind::Literal(Literal::String(column.to_owned())))),
         ))
     }
 
     fn select(source: &str, filter: Expr) -> Select {
-        let mut reference = TableReference::named(Name { text: FOREIGN_READ.to_owned(), position: 0 }, Some("r".to_owned()));
+        let mut reference = TableReference::named(
+            Name {
+                text: FOREIGN_READ.to_owned(),
+                position: 0,
+            },
+            Some("r".to_owned()),
+        );
         reference.generated = Some(Box::new(GeneratedTable::Function(TableFunction {
             name: FOREIGN_READ.to_owned(),
-            arguments: vec![at(ExprKind::Literal(Literal::String(source.to_owned()))), at(ExprKind::Literal(Literal::String("SELECT * FROM \"people\"".to_owned())))],
+            arguments: vec![
+                at(ExprKind::Literal(Literal::String(source.to_owned()))),
+                at(ExprKind::Literal(Literal::String(
+                    "SELECT * FROM \"people\"".to_owned(),
+                ))),
+            ],
             ordinality: false,
-            column_names: vec![Name { text: "o".to_owned(), position: 0 }],
+            column_names: vec![Name {
+                text: "o".to_owned(),
+                position: 0,
+            }],
             column_types: Vec::new(),
+            together: Vec::new(),
             position: 0,
         })));
         Select {
             distinct: false,
             items: Vec::new(),
-            from: Some(FromClause { first: reference, joins: Vec::new() }),
+            from: Some(FromClause {
+                first: reference,
+                joins: Vec::new(),
+            }),
             filter: Some(filter),
             group_by: Vec::new(),
             grouping_sets: None,
@@ -232,7 +279,11 @@ mod tests {
     }
 
     fn remote_query(select: &Select) -> String {
-        let Some(GeneratedTable::Function(function)) = select.from.as_ref().and_then(|from| from.first.generated.as_deref()) else {
+        let Some(GeneratedTable::Function(function)) = select
+            .from
+            .as_ref()
+            .and_then(|from| from.first.generated.as_deref())
+        else {
             return String::new();
         };
         match &function.arguments[1].kind {
@@ -244,10 +295,25 @@ mod tests {
     #[test]
     fn equalities_lists_nulls_and_numeric_ranges_go_to_the_source() {
         let filter = at(ExprKind::And(vec![
-            at(ExprKind::Binary(BinaryOperator::Equal, Box::new(field("name")), Box::new(at(ExprKind::Literal(Literal::String("O'Hara".to_owned())))))),
-            at(ExprKind::Binary(BinaryOperator::Less, Box::new(at(ExprKind::Literal(Literal::Integer(30))))), Box::new(field("age")))),
-            at(ExprKind::IsNull { expr: Box::new(field("left_at")), negated: false }),
-            at(ExprKind::Binary(BinaryOperator::Greater, Box::new(field("city")), Box::new(at(ExprKind::Literal(Literal::String("M".to_owned())))))),
+            at(ExprKind::Binary(
+                BinaryOperator::Equal,
+                Box::new(field("name")),
+                Box::new(at(ExprKind::Literal(Literal::String("O'Hara".to_owned())))),
+            )),
+            at(ExprKind::Binary(
+                BinaryOperator::Less,
+                Box::new(at(ExprKind::Literal(Literal::Integer(30)))),
+                Box::new(field("age")),
+            )),
+            at(ExprKind::IsNull {
+                expr: Box::new(field("left_at")),
+                negated: false,
+            }),
+            at(ExprKind::Binary(
+                BinaryOperator::Greater,
+                Box::new(field("city")),
+                Box::new(at(ExprKind::Literal(Literal::String("M".to_owned())))),
+            )),
         ]));
         let mut postgres = select("postgresql://h/db", filter.clone());
         assert_eq!(push_filters_into_foreign_read(&mut postgres), 3);

@@ -25,14 +25,18 @@ fn string(text: String, position: usize) -> Expr {
 
 /// Whether `name` is one of the `xml` type's methods.
 pub(super) fn is_xml_method(name: &str) -> bool {
-    XML_METHODS.iter().any(|method| name.eq_ignore_ascii_case(method))
+    XML_METHODS
+        .iter()
+        .any(|method| name.eq_ignore_ascii_case(method))
 }
 
 impl Parser<'_> {
     /// Whether the word `ahead` tokens on is one of the `xml` type's methods (`value`, `query`,
     /// `exist`) and is called.
     pub(super) fn at_xml_method(&self, ahead: usize) -> bool {
-        XML_METHODS.iter().any(|method| self.is_word_at(ahead, method))
+        XML_METHODS
+            .iter()
+            .any(|method| self.is_word_at(ahead, method))
             && self.peek_kind_at(ahead + 1) == &TokenKind::LeftParen
     }
 
@@ -56,10 +60,14 @@ impl Parser<'_> {
                 self.expect(&TokenKind::Comma)?;
                 let type_text = self.quoted_argument()?;
                 let tokens = tokenize_in(&type_text, Dialect::SqlServer)?;
-                let mut type_parser = Parser::new(&type_text, &tokens).in_dialect(Dialect::SqlServer);
+                let mut type_parser =
+                    Parser::new(&type_text, &tokens).in_dialect(Dialect::SqlServer);
                 let sql_type = type_parser.sql_type()?;
                 if !type_parser.at_end() {
-                    return Err(SqlError::syntax(format!("{type_text} is not a type"), position));
+                    return Err(SqlError::syntax(
+                        format!("{type_text} is not a type"),
+                        position,
+                    ));
                 }
                 Expr {
                     kind: ExprKind::Cast {
@@ -79,7 +87,12 @@ impl Parser<'_> {
     /// Whether a `CROSS APPLY` or `OUTER APPLY` item is an `xml` column's `nodes()` call:
     /// `column.nodes(` or `table.column.nodes(`.
     pub(super) fn at_xml_nodes(&self) -> bool {
-        let word = |ahead: usize| matches!(self.peek_kind_at(ahead), TokenKind::Word(_) | TokenKind::QuotedIdentifier(_));
+        let word = |ahead: usize| {
+            matches!(
+                self.peek_kind_at(ahead),
+                TokenKind::Word(_) | TokenKind::QuotedIdentifier(_)
+            )
+        };
         let nodes_at = |ahead: usize| {
             self.is_word_at(ahead, "nodes") && self.peek_kind_at(ahead + 1) == &TokenKind::LeftParen
         };
@@ -96,11 +109,17 @@ impl Parser<'_> {
         self.expect(&TokenKind::Dot)?;
         let second = self.name()?;
         let target = if second.text.eq_ignore_ascii_case("nodes") {
-            ExprKind::Column { qualifier: None, name: first.text }
+            ExprKind::Column {
+                qualifier: None,
+                name: first.text,
+            }
         } else {
             self.expect(&TokenKind::Dot)?;
             self.expect_word("nodes")?;
-            ExprKind::Column { qualifier: Some(first.text), name: second.text }
+            ExprKind::Column {
+                qualifier: Some(first.text),
+                name: second.text,
+            }
         };
         self.expect(&TokenKind::LeftParen)?;
         let path = self.quoted_argument()?;
@@ -111,20 +130,32 @@ impl Parser<'_> {
         let column = self.name()?;
         self.expect(&TokenKind::RightParen)?;
         let arguments = vec![
-            Expr { kind: target, position },
+            Expr {
+                kind: target,
+                position,
+            },
             string(path, position),
             string("X".to_owned(), position),
             Expr {
                 kind: ExprKind::Cast {
-                    expr: Box::new(Expr { kind: ExprKind::Literal(Literal::Null), position }),
+                    expr: Box::new(Expr {
+                        kind: ExprKind::Literal(Literal::Null),
+                        position,
+                    }),
                     sql_type: crate::types::SqlType::Text,
                 },
                 position,
             },
-            Expr { kind: ExprKind::Literal(Literal::Null), position },
+            Expr {
+                kind: ExprKind::Literal(Literal::Null),
+                position,
+            },
         ];
         Ok(TableReference {
-            name: Name { text: alias.text.clone(), position },
+            name: Name {
+                text: alias.text.clone(),
+                position,
+            },
             alias: Some(alias.text),
             derived: None,
             generated: Some(Box::new(GeneratedTable::Function(TableFunction {
@@ -133,6 +164,7 @@ impl Parser<'_> {
                 ordinality: false,
                 column_names: vec![column],
                 column_types: Vec::new(),
+                together: Vec::new(),
                 position,
             }))),
             only: false,

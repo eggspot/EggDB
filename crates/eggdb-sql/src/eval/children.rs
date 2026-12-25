@@ -1,4 +1,4 @@
-use crate::ast::{Expr, ExprKind};
+use crate::ast::{Expr, ExprKind, Subquery};
 
 /// The operands of one expression, in the order they appear in it: the fixed operands, then a
 /// list (the values of `IN (...)`, the arguments of a call, the parts of `AND` and `OR`), then
@@ -154,7 +154,9 @@ pub(crate) fn children(expr: &Expr) -> Children<'_> {
         | ExprKind::CurrentSetting { .. }
         | ExprKind::OuterColumn { .. }
         | ExprKind::Constant { .. } => Children::fixed([None, None, None]),
-        ExprKind::Subquery(subquery) => Children::fixed([subquery.test.operand(), None, None]),
+        ExprKind::Subquery(subquery) => {
+            Children::list(subquery.test.operand(), &subquery.outer_aggregates)
+        }
         ExprKind::Unary(_, operand)
         | ExprKind::IsNull { expr: operand, .. }
         | ExprKind::IsTruth { expr: operand, .. }
@@ -199,7 +201,12 @@ pub(crate) fn children_mut(expr: &mut Expr) -> ChildrenMut<'_> {
         | ExprKind::OuterColumn { .. }
         | ExprKind::Constant { .. } => ChildrenMut::fixed([None, None, None]),
         ExprKind::Subquery(subquery) => {
-            ChildrenMut::fixed([subquery.test.operand_mut(), None, None])
+            let Subquery {
+                test,
+                outer_aggregates,
+                ..
+            } = subquery.as_mut();
+            ChildrenMut::list(test.operand_mut(), outer_aggregates)
         }
         ExprKind::Unary(_, operand)
         | ExprKind::IsNull { expr: operand, .. }

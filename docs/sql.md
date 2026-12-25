@@ -1742,8 +1742,8 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   else `42P10` "SELECT DISTINCT ON expressions must match initial ORDER BY expressions" (a
   column matches with or without its table's name). A constant that is not an integer is
   `42601` "non-integer constant in DISTINCT ON". In a
-  grouped query they name output columns (another expression is `0A000`), and beside a window or
-  set-returning function in the select list they answer `0A000`. A view with `DISTINCT ON` is
+  grouped query they may be any grouped expression or aggregate, and they work beside window and
+  set-returning functions in the select list. A view with `DISTINCT ON` is
   not automatically updatable.
 - **`SELECT items INTO [TEMPORARY | TEMP | UNLOGGED] [TABLE] new_table [FROM ...]`**
   (PostgreSQL and SQL Server, D303) creates `new_table` with the query's columns, their names
@@ -1821,9 +1821,14 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   items before it in the same `FROM` (PostgreSQL's implicit `LATERAL`, below), directly or in a
   subquery among them; naming an item after it is `0A000`. A `VALUES` list in `FROM` may name the outer query's columns and the items
   before it too. Set-returning functions may also stand as items of a select list, several in
-  lock-step (D131), each input row giving as many rows as the longest one; one inside an
-  expression and one in `WHERE`, `GROUP BY`, `HAVING`, `ORDER BY` or an aggregate answer `0A000`,
-  and the `ORDER BY` of such a select takes output columns. The rows a function or `VALUES` list
+  lock-step (D131), each input row giving as many rows as the longest one; inside an expression
+  (`generate_series(1, 3) * 2`), in another set-returning call's arguments, in `ORDER BY`,
+  `GROUP BY` and `DISTINCT ON` they multiply the rows as in PostgreSQL, and so do your own
+  functions that return a set. In `CASE`, `COALESCE`, an aggregate or window function, `WHERE`,
+  `HAVING`, `LIMIT` or a join condition one is `0A000`, as in PostgreSQL. `ROWS FROM (f(...),
+  g(...)) [WITH ORDINALITY] [AS alias (columns)]` puts the rows of several functions side by side,
+  the shorter ones padded with NULL, and `unnest(a, b, ...)` does so for several arrays. `INSERT
+  ... VALUES` of one row that calls a set-returning function stores a row for each value. The rows a function or `VALUES` list
   makes count against the statement's 1 GiB, so `generate_series(1, 10^12)` ends with `53200`,
   unless a fixed `LIMIT` stops it first: `generate_series`, `generate_subscripts` or `unnest` of
   constants read first in `FROM`, alone, filtered or joined (inner, cross or left) with other
@@ -5366,7 +5371,7 @@ answers correctly (a missing column is MySQL's 1356 or ORA-04063), and SQLite's 
 again against the table as it is now. A `BEGIN` block that rolls back restores `search_path`, as
 PostgreSQL restores the settings a rolled-back transaction changed. In PostgreSQL, dropping a table or view that views use is
 `2BP01` unless `CASCADE` (which drops those views), changing or dropping a column a view uses is
-`2BP01`, and renaming a table or view that a view uses is `0A000`. MySQL's `CREATE [OR REPLACE]
+`2BP01`, and a table or view that a view uses may be renamed, which the view follows. MySQL's `CREATE [OR REPLACE]
 [ALGORITHM = ...] [DEFINER = ...] [SQL SECURITY ...] VIEW` (the clauses are accepted and
 ignored), `SHOW CREATE VIEW` and `SHOW FULL TABLES` (`VIEW`); SQLite's `CREATE VIEW [IF NOT
 EXISTS] [main.]name`; Oracle's `CREATE [OR REPLACE] [[NO] FORCE] VIEW ... [WITH READ ONLY]` and
@@ -5949,7 +5954,8 @@ little-endian masks of its columns by key position, `DESC` and `NULLS FIRST`. Th
 keeps expressions, a condition, included columns or exclusion operators, or backs a deferrable constraint
 or a primary key beside the rows, which follow it: a byte
 saying which of the four are there (`1`, `2`, `4`, `8`) and whether the constraint it backs is `DEFERRABLE`
-(`16`), `INITIALLY DEFERRED` (`32`, never without `16`) and the table's primary key (`64`), each expression as its dialect code, text,
+(`16`), `INITIALLY DEFERRED` (`32`, never without `16`), the table's primary key (`64`) and a key whose last
+column is `WITHOUT OVERLAPS` (`128`), each expression as its dialect code, text,
 name and type, and the columns and operators in order. An auto-increment
 column `BY DEFAULT` needs no entry. A table with a Transact-SQL `DEFAULT` kept as written or an
 `IDENTITY(seed, increment)` other than (1, 1) is written in version 9 too (D147), with two more
@@ -6125,18 +6131,14 @@ ORMs and migration tools (D138): Flyway's default two-connection lock needs two 
 and fails with `55P03` (use `flyway.postgresql.transactional.lock=false`); a deadlock between
 advisory locks waits until one statement is cancelled instead of failing with `40P01`,
 and unlocking a lock the session does not hold returns false without a
-warning; in `INSERT ... SELECT` a text value goes into a non-text column only with a cast (where
-PostgreSQL types an untyped literal of the select list by the target column); `SET ROLE` to a
-role other than the session's user is `0A000`.
+warning.
 
 Schemas and views (D116): a view is computed each time a statement uses it; a `WHERE`
 condition on its plain columns is pushed into it (D155), so a lookup through a view uses its
 table's primary key and indexes, but a view with grouping, aggregates, `DISTINCT`, a limit, a
 window or a computed column used by the condition, or one on the NULL side of an outer join, is
 still computed in full before the condition filters it; a view that is not automatically
-updatable has no rules to make it so (its `INSTEAD OF` triggers make it writable),
-renaming a table
-or view that a view uses is `0A000` (PostgreSQL follows the rename), a view resolves its names
+updatable is made writable by `INSTEAD OF` triggers or rules, a view resolves its names
 with the search path it was created with when it is used, where PostgreSQL binds them once, a
 column `DEFAULT nextval('s')` finds an unqualified `s` through the search path when it runs, and
 messages name objects outside `public` as `schema.name`. `current_schemas` returns text, not `name[]`.
@@ -6188,8 +6190,6 @@ checks the PostgreSQL manual's documented behaviour and marks these as differing
 are fixed:
 - An identity column must be a column of the primary key (at any position, D364), where
   PostgreSQL allows one outside it.
-- A table in `FROM` takes no column alias list (`FROM t AS x (a, b)`, or `FROM t partition (p1)`,
-  where `partition` is an alias and `p1` renames the first column): `0A000`.
 
 The other differences:
 
@@ -6233,13 +6233,8 @@ The other differences:
   trailing fractional zeros dropped (`8.4100` gives 4, 2 and `8.41`); of `NaN` or an infinity the
   first two are NULL and `trim_scale` returns it unchanged (D302). `^` with a non-integer exponent, or an integer one whose exact result
   would need more than 2,000 digits, is computed in double precision (15 significant digits).
-- `date` and time stamps take ISO 8601 and PostgreSQL's ISO style only: `infinity`, `epoch`,
-  `now`, `today`, month names (`Feb 29 2024`) and `MDY`/`DMY` forms (`02/29/2024`) answer
-  `22007`, and so do `allballs`, `noon` and the other special `time` inputs. Input reads a
-  region's name but not a time zone abbreviation (`PST`, `CEST`: `22007`), `TimeZone` takes no
-  POSIX rule strings (`EST5EDT,M3.2.0,M11.1.0`: `22023`), and `pg_timezone_abbrevs` is missing;
-  a `timetz` of a region takes the offset in force at the statement's start. `now()` is the statement's
-  start time, where PostgreSQL's is the transaction's. `date_trunc` of an interval is missing.
+- `date` and time stamps take PostgreSQL's special values, month names and `DateStyle` orders;
+  a `timetz` of a region takes the offset in force at the statement's start.
   `to_char` writes `TZ` as `UTC` or the offset, `L` as a space and day and month names in
   English (the `C` locale's); `to_date` and `to_timestamp` ignore the day of the week and `Q`
   and read `IYYY`, `IW` and `ID` as plain fields; `to_number` keeps the digits, the decimal point
@@ -6252,7 +6247,7 @@ The other differences:
   back references explores every way it can match, bounded by the step budget, so a hostile one
   ends with `54000`.
 - `to_json`, `to_jsonb` and `json_build_*` take a whole row only as a `FROM` item's name;
-  `json_object(text[])`, `json_populate_record` in a select list and `JSON_TABLE`'s `PLAN`
+  `json_populate_record` in a select list and `JSON_TABLE`'s `PLAN`
   clause are missing, and Oracle's `IS JSON` (lax syntax, `STRICT`), `JSON_SERIALIZE` options and
   `JSON_SCALAR` are not parsed in Oracle's dialect yet. `IS JSON` on a document nested deeper
   than the JSON parser's 256 levels is false (PostgreSQL says true).
@@ -6287,8 +6282,7 @@ The other differences:
 - A sequence's `CACHE` is remembered, not used: every value is saved. A value handed out by a
   transaction that rolled back can be handed out once more if another connection's writer starts
   between the rollback and the re-saving of the sequence (D114); a committed value never is.
-  `serial` and identity columns have no visible sequence (`pg_get_serial_sequence` waits for
-  item 37); `nextval` takes a name, not an OID.
+  `serial` and identity columns have no visible sequence (`pg_get_serial_sequence` names one); `nextval` takes a name, not an OID.
 - `\d`, `sqlite_schema` (for a table changed after `CREATE TABLE` or made in another dialect)
   and `.schema` outside SQLite's dialect do not show `CHECK` and `FOREIGN KEY` constraints yet;
   MySQL's `SHOW CREATE TABLE` shows them.
@@ -6297,8 +6291,8 @@ The other differences:
   wrote, it ignores them, so it could create a table under a sequence's name or call a dropped
   table's sequence a stranger's. Open such a file with this release or a newer one.
 - Subqueries and `WITH` (item 30, D112, D151): an aggregate inside a subquery whose
-  argument names only the outer query's columns (`SELECT (SELECT sum(t.b) FROM u) FROM t`), which
-  belongs to the outer query in PostgreSQL and SQLite, answers `0A000`; a correlated subquery
+  argument names only an outer query's columns (`SELECT (SELECT sum(t.b) FROM u) FROM t`)
+  belongs to that query, in every dialect; a correlated subquery
   runs once per distinct outer value, so one over a million distinct values runs a million
   times, with no statement timeout yet, unless it is an `EXISTS`, `IN`, `= ANY`, `<> ALL` or an
   aggregate subquery whose outer references are only `inner = outer_column` conditions, which
@@ -6318,20 +6312,13 @@ The other differences:
   join answers `0A000`; `FULL JOIN ... USING` columns cannot be named unqualified from a subquery (`42702`). An `IN` list of constants is compared item by item (a list of
   more than 256 items is not used to choose a key range either), so a very long list against
   many rows is slow; `IN (SELECT ...)` looks values up in a hash set.
-- `percentile_cont` and `percentile_disc` over an array of fractions and `percentile_cont`
-  between two `interval` values fail with `0A000`; Oracle's two-variable statistics return
+- `percentile_cont` and `percentile_disc` take one fraction or an array of them; Oracle's two-variable statistics return
   `double precision` where Oracle returns `NUMBER` for `NUMBER` arguments (D340). Window functions (D151) do not take `DISTINCT`
   or `ORDER BY` inside an aggregate's parentheses (`0A000`, as in PostgreSQL); a window whose
   frame does not start at `UNBOUNDED PRECEDING`, or that excludes rows, recomputes its aggregate
-  for each row, so a long sliding frame costs its length per row; a correlated subquery cannot
-  hold a window function in its select list (`0A000`).
-- Arrays and set-returning functions (D128): arrays cannot be stored in a table or a view, have
-  one dimension, and take the element types above; `x[1:2]` and `ARRAY[[1, 2]]` answer
-  `0A000`. Set-returning functions run in `FROM` and as select-list
-  items; several of them in one select list run in lock-step, each input row giving as many rows
-  as the longest one, the others padded with NULL, as in PostgreSQL 10 and later (D131); one
-  inside an expression is `0A000`, and a function in `FROM` cannot name an item after it in the
-  same `FROM`. `COLLATE` takes only the `C`-like collations.
+  for each row, so a long sliding frame costs its length per row.
+- A function in `FROM` cannot name an item after it in the
+  same `FROM`. `COLLATE` takes only the `C`-like collations and those `CREATE COLLATION` made.
   When the output stops being read (`eggdb sql ... | head`), the command stops before the next
   statement.
 - `UPDATE` and `DELETE` collect the rows they change before changing them, in memory.
@@ -6340,8 +6327,9 @@ The other differences:
   bytes per entry) against its 1 GiB work memory, and a statement that passes that fails with
   `53200` and is undone (D317); PostgreSQL has no such limit. The savepoint's undo log keeps
   those entries until `RELEASE`, `ROLLBACK TO` or `COMMIT`, in memory.
-- Type checks happen as rows are evaluated, so a type mismatch in a `WHERE` on an empty table
-  is not reported (PostgreSQL reports it when planning).
+- Type checks happen as rows are evaluated. A statement that met no row checks its operators,
+  conditions and assignments once more against the types of its columns, so a type mismatch over
+  an empty table is reported too; one inside a function's arguments may still pass unseen there.
 - `DEFAULT` expressions are checked for column references when the table is created and
   evaluated at each `INSERT`, so a default that fails (`DEFAULT 1/0`) fails the `INSERT`, not
   the `CREATE TABLE`.

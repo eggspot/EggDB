@@ -267,3 +267,29 @@ fn an_untyped_rows_offset_is_read_as_bigint_as_a_bound_parameter_is() {
         "22P02"
     );
 }
+
+#[test]
+fn percentiles_take_several_fractions_and_lie_between_intervals() {
+    let store = MemoryStore::default();
+    let mut session = Session::new(&store);
+    for (sql, expected) in [
+        (
+            "SELECT percentile_cont(ARRAY[0.25, 0.5]) WITHIN GROUP (ORDER BY v), \
+             percentile_disc(ARRAY[0.5, 1]) WITHIN GROUP (ORDER BY v) \
+             FROM (VALUES (1), (2), (3), (4)) s(v)",
+            "{1.75,2.5}|{2,4}",
+        ),
+        (
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v), \
+             percentile_cont(ARRAY[0, NULL]) WITHIN GROUP (ORDER BY v) \
+             FROM (VALUES (interval '1 day'), (interval '2 days')) s(v)",
+            "1 day 12:00:00|{\"1 day\",NULL}",
+        ),
+    ] {
+        assert_eq!(
+            crate::server_view_tests::rows(&mut session, sql),
+            [expected],
+            "{sql}"
+        );
+    }
+}
