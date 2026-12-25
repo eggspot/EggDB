@@ -7,10 +7,12 @@ use crate::expiry::Moment;
 use crate::options::Options;
 use crate::transaction::{ReadTransaction, WriteTransaction};
 use crate::writer_slot::WriterSlot;
-use eggdb_platform::{Clock, DatabaseFile, File as _, FileSystem, OpenMode, OsFileSystem, OsMemory, PowerSource};
+use eggdb_platform::{
+    Clock, DatabaseFile, File as _, FileSystem, OpenMode, OsFileSystem, OsMemory, PowerSource,
+};
 use eggdb_storage::{
-    Access, BTree, CacheSize, CommitStamp, CopyDestination, CopyFailure, CopyKey, CreateOptions, Features,
-    FileId, NO_PAGE, PageCache, PageFile, PageSize, StorageError, Store,
+    Access, BTree, CacheSize, CommitStamp, CopyDestination, CopyFailure, CopyKey, CreateOptions,
+    Features, FileId, NO_PAGE, PageCache, PageFile, PageSize, StorageError, Store,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -283,6 +285,7 @@ impl Database {
     /// # Ok(()) }
     /// ```
     pub fn open_with(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        crate::native_code::allow();
         let path = path.as_ref();
         Self::open_file(path, &options).map_err(|error| error.opening(path))
     }
@@ -350,9 +353,17 @@ impl Database {
         options: Options,
     ) -> Result<Self> {
         let cache = cache.as_ref();
-        let local = if options.read_only { follower_cache(cache, 0) } else { writer_cache(cache) };
-        let file = crate::page_store::PageStoreFile::open_with_budget(objects, &local, options.page_store_disk_bytes)
-            .map_err(|error| Error::storage(error.into()))?;
+        let local = if options.read_only {
+            follower_cache(cache, 0)
+        } else {
+            writer_cache(cache)
+        };
+        let file = crate::page_store::PageStoreFile::open_with_budget(
+            objects,
+            &local,
+            options.page_store_disk_bytes,
+        )
+        .map_err(|error| Error::storage(error.into()))?;
         let generation = file.manifest().generation;
         let empty = file.size().map_err(|error| Error::storage(error.into()))? == 0;
         let file = DatabaseFile::custom(Box::new(file));
@@ -376,7 +387,8 @@ impl Database {
             PageFile::open_in(file, Access::ReadWrite)
         };
         let db = Self::with_page_file(opened.map_err(Error::storage)?, cache, &options)?;
-        db.page_store_generation.store(generation, Ordering::Release);
+        db.page_store_generation
+            .store(generation, Ordering::Release);
         Ok(db)
     }
 
@@ -394,9 +406,14 @@ impl Database {
         let file = OsFileSystem::new()
             .open(copy.as_ref(), OpenMode::Read)
             .map_err(|error| Error::storage(error.into()))?;
-        let opened = PageFile::open_in(DatabaseFile::Os(file), Access::ReadOnly).map_err(Error::storage)?;
-        let cache = PageCache::new(opened, &OsMemory::new(), CacheSize::Bytes(options.cache_bytes))
-            .map_err(Error::storage)?;
+        let opened =
+            PageFile::open_in(DatabaseFile::Os(file), Access::ReadOnly).map_err(Error::storage)?;
+        let cache = PageCache::new(
+            opened,
+            &OsMemory::new(),
+            CacheSize::Bytes(options.cache_bytes),
+        )
+        .map_err(Error::storage)?;
         self.store.replace_cache(cache).map_err(Error::storage)
     }
 
@@ -427,15 +444,24 @@ impl Database {
             return Ok(false);
         }
         let side = 1 - self.page_store_side.load(Ordering::Acquire);
-        let file = crate::page_store::PageStoreFile::open_with_budget(objects, &follower_cache(&self.path, side), options.page_store_disk_bytes)
-            .map_err(|error| Error::storage(error.into()))?;
+        let file = crate::page_store::PageStoreFile::open_with_budget(
+            objects,
+            &follower_cache(&self.path, side),
+            options.page_store_disk_bytes,
+        )
+        .map_err(|error| Error::storage(error.into()))?;
         let generation = file.manifest().generation;
         let opened = PageFile::open_in(DatabaseFile::custom(Box::new(file)), Access::ReadOnly)
             .map_err(Error::storage)?;
-        let cache = PageCache::new(opened, &OsMemory::new(), CacheSize::Bytes(options.cache_bytes))
-            .map_err(Error::storage)?;
+        let cache = PageCache::new(
+            opened,
+            &OsMemory::new(),
+            CacheSize::Bytes(options.cache_bytes),
+        )
+        .map_err(Error::storage)?;
         self.store.replace_cache(cache).map_err(Error::storage)?;
-        self.page_store_generation.store(generation, Ordering::Release);
+        self.page_store_generation
+            .store(generation, Ordering::Release);
         self.page_store_side.store(side, Ordering::Release);
         Ok(true)
     }
@@ -543,7 +569,11 @@ impl Database {
         let change_archive = match &options.change_archive {
             Some(directory) if !options.read_only => {
                 let last_commit = store.last_commit().map_err(Error::storage)?;
-                Some(crate::change_archive::ChangeArchive::open_shipped(directory, last_commit, options.change_shipping.target())?)
+                Some(crate::change_archive::ChangeArchive::open_shipped(
+                    directory,
+                    last_commit,
+                    options.change_shipping.target(),
+                )?)
             }
             _ => None,
         };
@@ -653,9 +683,12 @@ impl Database {
     /// for change data capture without triggers; `eggdb_sql::cdc` passes SQL table rows and
     /// delivers the records.
     pub fn capture_rows(&self, filter: fn(&[u8]) -> bool) -> Result<()> {
-        self.row_capture
-            .set(filter)
-            .map_err(|_| Error::new(ErrorKind::InvalidOption, "the database already captures changes"))
+        self.row_capture.set(filter).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidOption,
+                "the database already captures changes",
+            )
+        })
     }
 
     pub(crate) fn row_capture(&self) -> Option<fn(&[u8]) -> bool> {
@@ -701,10 +734,16 @@ impl Database {
         self.primary.get().filter(|primary| !primary.is_retired())
     }
 
-    pub(crate) fn set_primary(&self, primary: Arc<crate::replication::ReplicationPrimary>) -> Result<()> {
-        self.primary
-            .set(primary)
-            .map_err(|_| Error::new(ErrorKind::InvalidOption, "the database already replicates as a primary"))
+    pub(crate) fn set_primary(
+        &self,
+        primary: Arc<crate::replication::ReplicationPrimary>,
+    ) -> Result<()> {
+        self.primary.set(primary).map_err(|_| {
+            Error::new(
+                ErrorKind::InvalidOption,
+                "the database already replicates as a primary",
+            )
+        })
     }
 
     /// How far the change archive has been shipped to object storage; `None` unless the database
@@ -949,11 +988,20 @@ impl Database {
     /// longer has, in the change archive's format. [`replay_events`](crate::replay_events) of
     /// [`read_change_file`](crate::read_change_file) applied to a restored `base` gives this
     /// commit's state.
-    pub fn backup_differential_to(&self, base: &Database, path: impl AsRef<Path>) -> Result<DifferentialReport> {
+    pub fn backup_differential_to(
+        &self,
+        base: &Database,
+        path: impl AsRef<Path>,
+    ) -> Result<DifferentialReport> {
         let live = self.begin_read()?;
         let old = base.begin_read()?;
-        let report = DifferentialReport { base: old.stamp(), stamp: live.stamp(), changes: 0 };
-        let mut writer = crate::change_archive::DeltaWriter::create(path.as_ref(), report.base, report.stamp)?;
+        let report = DifferentialReport {
+            base: old.stamp(),
+            stamp: live.stamp(),
+            changes: 0,
+        };
+        let mut writer =
+            crate::change_archive::DeltaWriter::create(path.as_ref(), report.base, report.stamp)?;
         let mut ours = live.raw_scan();
         let mut theirs = old.raw_scan();
         let mut mine = ours.next().transpose()?;
@@ -1004,21 +1052,38 @@ impl Database {
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<CloneReport> {
         let path = path.as_ref();
         if !self.encrypted && !self.is_in_memory() {
-            let turn = if self.read_only { None } else { Some(self.writer.take(self.write_timeout)?) };
+            let turn = if self.read_only {
+                None
+            } else {
+                Some(self.writer.take(self.write_timeout)?)
+            };
             if turn.is_some() {
                 self.store.sync().map_err(Error::storage)?;
             }
             let stamp = self.store.last_commit().map_err(Error::storage)?;
             let cloned = eggdb_platform::clone_file(&self.path, path).map_err(|error| {
-                Error::new(ErrorKind::Io, format!("cannot clone {} to {}: {error}", self.path.display(), path.display()))
+                Error::new(
+                    ErrorKind::Io,
+                    format!(
+                        "cannot clone {} to {}: {error}",
+                        self.path.display(),
+                        path.display()
+                    ),
+                )
             })?;
             drop(turn);
             if cloned {
-                return Ok(CloneReport { stamp, instant: true });
+                return Ok(CloneReport {
+                    stamp,
+                    instant: true,
+                });
             }
         }
         let report = self.backup_to(path)?;
-        Ok(CloneReport { stamp: report.stamp, instant: false })
+        Ok(CloneReport {
+            stamp: report.stamp,
+            instant: false,
+        })
     }
 
     /// Writes a copy of the database's last commit to a new file at `path`, while readers and
@@ -1075,17 +1140,34 @@ impl Database {
             path: copy,
             staging,
             replaces: false,
-            lsm_roots: lsm_roots.as_ref().map(|(start, end)| (start.as_slice(), end.as_slice())),
+            lsm_roots: lsm_roots
+                .as_ref()
+                .map(|(start, end)| (start.as_slice(), end.as_slice())),
             key: CopyKey::Same,
         };
         let report = snapshot
-            .copy_to_reporting(&fs, &OsMemory::new(), Arc::clone(&self.clock.0), destination, &mut |_| {})
+            .copy_to_reporting(
+                &fs,
+                &OsMemory::new(),
+                Arc::clone(&self.clock.0),
+                destination,
+                &mut |_| {},
+            )
             .map_err(|failure| self.backup_failure(failure, destination))?;
         drop(snapshot);
-        let file = fs.open(copy, OpenMode::Read).map_err(|error| Error::storage(error.into()))?;
+        let file = fs
+            .open(copy, OpenMode::Read)
+            .map_err(|error| Error::storage(error.into()))?;
         let size = file.size().map_err(|error| Error::storage(error.into()))?;
-        let mut bytes = vec![0u8; usize::try_from(size).map_err(|_| Error::new(ErrorKind::TooLarge, "the copy is larger than memory can address"))?];
-        file.read_exact_at(&mut bytes, 0).map_err(|error| Error::storage(error.into()))?;
+        let mut bytes = vec![
+            0u8;
+            usize::try_from(size).map_err(|_| Error::new(
+                ErrorKind::TooLarge,
+                "the copy is larger than memory can address"
+            ))?
+        ];
+        file.read_exact_at(&mut bytes, 0)
+            .map_err(|error| Error::storage(error.into()))?;
         Ok((
             bytes,
             BackupReport {
@@ -1101,7 +1183,11 @@ impl Database {
 
     /// Writes a copy as [`Database::backup_to`] does, calling `progress` with the entries
     /// copied so far and the entries the copy will hold after each batch (D1023).
-    pub fn backup_to_reporting(&self, path: impl AsRef<Path>, progress: &mut dyn FnMut(u64, u64)) -> Result<BackupReport> {
+    pub fn backup_to_reporting(
+        &self,
+        path: impl AsRef<Path>,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<BackupReport> {
         let copy = path.as_ref();
         let staging = staging_path(copy, BACKUP_STAGING_SUFFIX);
         let snapshot = self.store.begin_read().map_err(Error::storage)?;
@@ -1110,7 +1196,9 @@ impl Database {
             path: copy,
             staging: &staging,
             replaces: false,
-            lsm_roots: lsm_roots.as_ref().map(|(start, end)| (start.as_slice(), end.as_slice())),
+            lsm_roots: lsm_roots
+                .as_ref()
+                .map(|(start, end)| (start.as_slice(), end.as_slice())),
             key: CopyKey::Same,
         };
         let report = snapshot
@@ -1142,7 +1230,8 @@ impl Database {
         let incompatible = features.incompatible
             & !(Features::COMPRESSED_VALUES | Features::ZSTD_VALUES | Features::LSM_TABLES)
             & !Features::incompatible_known_by(major, minor);
-        let read_only = features.read_only_compatible & !Features::read_only_compatible_known_by(major, minor);
+        let read_only =
+            features.read_only_compatible & !Features::read_only_compatible_known_by(major, minor);
         let mut missing = Vec::new();
         if incompatible & Features::ENCRYPTED_PAGES != 0 {
             missing.push("encrypted pages");
@@ -1240,7 +1329,11 @@ impl Database {
         let roots = self.lsm_root_range();
         let checked = self
             .store
-            .check_with_lsm_roots(roots.as_ref().map(|(start, end)| (start.as_slice(), end.as_slice())))
+            .check_with_lsm_roots(
+                roots
+                    .as_ref()
+                    .map(|(start, end)| (start.as_slice(), end.as_slice())),
+            )
             .map_err(|error| self.compaction_check_failure(error))?;
         let snapshot = self.store.begin_read().map_err(Error::storage)?;
         let lsm_roots = self.lsm_root_range();
@@ -1248,7 +1341,9 @@ impl Database {
             path: &self.path,
             staging: &staging,
             replaces: true,
-            lsm_roots: lsm_roots.as_ref().map(|(start, end)| (start.as_slice(), end.as_slice())),
+            lsm_roots: lsm_roots
+                .as_ref()
+                .map(|(start, end)| (start.as_slice(), end.as_slice())),
             key,
         };
         let report = snapshot
@@ -1390,7 +1485,10 @@ impl Database {
         if let Some(tree) = self.tree.get().filter(|tree| tree.root() == root) {
             return Ok(Some(*tree));
         }
-        let moved = *self.moved_tree.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let moved = *self
+            .moved_tree
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(tree) = moved.filter(|tree| tree.root() == root) {
             return Ok(Some(tree));
         }
@@ -1401,13 +1499,20 @@ impl Database {
 
     pub(crate) fn remember_tree(&self, tree: BTree) {
         if self.tree.set(tree).is_err() {
-            *self.moved_tree.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tree);
+            *self
+                .moved_tree
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tree);
         }
     }
 
     fn lsm_root_range(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.has_lsm_tables()
-            .then(|| (crate::lsm_tables::routes_start(), crate::lsm_tables::routes_end()))
+        self.has_lsm_tables().then(|| {
+            (
+                crate::lsm_tables::routes_start(),
+                crate::lsm_tables::routes_end(),
+            )
+        })
     }
 
     pub(crate) fn has_lsm_tables(&self) -> bool {
@@ -1462,7 +1567,9 @@ fn open_waiting_while_busy(
     let mut pause = FIRST_BUSY_PAUSE;
     loop {
         let remaining = match give_up {
-            Some(give_up) => give_up.saturating_duration_since(eggdb_platform::time::Instant::now()),
+            Some(give_up) => {
+                give_up.saturating_duration_since(eggdb_platform::time::Instant::now())
+            }
             None => LONGEST_BUSY_PAUSE,
         };
         if remaining.is_zero() {
@@ -1569,7 +1676,11 @@ fn spill_path(path: &Path) -> PathBuf {
 
 fn follower_cache(path: &Path, side: u8) -> PathBuf {
     let mut named = path.as_os_str().to_owned();
-    named.push(if side == 0 { ".page-cache-a" } else { ".page-cache-b" });
+    named.push(if side == 0 {
+        ".page-cache-a"
+    } else {
+        ".page-cache-b"
+    });
     PathBuf::from(named)
 }
 

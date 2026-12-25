@@ -3804,6 +3804,11 @@ limits `54000`. Every other type travels as its text, at a pointer and length as
 such a result may also be one `i64` with the pointer in its upper half and the length in its lower,
 which most compilers write more easily than two results; -1 is `NULL`.
 
+A module that has run about 200,000 instructions is translated to native code, on x86-64 and AArch64 machines
+whose system allows it, and runs that way from its next call on. Its limits hold as before: fuel is taken for each run of
+instructions, and every access to its memory is checked. `EGGDB_WASM_COMPILE=off` in the environment keeps every
+function in the interpreter.
+
 A module may import `eggdb.now_micros() -> i64` (the statement's time) and `env.abort`, and,
 when its function declares the capability with `SET eggdb.wasm_capabilities = '...'` and the
 calling role was granted it (`ALTER ROLE r SET eggdb.wasm_capabilities = 'notice, random'`; a

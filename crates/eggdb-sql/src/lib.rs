@@ -591,6 +591,7 @@ pub use destructive::{
 pub use dialect::Dialect;
 pub use dump::{DumpReport, dump_sql, dump_sql_with_statistics, is_sql_key};
 pub use eggdb_auth::scram::{ScramParts, parse_scram_verifier};
+pub use eggdb_wasm_vm::{ExecutableCode, compile_with as compile_wasm_with};
 pub use enums::EnumValue;
 pub use error::{SqlError, SqlResult, SqlState};
 pub use extension_protocols::{ExtensionProtocol, ProtocolConnection, ProtocolHost};

@@ -13,6 +13,7 @@ eggdb-mcp = { path = "../eggdb-mcp" }
 eggdb-platform = { path = "../eggdb-platform" }
 eggdb-storage = { path = "../eggdb-storage" }
 eggdb-tls = { path = "../eggdb-tls" }
+eggdb-wasm-vm = { path = "../eggdb-wasm-vm" }
 
 [lints]
 workspace = true

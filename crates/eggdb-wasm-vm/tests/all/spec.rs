@@ -256,8 +256,15 @@ fn spectest_host() -> Box<eggdb_wasm_vm::HostCall<'static>> {
     )
 }
 
+thread_local! {
+    static NATIVELY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn instantiate(bytes: &[u8], limits: &Limits) -> Result<Instance<'static>, String> {
     let module = Module::parse(bytes).map_err(|error| error.to_string())?;
+    if NATIVELY.get() {
+        module.compile();
+    }
     Instance::with_host(module, limits, spectest_host()).map_err(|trap| trap.to_string())
 }
 
@@ -435,7 +442,18 @@ fn command_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+fn the_webassembly_spec_suite_passes_as_native_code() {
+    crate::native::allow_native_code();
+    NATIVELY.set(true);
+    run_suite(".native");
+}
+
+#[test]
 fn the_webassembly_spec_suite_passes_at_least_the_recorded_minimum() {
+    run_suite("");
+}
+
+fn run_suite(report_suffix: &str) {
     let Ok(directory) = std::env::var("EGGDB_WASM_SPEC_DIR") else {
         eprintln!(
             "EGGDB_WASM_SPEC_DIR is not set: scripts/wasm-spec/check.sh converts the suite and runs this test"
@@ -454,7 +472,7 @@ fn the_webassembly_spec_suite_passes_at_least_the_recorded_minimum() {
         tally.failures.join("\n")
     );
     if let Ok(path) = std::env::var("EGGDB_WASM_SPEC_REPORT") {
-        let _ = std::fs::write(path, &report);
+        let _ = std::fs::write(format!("{path}{report_suffix}"), &report);
     }
     eprintln!("{}", report.lines().next().unwrap_or_default());
     let minimum: usize = std::env::var("EGGDB_WASM_SPEC_MINIMUM")

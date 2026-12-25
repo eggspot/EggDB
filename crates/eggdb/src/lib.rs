@@ -64,9 +64,9 @@
 //! - [`sql`]: SQL on the same file, in PostgreSQL's, MySQL's, SQLite's or Oracle's dialect, from
 //!   [`Database::sql_store`].
 
+mod attach;
 mod change_archive;
 mod cluster_meta;
-mod attach;
 mod collection;
 mod collection_counts;
 mod concurrent;
@@ -74,10 +74,11 @@ mod consensus_store;
 mod database;
 mod error;
 mod expiry;
-mod lsm_tables;
-mod memory_collections;
 pub mod inbox;
 pub mod keyspace;
+mod lsm_tables;
+mod memory_collections;
+mod native_code;
 mod options;
 pub mod page_store;
 pub mod quorum_store;
@@ -85,33 +86,48 @@ mod replay;
 mod replication;
 mod scan;
 mod shard_copy;
+pub mod sql;
 pub mod table_sync;
 mod tenant_space;
-pub mod sql;
 mod transaction;
 mod write_set;
 mod writer_slot;
 
-pub use collection::{Collection, CollectionStats, DropProgress, ReadCollection, SQL_COLLECTION, WriteCollection};
+pub use change_archive::{
+    ArchivedChange, ArchivedEvent, ChangeShipping, SHIPPED_CHANGES_PREFIX, ShippedArchives,
+    ShippedHistory, continue_shipped_archive, read_change_archive, read_change_archive_from,
+    read_change_file, read_shipped_archives, segment_latest_stamp, shipped_archive_of,
+};
+pub use cluster_meta::DatabaseDecisions;
+pub use collection::{
+    Collection, CollectionStats, DropProgress, ReadCollection, SQL_COLLECTION, WriteCollection,
+};
 pub use concurrent::{ConcurrentTransaction, Isolation, PreparedTransaction};
-pub use memory_collections::MemoryCollection;
-pub use database::{BackupReport, CheckReport, CloneReport, CompactReport, Database, DifferentialReport, OnlineCompactReport, Stats};
+pub use database::{
+    BackupReport, CheckReport, CloneReport, CompactReport, Database, DifferentialReport,
+    OnlineCompactReport, Stats,
+};
+pub use eggdb_cluster as cluster;
+pub use eggdb_consensus as consensus;
+pub use eggdb_platform::PowerSource;
 pub use eggdb_platform::{Clock, SimClock};
+pub use eggdb_replication::{
+    Batch as ReplicationBatch, Change as ReplicationChange, Mode as ReplicationMode,
+    Refusal as ReplicationRefusal, Replica, ReplicaId, decode_batch, encode_batch,
+};
 pub use eggdb_storage::CommitStamp;
-pub use change_archive::{ArchivedChange, ArchivedEvent, ChangeShipping, SHIPPED_CHANGES_PREFIX, ShippedArchives, ShippedHistory, continue_shipped_archive, read_change_archive, read_change_archive_from, read_change_file, read_shipped_archives, segment_latest_stamp, shipped_archive_of};
+pub use eggdb_storage::ValueCompression;
+pub use error::{Error, ErrorKind, Result};
+pub use memory_collections::MemoryCollection;
+pub use options::{Durability, Options};
 pub use replay::{ReplayReport, replay_changes, replay_events};
 pub use replication::{DatabaseApply, ReplicationPrimary};
-pub use eggdb_replication::{Batch as ReplicationBatch, Change as ReplicationChange, Mode as ReplicationMode, Refusal as ReplicationRefusal, Replica, ReplicaId, decode_batch, encode_batch};
-pub use eggdb_storage::ValueCompression;
-pub use eggdb_consensus as consensus;
-pub use eggdb_cluster as cluster;
-pub use cluster_meta::DatabaseDecisions;
-pub use tenant_space::TenantSpace;
-pub use shard_copy::{ShardChange, ShardPage, decode_shard_changes, encode_shard_changes, shard_changes, tenant_changes};
-pub use error::{Error, ErrorKind, Result};
-pub use options::{Durability, Options};
-pub use eggdb_platform::PowerSource;
 pub use scan::{KeyRange, Scan};
+pub use shard_copy::{
+    ShardChange, ShardPage, decode_shard_changes, encode_shard_changes, shard_changes,
+    tenant_changes,
+};
+pub use tenant_space::TenantSpace;
 pub use transaction::{ReadTransaction, ValueReader, WriteTransaction};
 
 #[cfg(doctest)]

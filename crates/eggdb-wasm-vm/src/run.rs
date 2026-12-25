@@ -188,6 +188,7 @@ pub struct Instance<'h> {
     table: Vec<Option<u32>>,
     targets: Arc<BlockTargets>,
     entry_stack_position: usize,
+    pub(crate) native: crate::native::NativeState,
 }
 
 impl std::fmt::Debug for Instance<'_> {
@@ -220,7 +221,7 @@ fn block_type(reader: &mut Reader<'_>, types: &[FuncType]) -> Result<(usize, usi
     }
 }
 
-fn skip_immediates(opcode: u8, reader: &mut Reader<'_>) -> Result<(), Trap> {
+pub(crate) fn skip_immediates(opcode: u8, reader: &mut Reader<'_>) -> Result<(), Trap> {
     match opcode {
         0x02..=0x04 => {
             reader.signed(33)?;
@@ -414,6 +415,7 @@ impl<'h> Instance<'h> {
             table,
             targets,
             entry_stack_position: 0,
+            native: crate::native::NativeState::default(),
         };
         if let Some(start) = start {
             let mut stack = Vec::new();
@@ -474,7 +476,9 @@ impl<'h> Instance<'h> {
         let mut fuel = limits.fuel;
         self.watched_at = fuel.saturating_sub(WATCH_EVERY);
         self.entry_stack_position = native_stack_position();
-        self.invoke(index, &mut stack, &mut fuel, 0, limits)?;
+        let outcome = self.invoke(index, &mut stack, &mut fuel, 0, limits);
+        module.ran(limits.fuel - fuel);
+        outcome?;
         let first = stack
             .len()
             .checked_sub(result_types.len())
@@ -518,6 +522,9 @@ impl<'h> Instance<'h> {
         if (index as usize) < imported {
             return self.call_host(index as usize, stack, fuel);
         }
+        if self.module.native.is_ready() && self.run_natively(index, stack, fuel, depth, limits)? {
+            return Ok(());
+        }
         let defined = index as usize - imported;
         let function = module
             .functions
@@ -544,18 +551,19 @@ impl<'h> Instance<'h> {
         Ok(())
     }
 
-    fn asked_to_go_on(&mut self, fuel: u64) -> Result<(), Trap> {
+    pub(crate) fn asked_to_go_on(&mut self, fuel: u64) -> Result<(), Trap> {
         if fuel == 0 {
             return Err(Trap::OutOfFuel);
         }
         self.watched_at = fuel.saturating_sub(WATCH_EVERY);
+        self.module.ran(WATCH_EVERY);
         match self.watch.as_mut().and_then(|watch| watch()) {
             Some(trap) => Err(trap),
             None => Ok(()),
         }
     }
 
-    fn call_host(
+    pub(crate) fn call_host(
         &mut self,
         index: usize,
         stack: &mut Vec<u64>,
@@ -595,6 +603,80 @@ impl<'h> Instance<'h> {
                 "a host function returned a value of the wrong type",
             ))?);
         }
+        Ok(())
+    }
+
+    pub(crate) fn module(&self) -> &Arc<Module> {
+        &self.module
+    }
+
+    pub(crate) fn table(&self) -> &[Option<u32>] {
+        &self.table
+    }
+
+    pub(crate) fn memory_mut(&mut self) -> &mut [u8] {
+        &mut self.memory
+    }
+
+    pub(crate) fn globals_mut(&mut self) -> &mut [u64] {
+        &mut self.globals
+    }
+
+    pub(crate) fn watched_at(&self) -> u64 {
+        self.watched_at
+    }
+
+    /// Grows the memory by `more` pages; the pages it had, or all bits set when it cannot grow.
+    pub(crate) fn grow_memory(&mut self, more: u32) -> u32 {
+        let current = (self.memory.len() / PAGE) as u32;
+        match current
+            .checked_add(more)
+            .filter(|pages| *pages <= self.max_pages)
+        {
+            Some(pages) => {
+                self.memory.resize(pages as usize * PAGE, 0);
+                current
+            }
+            None => u32::MAX,
+        }
+    }
+
+    fn range_of(&self, start: u32, length: u32) -> Result<std::ops::Range<usize>, Trap> {
+        let end = u64::from(start) + u64::from(length);
+        if end > self.memory.len() as u64 {
+            return Err(Trap::MemoryOutOfBounds);
+        }
+        Ok(start as usize..end as usize)
+    }
+
+    pub(crate) fn copy_within_memory(
+        &mut self,
+        destination: u32,
+        source: u32,
+        length: u32,
+        fuel: &mut u64,
+    ) -> Result<(), Trap> {
+        let from = self.range_of(source, length)?;
+        let to = self.range_of(destination, length)?;
+        *fuel = fuel
+            .checked_sub(u64::from(length / 64))
+            .ok_or(Trap::OutOfFuel)?;
+        self.memory.copy_within(from, to.start);
+        Ok(())
+    }
+
+    pub(crate) fn fill_memory(
+        &mut self,
+        destination: u32,
+        value: u8,
+        length: u32,
+        fuel: &mut u64,
+    ) -> Result<(), Trap> {
+        let to = self.range_of(destination, length)?;
+        *fuel = fuel
+            .checked_sub(u64::from(length / 64))
+            .ok_or(Trap::OutOfFuel)?;
+        self.memory[to].fill(value);
         Ok(())
     }
 
@@ -878,17 +960,7 @@ impl<'h> Instance<'h> {
                 0x40 => {
                     reader.byte()?;
                     let more = as_i32(pop(stack)?) as u32;
-                    let current = (self.memory.len() / PAGE) as u32;
-                    match current
-                        .checked_add(more)
-                        .filter(|pages| *pages <= self.max_pages)
-                    {
-                        Some(pages) => {
-                            self.memory.resize(pages as usize * PAGE, 0);
-                            stack.push(u64::from(current));
-                        }
-                        None => stack.push(from_i32(-1)),
-                    }
+                    stack.push(u64::from(self.grow_memory(more)));
                 }
                 0x41 => stack.push(from_i32(reader.signed(32)? as i32)),
                 0x42 => stack.push(reader.signed(64)? as u64),
@@ -912,36 +984,17 @@ impl<'h> Instance<'h> {
                         10 => {
                             reader.byte()?;
                             reader.byte()?;
-                            let length = as_i32(pop(stack)?) as u32 as u64;
-                            let source = as_i32(pop(stack)?) as u32 as u64;
-                            let destination = as_i32(pop(stack)?) as u32 as u64;
-                            let size = self.memory.len() as u64;
-                            if source + length > size || destination + length > size {
-                                return Err(Trap::MemoryOutOfBounds);
-                            }
-                            if *fuel < length / 64 {
-                                return Err(Trap::OutOfFuel);
-                            }
-                            *fuel -= length / 64;
-                            let (source, destination, length) =
-                                (source as usize, destination as usize, length as usize);
-                            self.memory
-                                .copy_within(source..source + length, destination);
+                            let length = pop(stack)? as u32;
+                            let source = pop(stack)? as u32;
+                            let destination = pop(stack)? as u32;
+                            self.copy_within_memory(destination, source, length, fuel)?;
                         }
                         11 => {
                             reader.byte()?;
-                            let length = as_i32(pop(stack)?) as u32 as u64;
+                            let length = pop(stack)? as u32;
                             let value = pop(stack)? as u8;
-                            let destination = as_i32(pop(stack)?) as u32 as u64;
-                            if destination + length > self.memory.len() as u64 {
-                                return Err(Trap::MemoryOutOfBounds);
-                            }
-                            if *fuel < length / 64 {
-                                return Err(Trap::OutOfFuel);
-                            }
-                            *fuel -= length / 64;
-                            let (destination, length) = (destination as usize, length as usize);
-                            self.memory[destination..destination + length].fill(value);
+                            let destination = pop(stack)? as u32;
+                            self.fill_memory(destination, value, length, fuel)?;
                         }
                         _ => return Err(Trap::Unsupported(0xfc)),
                     }

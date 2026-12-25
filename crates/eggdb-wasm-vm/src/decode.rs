@@ -72,6 +72,7 @@ pub struct Module {
     pub(crate) start: Option<u32>,
     pub(crate) custom: Vec<(String, Vec<u8>)>,
     pub(crate) targets: OnceLock<Arc<BlockTargets>>,
+    pub(crate) native: crate::native::NativeCode,
 }
 
 const KEPT_CUSTOM_PREFIX: &str = "eggdb.";
@@ -220,6 +221,7 @@ impl Module {
             start: None,
             custom: Vec::new(),
             targets: OnceLock::new(),
+            native: crate::native::NativeCode::default(),
         };
         let mut type_indices = Vec::new();
         while reader.at < bytes.len() {
@@ -468,17 +470,20 @@ impl Module {
         self.imports.len() + self.functions.len()
     }
 
-    pub(crate) fn signature_of(&self, index: u32) -> Option<&FuncType> {
+    pub(crate) fn type_index_of(&self, index: u32) -> Option<u32> {
         let index = index as usize;
-        let type_index = match self.imports.get(index) {
-            Some(import) => import.type_index,
-            None => {
+        match self.imports.get(index) {
+            Some(import) => Some(import.type_index),
+            None => Some(
                 self.functions
                     .get(index.checked_sub(self.imports.len())?)?
-                    .type_index
-            }
-        };
-        self.types.get(type_index as usize)
+                    .type_index,
+            ),
+        }
+    }
+
+    pub(crate) fn signature_of(&self, index: u32) -> Option<&FuncType> {
+        self.types.get(self.type_index_of(index)? as usize)
     }
 
     /// The functions the module imports, as (module, name) pairs, in their index order.

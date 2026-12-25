@@ -132,6 +132,7 @@ dependencies = [
  "eggdb-platform",
  "eggdb-storage",
  "eggdb-tls",
+ "eggdb-wasm-vm",
 ]
 
 [[package]]
@@ -768,6 +769,9 @@ dependencies = [
 [[package]]
 name = "eggdb-wasm-vm"
 version = "0.5.0"
+dependencies = [
+ "eggdb-platform",
+]
 
 [[package]]
 name = "eggdb-zookeeper"

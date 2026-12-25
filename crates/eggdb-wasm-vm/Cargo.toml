@@ -1,6 +1,6 @@
 [package]
 name = "eggdb-wasm-vm"
-description = "EggDB's own WebAssembly interpreter for user functions: the binary format and the WebAssembly 1.0 instruction set, run with fuel, memory and call-depth limits."
+description = "EggDB's own WebAssembly engine for user functions: the binary format and the WebAssembly 1.0 instruction set, interpreted, or translated to native code when a module is hot, with fuel, memory and call-depth limits."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,6 +11,9 @@ autotests = false
 workspace = true
 
 [dependencies]
+
+[dev-dependencies]
+eggdb-platform = { path = "../eggdb-platform" }
 
 [[test]]
 name = "all"
