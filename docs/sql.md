@@ -3049,7 +3049,9 @@ ALTER TABLE measurements DETACH PARTITION old_rows;
   column (`ORA-14750`), the interval a positive constant of the key's type, such as a number or
   `NUMTOYMINTERVAL(1, 'MONTH')` (`ORA-14752`), no listed partition may be `MAXVALUE`
   (`ORA-14761`), `ADD PARTITION` is `ORA-14760`, and a key more than 1048575 intervals above
-  the transition is `ORA-14300`. An `UPDATE` that moves a row above the transition does not
+  the transition is `ORA-14300`. `ALTER TABLE t SET INTERVAL (expr)` turns it on for a
+  range-partitioned table or gives it another interval, and `SET INTERVAL ()` turns it off and
+  keeps the partitions. An `UPDATE` that moves a row above the transition does not
   create a partition yet.
 - **Row movement** (Oracle, D361). A partitioned table created in the Oracle dialect refuses an
   `UPDATE` that would move a row to another partition with `ORA-14402`, as Oracle does, until
@@ -5091,6 +5093,50 @@ Passwords can be kept per source in the file `EGGDB_FOREIGN_PASSFILE` names, in 
 sources alike; the first matching line wins, before `PGPASSWORD` or `SQLCMDPASSWORD`. `EGGDB_FOREIGN_ROW_LIMIT` stops a
 call that reads more rows and `EGGDB_FOREIGN_TIMEOUT_SECONDS` one that reads for longer (both `HV000`).
 
+## Subscriptions
+
+A subscription keeps tables here equal to the same tables of another server, a PostgreSQL 10 or later
+or another `eggdb serve --pg-replication`:
+
+```sql
+-- on the publisher
+CREATE PUBLICATION sales FOR TABLE orders, customers;
+-- here, where orders and customers exist already
+CREATE SUBSCRIPTION sales_feed
+    CONNECTION 'host=10.0.0.7 dbname=shop user=reader password=...' PUBLICATION sales;
+```
+
+`CREATE SUBSCRIPTION` makes a replication slot on the publisher; `eggdb serve` then copies the rows each
+table has and applies every later change in the publisher's commit order, each transaction as one
+transaction here. The publisher must be allowed in `EGGDB_FOREIGN_SOURCES`, and only a superuser may
+make or change a subscription. A program that embeds EggDB stores subscriptions but applies nothing.
+
+- **Tables** are matched by schema and name, and columns by name: a table here may have more columns
+  than the publisher sends, not fewer. An `UPDATE` or `DELETE` finds its row by the publisher's
+  replica identity. Triggers here do not fire for applied changes, as with
+  `session_replication_role = 'replica'`.
+- **Options.** `connect`, `create_slot`, `copy_data`, `enabled`, `slot_name` (or `NONE`), `origin`
+  (`none` leaves out what the publisher itself got from another server, so two servers can follow each
+  other), `two_phase`, `disable_on_error`, `synchronous_commit`, `failover`, `password_required` and
+  `run_as_owner`. `binary` and `streaming` are kept and shown; values always travel as text, and a
+  transaction is applied once it has committed.
+- **Changing it.** `ALTER SUBSCRIPTION` takes `CONNECTION`, `SET`, `ADD` and `DROP PUBLICATION`,
+  `REFRESH PUBLICATION` (tables added to the publication are copied, tables taken out are left as they
+  are), `ENABLE`, `DISABLE`, `SET (...)`, `SKIP (lsn = '...')`, `RENAME TO` and `OWNER TO`.
+  `DROP SUBSCRIPTION` drops the slot on the publisher too; when the publisher is gone, `DISABLE` it and
+  `SET (slot_name = NONE)` first.
+- **Conflicts.** A row whose key is here already, or any other error, stops the subscription at that
+  transaction: it is logged and tried again until the cause is gone, or until `SKIP` names the
+  transaction. With `disable_on_error` the first error disables it. An update or delete of a row that
+  is not here is counted and left out.
+- **Watching it.** `pg_subscription`, `pg_subscription_rel`, `pg_stat_subscription` (the worker, the
+  positions received and reported) and `pg_stat_subscription_stats` (errors and conflicts by kind;
+  `pg_stat_reset_subscription_stats()` clears them). Progress is kept in a replication origin,
+  `pg_<oid>`, with the transaction that applied it, so a crash neither loses nor repeats a change.
+
+A publication here takes `publish`, `publish_generated_columns` and `publish_via_partition_root`, which
+sends the changes of partitions as changes of the partitioned table.
+
 ## Foreign tables
 
 `CREATE SERVER` names a source and `CREATE FOREIGN TABLE` gives a table there a name and columns
@@ -5556,17 +5602,16 @@ each), `pg_timezone_names` (every region of the time zone database, D153) and `p
 (every trigger, of any dialect, with `tgtype`, `tgenabled`, `tgattr` and `tgargs`), `pg_policy`
 and the view `pg_policies` (every row security policy, D326), `pg_statistic_ext` (every `CREATE
 STATISTICS` object, with `stxkeys` and `stxkind`), `pg_inherits` (every partition, attached index and
-inheriting table), and the empty `pg_publication`,
-`pg_publication_rel`, `pg_publication_namespace`, `pg_rewrite`,
+inheriting table), `pg_publication`,
+`pg_publication_rel` and `pg_publication_namespace` (every publication), `pg_subscription`
+and `pg_subscription_rel` (every subscription and its tables), `pg_rewrite`,
 `pg_auth_members`, `pg_opclass`, `pg_enum` and `pg_range`, `pg_proc` with the array
 functions `array_in`, `array_out`, `array_recv` and `array_send` (D135) and every user function
 and procedure (D158), and `pg_language` (`internal`, `c`, `sql`, `plpgsql`), the views `pg_tables`, `pg_views` and
 `pg_matviews`, each with PostgreSQL 16's columns
 and column types. An identity column shows its implicit sequence, `<table>_<column>_seq`, in
 `pg_class` and `pg_sequence` and through `pg_get_serial_sequence`, so SQLAlchemy and other ORMs
-reflect it as an identity. `setval` on that name succeeds when it leaves the column's next
-value where it is (Django's and Rails' resets to the largest id), and `nextval`, `currval` and
-any other `setval` are `0A000`, since the next value always follows the column's largest value.
+reflect it as an identity. `nextval`, `currval` and `setval` work on that name as on any sequence.
 Oracle's and SQL Server's dictionaries don't list these sequences. `pg_get_functiondef`, `pg_get_function_arguments`,
 `pg_get_function_identity_arguments`, `pg_get_function_result`, `pg_function_is_visible` and
 `regproc` name user routines, `pg_trigger.tgfoid` is the trigger's function, and
@@ -5737,9 +5782,7 @@ is true for an inserted row and false for one `ON CONFLICT DO UPDATE` changed.
 **Not yet:** rows in
 `pg_cast` (so `\dC` lists nothing), the composite row type of each table, and a view column of a
 catalog type (`CREATE VIEW v AS SELECT relname FROM pg_class` is `0A000`; `relname::text`
-works). A `serial` column made by `CREATE TABLE` in EggDB (not restored from a dump) is an
-auto-increment column and shows as an identity column, where PostgreSQL shows a sequence and a
-`nextval(...)` default.
+works).
 `\d` of a view shows the view's text as it was written (PostgreSQL shows its own pretty form;
 only `\d+` prints it). `COMMENT ON` a catalog relation or its columns is refused (`42501`, as for
 `DROP` and `ALTER`): nothing would keep the comment. The non-pretty forms of `pg_get_expr` and

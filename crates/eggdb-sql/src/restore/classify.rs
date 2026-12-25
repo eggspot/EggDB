@@ -195,7 +195,8 @@ pub(crate) fn dialect_script(text: &str) -> Option<&str> {
     let Token::Word(language) = words.next()? else {
         return None;
     };
-    crate::dialect::Dialect::named(&language).filter(|dialect| *dialect != crate::dialect::Dialect::PostgreSql)?;
+    crate::dialect::Dialect::named(&language)
+        .filter(|dialect| *dialect != crate::dialect::Dialect::PostgreSql)?;
     let opening = text.find('$')?;
     let body = opening + 1 + text[opening + 1..].find('$')? + 1;
     let script = &text[body..];
@@ -379,10 +380,16 @@ fn routine(tokens: &[Token], mut at: usize, kind: &'static str) -> Action {
     let name = routine_name(tokens, &mut at);
     match routine_language(tokens) {
         Some(language)
-            if !matches!(language, "sql" | "plpgsql" | "wasm" | "mysql" | "tsql" | "plsql")
-                && crate::script_routines::ScriptLanguage::named(language).is_none() =>
+            if !matches!(
+                language,
+                "sql" | "plpgsql" | "wasm" | "mysql" | "tsql" | "plsql"
+            ) && crate::script_routines::ScriptLanguage::named(language).is_none() =>
         {
-            skip(kind, name, "EggDB has no such language: it runs SQL, PL/pgSQL, PL/Python, PL/Perl, PL/Tcl, PL/v8, PL/Lua and WebAssembly")
+            skip(
+                kind,
+                name,
+                "EggDB has no such language: it runs SQL, PL/pgSQL, PL/Python, PL/Perl, PL/Tcl, PL/v8, PL/Lua and WebAssembly",
+            )
         }
         _ => Action::Run(Effect::Routine { kind, name }),
     }
@@ -471,9 +478,9 @@ fn create(tokens: &[Token]) -> Action {
         }
         "text"
             if tokens.get(at).is_some_and(|token| token.is_word("search"))
-                && tokens
-                    .get(at + 1)
-                    .is_some_and(|token| token.is_word("dictionary") || token.is_word("configuration")) =>
+                && tokens.get(at + 1).is_some_and(|token| {
+                    token.is_word("dictionary") || token.is_word("configuration")
+                }) =>
         {
             Action::Run(Effect::OtherDdl)
         }
@@ -487,16 +494,16 @@ fn create(tokens: &[Token]) -> Action {
         "type" => Action::Run(Effect::Type(name_at(tokens, &mut at))),
         "domain" => Action::Run(Effect::Domain(name_at(tokens, &mut at))),
         "publication" => named("publication", name_at(tokens, &mut at)),
-        "subscription" => skip(
-            "subscription",
-            name_at(tokens, &mut at),
-            "a restored database follows no other server; eggdb follow does",
-        ),
+        "subscription" => named("subscription", name_at(tokens, &mut at)),
         "foreign" => {
             let table = tokens.get(at).is_some_and(|token| token.is_word("table"));
             skip_words(tokens, &mut at, &["table", "data", "wrapper"]);
             skip_if_not_exists(tokens, &mut at);
-            let kind = if table { "foreign table" } else { "foreign-data wrapper" };
+            let kind = if table {
+                "foreign table"
+            } else {
+                "foreign-data wrapper"
+            };
             named(kind, name_at(tokens, &mut at))
         }
         "server" => {
@@ -521,10 +528,16 @@ fn create(tokens: &[Token]) -> Action {
             skip_if_not_exists(tokens, &mut at);
             named(kind, name_at(tokens, &mut at))
         }
-        "database" => skip("database", name_at(tokens, &mut at), "one database per file"),
-        "role" | "user" | "group" => {
-            skip("role", name_at(tokens, &mut at), "roles are restored with --roles")
-        }
+        "database" => skip(
+            "database",
+            name_at(tokens, &mut at),
+            "one database per file",
+        ),
+        "role" | "user" | "group" => skip(
+            "role",
+            name_at(tokens, &mut at),
+            "roles are restored with --roles",
+        ),
         _ => Action::Run(Effect::OtherDdl),
     }
 }
@@ -544,12 +557,7 @@ fn other_kind(word: &str) -> &'static str {
     }
 }
 
-fn on_table(
-    tokens: &[Token],
-    mut at: usize,
-    kind: &'static str,
-    keyword: &str,
-) -> Action {
+fn on_table(tokens: &[Token], mut at: usize, kind: &'static str, keyword: &str) -> Action {
     let name = name_at(tokens, &mut at);
     let table = tokens
         .iter()

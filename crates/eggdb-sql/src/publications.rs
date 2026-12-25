@@ -5,6 +5,7 @@ use crate::execute::TableCache;
 use crate::logical_decoding::{DecodedChange, DecodedOperation};
 use crate::session::QueryResult;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
+use std::collections::HashMap;
 
 pub(crate) const PUBLICATION_SPACE: u8 = 0x21;
 const RECORD_VERSION: u8 = 1;
@@ -13,7 +14,12 @@ const PUBLISHES_INSERT: u8 = 2;
 const PUBLISHES_UPDATE: u8 = 4;
 const PUBLISHES_DELETE: u8 = 8;
 const PUBLISHES_TRUNCATE: u8 = 16;
-const EVERY_ACTION: u8 = PUBLISHES_INSERT | PUBLISHES_UPDATE | PUBLISHES_DELETE | PUBLISHES_TRUNCATE;
+/// Stored generated columns are sent too (`publish_generated_columns = stored`).
+const GENERATED_COLUMNS: u8 = 32;
+/// A partition's changes are sent as changes of the published table above it.
+const VIA_PARTITION_ROOT: u8 = 64;
+const EVERY_ACTION: u8 =
+    PUBLISHES_INSERT | PUBLISHES_UPDATE | PUBLISHES_DELETE | PUBLISHES_TRUNCATE;
 
 /// How `ALTER PUBLICATION` changes a publication's table list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,22 +38,73 @@ pub(crate) struct PublishedTable {
     pub(crate) filter: Option<String>,
 }
 
+/// The options of `WITH (...)` or `SET (...)`; `None` leaves one as it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PublicationOptions {
+    pub(crate) publish: Option<String>,
+    pub(crate) generated_columns: Option<bool>,
+    pub(crate) via_partition_root: Option<bool>,
+}
+
+impl PublicationOptions {
+    fn applied_to(&self, flags: u8) -> SqlResult<u8> {
+        let mut flags = match &self.publish {
+            Some(publish) => flags & !EVERY_ACTION | actions_of(Some(publish))?,
+            None => flags,
+        };
+        for (given, flag) in [
+            (self.generated_columns, GENERATED_COLUMNS),
+            (self.via_partition_root, VIA_PARTITION_ROOT),
+        ] {
+            match given {
+                Some(true) => flags |= flag,
+                Some(false) => flags &= !flag,
+                None => {}
+            }
+        }
+        Ok(flags)
+    }
+}
+
 /// What a publication publishes from: every table, or the tables and schemas listed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PublishedFrom {
     AllTables,
-    Listed { tables: Vec<PublishedTable>, schemas: Vec<Name> },
+    Listed {
+        tables: Vec<PublishedTable>,
+        schemas: Vec<Name>,
+    },
 }
 
 /// A publication statement (PostgreSQL's `CREATE`, `ALTER` and `DROP PUBLICATION`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PublicationCommand {
-    Create { name: Name, from: PublishedFrom, publish: Option<String> },
-    AlterTables { name: Name, change: TableChange, tables: Vec<PublishedTable>, schemas: Vec<Name> },
-    AlterPublish { name: Name, publish: String },
-    Rename { name: Name, to: Name },
-    Owner { name: Name },
-    Drop { names: Vec<Name>, if_exists: bool },
+    Create {
+        name: Name,
+        from: PublishedFrom,
+        options: PublicationOptions,
+    },
+    AlterTables {
+        name: Name,
+        change: TableChange,
+        tables: Vec<PublishedTable>,
+        schemas: Vec<Name>,
+    },
+    SetOptions {
+        name: Name,
+        options: PublicationOptions,
+    },
+    Rename {
+        name: Name,
+        to: Name,
+    },
+    Owner {
+        name: Name,
+    },
+    Drop {
+        names: Vec<Name>,
+        if_exists: bool,
+    },
 }
 
 impl PublicationCommand {
@@ -91,8 +148,21 @@ impl StoredPublication {
         self.actions & PUBLISHES_TRUNCATE != 0
     }
 
+    pub(crate) fn publishes_generated_columns(&self) -> bool {
+        self.actions & GENERATED_COLUMNS != 0
+    }
+
+    pub(crate) fn publishes_via_partition_root(&self) -> bool {
+        self.actions & VIA_PARTITION_ROOT != 0
+    }
+
     fn columns_of(&self, internal: &str) -> Option<&[String]> {
-        if self.all_tables || self.schemas.iter().any(|schema| schema == crate::schemas::schema_of(internal)) {
+        if self.all_tables
+            || self
+                .schemas
+                .iter()
+                .any(|schema| schema == crate::schemas::schema_of(internal))
+        {
             return None;
         }
         self.column_lists
@@ -104,7 +174,10 @@ impl StoredPublication {
     fn covers(&self, internal: &str) -> bool {
         self.all_tables
             || self.tables.iter().any(|table| table == internal)
-            || self.schemas.iter().any(|schema| schema == crate::schemas::schema_of(internal))
+            || self
+                .schemas
+                .iter()
+                .any(|schema| schema == crate::schemas::schema_of(internal))
     }
 }
 
@@ -115,7 +188,7 @@ fn key(name: &str) -> Vec<u8> {
     key
 }
 
-fn push_texts(out: &mut Vec<u8>, texts: &[String]) {
+pub(crate) fn push_texts(out: &mut Vec<u8>, texts: &[String]) {
     out.extend_from_slice(&u32::try_from(texts.len()).unwrap_or(u32::MAX).to_be_bytes());
     for text in texts {
         out.extend_from_slice(&u32::try_from(text.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -123,7 +196,7 @@ fn push_texts(out: &mut Vec<u8>, texts: &[String]) {
     }
 }
 
-fn read_texts(bytes: &[u8], at: &mut usize) -> SqlResult<Vec<String>> {
+pub(crate) fn read_texts(bytes: &[u8], at: &mut usize) -> SqlResult<Vec<String>> {
     let corrupt = || crate::encoding::corrupt("publication");
     let number = |at: &mut usize| -> SqlResult<usize> {
         let word = bytes.get(*at..*at + 4).ok_or_else(corrupt)?;
@@ -142,17 +215,27 @@ fn read_texts(bytes: &[u8], at: &mut usize) -> SqlResult<Vec<String>> {
 }
 
 fn encode(publication: &StoredPublication) -> Vec<u8> {
-    let flags = publication.actions | if publication.all_tables { ALL_TABLES } else { 0 };
+    let flags = publication.actions
+        | if publication.all_tables {
+            ALL_TABLES
+        } else {
+            0
+        };
     let mut out = vec![RECORD_VERSION, flags];
     push_texts(&mut out, &publication.tables);
     push_texts(&mut out, &publication.schemas);
     if !publication.column_lists.is_empty() || !publication.row_filters.is_empty() {
-        let tables: Vec<String> = publication.column_lists.iter().map(|(table, _)| table.clone()).collect();
+        let tables: Vec<String> = publication
+            .column_lists
+            .iter()
+            .map(|(table, _)| table.clone())
+            .collect();
         push_texts(&mut out, &tables);
         for (_, columns) in &publication.column_lists {
             push_texts(&mut out, columns);
         }
-        let (filtered, filters): (Vec<String>, Vec<String>) = publication.row_filters.iter().cloned().unzip();
+        let (filtered, filters): (Vec<String>, Vec<String>) =
+            publication.row_filters.iter().cloned().unzip();
         push_texts(&mut out, &filtered);
         push_texts(&mut out, &filters);
     }
@@ -183,7 +266,7 @@ fn decode(name: &str, bytes: &[u8]) -> SqlResult<StoredPublication> {
         all_tables: flags & ALL_TABLES != 0,
         tables,
         schemas,
-        actions: flags & EVERY_ACTION,
+        actions: flags & (EVERY_ACTION | GENERATED_COLUMNS | VIA_PARTITION_ROOT),
         column_lists,
         row_filters,
     })
@@ -195,19 +278,25 @@ pub(crate) fn every_publication(reader: &dyn KeyValueRead) -> SqlResult<Vec<Stor
     prefix.push(PUBLICATION_SPACE);
     let mut found = Vec::new();
     let mut failure = None;
-    reader.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |key, value| {
-        let name = String::from_utf8_lossy(key.get(prefix.len()..).unwrap_or_default()).into_owned();
-        match decode(&name, value) {
-            Ok(publication) => {
-                found.push(publication);
-                Ok(true)
+    reader.scan(
+        &prefix,
+        &prefix_end(&prefix),
+        ScanDirection::Forward,
+        &mut |key, value| {
+            let name =
+                String::from_utf8_lossy(key.get(prefix.len()..).unwrap_or_default()).into_owned();
+            match decode(&name, value) {
+                Ok(publication) => {
+                    found.push(publication);
+                    Ok(true)
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    Ok(false)
+                }
             }
-            Err(error) => {
-                failure = Some(error);
-                Ok(false)
-            }
-        }
-    })?;
+        },
+    )?;
     match failure {
         Some(error) => Err(error),
         None => Ok(found),
@@ -215,11 +304,18 @@ pub(crate) fn every_publication(reader: &dyn KeyValueRead) -> SqlResult<Vec<Stor
 }
 
 fn stored(reader: &dyn KeyValueRead, name: &str) -> SqlResult<Option<StoredPublication>> {
-    reader.get(&key(name))?.map(|bytes| decode(name, &bytes)).transpose()
+    reader
+        .get(&key(name))?
+        .map(|bytes| decode(name, &bytes))
+        .transpose()
 }
 
 fn missing(name: &Name) -> SqlError {
-    SqlError::new(SqlState::UNDEFINED_OBJECT, format!("publication \"{}\" does not exist", name.text)).at(name.position)
+    SqlError::new(
+        SqlState::UNDEFINED_OBJECT,
+        format!("publication \"{}\" does not exist", name.text),
+    )
+    .at(name.position)
 }
 
 fn actions_of(publish: Option<&str>) -> SqlResult<u8> {
@@ -227,7 +323,11 @@ fn actions_of(publish: Option<&str>) -> SqlResult<u8> {
         return Ok(EVERY_ACTION);
     };
     let mut actions = 0;
-    for action in publish.split(',').map(str::trim).filter(|action| !action.is_empty()) {
+    for action in publish
+        .split(',')
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+    {
         actions |= match action.to_ascii_lowercase().as_str() {
             "insert" => PUBLISHES_INSERT,
             "update" => PUBLISHES_UPDATE,
@@ -252,7 +352,8 @@ struct Listed {
 
 fn parse_filter(text: &str) -> SqlResult<crate::ast::Expr> {
     let damaged = || crate::encoding::corrupt("publication row filter");
-    let tokens = crate::lexer::tokenize_in(text, crate::dialect::Dialect::PostgreSql).map_err(|_| damaged())?;
+    let tokens = crate::lexer::tokenize_in(text, crate::dialect::Dialect::PostgreSql)
+        .map_err(|_| damaged())?;
     let mut parser = crate::parser::Parser::new(text, &tokens);
     let expr = parser.expression().map_err(|_| damaged())?;
     if !parser.at_end() {
@@ -261,7 +362,11 @@ fn parse_filter(text: &str) -> SqlResult<crate::ast::Expr> {
     Ok(expr)
 }
 
-fn passes(table: &crate::encoding::TableDefinition, expr: &crate::ast::Expr, row: &[crate::Value]) -> SqlResult<bool> {
+fn passes(
+    table: &crate::encoding::TableDefinition,
+    expr: &crate::ast::Expr,
+    row: &[crate::Value],
+) -> SqlResult<bool> {
     let evaluator = crate::eval::Evaluator {
         scope: crate::eval::Scope::One(crate::eval::Source {
             table,
@@ -274,7 +379,11 @@ fn passes(table: &crate::encoding::TableDefinition, expr: &crate::ast::Expr, row
     Ok(evaluator.boolean(expr, "WHERE")? == Some(true))
 }
 
-fn table_names(reader: &dyn KeyValueRead, tables: &mut TableCache, listed: &[PublishedTable]) -> SqlResult<Listed> {
+fn table_names(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    listed: &[PublishedTable],
+) -> SqlResult<Listed> {
     let mut resolved = Vec::with_capacity(listed.len());
     let mut column_lists = Vec::new();
     let mut row_filters = Vec::new();
@@ -308,7 +417,10 @@ fn table_names(reader: &dyn KeyValueRead, tables: &mut TableCache, listed: &[Pub
             if columns.contains(&column.text) {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_OBJECT,
-                    format!("duplicate column \"{}\" in publication column list", column.text),
+                    format!(
+                        "duplicate column \"{}\" in publication column list",
+                        column.text
+                    ),
                 )
                 .at(column.position));
             }
@@ -327,8 +439,11 @@ fn schema_names(reader: &dyn KeyValueRead, names: &[Name]) -> SqlResult<Vec<Stri
     let mut resolved = Vec::with_capacity(names.len());
     for name in names {
         if !crate::schemas::schema_exists(reader, &name.text)? {
-            return Err(SqlError::new(SqlState::INVALID_SCHEMA_NAME, format!("schema \"{}\" does not exist", name.text))
-                .at(name.position));
+            return Err(SqlError::new(
+                SqlState::INVALID_SCHEMA_NAME,
+                format!("schema \"{}\" does not exist", name.text),
+            )
+            .at(name.position));
         }
         if !resolved.contains(&name.text) {
             resolved.push(name.text.clone());
@@ -338,9 +453,17 @@ fn schema_names(reader: &dyn KeyValueRead, names: &[Name]) -> SqlResult<Vec<Stri
 }
 
 /// Runs a publication statement.
-pub(crate) fn run(writer: &mut dyn KeyValueWrite, tables: &mut TableCache, command: &PublicationCommand) -> SqlResult<QueryResult> {
+pub(crate) fn run(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    command: &PublicationCommand,
+) -> SqlResult<QueryResult> {
     match command {
-        PublicationCommand::Create { name, from, publish } => {
+        PublicationCommand::Create {
+            name,
+            from,
+            options,
+        } => {
             if stored(writer, &name.text)?.is_some() {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_OBJECT,
@@ -358,29 +481,41 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, tables: &mut TableCache, comma
                     },
                     Vec::new(),
                 ),
-                PublishedFrom::Listed { tables: listed, schemas } => {
-                    (false, table_names(writer, tables, listed)?, schema_names(writer, schemas)?)
-                }
+                PublishedFrom::Listed {
+                    tables: listed,
+                    schemas,
+                } => (
+                    false,
+                    table_names(writer, tables, listed)?,
+                    schema_names(writer, schemas)?,
+                ),
             };
             let publication = StoredPublication {
                 name: name.text.clone(),
                 all_tables,
                 tables: listed.tables,
                 schemas,
-                actions: actions_of(publish.as_deref())?,
+                actions: options.applied_to(EVERY_ACTION)?,
                 column_lists: listed.column_lists,
                 row_filters: listed.row_filters,
             };
             writer.put(&key(&name.text), &encode(&publication))?;
         }
-        PublicationCommand::AlterTables { name, change, tables: listed, schemas } => {
+        PublicationCommand::AlterTables {
+            name,
+            change,
+            tables: listed,
+            schemas,
+        } => {
             let mut publication = stored(writer, &name.text)?.ok_or_else(|| missing(name))?;
             if publication.all_tables {
                 return Err(SqlError::new(
                     SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                     format!("publication \"{}\" is defined as FOR ALL TABLES", name.text),
                 )
-                .with_detail("Tables cannot be added to or dropped from FOR ALL TABLES publications.")
+                .with_detail(
+                    "Tables cannot be added to or dropped from FOR ALL TABLES publications.",
+                )
                 .at(name.position));
             }
             let Listed {
@@ -431,16 +566,22 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, tables: &mut TableCache, comma
                         }
                     }
                     publication.tables.retain(|table| !listed.contains(table));
-                    publication.column_lists.retain(|(table, _)| !listed.contains(table));
-                    publication.row_filters.retain(|(table, _)| !listed.contains(table));
-                    publication.schemas.retain(|schema| !schemas.contains(schema));
+                    publication
+                        .column_lists
+                        .retain(|(table, _)| !listed.contains(table));
+                    publication
+                        .row_filters
+                        .retain(|(table, _)| !listed.contains(table));
+                    publication
+                        .schemas
+                        .retain(|schema| !schemas.contains(schema));
                 }
             }
             writer.put(&key(&name.text), &encode(&publication))?;
         }
-        PublicationCommand::AlterPublish { name, publish } => {
+        PublicationCommand::SetOptions { name, options } => {
             let mut publication = stored(writer, &name.text)?.ok_or_else(|| missing(name))?;
-            publication.actions = actions_of(Some(publish))?;
+            publication.actions = options.applied_to(publication.actions)?;
             writer.put(&key(&name.text), &encode(&publication))?;
         }
         PublicationCommand::Rename { name, to } => {
@@ -464,16 +605,20 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, tables: &mut TableCache, comma
             for name in names {
                 if stored(writer, &name.text)?.is_none() {
                     if *if_exists {
-                        notices.push(format!("publication \"{}\" does not exist, skipping", name.text));
+                        notices.push(format!(
+                            "publication \"{}\" does not exist, skipping",
+                            name.text
+                        ));
                         continue;
                     }
                     return Err(missing(name));
                 }
                 writer.delete(&key(&name.text))?;
             }
-            return Ok(notices
-                .into_iter()
-                .fold(QueryResult::command(command.tag()), QueryResult::with_notice));
+            return Ok(notices.into_iter().fold(
+                QueryResult::command(command.tag()),
+                QueryResult::with_notice,
+            ));
         }
     }
     Ok(QueryResult::command(command.tag()))
@@ -486,6 +631,23 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, tables: &mut TableCache, comma
 pub struct PublicationFilter {
     publications: Vec<StoredPublication>,
     row_filters: Vec<RowFilter>,
+    /// The partitioned tables above each partition, nearest first.
+    above: HashMap<String, Vec<Root>>,
+}
+
+/// A partitioned table, as a change of one of its partitions is sent under its name.
+#[derive(Debug, Clone)]
+struct Root {
+    internal: String,
+    table_id: u32,
+}
+
+/// How a publication covers a table: under the name the changes are sent with.
+struct Coverage<'f> {
+    publication: &'f StoredPublication,
+    at: usize,
+    named: &'f str,
+    root: Option<&'f Root>,
 }
 
 #[derive(Debug, Clone)]
@@ -518,44 +680,108 @@ impl PublicationFilter {
             .any(|filter| passes(&filter.table, &filter.expr, row).unwrap_or(false))
     }
 
+    /// How each publication covers the table `internal`, itself or through a partitioned table
+    /// above it.
+    fn coverage<'f>(&'f self, internal: &'f str) -> impl Iterator<Item = Coverage<'f>> {
+        let above = self
+            .above
+            .get(internal)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.publications
+            .iter()
+            .enumerate()
+            .filter_map(move |(at, publication)| {
+                let highest = above
+                    .iter()
+                    .rev()
+                    .find(|root| publication.covers(&root.internal));
+                if publication.covers(internal)
+                    && !(publication.publishes_via_partition_root() && highest.is_some())
+                {
+                    return Some(Coverage {
+                        publication,
+                        at,
+                        named: internal,
+                        root: None,
+                    });
+                }
+                let root = highest?;
+                Some(Coverage {
+                    publication,
+                    at,
+                    named: &root.internal,
+                    root: publication.publishes_via_partition_root().then_some(root),
+                })
+            })
+    }
+
     /// Whether `change` is sent: a publication the subscriber named covers its table, sends
     /// its kind of change and, when it filters the table's rows, keeps this row (D1249; the
     /// new row of an insert or update, the old one of a delete).
     pub fn publishes(&self, change: &DecodedChange) -> bool {
         let internal = crate::schemas::qualified(&change.schema, &change.table);
-        self.publications.iter().enumerate().any(|(at, publication)| {
-            publication.covers(&internal)
+        self.coverage(&internal).any(|coverage| {
+            let publication = coverage.publication;
+            coverage_takes(&coverage, change)
                 && match change.operation {
                     DecodedOperation::Insert => publication.publishes_insert(),
                     DecodedOperation::Update => publication.publishes_update(),
                     DecodedOperation::Delete => publication.publishes_delete(),
                     DecodedOperation::Truncate => publication.publishes_truncate(),
                 }
-                && self.row_passes(at, &internal, change)
+                && self.row_passes(coverage.at, coverage.named, change)
         })
     }
 
     /// `change` with only the columns the publications covering its table send (D1248): all
     /// of them when any covering publication has no column list for it, else the union of
-    /// the lists, in the table's order, the key columns always kept.
+    /// the lists, in the table's order, the key columns always kept. A generated column goes out
+    /// only when a list names it or the publication sends stored generated columns. A change of a
+    /// partition published through its root carries the root's name.
     pub fn narrowed(&self, change: &DecodedChange) -> DecodedChange {
         let internal = crate::schemas::qualified(&change.schema, &change.table);
         let mut wanted: Vec<&str> = Vec::new();
-        for publication in self.publications.iter().filter(|publication| publication.covers(&internal)) {
-            match publication.columns_of(&internal) {
-                None => return change.clone(),
+        let mut sends_every_plain_column = false;
+        let mut sends_generated_columns = false;
+        let mut root = None;
+        for coverage in self.coverage(&internal) {
+            match coverage.publication.columns_of(coverage.named) {
+                None => {
+                    sends_every_plain_column = true;
+                    sends_generated_columns |= coverage.publication.publishes_generated_columns();
+                }
                 Some(columns) => wanted.extend(columns.iter().map(String::as_str)),
             }
+            root = root.or(coverage.root);
+        }
+        let mut change = change.clone();
+        if let Some(root) = root {
+            crate::schemas::schema_of(&root.internal).clone_into(&mut change.schema);
+            crate::schemas::base_name(&root.internal).clone_into(&mut change.table);
+            change.table_id = root.table_id;
         }
         let kept: Vec<usize> = (0..change.columns.len())
-            .filter(|at| change.key_columns.contains(at) || wanted.contains(&change.columns[*at].0.as_str()))
+            .filter(|at| {
+                let sends_unlisted = if change.generated_columns.contains(at) {
+                    sends_generated_columns
+                } else {
+                    sends_every_plain_column
+                };
+                sends_unlisted
+                    || change.key_columns.contains(at)
+                    || wanted.contains(&change.columns[*at].0.as_str())
+            })
             .collect();
         if kept.len() == change.columns.len() {
-            return change.clone();
+            return change;
         }
         let pick = |row: &Option<Vec<crate::Value>>| {
-            row.as_ref()
-                .map(|values| kept.iter().filter_map(|at| values.get(*at).cloned()).collect())
+            row.as_ref().map(|values| {
+                kept.iter()
+                    .filter_map(|at| values.get(*at).cloned())
+                    .collect()
+            })
         };
         DecodedChange {
             table_id: change.table_id,
@@ -567,11 +793,44 @@ impl PublicationFilter {
                 .iter()
                 .filter_map(|key| kept.iter().position(|at| at == key))
                 .collect(),
+            generated_columns: change
+                .generated_columns
+                .iter()
+                .filter_map(|generated| kept.iter().position(|at| at == generated))
+                .collect(),
             operation: change.operation,
             before: pick(&change.before),
             after: pick(&change.after),
         }
     }
+}
+
+/// Whether `coverage` sends `change`: a `TRUNCATE` of one partition is not one of its root.
+fn coverage_takes(coverage: &Coverage<'_>, change: &DecodedChange) -> bool {
+    coverage.root.is_none() || change.operation != DecodedOperation::Truncate
+}
+
+fn roots_of_partitions(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+) -> SqlResult<HashMap<String, Vec<Root>>> {
+    let catalog = crate::partitions::load(reader)?;
+    let mut above: HashMap<String, Vec<Root>> = HashMap::new();
+    for partition in catalog.partitions() {
+        let mut roots = Vec::new();
+        let mut at = partition;
+        while let Some((parent, _)) = catalog.parent_of(at) {
+            if let Some(definition) = tables.table(reader, parent)? {
+                roots.push(Root {
+                    internal: parent.to_owned(),
+                    table_id: definition.id,
+                });
+            }
+            at = parent;
+        }
+        above.insert(partition.to_owned(), roots);
+    }
+    Ok(above)
 }
 
 /// The filter of the publications `names`.
@@ -585,7 +844,10 @@ pub(crate) fn filter(reader: &dyn KeyValueRead, names: &[String]) -> SqlResult<P
     let mut tables = TableCache::default();
     for name in names {
         let publication = stored(reader, name)?.ok_or_else(|| {
-            SqlError::new(SqlState::UNDEFINED_OBJECT, format!("publication \"{name}\" does not exist"))
+            SqlError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("publication \"{name}\" does not exist"),
+            )
         })?;
         for (table, text) in &publication.row_filters {
             if let Some(definition) = tables.table(reader, table)? {
@@ -598,9 +860,11 @@ pub(crate) fn filter(reader: &dyn KeyValueRead, names: &[String]) -> SqlResult<P
         }
         publications.push(publication);
     }
+    let above = roots_of_partitions(reader, &mut tables)?;
     Ok(PublicationFilter {
         publications,
         row_filters,
+        above,
     })
 }
 
@@ -616,13 +880,22 @@ mod tests {
             tables: vec!["orders".to_owned(), "sales\0items".to_owned()],
             schemas: vec!["audit".to_owned()],
             actions: actions_of(Some("insert, update")).unwrap(),
-            column_lists: vec![("orders".to_owned(), vec!["id".to_owned(), "total".to_owned()])],
+            column_lists: vec![(
+                "orders".to_owned(),
+                vec!["id".to_owned(), "total".to_owned()],
+            )],
             row_filters: vec![("orders".to_owned(), "total > 10".to_owned())],
         };
         let decoded = decode("orders_feed", &encode(&publication)).unwrap();
         assert_eq!(decoded, publication);
-        assert!(decoded.publishes_insert() && decoded.publishes_update() && !decoded.publishes_delete());
-        assert!(decoded.covers("orders") && decoded.covers("audit\0log") && !decoded.covers("customers"));
+        assert!(
+            decoded.publishes_insert() && decoded.publishes_update() && !decoded.publishes_delete()
+        );
+        assert!(
+            decoded.covers("orders")
+                && decoded.covers("audit\0log")
+                && !decoded.covers("customers")
+        );
         assert!(actions_of(Some("insert, upsert")).is_err());
         assert_eq!(actions_of(None).unwrap(), EVERY_ACTION);
         assert!(decode("x", &[9]).is_err());
@@ -630,7 +903,9 @@ mod tests {
 
     fn run_sql(session: &mut crate::Session<'_>, sql: &str) -> Result<String, crate::SqlError> {
         let mut outputs = Vec::new();
-        session.execute(sql, &mut |result| outputs.push(crate::tests::render(&result)))?;
+        session.execute(sql, &mut |result| {
+            outputs.push(crate::tests::render(&result))
+        })?;
         Ok(outputs.pop().unwrap_or_default())
     }
 
@@ -641,6 +916,7 @@ mod tests {
             table: table.to_owned(),
             columns: Vec::new(),
             key_columns: Vec::new(),
+            generated_columns: Vec::new(),
             operation,
             before: None,
             after: None,
@@ -662,10 +938,21 @@ mod tests {
             run_sql(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
         assert_eq!(
-            run_sql(&mut session, "SELECT pubname, puballtables, pubdelete FROM pg_publication ORDER BY pubname").unwrap(),
+            run_sql(
+                &mut session,
+                "SELECT pubname, puballtables, pubdelete FROM pg_publication ORDER BY pubname"
+            )
+            .unwrap(),
             "pubname|puballtables|pubdelete\neverything|t|t\nfeed|f|f\nSELECT 2"
         );
-        assert_eq!(run_sql(&mut session, "SELECT count(*) AS listed FROM pg_publication_rel").unwrap(), "listed\n2\nSELECT 1");
+        assert_eq!(
+            run_sql(
+                &mut session,
+                "SELECT count(*) AS listed FROM pg_publication_rel"
+            )
+            .unwrap(),
+            "listed\n2\nSELECT 1"
+        );
         assert!(run_sql(&mut session, "CREATE PUBLICATION feed FOR TABLE notes").is_err());
         assert!(run_sql(&mut session, "ALTER PUBLICATION everything ADD TABLE notes").is_err());
         assert!(run_sql(&mut session, "CREATE PUBLICATION broken FOR TABLE nowhere").is_err());
@@ -673,12 +960,70 @@ mod tests {
         assert!(feed.publishes(&change("orders", DecodedOperation::Insert)));
         assert!(!feed.publishes(&change("orders", DecodedOperation::Delete)));
         assert!(!feed.publishes(&change("notes", DecodedOperation::Insert)));
-        let both = session.publication_filter(&["feed".to_owned(), "everything".to_owned()]).unwrap();
+        let both = session
+            .publication_filter(&["feed".to_owned(), "everything".to_owned()])
+            .unwrap();
         assert!(both.publishes(&change("notes", DecodedOperation::Delete)));
         assert!(session.publication_filter(&["missing".to_owned()]).is_err());
         run_sql(&mut session, "ALTER PUBLICATION feed RENAME TO orders_feed").unwrap();
-        run_sql(&mut session, "DROP PUBLICATION IF EXISTS orders_feed, missing").unwrap();
-        assert_eq!(run_sql(&mut session, "SELECT count(*) AS left_over FROM pg_publication").unwrap(), "left_over\n1\nSELECT 1");
+        run_sql(
+            &mut session,
+            "DROP PUBLICATION IF EXISTS orders_feed, missing",
+        )
+        .unwrap();
+        assert_eq!(
+            run_sql(
+                &mut session,
+                "SELECT count(*) AS left_over FROM pg_publication"
+            )
+            .unwrap(),
+            "left_over\n1\nSELECT 1"
+        );
+    }
+
+    #[test]
+    fn generated_columns_and_partitions_are_sent_as_the_publication_asks() {
+        let store = crate::memory_store::MemoryStore::default();
+        let mut session = crate::Session::new(&store);
+        for sql in [
+            "CREATE TABLE sums (id integer PRIMARY KEY, twice integer GENERATED ALWAYS AS (id * 2) STORED)",
+            "CREATE TABLE days (day integer PRIMARY KEY) PARTITION BY RANGE (day)",
+            "CREATE TABLE days_1 PARTITION OF days FOR VALUES FROM (1) TO (10)",
+            "CREATE PUBLICATION plain FOR ALL TABLES",
+            "CREATE PUBLICATION whole FOR ALL TABLES WITH (publish_generated_columns = stored)",
+            "CREATE PUBLICATION rooted FOR TABLE days WITH (publish_via_partition_root)",
+        ] {
+            run_sql(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        let row = DecodedChange {
+            columns: vec![
+                ("id".to_owned(), crate::SqlType::Integer),
+                ("twice".to_owned(), crate::SqlType::Integer),
+            ],
+            key_columns: vec![0],
+            generated_columns: vec![1],
+            after: Some(vec![crate::Value::Integer(4), crate::Value::Integer(8)]),
+            ..change("sums", DecodedOperation::Insert)
+        };
+        let mut sent = |names: &[&str], row: &DecodedChange| {
+            let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+            let filter = session.publication_filter(&names).unwrap();
+            filter.publishes(row).then(|| filter.narrowed(row))
+        };
+        assert_eq!(sent(&["plain"], &row).unwrap().columns.len(), 1);
+        assert_eq!(sent(&["plain", "whole"], &row).unwrap().columns.len(), 2);
+        let partition = change("days_1", DecodedOperation::Insert);
+        assert_eq!(sent(&["plain"], &partition).unwrap().table, "days_1");
+        assert_eq!(sent(&["rooted"], &partition).unwrap().table, "days");
+        assert!(sent(&["rooted"], &change("days_1", DecodedOperation::Truncate)).is_none());
+        assert_eq!(
+            run_sql(
+                &mut session,
+                "SELECT pubname FROM pg_publication WHERE pubviaroot"
+            )
+            .unwrap(),
+            "pubname\nrooted\nSELECT 1"
+        );
     }
 
     #[test]
@@ -691,9 +1036,24 @@ mod tests {
         ] {
             run_sql(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        assert_eq!(run_sql(&mut session, "SELECT prattrs FROM pg_publication_rel").unwrap(), "prattrs\n1 2\nSELECT 1");
-        assert!(run_sql(&mut session, "CREATE PUBLICATION broken FOR TABLE orders (nowhere)").is_err());
-        assert!(run_sql(&mut session, "CREATE PUBLICATION twice FOR TABLE orders (id, id)").is_err());
+        assert_eq!(
+            run_sql(&mut session, "SELECT prattrs FROM pg_publication_rel").unwrap(),
+            "prattrs\n1 2\nSELECT 1"
+        );
+        assert!(
+            run_sql(
+                &mut session,
+                "CREATE PUBLICATION broken FOR TABLE orders (nowhere)"
+            )
+            .is_err()
+        );
+        assert!(
+            run_sql(
+                &mut session,
+                "CREATE PUBLICATION twice FOR TABLE orders (id, id)"
+            )
+            .is_err()
+        );
         let full = DecodedChange {
             columns: vec![
                 ("id".to_owned(), crate::SqlType::Integer),
@@ -701,23 +1061,46 @@ mod tests {
                 ("secret".to_owned(), crate::SqlType::Text),
             ],
             key_columns: vec![0],
-            after: Some(vec![crate::Value::Integer(1), crate::Value::Integer(20), crate::Value::Text("x".to_owned())]),
+            after: Some(vec![
+                crate::Value::Integer(1),
+                crate::Value::Integer(20),
+                crate::Value::Text("x".to_owned()),
+            ]),
             ..change("orders", DecodedOperation::Insert)
         };
         let totals = session.publication_filter(&["totals".to_owned()]).unwrap();
         let sent = totals.narrowed(&full);
         assert_eq!(sent.columns.len(), 2);
-        assert_eq!(sent.after, Some(vec![crate::Value::Integer(1), crate::Value::Integer(20)]));
+        assert_eq!(
+            sent.after,
+            Some(vec![crate::Value::Integer(1), crate::Value::Integer(20)])
+        );
         assert_eq!(sent.key_columns, vec![0]);
         run_sql(&mut session, "CREATE PUBLICATION everything FOR ALL TABLES").unwrap();
-        let both = session.publication_filter(&["totals".to_owned(), "everything".to_owned()]).unwrap();
+        let both = session
+            .publication_filter(&["totals".to_owned(), "everything".to_owned()])
+            .unwrap();
         assert_eq!(both.narrowed(&full), full);
-        run_sql(&mut session, "CREATE PUBLICATION big FOR TABLE orders WHERE (total > 10)").unwrap();
-        assert!(run_sql(&mut session, "CREATE PUBLICATION wrong FOR TABLE orders WHERE (nowhere > 1)").is_err());
+        run_sql(
+            &mut session,
+            "CREATE PUBLICATION big FOR TABLE orders WHERE (total > 10)",
+        )
+        .unwrap();
+        assert!(
+            run_sql(
+                &mut session,
+                "CREATE PUBLICATION wrong FOR TABLE orders WHERE (nowhere > 1)"
+            )
+            .is_err()
+        );
         let big = session.publication_filter(&["big".to_owned()]).unwrap();
         assert!(big.publishes(&full));
         let small = DecodedChange {
-            after: Some(vec![crate::Value::Integer(2), crate::Value::Integer(5), crate::Value::Null]),
+            after: Some(vec![
+                crate::Value::Integer(2),
+                crate::Value::Integer(5),
+                crate::Value::Null,
+            ]),
             ..full.clone()
         };
         assert!(!big.publishes(&small));

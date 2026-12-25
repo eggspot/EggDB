@@ -1,7 +1,7 @@
 use super::Session;
 use crate::dialect::Dialect;
 use crate::error::{SqlError, SqlResult, SqlState};
-use crate::row_security::{DynamicPredicates, DYNAMIC_POLICIES_TABLE, dynamic_policy_generation};
+use crate::row_security::{DYNAMIC_POLICIES_TABLE, DynamicPredicates, dynamic_policy_generation};
 use crate::types::Value;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -18,7 +18,9 @@ fn known_without(store: usize, generation: u64) -> bool {
 
 fn remember_without(store: usize, generation: u64) {
     if let Ok(mut known) = STORES_WITHOUT.lock() {
-        known.get_or_insert_with(HashMap::new).insert(store, generation);
+        known
+            .get_or_insert_with(HashMap::new)
+            .insert(store, generation);
     }
 }
 
@@ -39,6 +41,34 @@ impl Session<'_> {
         outcome
     }
 
+    /// The policies `DBMS_RLS.ADD_POLICY` made that are enabled, by their names.
+    pub(crate) fn enabled_oracle_policies(
+        &mut self,
+    ) -> SqlResult<Vec<crate::row_security::OraclePolicy>> {
+        let table_key = crate::encoding::table_key(&crate::schemas::qualified(
+            "eggdb_internal",
+            "oracle_rls_policies",
+        ));
+        if !self.read(|reader, _| Ok(reader.get(&table_key)?.is_some()))? {
+            return Ok(Vec::new());
+        }
+        let results = self.quietly_in(
+            Dialect::PostgreSql,
+            "SELECT object_schema, object_name, policy_name FROM eggdb_internal.oracle_rls_policies WHERE enabled ORDER BY 1, 2, 3",
+        )?;
+        Ok(results
+            .into_iter()
+            .flat_map(|result| result.rows)
+            .filter_map(|row| {
+                Some(crate::row_security::OraclePolicy {
+                    schema: text(row.first())?,
+                    object: text(row.get(1))?,
+                    name: text(row.get(2))?,
+                })
+            })
+            .collect())
+    }
+
     /// Calls the policy function of every enabled dynamic Oracle VPD policy (D1321), as Oracle
     /// does once per statement, and keeps the predicates for the statement's row-security
     /// conditions until the returned guard drops. Nothing runs while a policy function itself
@@ -53,7 +83,10 @@ impl Session<'_> {
             return Ok(None);
         }
         let evaluating = crate::row_security::evaluate_dynamic_policies();
-        let table_key = crate::encoding::table_key(&crate::schemas::qualified("eggdb_internal", "oracle_rls_dynamic"));
+        let table_key = crate::encoding::table_key(&crate::schemas::qualified(
+            "eggdb_internal",
+            "oracle_rls_dynamic",
+        ));
         let exists = self.read(|reader, _| Ok(reader.get(&table_key)?.is_some()))?;
         if !exists {
             remember_without(store, generation);
@@ -77,20 +110,30 @@ impl Session<'_> {
         }
         let mut predicates = HashMap::new();
         for row in rows {
-            let (Some(schema), Some(object), Some(policy), Some(function)) =
-                (text(row.first()), text(row.get(1)), text(row.get(2)), text(row.get(3)))
-            else {
+            let (Some(schema), Some(object), Some(policy), Some(function)) = (
+                text(row.first()),
+                text(row.get(1)),
+                text(row.get(2)),
+                text(row.get(3)),
+            ) else {
                 continue;
             };
             let answer = self
                 .quietly_in(
                     Dialect::Oracle,
-                    &format!("SELECT {function}({}, {}) FROM dual", quoted(&schema), quoted(&object)),
+                    &format!(
+                        "SELECT {function}({}, {}) FROM dual",
+                        quoted(&schema),
+                        quoted(&object)
+                    ),
                 )
                 .map_err(|error| {
                     SqlError::new(
                         SqlState::INVALID_PARAMETER_VALUE,
-                        format!("ORA-28112: failed to execute policy function: {}", error.message()),
+                        format!(
+                            "ORA-28112: failed to execute policy function: {}",
+                            error.message()
+                        ),
                     )
                     .with_oracle_code(28112)
                 })?;

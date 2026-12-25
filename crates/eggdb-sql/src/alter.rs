@@ -6,9 +6,8 @@ use crate::constraints::{self, PreparedChecks};
 use crate::dialect::Dialect;
 use crate::encoding::CommentKind;
 use crate::encoding::{
-    Column, IdentityGeneration, IndexMethod, MAX_COLUMNS, TableDefinition,
-    decode_meta, decode_row, encode_meta, encode_row, meta_key, prefix_end, reference_key,
-    rows_prefix, table_key,
+    Column, IdentityGeneration, IndexMethod, MAX_COLUMNS, TableDefinition, decode_meta, decode_row,
+    encode_meta, encode_row, meta_key, prefix_end, reference_key, rows_prefix, table_key,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{self, TableCache};
@@ -228,7 +227,11 @@ fn apply(
         }
         AlterAction::SetUnlogged(unlogged) => {
             let table = current(writer, tables, name)?;
-            if *unlogged && crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some() {
+            if *unlogged
+                && crate::partitions::catalog(writer, tables)?
+                    .key_of(&table.name)
+                    .is_some()
+            {
                 return Err(SqlError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     "partitioned tables cannot be unlogged",
@@ -276,7 +279,13 @@ fn apply(
         }
         AlterAction::DropSubpartitions(subpartitions) => {
             let parent = current(writer, tables, name)?;
-            crate::partition_alter::drop_subpartitions(writer, tables, &parent, subpartitions, dialect)?;
+            crate::partition_alter::drop_subpartitions(
+                writer,
+                tables,
+                &parent,
+                subpartitions,
+                dialect,
+            )?;
             Ok(None)
         }
         AlterAction::TruncateSubpartitions(subpartitions) => {
@@ -306,7 +315,9 @@ fn apply(
             into,
         } => {
             let parent = current(writer, tables, name)?;
-            crate::partition_alter::split(writer, tables, &parent, partition, point, into, dialect)?;
+            crate::partition_alter::split(
+                writer, tables, &parent, partition, point, into, dialect,
+            )?;
             Ok(None)
         }
         AlterAction::ExchangePartition {
@@ -332,8 +343,7 @@ fn apply(
         }
         AlterAction::MergePartitionSpan { first, last, into } => {
             let parent = current(writer, tables, name)?;
-            let from =
-                crate::partition_alter::range_span(writer, tables, &parent, first, last)?;
+            let from = crate::partition_alter::range_span(writer, tables, &parent, first, last)?;
             crate::partition_alter::merge(writer, tables, &parent, &from, into, dialect)?;
             Ok(None)
         }
@@ -355,6 +365,11 @@ fn apply(
                 record.row_movement_disabled = !enabled;
                 crate::partitions::save(writer, &table.name, &record)?;
             }
+            Ok(None)
+        }
+        AlterAction::SetInterval { text, position } => {
+            let table = current(writer, tables, name)?;
+            crate::partition_interval::set(writer, tables, &table, text.as_deref(), *position)?;
             Ok(None)
         }
         AlterAction::AttachIndex(partition_index) => {
@@ -441,8 +456,15 @@ fn apply(
         AlterAction::AlterConstraint {
             name: constraint,
             change,
-        } => constraint_changes::alter_constraint(writer, tables, name, constraint.as_ref(), *change, dialect)
-            .map(|()| None),
+        } => constraint_changes::alter_constraint(
+            writer,
+            tables,
+            name,
+            constraint.as_ref(),
+            *change,
+            dialect,
+        )
+        .map(|()| None),
         AlterAction::SetNotNull { column, not_null } => {
             set_not_null(writer, tables, name, column, *not_null, dialect).map(|()| None)
         }
@@ -468,8 +490,16 @@ fn apply(
             column,
             sql_type,
             using,
-        } => set_type(writer, tables, name, column, *sql_type, using.as_ref(), dialect)
-            .map(|()| None),
+        } => set_type(
+            writer,
+            tables,
+            name,
+            column,
+            *sql_type,
+            using.as_ref(),
+            dialect,
+        )
+        .map(|()| None),
         AlterAction::Redefine { old_name, column } => {
             redefine(writer, tables, name, old_name, column, dialect).map(|()| None)
         }
@@ -1073,7 +1103,11 @@ pub(crate) fn release_index_dependents(
     position: usize,
     cascade: bool,
 ) -> SqlResult<(Vec<String>, TableDefinition)> {
-    let Some(index) = table.indexes.get(position).filter(|index| index.is_referenced_key()) else {
+    let Some(index) = table
+        .indexes
+        .get(position)
+        .filter(|index| index.is_referenced_key())
+    else {
         return Ok((Vec::new(), table.clone()));
     };
     let columns: Vec<String> = index
@@ -1662,6 +1696,7 @@ fn rename_table(
     crate::row_security::move_table(writer, &old_name, &to.text)?;
     crate::masking::move_table(writer, &old_name, &to.text)?;
     crate::partitions::rename(writer, &old_name, &to.text)?;
+    crate::subscriptions::rename_table(writer, &old_name, Some(&to.text))?;
     crate::inheritance::rename(writer, &old_name, &to.text)?;
     crate::statistics::rename(writer, &old_name, &to.text)?;
     constraints::refresh_flags(writer, tables, &to.text)
@@ -1911,7 +1946,9 @@ fn set_not_null(
     let index = column_index(&table, column, dialect)?;
     if !not_null {
         let in_key = table.primary_key.contains(&index)
-            || table.primary_index().is_some_and(|key| key.columns.contains(&index));
+            || table
+                .primary_index()
+                .is_some_and(|key| key.columns.contains(&index));
         if in_key {
             return Err(SqlError::new(
                 SqlState::INVALID_TABLE_DEFINITION,
@@ -1955,7 +1992,10 @@ fn refuse_nulls(
     if !found_null {
         return Ok(());
     }
-    let column = table.columns.get(index).map_or("", |column| column.name.as_str());
+    let column = table
+        .columns
+        .get(index)
+        .map_or("", |column| column.name.as_str());
     Err(match dialect {
         Dialect::Oracle => SqlError::new(
             SqlState::NOT_NULL_VIOLATION,
@@ -1967,7 +2007,10 @@ fn refuse_nulls(
         .with_oracle_code(2296),
         _ => SqlError::new(
             SqlState::NOT_NULL_VIOLATION,
-            format!("column \"{column}\" of relation \"{}\" contains null values", table.name),
+            format!(
+                "column \"{column}\" of relation \"{}\" contains null values",
+                table.name
+            ),
         )
         .with_table(&table.name),
     })
@@ -1993,8 +2036,10 @@ fn set_type(
     }
     if let Some(expr) = using {
         if crate::subquery::mentions_subquery(expr) {
-            return Err(SqlError::not_supported("cannot use subquery in transform expression")
-                .at(expr.position));
+            return Err(
+                SqlError::not_supported("cannot use subquery in transform expression")
+                    .at(expr.position),
+            );
         }
         crate::eval::reject_aggregates(expr, "transform expressions")?;
         crate::eval::check_columns(expr, crate::partitions::table_scope(&table))?;
@@ -2096,7 +2141,14 @@ pub(crate) fn stepwise_change(
     tables: &mut TableCache,
     alter: &AlterTable,
 ) -> SqlResult<StepwiseChange> {
-    let [AlterAction::SetType { column, sql_type, using: None }] = alter.actions.as_slice() else {
+    let [
+        AlterAction::SetType {
+            column,
+            sql_type,
+            using: None,
+        },
+    ] = alter.actions.as_slice()
+    else {
         return Ok(StepwiseChange::AtOnce);
     };
     let Some(table) = tables.table(writer, &alter.name.text)? else {
@@ -2118,11 +2170,19 @@ pub(crate) fn stepwise_change(
         || table.domain_of(index).is_some()
         || table.columns[index].sql_type == sql_type
         || table.columns[index].auto_increment
-        || table.identities.iter().any(|identity| identity.column == index)
-        || table.foreign_keys.iter().any(|key| key.columns.contains(&index))
+        || table
+            .identities
+            .iter()
+            .any(|identity| identity.column == index)
+        || table
+            .foreign_keys
+            .iter()
+            .any(|key| key.columns.contains(&index))
         || !table.generated.is_empty()
         || crate::temporary::is_temporary_name(&table.name)
-        || crate::partitions::catalog(writer, tables)?.record(&table.name).is_some()
+        || crate::partitions::catalog(writer, tables)?
+            .record(&table.name)
+            .is_some()
         || crate::inheritance::catalog(writer, tables)?.is_related(&table.name)
         || widens_in_place(writer, tables, &table, index, sql_type, domain)?
         || crate::views::first_dependent(&*writer, &table.name)?.is_some()
@@ -2131,15 +2191,19 @@ pub(crate) fn stepwise_change(
     }
     let name = table.columns[index].name.clone();
     let referenced = indexes::every_table(writer)?.iter().any(|other| {
-        other
-            .foreign_keys
-            .iter()
-            .any(|key| key.parent == table.name && key.parent_columns.iter().any(|parent| *parent == name))
+        other.foreign_keys.iter().any(|key| {
+            key.parent == table.name && key.parent_columns.iter().any(|parent| *parent == name)
+        })
     });
     if referenced {
         return Ok(StepwiseChange::AtOnce);
     }
-    if table.primary_key.contains(&index) || table.indexes.iter().any(|definition| definition.plain_columns().any(|(_, plain)| plain == index)) {
+    if table.primary_key.contains(&index)
+        || table
+            .indexes
+            .iter()
+            .any(|definition| definition.plain_columns().any(|(_, plain)| plain == index))
+    {
         crate::operator_classes::refuse_type_change(&table, index, sql_type, column.position)?;
         indexes::check_orderable(sql_type, column.position)?;
     }
@@ -2172,11 +2236,22 @@ fn widens_in_place(
         || column.auto_increment
         || !crate::encoding::reads_in_place(column.sql_type, sql_type)
         || table.primary_key.contains(&index)
-        || table.indexes.iter().any(|definition| definition.reads(table, index))
-        || table.foreign_keys.iter().any(|key| key.columns.contains(&index))
-        || table.identities.iter().any(|identity| identity.column == index)
+        || table
+            .indexes
+            .iter()
+            .any(|definition| definition.reads(table, index))
+        || table
+            .foreign_keys
+            .iter()
+            .any(|key| key.columns.contains(&index))
+        || table
+            .identities
+            .iter()
+            .any(|identity| identity.column == index)
         || !table.generated.is_empty()
-        || crate::partitions::catalog(writer, tables)?.key_of(&table.name).is_some()
+        || crate::partitions::catalog(writer, tables)?
+            .key_of(&table.name)
+            .is_some()
     {
         return Ok(false);
     }
@@ -2195,7 +2270,14 @@ pub(crate) fn widening_in_place(
     tables: &mut TableCache,
     alter: &AlterTable,
 ) -> SqlResult<bool> {
-    let [AlterAction::SetType { column, sql_type, using: None }] = alter.actions.as_slice() else {
+    let [
+        AlterAction::SetType {
+            column,
+            sql_type,
+            using: None,
+        },
+    ] = alter.actions.as_slice()
+    else {
         return Ok(false);
     };
     let Some(table) = tables.table(writer, &alter.name.text)? else {
@@ -2385,7 +2467,15 @@ fn redefine(
         )?;
         crate::roles::move_column(writer, name, &old_name.text, &column.name.text)?;
     }
-    set_type(writer, tables, name, &column.name, column.sql_type, None, dialect)?;
+    set_type(
+        writer,
+        tables,
+        name,
+        &column.name,
+        column.sql_type,
+        None,
+        dialect,
+    )?;
     let mut table = current(writer, tables, name)?;
     let index = table.column_index(&column.name.text).unwrap_or(index);
     let in_key = table.primary_key.contains(&index);
@@ -2523,7 +2613,8 @@ fn add_constraint(
     }
     match &spec.kind {
         ConstraintKind::Check { expr, text } => {
-            let position = constraints::define_check(&*writer, &mut table, spec, expr, text, dialect)?;
+            let position =
+                constraints::define_check(&*writer, &mut table, spec, expr, text, dialect)?;
             if spec.not_valid && !spec.not_enforced {
                 let name = table.checks[position].name.clone();
                 table.set_status(&name, false, false);
@@ -2665,7 +2756,10 @@ fn adopt_index(
     given: &Name,
 ) -> SqlResult<()> {
     let primary = matches!(spec.kind, ConstraintKind::PrimaryKey(_));
-    if crate::partitions::catalog(&*writer, tables)?.key_of(name).is_some() {
+    if crate::partitions::catalog(&*writer, tables)?
+        .key_of(name)
+        .is_some()
+    {
         return Err(SqlError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
@@ -2675,7 +2769,11 @@ fn adopt_index(
     let table = current(writer, tables, name)?;
     let own = crate::schemas::base_name(&given.text);
     let Some(index) = table.index_named(own).cloned() else {
-        return Err(SqlError::new(SqlState::UNDEFINED_OBJECT, format!("index \"{own}\" does not exist")).at(given.position));
+        return Err(SqlError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("index \"{own}\" does not exist"),
+        )
+        .at(given.position));
     };
     if let Some(refused) = refused_as_key(&index) {
         return Err(refused.at(given.position));
@@ -2686,7 +2784,10 @@ fn adopt_index(
                 text: table.name.clone(),
                 position: spec.position,
             };
-            return Err(crate::partition_ddl::second_primary_key(&shown, spec.position));
+            return Err(crate::partition_ddl::second_primary_key(
+                &shown,
+                spec.position,
+            ));
         }
         for &column in &index.columns {
             crate::not_null_constraints::refuse_in_primary_key(&table, column)?;
@@ -2719,13 +2820,23 @@ fn adopt_index(
 
 fn refused_as_key(index: &crate::encoding::IndexDefinition) -> Option<SqlError> {
     let shown = &index.name;
-    let not_ready = |message: String| Some(SqlError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, message));
-    let wrong = |message: String| {
-        let error = SqlError::new(SqlState::WRONG_OBJECT_TYPE, message);
-        Some(error.with_detail("Cannot create a primary key or unique constraint using such an index."))
+    let not_ready = |message: String| {
+        Some(SqlError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            message,
+        ))
     };
+    let wrong =
+        |message: String| {
+            let error = SqlError::new(SqlState::WRONG_OBJECT_TYPE, message);
+            Some(error.with_detail(
+                "Cannot create a primary key or unique constraint using such an index.",
+            ))
+        };
     if index.is_constraint() {
-        return not_ready(format!("index \"{shown}\" is already associated with a constraint"));
+        return not_ready(format!(
+            "index \"{shown}\" is already associated with a constraint"
+        ));
     }
     if index.building {
         return not_ready(format!("index \"{shown}\" is not valid"));
@@ -2748,12 +2859,14 @@ fn refused_as_key(index: &crate::encoding::IndexDefinition) -> Option<SqlError> 
             || index.collation_at(*position).is_some()
             || index.own_orders.get(*position).is_some_and(Option::is_some)
     };
-    (0..index.columns.len()).find(own_sorting).and_then(|position| {
-        wrong(format!(
-            "index \"{shown}\" column number {} does not have default sorting behavior",
-            position + 1
-        ))
-    })
+    (0..index.columns.len())
+        .find(own_sorting)
+        .and_then(|position| {
+            wrong(format!(
+                "index \"{shown}\" column number {} does not have default sorting behavior",
+                position + 1
+            ))
+        })
 }
 
 fn take_over_index(
@@ -3466,7 +3579,9 @@ fn drop_expression(
         }
         return Err(not_generated(&table, column));
     }
-    let is_virtual = table.generation_of(index).is_some_and(|entry| !entry.stored);
+    let is_virtual = table
+        .generation_of(index)
+        .is_some_and(|entry| !entry.stored);
     if dialect == Dialect::PostgreSql && is_virtual {
         return Err(SqlError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
@@ -3616,14 +3731,20 @@ pub(crate) fn rewrite_column_values(
     column: usize,
     change: &mut dyn FnMut(&mut Value),
 ) -> SqlResult<()> {
-    rewrite_in_place(writer, table, &table.columns, &mut |mut row| {
-        if let Some(value) = row.get_mut(column)
-            && !value.is_null()
-        {
-            change(value);
-        }
-        Ok(row)
-    }, &|_, _| Ok(()))
+    rewrite_in_place(
+        writer,
+        table,
+        &table.columns,
+        &mut |mut row| {
+            if let Some(value) = row.get_mut(column)
+                && !value.is_null()
+            {
+                change(value);
+            }
+            Ok(row)
+        },
+        &|_, _| Ok(()),
+    )
 }
 
 fn set_engine_column_option(
@@ -3651,16 +3772,26 @@ fn set_engine_column_option(
             if stamped && !matches!(sql_type, SqlType::Timestamp(_) | SqlType::TimestampTz(_)) {
                 return Err(SqlError::new(
                     SqlState::INVALID_TABLE_DEFINITION,
-                    format!("column \"{}\" of type {} cannot be stamped with the time of an update", column.text, sql_type.name()),
+                    format!(
+                        "column \"{}\" of type {} cannot be stamped with the time of an update",
+                        column.text,
+                        sql_type.name()
+                    ),
                 )
                 .at(column.position));
             }
             table.set_on_update_current_timestamp(index, stamped);
         }
         crate::ast::EngineColumnOption::AutoIncrement { seed, generation } => {
-            let numbered = table.auto_increment_column().is_some_and(|numbered| numbered != index);
+            let numbered = table
+                .auto_increment_column()
+                .is_some_and(|numbered| numbered != index);
             let found = &table.columns[index];
-            if numbered || !found.sql_type.is_numeric() || found.default.is_some() || table.is_generated(index) {
+            if numbered
+                || !found.sql_type.is_numeric()
+                || found.default.is_some()
+                || table.is_generated(index)
+            {
                 return Err(SqlError::new(
                     SqlState::INVALID_TABLE_DEFINITION,
                     format!("column \"{}\" cannot number the rows of \"{}\"", column.text, crate::schemas::base_name(&table.name)),
@@ -3669,7 +3800,14 @@ fn set_engine_column_option(
                 .at(column.position));
             }
             if !found.not_null {
-                set_not_null(writer, tables, name, column, true, crate::dialect::Dialect::PostgreSql)?;
+                set_not_null(
+                    writer,
+                    tables,
+                    name,
+                    column,
+                    true,
+                    crate::dialect::Dialect::PostgreSql,
+                )?;
                 table = current(writer, tables, name)?;
             }
             table.columns[index].auto_increment = true;

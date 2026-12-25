@@ -164,7 +164,10 @@ fn a_postgresql_dump_carries_roles_grants_routines_and_triggers() {
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
-    assert!(text.find("INSERT INTO public.notes").unwrap() < text.find("CREATE TRIGGER notes_touch").unwrap());
+    assert!(
+        text.find("INSERT INTO public.notes").unwrap()
+            < text.find("CREATE TRIGGER notes_touch").unwrap()
+    );
     assert!(!text.contains("secret"));
 }
 
@@ -184,11 +187,18 @@ fn round_trip(sql: &str) -> (MemoryStore, String) {
     let restored = MemoryStore::default();
     let mut target = Session::new(&restored);
     let mut input = first.as_bytes();
-    let options = RestoreOptions { roles: true, ..RestoreOptions::default() };
+    let options = RestoreOptions {
+        roles: true,
+        ..RestoreOptions::default()
+    };
     let outcome = restore_dump(&mut target, &mut input, options, &mut |_| {});
     assert!(outcome.error.is_none(), "{:?}\n{first}", outcome.error);
     assert!(outcome.skipped.is_empty(), "{:?}\n{first}", outcome.skipped);
-    assert!(outcome.consequences.is_empty(), "{:?}\n{first}", outcome.consequences);
+    assert!(
+        outcome.consequences.is_empty(),
+        "{:?}\n{first}",
+        outcome.consequences
+    );
     let second = dumped(&mut target);
     assert_eq!(first, second);
     let _ = target.close();
@@ -216,12 +226,21 @@ fn types_domains_and_generated_and_identity_columns_come_back() {
          );
          INSERT INTO shop.\"Order\" (\"select\", n, both_of, ratio) VALUES ('it''s busy', 3, ROW(1, 'calm'), '-0'), ('calm', 4, NULL, 'NaN');",
     );
-    assert!(text.contains("CREATE SCHEMA IF NOT EXISTS empty;"), "{text}");
-    assert!(text.contains("CONSTRAINT order_key PRIMARY KEY (id)"), "{text}");
+    assert!(
+        text.contains("CREATE SCHEMA IF NOT EXISTS empty;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CONSTRAINT order_key PRIMARY KEY (id)"),
+        "{text}"
+    );
     assert!(text.contains("OVERRIDING SYSTEM VALUE"), "{text}");
     let mut session = Session::new(&store);
     assert_eq!(
-        run(&mut session, "INSERT INTO shop.\"Order\" (\"select\", n) VALUES (NULL, 5) RETURNING id, twice"),
+        run(
+            &mut session,
+            "INSERT INTO shop.\"Order\" (\"select\", n) VALUES (NULL, 5) RETURNING id, twice"
+        ),
         "id|twice\n20|10\nINSERT 0 1"
     );
     assert!(session.execute("SELECT 0::positive", &mut |_| {}).is_err());
@@ -241,14 +260,23 @@ fn partitions_foreign_keys_and_views_come_back_in_an_order_that_loads() {
          CREATE VIEW zz AS SELECT id FROM a;
          CREATE VIEW aa (first) AS SELECT id FROM zz WHERE id > 0 WITH LOCAL CHECK OPTION;",
     );
-    assert!(text.find("CREATE VIEW public.zz").unwrap() < text.find("CREATE VIEW public.aa").unwrap());
+    assert!(
+        text.find("CREATE VIEW public.zz").unwrap() < text.find("CREATE VIEW public.aa").unwrap()
+    );
     assert!(!text.contains("INSERT INTO public.events ("), "{text}");
     let mut session = Session::new(&store);
     assert_eq!(
-        run(&mut session, "SELECT tableoid::regclass::text AS part, id FROM events ORDER BY id"),
+        run(
+            &mut session,
+            "SELECT tableoid::regclass::text AS part, id FROM events ORDER BY id"
+        ),
         "part|id\nevents_2024|1\nevents_rest|2\nSELECT 2"
     );
-    assert!(session.execute("INSERT INTO aa VALUES (-1)", &mut |_| {}).is_err());
+    assert!(
+        session
+            .execute("INSERT INTO aa VALUES (-1)", &mut |_| {})
+            .is_err()
+    );
 }
 
 #[test]
@@ -262,10 +290,17 @@ fn materialized_views_come_back_filled_or_not_and_stay_read_only() {
     );
     assert!(!text.contains("eggdb_internal"), "{text}");
     let mut session = Session::new(&store);
-    assert_eq!(run(&mut session, "SELECT total FROM filled"), "total\n30\nSELECT 1");
-    let unfilled = session.execute("SELECT * FROM waiting", &mut |_| {}).unwrap_err();
+    assert_eq!(
+        run(&mut session, "SELECT total FROM filled"),
+        "total\n30\nSELECT 1"
+    );
+    let unfilled = session
+        .execute("SELECT * FROM waiting", &mut |_| {})
+        .unwrap_err();
     assert_eq!(unfilled.state().code(), "55000");
-    let changed = session.execute("DELETE FROM filled", &mut |_| {}).unwrap_err();
+    let changed = session
+        .execute("DELETE FROM filled", &mut |_| {})
+        .unwrap_err();
     assert_eq!(changed.state().code(), "42809");
 }
 
@@ -300,7 +335,10 @@ fn rules_triggers_policies_comments_and_grants_come_back() {
     }
     assert!(!text.contains("eggdb_rule_"), "{text}");
     let mut session = Session::new(&store);
-    assert_eq!(run(&mut session, "DELETE FROM notes; SELECT touched FROM notes"), "DELETE 0\ntouched\n0\nSELECT 1");
+    assert_eq!(
+        run(&mut session, "DELETE FROM notes; SELECT touched FROM notes"),
+        "DELETE 0\ntouched\n0\nSELECT 1"
+    );
 }
 
 #[test]
@@ -321,14 +359,22 @@ fn what_other_dialects_made_comes_back_in_their_dialect() {
     let restored = MemoryStore::default();
     let mut target = Session::new(&restored);
     let mut input = text.as_bytes();
-    let outcome = restore_dump(&mut target, &mut input, RestoreOptions::default(), &mut |_| {});
+    let outcome = restore_dump(
+        &mut target,
+        &mut input,
+        RestoreOptions::default(),
+        &mut |_| {},
+    );
     assert!(outcome.error.is_none(), "{:?}\n{text}", outcome.error);
     assert_eq!(dumped(&mut target), text);
     let _ = target.close();
     let mut mysql = Session::with_dialect(&restored, Dialect::MySql);
     run(&mut mysql, "INSERT INTO seen (n) VALUES (6)");
     assert_eq!(
-        run(&mut mysql, "SELECT id, twice FROM seen ORDER BY id DESC LIMIT 1"),
+        run(
+            &mut mysql,
+            "SELECT id, twice FROM seen ORDER BY id DESC LIMIT 1"
+        ),
         run(&mut mysql, "SELECT 3 AS id, 12 AS twice")
     );
     assert_eq!(
@@ -345,10 +391,137 @@ fn an_event_trigger_fires_and_comes_back_after_everything_it_would_fire_on() {
          CREATE EVENT TRIGGER watch ON ddl_command_end WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION note();
          CREATE TABLE first (id integer);",
     );
-    assert!(text.rfind("CREATE EVENT TRIGGER watch").unwrap() > text.rfind("CREATE TABLE").unwrap());
+    assert!(
+        text.rfind("CREATE EVENT TRIGGER watch").unwrap() > text.rfind("CREATE TABLE").unwrap()
+    );
     let mut session = Session::new(&store);
     assert_eq!(
-        run(&mut session, "CREATE TABLE second (id integer); SELECT count(*) FROM log"),
+        run(
+            &mut session,
+            "CREATE TABLE second (id integer); SELECT count(*) FROM log"
+        ),
         "CREATE TABLE\ncount\n2\nSELECT 1"
+    );
+}
+
+fn restored_from(source: &MemoryStore, target: &MemoryStore) -> String {
+    let mut session = Session::new(source);
+    let mut dump = Vec::new();
+    let report = dump_sql(&mut session, Dialect::PostgreSql, &mut dump).unwrap();
+    let text = String::from_utf8_lossy(&dump).into_owned();
+    assert_eq!(report.notes, 0, "{text}");
+    let mut session = Session::new(target);
+    let outcome = restore_dump(
+        &mut session,
+        &mut dump.as_slice(),
+        RestoreOptions::default(),
+        &mut |_| {},
+    );
+    assert!(outcome.error.is_none(), "{:?}\n{text}", outcome.error);
+    text
+}
+
+#[test]
+fn a_dump_restores_interval_partitioning_with_its_transition_point() {
+    let store = MemoryStore::default();
+    let mut session = Session::with_dialect(&store, Dialect::Oracle);
+    run(
+        &mut session,
+        "CREATE TABLE readings (id NUMBER, n NUMBER) PARTITION BY RANGE (n) INTERVAL (10) (PARTITION low VALUES LESS THAN (10))",
+    );
+    run(&mut session, "INSERT INTO readings VALUES (1, 5)");
+    run(&mut session, "INSERT INTO readings VALUES (2, 47)");
+    let restored = MemoryStore::default();
+    let text = restored_from(&store, &restored);
+    assert!(text.contains("SET INTERVAL (10)"), "{text}");
+    let mut target = Session::with_dialect(&restored, Dialect::Oracle);
+    run(&mut target, "INSERT INTO readings VALUES (3, 23)");
+    run(&mut target, "INSERT INTO readings VALUES (4, 99)");
+    assert_eq!(
+        run(
+            &mut Session::new(&restored),
+            "SELECT count(*) FROM pg_inherits"
+        ),
+        run(
+            &mut Session::new(&store),
+            "SELECT count(*) + 2 AS count FROM pg_inherits"
+        )
+    );
+    run(&mut target, "ALTER TABLE readings SET INTERVAL ()");
+    assert!(
+        target
+            .execute("INSERT INTO readings VALUES (5, 500)", &mut |_| {})
+            .is_err()
+    );
+}
+
+#[test]
+fn a_dump_restores_the_policies_of_dbms_rls() {
+    let store = MemoryStore::default();
+    run(
+        &mut Session::new(&store),
+        "CREATE TABLE notes (id integer PRIMARY KEY, owner text);
+         INSERT INTO notes VALUES (1, 'ADA'), (2, 'GRACE'), (3, 'ADA')",
+    );
+    let mut oracle = Session::with_dialect(&store, Dialect::Oracle);
+    run(
+        &mut oracle,
+        "CREATE OR REPLACE FUNCTION first_rows(schema_name IN VARCHAR2, table_name IN VARCHAR2) RETURN VARCHAR2 IS\nBEGIN\n  RETURN 'id < 3';\nEND;",
+    );
+    for (name, kind) in [
+        ("FIRST_ONES", "DBMS_RLS.STATIC"),
+        ("ALWAYS_ASKED", "DBMS_RLS.DYNAMIC"),
+    ] {
+        run(
+            &mut oracle,
+            &format!(
+                "BEGIN DBMS_RLS.ADD_POLICY(object_name => 'NOTES', policy_name => '{name}', policy_function => 'FIRST_ROWS', policy_type => {kind}); END;"
+            ),
+        );
+    }
+    let restored = MemoryStore::default();
+    let text = restored_from(&store, &restored);
+    assert!(text.contains("DBMS_RLS.ENABLE_POLICY("), "{text}");
+    let policies = "SELECT policyname, cmd, qual, with_check FROM pg_policies ORDER BY policyname";
+    assert_eq!(
+        run(&mut Session::new(&restored), policies),
+        run(&mut Session::new(&store), policies)
+    );
+    run(
+        &mut Session::new(&restored),
+        "CREATE USER ada LOGIN; GRANT SELECT ON notes TO ada",
+    );
+    let mut ada = Session::new(&restored);
+    ada.identify_role("ada", "eggdb").unwrap();
+    assert_eq!(
+        run(
+            &mut ada,
+            "SELECT string_agg(id::text, ',' ORDER BY id) AS ids FROM notes"
+        ),
+        "ids\n1,2\nSELECT 1"
+    );
+}
+
+#[test]
+fn a_dump_restores_the_endpoints_of_sql_server() {
+    let store = MemoryStore::default();
+    let mut session = Session::with_dialect(&store, Dialect::SqlServer);
+    run(
+        &mut session,
+        "CREATE ENDPOINT [Reports in] STATE = STARTED AS TCP (LISTENER_PORT = 14330, LISTENER_IP = (127.0.0.1)) FOR TSQL ()",
+    );
+    run(
+        &mut session,
+        "CREATE ENDPOINT mirror STATE = STOPPED AS TCP (LISTENER_PORT = 5022) FOR DATABASE_MIRRORING (ROLE = ALL)",
+    );
+    let restored = MemoryStore::default();
+    restored_from(&store, &restored);
+    let listed = "SELECT name, protocol_desc, type_desc, state_desc, port, ip_address FROM sys.tcp_endpoints ORDER BY name";
+    assert_eq!(
+        run(
+            &mut Session::with_dialect(&restored, Dialect::SqlServer),
+            listed
+        ),
+        run(&mut session, listed)
     );
 }

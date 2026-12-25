@@ -2702,7 +2702,21 @@ fn publication_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("pubupdate", flag(publication.publishes_update()))
                 .set("pubdelete", flag(publication.publishes_delete()))
                 .set("pubtruncate", flag(publication.publishes_truncate()))
-                .set("pubviaroot", flag(false))
+                .set(
+                    "pubviaroot",
+                    flag(publication.publishes_via_partition_root()),
+                )
+                .set(
+                    "pubgencols",
+                    Value::Text(
+                        if publication.publishes_generated_columns() {
+                            "s"
+                        } else {
+                            "n"
+                        }
+                        .to_owned(),
+                    ),
+                )
                 .done()
         })
         .collect()

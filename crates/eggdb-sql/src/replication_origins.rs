@@ -14,6 +14,7 @@ use std::sync::Arc;
 const ORIGIN_PREFIX: &[u8] = b"\xffCOL\x00\x7forigin\x00";
 const MOST_NAME_BYTES: usize = 512;
 const RECORD_VERSION: u8 = 1;
+const ORIGIN_MARK_SPACE: u8 = 0x2B;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Origin {
@@ -23,6 +24,23 @@ pub(crate) struct Origin {
     pub(crate) remote: u64,
     /// The position here at which that was last recorded.
     pub(crate) local: u64,
+}
+
+/// The key a transaction writes with the changes it applies from the origin `name`, so that the
+/// change stream tells them from changes made here.
+fn origin_mark_key(name: &str) -> Vec<u8> {
+    let mut key = crate::encoding::NAMESPACE.to_vec();
+    key.push(ORIGIN_MARK_SPACE);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+/// The origin whose changes a transaction that wrote `key` applied.
+pub(crate) fn marked_origin(key: &[u8]) -> Option<String> {
+    let name = key
+        .strip_prefix(crate::encoding::NAMESPACE)?
+        .strip_prefix(&[ORIGIN_MARK_SPACE])?;
+    Some(String::from_utf8_lossy(name).into_owned())
 }
 
 fn origin_key(name: &str) -> Vec<u8> {
@@ -70,7 +88,10 @@ pub(crate) fn every(reader: &dyn KeyValueRead) -> SqlResult<Vec<Origin>> {
 }
 
 fn missing(name: &str) -> SqlError {
-    SqlError::new(SqlState::UNDEFINED_OBJECT, format!("replication origin \"{name}\" does not exist"))
+    SqlError::new(
+        SqlState::UNDEFINED_OBJECT,
+        format!("replication origin \"{name}\" does not exist"),
+    )
 }
 
 fn exists(name: &str) -> SqlError {
@@ -98,7 +119,8 @@ impl OriginChange {
         match self {
             Self::Create(_) | Self::Drop(_) => true,
             Self::Progress {
-                with_the_transaction, ..
+                with_the_transaction,
+                ..
             } => *with_the_transaction,
         }
     }
@@ -106,24 +128,45 @@ impl OriginChange {
     pub(crate) fn apply(&self, writer: &mut dyn KeyValueWrite) -> SqlResult<()> {
         match self {
             Self::Create(origin) => {
-                if every(&*writer)?.iter().any(|known| known.name == origin.name || known.id == origin.id) {
+                if every(&*writer)?
+                    .iter()
+                    .any(|known| known.name == origin.name || known.id == origin.id)
+                {
                     return Err(exists(&origin.name));
                 }
                 writer.put(&origin_key(&origin.name), &origin.encode())
             }
             Self::Drop(name) => {
-                if writer.delete(&origin_key(name))? { Ok(()) } else { Err(missing(name)) }
+                if writer.delete(&origin_key(name))? {
+                    Ok(())
+                } else {
+                    Err(missing(name))
+                }
             }
-            Self::Progress { name, remote, .. } => record_progress(writer, name, *remote),
+            Self::Progress {
+                name,
+                remote,
+                with_the_transaction,
+            } => {
+                if *with_the_transaction {
+                    writer.put(&origin_mark_key(name), &remote.to_le_bytes())?;
+                }
+                record_progress(writer, name, *remote)
+            }
         }
     }
 }
 
 /// Records that the changes of the origin `name` up to `remote` are applied.
-pub(crate) fn record_progress(writer: &mut dyn KeyValueWrite, name: &str, remote: u64) -> SqlResult<()> {
+pub(crate) fn record_progress(
+    writer: &mut dyn KeyValueWrite,
+    name: &str,
+    remote: u64,
+) -> SqlResult<()> {
     let key = origin_key(name);
     let record = writer.get(&key)?.ok_or_else(|| missing(name))?;
-    let local = crate::logical_decoding::log_sequence(&*writer)?.saturating_mul(crate::log_positions::POSITION_STEP);
+    let local = crate::logical_decoding::log_sequence(&*writer)?
+        .saturating_mul(crate::log_positions::POSITION_STEP);
     let origin = Origin {
         remote,
         local,
@@ -152,13 +195,19 @@ pub(crate) fn create_if_absent(writer: &mut dyn KeyValueWrite, name: &str) -> Sq
 
 /// Removes the origin `name` if it is there.
 pub(crate) fn remove(writer: &mut dyn KeyValueWrite, name: &str) -> SqlResult<()> {
+    writer.delete(&origin_mark_key(name))?;
     writer.delete(&origin_key(name)).map(drop)
 }
 
 fn free_id(known: &[Origin]) -> SqlResult<u16> {
-    (1..u16::MAX).find(|id| !known.iter().any(|origin| origin.id == *id)).ok_or_else(|| {
-        SqlError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "could not find free replication origin ID")
-    })
+    (1..u16::MAX)
+        .find(|id| !known.iter().any(|origin| origin.id == *id))
+        .ok_or_else(|| {
+            SqlError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "could not find free replication origin ID",
+            )
+        })
 }
 
 fn identity() -> Arc<TransactionIdentity> {
@@ -178,7 +227,11 @@ fn check_may_use() -> SqlResult<()> {
 
 fn stored(name: &str) -> SqlResult<Option<Origin>> {
     let snapshot = crate::pg_catalog::require_snapshot()?;
-    Ok(snapshot.replication_origins.iter().find(|origin| origin.name == name).cloned())
+    Ok(snapshot
+        .replication_origins
+        .iter()
+        .find(|origin| origin.name == name)
+        .cloned())
 }
 
 fn session_origin() -> SqlResult<SessionOrigin> {
@@ -192,18 +245,29 @@ fn session_origin() -> SqlResult<SessionOrigin> {
 
 fn create(name: &str) -> SqlResult<Value> {
     if name.len() > MOST_NAME_BYTES {
-        return Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "replication origin name is too long")
-            .with_detail(format!("Replication origin names must be no longer than {MOST_NAME_BYTES} bytes.")));
+        return Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "replication origin name is too long",
+        )
+        .with_detail(format!(
+            "Replication origin names must be no longer than {MOST_NAME_BYTES} bytes."
+        )));
     }
     if name.starts_with("pg_") || name == "any" || name == "none" {
         return Err(SqlError::new(
             SqlState::RESERVED_NAME,
             format!("replication origin name \"{name}\" is reserved"),
         )
-        .with_detail("Origin names \"any\", \"none\", and names starting with \"pg_\" are reserved."));
+        .with_detail(
+            "Origin names \"any\", \"none\", and names starting with \"pg_\" are reserved.",
+        ));
     }
     let snapshot = crate::pg_catalog::require_snapshot()?;
-    if snapshot.replication_origins.iter().any(|origin| origin.name == name) {
+    if snapshot
+        .replication_origins
+        .iter()
+        .any(|origin| origin.name == name)
+    {
         return Err(exists(name));
     }
     let mut known = snapshot.replication_origins.clone();
@@ -218,9 +282,9 @@ fn create(name: &str) -> SqlResult<Value> {
         if any_queued(|action| *action == queued) {
             return Ok(Value::Oid(u32::from(origin.id)));
         }
-        let taken = any_queued(|action| {
-            matches!(action, ServerAction::Origin(OriginChange::Create(other)) if other.id == origin.id)
-        });
+        let taken = any_queued(
+            |action| matches!(action, ServerAction::Origin(OriginChange::Create(other)) if other.id == origin.id),
+        );
         if !taken {
             queue(queued)?;
             return Ok(Value::Oid(u32::from(origin.id)));
@@ -240,7 +304,11 @@ fn progress_action(name: String, remote: u64, with_the_transaction: bool) -> Sql
 
 fn reached(name: &str) -> SqlResult<Value> {
     let origin = stored(name)?.ok_or_else(|| missing(name))?;
-    Ok(if origin.remote == 0 { Value::Null } else { log_value(origin.remote) })
+    Ok(if origin.remote == 0 {
+        Value::Null
+    } else {
+        log_value(origin.remote)
+    })
 }
 
 fn set_up(name: &str) -> SqlResult<Value> {
@@ -292,17 +360,22 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
                 Ok(Value::Null)
             })
         }
-        ("pg_replication_origin_oid", [_]) => {
-            stored(&first()).map(|known| known.map_or(Value::Null, |origin| Value::Oid(u32::from(origin.id))))
-        }
+        ("pg_replication_origin_oid", [_]) => stored(&first())
+            .map(|known| known.map_or(Value::Null, |origin| Value::Oid(u32::from(origin.id)))),
         ("pg_replication_origin_session_setup", [_]) => set_up(&first()),
         ("pg_replication_origin_session_reset", []) => session_origin().map(|_| {
             identity().set_origin(None);
             Value::Null
         }),
-        ("pg_replication_origin_session_is_setup", []) => Ok(Value::Boolean(identity().origin().is_some())),
-        ("pg_replication_origin_session_progress", [_]) => session_origin().and_then(|origin| reached(&origin.name)),
-        ("pg_replication_origin_xact_setup", [position, time]) => set_up_transaction(position, time),
+        ("pg_replication_origin_session_is_setup", []) => {
+            Ok(Value::Boolean(identity().origin().is_some()))
+        }
+        ("pg_replication_origin_session_progress", [_]) => {
+            session_origin().and_then(|origin| reached(&origin.name))
+        }
+        ("pg_replication_origin_xact_setup", [position, time]) => {
+            set_up_transaction(position, time)
+        }
         ("pg_replication_origin_xact_reset", []) => session_origin().map(|origin| {
             identity().set_origin(Some(SessionOrigin {
                 position: None,

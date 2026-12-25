@@ -763,11 +763,6 @@ fn every_kind_eggdb_cannot_create_yet_is_reported_with_its_name() {
             "r on public.t",
         ),
         (
-            "CREATE SUBSCRIPTION sub CONNECTION 'x' PUBLICATION pub;",
-            "subscription",
-            "sub",
-        ),
-        (
             "CREATE EXTENSION IF NOT EXISTS plsh WITH SCHEMA public;",
             "extension",
             "plsh",
@@ -1279,35 +1274,71 @@ ALTER TABLE public.t DISABLE TRIGGER t_off;
 
 #[test]
 fn roles_and_grants_run_when_asked_and_are_passed_over_otherwise() {
-    let script = "CREATE ROLE reader;\nCREATE TABLE t (id integer);\nGRANT SELECT ON t TO reader;\n";
+    let script =
+        "CREATE ROLE reader;\nCREATE TABLE t (id integer);\nGRANT SELECT ON t TO reader;\n";
     let store = crate::memory_store::MemoryStore::default();
     let mut session = crate::Session::new(&store);
     let mut input = script.as_bytes();
-    restore_dump(&mut session, &mut input, RestoreOptions { roles: true, ..RestoreOptions::default() }, &mut |_| {});
+    restore_dump(
+        &mut session,
+        &mut input,
+        RestoreOptions {
+            roles: true,
+            ..RestoreOptions::default()
+        },
+        &mut |_| {},
+    );
     let mut roles = Vec::new();
     session
-        .execute("SELECT has_table_privilege('reader', 't', 'SELECT')", &mut |result| roles.push(crate::tests::render(&result)))
+        .execute(
+            "SELECT has_table_privilege('reader', 't', 'SELECT')",
+            &mut |result| roles.push(crate::tests::render(&result)),
+        )
         .unwrap();
     assert!(roles[0].contains("\nt\n"), "{roles:?}");
     let plain = crate::memory_store::MemoryStore::default();
     let mut other = crate::Session::new(&plain);
     let mut input = script.as_bytes();
-    restore_dump(&mut other, &mut input, RestoreOptions::default(), &mut |_| {});
-    assert!(other.execute("SELECT has_table_privilege('reader', 't', 'SELECT')", &mut |_| {}).is_err());
+    restore_dump(
+        &mut other,
+        &mut input,
+        RestoreOptions::default(),
+        &mut |_| {},
+    );
+    assert!(
+        other
+            .execute(
+                "SELECT has_table_privilege('reader', 't', 'SELECT')",
+                &mut |_| {}
+            )
+            .is_err()
+    );
 }
 
 #[test]
 fn a_dump_is_read_in_the_encoding_it_names() {
     let store = MemoryStore::default();
     let mut dump = b"SET client_encoding = 'SJIS';\nCREATE TABLE cities (name text);\n".to_vec();
-    dump.extend_from_slice(b"INSERT INTO cities VALUES ('\x94\x5c');\nCOPY cities (name) FROM stdin;\n\x93\x8c\n\\.\n");
-    dump.extend_from_slice(b"SET client_encoding = 'UTF8';\nINSERT INTO cities VALUES ('\xe4\xba\xac');\n");
+    dump.extend_from_slice(
+        b"INSERT INTO cities VALUES ('\x94\x5c');\nCOPY cities (name) FROM stdin;\n\x93\x8c\n\\.\n",
+    );
+    dump.extend_from_slice(
+        b"SET client_encoding = 'UTF8';\nINSERT INTO cities VALUES ('\xe4\xba\xac');\n",
+    );
     let mut session = Session::new(&store);
     let mut input = dump.as_slice();
-    let report = restore_dump(&mut session, &mut input, RestoreOptions::default(), &mut |_| {});
+    let report = restore_dump(
+        &mut session,
+        &mut input,
+        RestoreOptions::default(),
+        &mut |_| {},
+    );
     assert!(report.error.is_none(), "{:?}", report.error);
     assert_eq!(session.close(), Ok(false));
-    assert_eq!(query(&store, "SELECT name FROM cities"), "name\n能\n東\n京\nSELECT 3");
+    assert_eq!(
+        query(&store, "SELECT name FROM cities"),
+        "name\n能\n東\n京\nSELECT 3"
+    );
     let broken = items_of(b"SET client_encoding TO 'EUC_KR';\nSELECT '\xc7a';\n").unwrap_err();
     assert_eq!(broken.state().code(), "22021");
 }
@@ -1339,11 +1370,17 @@ DELETE FROM public.t;
         .collect();
     assert_eq!(skipped, [(10, "policy", "gone on public.t")]);
     assert_eq!(
-        query(&store, "SELECT public.total(id) AS total, (SELECT count(*) FROM public.m) AS copied FROM public.t"),
+        query(
+            &store,
+            "SELECT public.total(id) AS total, (SELECT count(*) FROM public.m) AS copied FROM public.t"
+        ),
         "total|copied\n3|2\nSELECT 1"
     );
     assert_eq!(
-        query(&store, "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 't'"),
+        query(
+            &store,
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 't'"
+        ),
         "relrowsecurity|relforcerowsecurity\nt|t\nSELECT 1"
     );
 }
@@ -1367,13 +1404,19 @@ ALTER TABLE t OWNER TO reader;
     let store = MemoryStore::default();
     let mut session = Session::new(&store);
     let mut input = script.as_bytes();
-    let options = RestoreOptions { roles: true, ..RestoreOptions::default() };
+    let options = RestoreOptions {
+        roles: true,
+        ..RestoreOptions::default()
+    };
     let report = restore_dump(&mut session, &mut input, options, &mut |_| {});
     assert!(report.succeeded(), "{report:#?}");
     assert_eq!((report.ignored.grant, report.ignored.owner_to), (0, 0));
     let _ = session.close();
     assert_eq!(
-        query(&store, "SELECT tableowner FROM pg_tables WHERE tablename = 't'"),
+        query(
+            &store,
+            "SELECT tableowner FROM pg_tables WHERE tablename = 't'"
+        ),
         "tableowner\nreader\nSELECT 1"
     );
 }

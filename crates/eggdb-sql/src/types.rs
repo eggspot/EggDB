@@ -113,6 +113,12 @@ impl DefinedType {
         oid: crate::records::RECORD_OID,
     };
 
+    /// The type `pg_lsn`: a position in a server's log.
+    pub const PG_LSN: Self = Self {
+        kind: DefinedKind::Base,
+        oid: 3220,
+    };
+
     /// The type `citext`: text that compares by its case fold.
     pub const CITEXT: Self = Self {
         kind: DefinedKind::Base,

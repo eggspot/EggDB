@@ -102,6 +102,8 @@ pub enum StreamMessage {
         start: Lsn,
         /// The end of WAL on the server.
         wal_end: Lsn,
+        /// When the server sent it, microseconds since the Unix epoch.
+        sent_unix_micros: i64,
         /// The payload.
         data: Vec<u8>,
     },
@@ -109,9 +111,16 @@ pub enum StreamMessage {
     Keepalive {
         /// The end of WAL on the server.
         wal_end: Lsn,
+        /// When the server sent it, microseconds since the Unix epoch.
+        sent_unix_micros: i64,
         /// Whether the server wants a status update at once.
         reply_requested: bool,
     },
+}
+
+/// A time on the wire, microseconds since 2000-01-01, as microseconds since the Unix epoch.
+fn unix_micros_of(sent: u64) -> i64 {
+    i64::from_be_bytes(sent.to_be_bytes()).saturating_add(POSTGRES_EPOCH_MICROS)
 }
 
 /// Reads one copy-data message of a logical replication stream.
@@ -121,19 +130,21 @@ pub fn parse_stream_message(bytes: &[u8]) -> Result<StreamMessage, ReplicationEr
         b'w' => {
             let start = cursor.u64("start position")?;
             let wal_end = cursor.u64("WAL end")?;
-            cursor.u64("send time")?;
+            let sent_unix_micros = unix_micros_of(cursor.u64("send time")?);
             Ok(StreamMessage::XLogData {
                 start,
                 wal_end,
+                sent_unix_micros,
                 data: cursor.bytes.to_vec(),
             })
         }
         b'k' => {
             let wal_end = cursor.u64("WAL end")?;
-            cursor.u64("send time")?;
+            let sent_unix_micros = unix_micros_of(cursor.u64("send time")?);
             let reply_requested = cursor.u8("reply flag")? == 1;
             Ok(StreamMessage::Keepalive {
                 wal_end,
+                sent_unix_micros,
                 reply_requested,
             })
         }
@@ -757,6 +768,7 @@ pub struct ChangeApplier {
     binary_types: BinaryTypes,
     preparing: Option<SavedShapes>,
     prepared_shapes: HashMap<String, SavedShapes>,
+    keeps_identities: bool,
 }
 
 /// One change to a table's shape that a `Relation` message shows was made on the source.
@@ -955,8 +967,16 @@ pub fn builtin_type_name(type_oid: u32, type_modifier: i32) -> Option<String> {
         1186 => "interval".to_owned(),
         1266 => "time with time zone".to_owned(),
         1560 | 1562 => {
-            let name = if type_oid == 1560 { "bit" } else { "bit varying" };
-            if type_modifier > 0 { format!("{name}({type_modifier})") } else { name.to_owned() }
+            let name = if type_oid == 1560 {
+                "bit"
+            } else {
+                "bit varying"
+            };
+            if type_modifier > 0 {
+                format!("{name}({type_modifier})")
+            } else {
+                name.to_owned()
+            }
         }
         1700 => match length {
             Some(length) => format!("numeric({}, {})", length >> 16, length & 0xFFFF),
@@ -1105,6 +1125,11 @@ impl ChangeApplier {
     /// them) as these describe them.
     pub fn set_binary_types(&mut self, types: BinaryTypes) {
         self.binary_types = types;
+    }
+
+    /// Writes inserted rows so that an identity column `GENERATED ALWAYS` keeps the source's value.
+    pub fn keep_identities(&mut self) {
+        self.keeps_identities = true;
     }
 
     /// The source's own types that binary values are read with.
@@ -1359,9 +1384,14 @@ impl ChangeApplier {
                     .map(|(column, value)| value_sql(&self.binary_types, value, column))
                     .collect::<Result<Vec<String>, _>>()?;
                 Change::Statement(format!(
-                    "INSERT INTO {} ({}) VALUES ({})",
+                    "INSERT INTO {} ({}) {}VALUES ({})",
                     qualified(relation),
                     columns.join(", "),
+                    if self.keeps_identities {
+                        "OVERRIDING SYSTEM VALUE "
+                    } else {
+                        ""
+                    },
                     values.join(", ")
                 ))
             }
@@ -1559,6 +1589,7 @@ mod tests {
             parse_stream_message(&keepalive).unwrap(),
             StreamMessage::Keepalive {
                 wal_end: 0x10,
+                sent_unix_micros: POSTGRES_EPOCH_MICROS,
                 reply_requested: true
             }
         );
@@ -2133,8 +2164,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_logical_message(&two_phase_message(b'r', &[0x20, 0x50, 0, 0], 7, "g1"))
-                .unwrap(),
+            parse_logical_message(&two_phase_message(b'r', &[0x20, 0x50, 0, 0], 7, "g1")).unwrap(),
             LogicalMessage::RollbackPrepared {
                 prepare_end_lsn: 0x20,
                 rollback_end_lsn: 0x50,

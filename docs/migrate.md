@@ -112,13 +112,14 @@ ok: every table and row of the dump is in app.db; 2 objects skipped and 1 conseq
   procedures in `sql` and `plpgsql` (D158), triggers, which then run as on PostgreSQL,
   partitioned tables and their partitions, tables that inherit from others, materialized views (filled by the dump's `REFRESH`),
   rules, row security policies, event triggers, aggregates, operators and their classes, casts,
-  conversions, collations, text search dictionaries and configurations, publications, foreign
+  conversions, collations, text search dictionaries and configurations, publications, subscriptions
+  (not connected until you enable them, as `pg_dump` writes them), foreign
   servers and tables, extended statistics and the extensions EggDB has.
 - **Skipped**: what EggDB cannot create yet, each with its line in the dump (`sed -n '23p'
   app.sql` shows it) and the reason: functions and procedures in other languages (C, Python,
   Perl), base and shell types (`CREATE TYPE name` and
   `CREATE TYPE ... (INPUT = ...)`),
-  subscriptions, extensions EggDB does not have, and any other object built on something that is
+  extensions EggDB does not have, and any other object built on something that is
   not there, such as an aggregate over a C function or a policy for a role that was not restored.
 - **Consequences**: statements that failed only because they use a skipped object, such as a view
   over a skipped function or the identity of a skipped table (a table whose `CREATE TABLE` failed

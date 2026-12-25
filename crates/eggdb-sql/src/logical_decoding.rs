@@ -39,6 +39,8 @@ pub struct DecodedChange {
     pub columns: Vec<(String, SqlType)>,
     /// The positions of its primary key's columns.
     pub key_columns: Vec<usize>,
+    /// The positions of its generated columns.
+    pub generated_columns: Vec<usize>,
     /// What happened.
     pub operation: DecodedOperation,
     /// The row before, for an update or a delete.
@@ -58,6 +60,8 @@ pub struct DecodedTransaction {
     pub messages: Vec<DecodedMessage>,
     /// The identifier it was prepared under, when it was committed with `COMMIT PREPARED`.
     pub gid: Option<String>,
+    /// The replication origin its changes came from, when another server made them first.
+    pub origin: Option<String>,
 }
 
 pub use crate::replication_messages::DecodedMessage;
@@ -101,7 +105,9 @@ pub(crate) fn slot_key(name: &str) -> Vec<u8> {
 pub(crate) fn valid_slot_name(name: &str) -> SqlResult<()> {
     let fine = !name.is_empty()
         && name.len() <= MOST_SLOT_NAME_BYTES
-        && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
     if fine {
         Ok(())
     } else {
@@ -118,16 +124,23 @@ pub(crate) fn number(bytes: &[u8]) -> Option<u64> {
 }
 
 fn capture_sequence(key: &[u8]) -> Option<u64> {
-    Some(u64::from_be_bytes(key.get(CAPTURE_PREFIX.len()..)?.try_into().ok()?))
+    Some(u64::from_be_bytes(
+        key.get(CAPTURE_PREFIX.len()..)?.try_into().ok()?,
+    ))
 }
 
 /// The LSN of the last captured transaction `reader` sees, 0 before the first.
 pub fn capture_lsn(reader: &dyn KeyValueRead) -> SqlResult<u64> {
     let mut last = 0;
-    reader.scan(CAPTURE_PREFIX, &prefix_end(CAPTURE_PREFIX), ScanDirection::Backward, &mut |key, _| {
-        last = capture_sequence(key).unwrap_or(0);
-        Ok(false)
-    })?;
+    reader.scan(
+        CAPTURE_PREFIX,
+        &prefix_end(CAPTURE_PREFIX),
+        ScanDirection::Backward,
+        &mut |key, _| {
+            last = capture_sequence(key).unwrap_or(0);
+            Ok(false)
+        },
+    )?;
     Ok(last)
 }
 
@@ -136,24 +149,36 @@ pub fn capture_lsn(reader: &dyn KeyValueRead) -> SqlResult<u64> {
 pub(crate) fn log_sequence(reader: &dyn KeyValueRead) -> SqlResult<u64> {
     let slots = crate::replication_slots::every(reader)?;
     let furthest = slots.iter().map(|slot| slot.sequence).max().unwrap_or(0);
-    Ok(capture_lsn(reader)?.max(cdc_position(reader)?).max(furthest))
+    Ok(capture_lsn(reader)?
+        .max(cdc_position(reader)?)
+        .max(furthest))
 }
 
 /// The capture records every consumer has passed: the change data capture deliverer, when it
 /// ran, and every replication slot. `None` while there is no consumer.
 pub(crate) fn passed_by_all(reader: &dyn KeyValueRead) -> SqlResult<Option<u64>> {
     let mut least: Option<u64> = reader.get(CDC_POSITION_KEY)?.as_deref().and_then(number);
-    for slot in crate::replication_slots::every(reader)?.iter().filter(|slot| slot.holds_changes()) {
+    for slot in crate::replication_slots::every(reader)?
+        .iter()
+        .filter(|slot| slot.holds_changes())
+    {
         least = Some(least.map_or(slot.sequence, |known| known.min(slot.sequence)));
     }
     Ok(least)
 }
 
 pub(crate) fn cdc_position(reader: &dyn KeyValueRead) -> SqlResult<u64> {
-    Ok(reader.get(CDC_POSITION_KEY)?.as_deref().and_then(number).unwrap_or(0))
+    Ok(reader
+        .get(CDC_POSITION_KEY)?
+        .as_deref()
+        .and_then(number)
+        .unwrap_or(0))
 }
 
-pub(crate) fn set_cdc_position(write: &mut dyn crate::store::BoxedWrite, sequence: u64) -> SqlResult<()> {
+pub(crate) fn set_cdc_position(
+    write: &mut dyn crate::store::BoxedWrite,
+    sequence: u64,
+) -> SqlResult<()> {
     write.put(CDC_POSITION_KEY, &sequence.to_le_bytes())
 }
 
@@ -168,17 +193,24 @@ pub(crate) fn prune(write: &mut dyn crate::store::KeyValueWrite, limit: usize) -
     let newest = capture_lsn(read)?;
     let mut stale = Vec::new();
     let mut through = 0;
-    read.scan(CAPTURE_PREFIX, &prefix_end(CAPTURE_PREFIX), ScanDirection::Forward, &mut |key, _| {
-        let Some(sequence) = capture_sequence(key).filter(|sequence| *sequence <= passed && *sequence < newest) else {
-            return Ok(false);
-        };
-        if stale.len() >= limit {
-            return Ok(false);
-        }
-        through = sequence;
-        stale.push(key.to_vec());
-        Ok(true)
-    })?;
+    read.scan(
+        CAPTURE_PREFIX,
+        &prefix_end(CAPTURE_PREFIX),
+        ScanDirection::Forward,
+        &mut |key, _| {
+            let Some(sequence) =
+                capture_sequence(key).filter(|sequence| *sequence <= passed && *sequence < newest)
+            else {
+                return Ok(false);
+            };
+            if stale.len() >= limit {
+                return Ok(false);
+            }
+            through = sequence;
+            stale.push(key.to_vec());
+            Ok(true)
+        },
+    )?;
     for key in &stale {
         write.delete(key)?;
     }
@@ -188,15 +220,31 @@ pub(crate) fn prune(write: &mut dyn crate::store::KeyValueWrite, limit: usize) -
     Ok(stale.len())
 }
 
-fn change_of(definition: &TableDefinition, operation: DecodedOperation, before: Option<Vec<Value>>, after: Option<Vec<Value>>) -> DecodedChange {
+fn change_of(
+    definition: &TableDefinition,
+    operation: DecodedOperation,
+    before: Option<Vec<Value>>,
+    after: Option<Vec<Value>>,
+) -> DecodedChange {
     let schema = crate::schemas::schema_of(&definition.name);
-    let schema = if schema.is_empty() { crate::schemas::DEFAULT_SCHEMA } else { schema };
+    let schema = if schema.is_empty() {
+        crate::schemas::DEFAULT_SCHEMA
+    } else {
+        schema
+    };
     DecodedChange {
         table_id: definition.id,
         schema: schema.to_owned(),
         table: crate::schemas::base_name(&definition.name).to_owned(),
-        columns: definition.columns.iter().map(|column| (column.name.clone(), column.sql_type)).collect(),
+        columns: definition
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.sql_type))
+            .collect(),
         key_columns: definition.primary_key.clone(),
+        generated_columns: (0..definition.columns.len())
+            .filter(|&at| definition.is_generated(at))
+            .collect(),
         operation,
         before,
         after,
@@ -205,21 +253,31 @@ fn change_of(definition: &TableDefinition, operation: DecodedOperation, before: 
 
 /// The captured transactions after `after`, at most `limit`, each row decoded with
 /// the definition its table had at that commit (#319).
-pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlResult<Vec<DecodedTransaction>> {
+pub fn decode_after(
+    reader: &dyn KeyValueRead,
+    after: u64,
+    limit: usize,
+) -> SqlResult<Vec<DecodedTransaction>> {
     let mut start = CAPTURE_PREFIX.to_vec();
     start.extend_from_slice(&after.saturating_add(1).to_be_bytes());
     let mut records = Vec::new();
-    reader.scan(&start, &prefix_end(CAPTURE_PREFIX), ScanDirection::Forward, &mut |key, value| {
-        records.push((capture_sequence(key).unwrap_or(0), value.to_vec()));
-        Ok(records.len() < limit)
-    })?;
+    reader.scan(
+        &start,
+        &prefix_end(CAPTURE_PREFIX),
+        ScanDirection::Forward,
+        &mut |key, value| {
+            records.push((capture_sequence(key).unwrap_or(0), value.to_vec()));
+            Ok(records.len() < limit)
+        },
+    )?;
     if records.is_empty() {
         return Ok(Vec::new());
     }
     let tables = CapturedTables::load(reader)?;
     let mut transactions = Vec::with_capacity(records.len());
     for (lsn, value) in records {
-        let (keys, gid) = crate::cdc::decode_capture_parts(&value).ok_or_else(|| crate::encoding::corrupt("captured changes"))?;
+        let (keys, gid) = crate::cdc::decode_capture_parts(&value)
+            .ok_or_else(|| crate::encoding::corrupt("captured changes"))?;
         let truncated: Vec<u32> = keys
             .iter()
             .filter(|(_, _, after)| after.is_some())
@@ -233,11 +291,17 @@ pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlR
         let messages = keys
             .iter()
             .filter(|(key, _, _)| crate::replication_messages::is_message_key(key))
-            .filter_map(|(_, before, after)| crate::replication_messages::decode(before.as_deref(), after.as_deref()))
+            .filter_map(|(_, before, after)| {
+                crate::replication_messages::decode(before.as_deref(), after.as_deref())
+            })
             .flatten()
             .collect();
+        let origin = keys
+            .iter()
+            .find_map(|(key, _, _)| crate::replication_origins::marked_origin(key));
         for (key, before, after) in keys {
-            let emptied = crate::capture_history::row_table(&key).is_some_and(|id| truncated.contains(&id));
+            let emptied =
+                crate::capture_history::row_table(&key).is_some_and(|id| truncated.contains(&id));
             let captured = (key, before.filter(|_| !emptied), after);
             let Some(row) = tables.row(lsn, &captured)? else {
                 continue;
@@ -250,7 +314,13 @@ pub fn decode_after(reader: &dyn KeyValueRead, after: u64, limit: usize) -> SqlR
             };
             changes.push(change_of(row.definition, operation, row.before, row.after));
         }
-        transactions.push(DecodedTransaction { lsn, changes, messages, gid });
+        transactions.push(DecodedTransaction {
+            lsn,
+            changes,
+            messages,
+            gid,
+            origin,
+        });
     }
     Ok(transactions)
 }
@@ -265,35 +335,63 @@ mod tests {
     fn a_truncate_mark_becomes_one_truncate_and_rows_written_after_it_inserts() {
         let store = MemoryStore::default();
         let mut session = crate::Session::new(&store);
-        for statement in ["CREATE TABLE eggs (id INTEGER PRIMARY KEY, colour TEXT)", "INSERT INTO eggs VALUES (1, 'brown'), (2, 'white')"] {
+        for statement in [
+            "CREATE TABLE eggs (id INTEGER PRIMARY KEY, colour TEXT)",
+            "INSERT INTO eggs VALUES (1, 'brown'), (2, 'white')",
+        ] {
             session.execute(statement, &mut |_| {}).unwrap();
         }
         let read = store.begin_read().unwrap();
         let tables = crate::cdc::table_definitions(&read).unwrap();
-        let (&id, _) = tables.iter().find(|(_, definition)| definition.name == "eggs").unwrap();
+        let (&id, _) = tables
+            .iter()
+            .find(|(_, definition)| definition.name == "eggs")
+            .unwrap();
         let prefix = crate::encoding::rows_prefix(id);
         let mut rows = Vec::new();
-        read.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |key, value| {
-            rows.push((key.to_vec(), value.to_vec()));
-            Ok(true)
-        })
+        read.scan(
+            &prefix,
+            &prefix_end(&prefix),
+            ScanDirection::Forward,
+            &mut |key, value| {
+                rows.push((key.to_vec(), value.to_vec()));
+                Ok(true)
+            },
+        )
         .unwrap();
         drop(read);
         assert_eq!(rows.len(), 2);
         let keys = vec![
             (rows[0].0.clone(), Some(rows[0].1.clone()), None),
-            (rows[1].0.clone(), Some(rows[1].1.clone()), Some(rows[1].1.clone())),
-            (crate::cdc::truncate_mark_key(id), None, Some(1u64.to_le_bytes().to_vec())),
+            (
+                rows[1].0.clone(),
+                Some(rows[1].1.clone()),
+                Some(rows[1].1.clone()),
+            ),
+            (
+                crate::cdc::truncate_mark_key(id),
+                None,
+                Some(1u64.to_le_bytes().to_vec()),
+            ),
         ];
         let mut record_key = CAPTURE_PREFIX.to_vec();
         record_key.extend_from_slice(&1u64.to_be_bytes());
         let mut writer = store.begin_write().unwrap();
-        writer.put(&record_key, &crate::cdc::encode_capture(&keys)).unwrap();
+        writer
+            .put(&record_key, &crate::cdc::encode_capture(&keys))
+            .unwrap();
         writer.commit().unwrap();
         let read = store.begin_read().unwrap();
         let decoded = decode_after(&read, 0, 10).unwrap();
-        let operations: Vec<DecodedOperation> = decoded[0].changes.iter().map(|change| change.operation).collect();
-        assert_eq!(operations, [DecodedOperation::Truncate, DecodedOperation::Insert]);
+        let operations: Vec<DecodedOperation> = decoded[0]
+            .changes
+            .iter()
+            .map(|change| change.operation)
+            .collect();
+        assert_eq!(
+            operations,
+            [DecodedOperation::Truncate, DecodedOperation::Insert]
+        );
         assert_eq!(decoded[0].changes[0].table, "eggs");
         assert_eq!(decoded[0].gid, None);
         assert!(decoded[0].changes[1].before.is_none());

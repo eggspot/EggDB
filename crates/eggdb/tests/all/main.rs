@@ -30,4 +30,5 @@ mod serve_databases;
 mod shell_blocks;
 mod sql;
 mod statement_statistics;
+mod subscriptions;
 mod transactions;

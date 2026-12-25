@@ -4,12 +4,12 @@
 //! statement statistics (D286) for this database; the other statistics views are in
 //! `server_relations`.
 
-use crate::foreign_tables::kind;
 use super::snapshot::{self, CatalogSnapshot};
 use super::types::{RegKind, RegValue};
 use super::{CatalogColumn, CatalogRow, CatalogType, oids};
 use crate::arrays::ArrayElement;
 use crate::error::{SqlError, SqlResult, SqlState};
+use crate::foreign_tables::kind;
 use crate::types::{SqlType, Value};
 use std::sync::OnceLock;
 
@@ -45,6 +45,7 @@ pub(crate) enum MonitoringRelation {
     ShDescription,
     PartitionedTable,
     Subscription,
+    SubscriptionRel,
     TsConfig,
     TsConfigMap,
     TsDict,
@@ -285,9 +286,13 @@ const PARTITIONED_TABLE: [CatalogColumn; 3] = [
     column("partnatts", SqlType::SmallInt),
 ];
 
-const SUBSCRIPTION: [CatalogColumn; 16] = [
+const SUBSCRIPTION: [CatalogColumn; 18] = [
     column("oid", OID),
     column("subdbid", OID),
+    column(
+        "subskiplsn",
+        SqlType::Defined(crate::types::DefinedType::PG_LSN),
+    ),
     column("subname", NAME),
     column("subowner", OID),
     column("subenabled", SqlType::Boolean),
@@ -297,11 +302,22 @@ const SUBSCRIPTION: [CatalogColumn; 16] = [
     column("subdisableonerr", SqlType::Boolean),
     column("subpasswordrequired", SqlType::Boolean),
     column("subrunasowner", SqlType::Boolean),
+    column("subfailover", SqlType::Boolean),
     column("subconninfo", SqlType::Text),
     column("subslotname", NAME),
     column("subsynccommit", SqlType::Text),
     column("subpublications", TEXTS),
     column("suborigin", SqlType::Text),
+];
+
+const SUBSCRIPTION_REL: [CatalogColumn; 4] = [
+    column("srsubid", OID),
+    column("srrelid", OID),
+    column("srsubstate", CHAR),
+    column(
+        "srsublsn",
+        SqlType::Defined(crate::types::DefinedType::PG_LSN),
+    ),
 ];
 
 const CONVERSION: [CatalogColumn; 8] = [
@@ -331,12 +347,16 @@ const TS_DICT_OIDS: (u32, u32) = (13_200, 0x5200_0000);
 const TS_DEFINED_OID_SPAN: u32 = 0x00ff_ffff;
 
 /// The object identifier of a text search configuration.
-pub(super) fn text_search_configuration_oid(object: &crate::text_search_catalog::CatalogObject) -> u32 {
+pub(super) fn text_search_configuration_oid(
+    object: &crate::text_search_catalog::CatalogObject,
+) -> u32 {
     ts_object_oid(TS_CONFIG_OIDS, object)
 }
 
 /// The object identifier of a text search dictionary.
-pub(super) fn text_search_dictionary_oid(object: &crate::text_search_catalog::CatalogObject) -> u32 {
+pub(super) fn text_search_dictionary_oid(
+    object: &crate::text_search_catalog::CatalogObject,
+) -> u32 {
     ts_object_oid(TS_DICT_OIDS, object)
 }
 
@@ -351,10 +371,9 @@ fn ts_object_oid(
             .unwrap_or(0);
         return built_in + position as u32;
     }
-    let hash = object
-        .name
-        .bytes()
-        .fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    let hash = object.name.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
     defined + (hash & TS_DEFINED_OID_SPAN)
 }
 
@@ -424,6 +443,7 @@ impl MonitoringRelation {
         Self::ShDescription,
         Self::PartitionedTable,
         Self::Subscription,
+        Self::SubscriptionRel,
         Self::TsConfig,
         Self::TsDict,
         Self::TsParser,
@@ -457,6 +477,7 @@ impl MonitoringRelation {
             Self::ShDescription => "pg_shdescription",
             Self::PartitionedTable => "pg_partitioned_table",
             Self::Subscription => "pg_subscription",
+            Self::SubscriptionRel => "pg_subscription_rel",
             Self::TsConfig => "pg_ts_config",
             Self::TsConfigMap => "pg_ts_config_map",
             Self::TsDict => "pg_ts_dict",
@@ -496,6 +517,7 @@ impl MonitoringRelation {
             Self::ShDescription => 2396,
             Self::PartitionedTable => 3350,
             Self::Subscription => 6100,
+            Self::SubscriptionRel => 6102,
             Self::TsConfig => 3602,
             Self::TsConfigMap => 3603,
             Self::TsDict => 3600,
@@ -529,6 +551,7 @@ impl MonitoringRelation {
             Self::ShDescription => &SH_DESCRIPTION,
             Self::PartitionedTable => &PARTITIONED_TABLE,
             Self::Subscription => &SUBSCRIPTION,
+            Self::SubscriptionRel => &SUBSCRIPTION_REL,
             Self::TsConfig => &TS_CONFIG,
             Self::TsConfigMap => &TS_CONFIG_MAP,
             Self::TsDict => &TS_DICT,
@@ -585,7 +608,9 @@ fn field(row: &[(String, Value)], name: &str) -> String {
 }
 
 fn owner_of(snapshot: &CatalogSnapshot, entry: &super::snapshot::RelationEntry) -> Value {
-    let owner = crate::roles::owner_of(&snapshot.access, &entry.internal).ok().flatten();
+    let owner = crate::roles::owner_of(&snapshot.access, &entry.internal)
+        .ok()
+        .flatten();
     Value::Text(owner.unwrap_or_else(|| snapshot.user.clone()))
 }
 
@@ -595,7 +620,9 @@ fn extension_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .filter(|extension| snapshot.has_extension(extension))
         .map(|extension| {
             let namespace = match extension.schema {
-                Some(schema) => snapshot.schema_named(schema).map_or(oids::PUBLIC, |schema| schema.oid),
+                Some(schema) => snapshot
+                    .schema_named(schema)
+                    .map_or(oids::PUBLIC, |schema| schema.oid),
                 None if extension.name == "plpgsql" => oids::PG_CATALOG,
                 None => oids::PUBLIC,
             };
@@ -618,7 +645,9 @@ fn lock_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             .relations
             .iter()
             .find(|entry| {
-                entry.table().is_some_and(|table| key.starts_with(&crate::encoding::rows_prefix(table.id)))
+                entry
+                    .table()
+                    .is_some_and(|table| key.starts_with(&crate::encoding::rows_prefix(table.id)))
             })
             .map_or(Value::Null, |entry| Value::Oid(entry.oid))
     };
@@ -627,12 +656,18 @@ fn lock_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .map(|lock| {
             let row = CatalogRow::new(&LOCKS)
                 .set("database", Value::Oid(oids::DATABASE))
-                .set("virtualtransaction", Value::Text(format!("{}/0", lock.owner)))
+                .set(
+                    "virtualtransaction",
+                    Value::Text(format!("{}/0", lock.owner)),
+                )
                 .set("pid", Value::Integer(lock.pid))
                 .set("mode", Value::Text(lock.mode.to_owned()))
                 .set("granted", Value::Boolean(lock.granted))
                 .set("fastpath", Value::Boolean(false))
-                .set("waitstart", lock.waits_since.map_or(Value::Null, Value::TimestampTz));
+                .set(
+                    "waitstart",
+                    lock.waits_since.map_or(Value::Null, Value::TimestampTz),
+                );
             let advisory = |row: CatalogRow, class: u32, object: u32, part: i16| {
                 row.set("locktype", Value::Text("advisory".to_owned()))
                     .set("classid", Value::Oid(class))
@@ -644,16 +679,102 @@ fn lock_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     let key = key.cast_unsigned();
                     advisory(row, (key >> 32) as u32, (key & 0xFFFF_FFFF) as u32, 1)
                 }
-                Locked::Pair(first, second) => advisory(row, first.cast_unsigned(), second.cast_unsigned(), 2),
+                Locked::Pair(first, second) => {
+                    advisory(row, first.cast_unsigned(), second.cast_unsigned(), 2)
+                }
                 Locked::Application => row.set("locktype", Value::Text("userlock".to_owned())),
-                Locked::Row(key) => {
-                    row.set("locktype", Value::Text("tuple".to_owned())).set("relation", holding_row(&key))
-                }
-                Locked::Range(start) => {
-                    row.set("locktype", Value::Text("relation".to_owned())).set("relation", holding_row(&start))
-                }
+                Locked::Row(key) => row
+                    .set("locktype", Value::Text("tuple".to_owned()))
+                    .set("relation", holding_row(&key)),
+                Locked::Range(start) => row
+                    .set("locktype", Value::Text("relation".to_owned()))
+                    .set("relation", holding_row(&start)),
             }
             .done()
+        })
+        .collect()
+}
+
+fn subscription_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    let shows_connection = super::session_is_superuser();
+    snapshot
+        .subscriptions
+        .iter()
+        .map(|subscription| {
+            let code = |set: bool| Value::Text(if set { "e" } else { "d" }.to_owned());
+            let publications = subscription
+                .publications
+                .iter()
+                .cloned()
+                .map(Value::Text)
+                .collect();
+            CatalogRow::new(&SUBSCRIPTION)
+                .set("oid", Value::Oid(subscription.oid))
+                .set("subdbid", Value::Oid(oids::DATABASE))
+                .set(
+                    "subskiplsn",
+                    crate::log_positions::value(subscription.skipped),
+                )
+                .set("subname", Value::Text(subscription.name.clone()))
+                .set(
+                    "subowner",
+                    Value::Oid(super::server_relations::role_oid_of(
+                        snapshot,
+                        &subscription.owner,
+                    )),
+                )
+                .set("subenabled", Value::Boolean(subscription.enabled))
+                .set("subbinary", Value::Boolean(subscription.binary))
+                .set(
+                    "substream",
+                    Value::Text(subscription.streaming.code().to_owned()),
+                )
+                .set("subtwophasestate", code(subscription.two_phase))
+                .set(
+                    "subdisableonerr",
+                    Value::Boolean(subscription.disables_on_error),
+                )
+                .set(
+                    "subpasswordrequired",
+                    Value::Boolean(subscription.needs_password),
+                )
+                .set("subrunasowner", Value::Boolean(subscription.runs_as_owner))
+                .set("subfailover", Value::Boolean(subscription.failover))
+                .set(
+                    "subconninfo",
+                    if shows_connection {
+                        Value::Text(subscription.connection.clone())
+                    } else {
+                        Value::Null
+                    },
+                )
+                .set(
+                    "subslotname",
+                    subscription.slot.clone().map_or(Value::Null, Value::Text),
+                )
+                .set(
+                    "subsynccommit",
+                    Value::Text(subscription.synchronous_commit.clone()),
+                )
+                .set(
+                    "subpublications",
+                    Value::Array(Box::new(crate::arrays::ArrayValue::new(
+                        ArrayElement::Text,
+                        publications,
+                    ))),
+                )
+                .set(
+                    "suborigin",
+                    Value::Text(
+                        if subscription.skips_foreign_changes {
+                            "none"
+                        } else {
+                            "any"
+                        }
+                        .to_owned(),
+                    ),
+                )
+                .done()
         })
         .collect()
 }
@@ -665,7 +786,10 @@ fn prepared_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         .map(|prepared| {
             CatalogRow::new(&PREPARED_XACTS)
                 .set("gid", Value::Text(prepared.gid.clone()))
-                .set("prepared", Value::TimestampTz(prepared.prepared_at_micros.saturating_sub(EPOCH_MICROS)))
+                .set(
+                    "prepared",
+                    Value::TimestampTz(prepared.prepared_at_micros.saturating_sub(EPOCH_MICROS)),
+                )
                 .set("owner", Value::Text(snapshot.user.clone()))
                 .set("database", Value::Text(snapshot.database.clone()))
                 .done()
@@ -684,7 +808,11 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                 .foreign_servers
                 .iter()
                 .map(|server| field(server, "wrapper"))
-                .chain(snapshot.foreign_objects(kind::WRAPPER).map(|(name, _)| name.to_owned()))
+                .chain(
+                    snapshot
+                        .foreign_objects(kind::WRAPPER)
+                        .map(|(name, _)| name.to_owned()),
+                )
                 .collect();
             wrappers.sort_unstable();
             wrappers.dedup();
@@ -692,12 +820,18 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                 .iter()
                 .map(|name| {
                     row()
-                        .set("oid", Value::Oid(user_object_oid(FOREIGN_WRAPPER_OIDS, name)))
+                        .set(
+                            "oid",
+                            Value::Oid(user_object_oid(FOREIGN_WRAPPER_OIDS, name)),
+                        )
                         .set("fdwname", Value::Text(name.clone()))
                         .set("fdwowner", Value::Oid(oids::SESSION_USER))
                         .set("fdwhandler", Value::Oid(0))
                         .set("fdwvalidator", Value::Oid(0))
-                        .set("fdwoptions", options_array(snapshot.foreign_options_of(kind::WRAPPER, name)))
+                        .set(
+                            "fdwoptions",
+                            options_array(snapshot.foreign_options_of(kind::WRAPPER, name)),
+                        )
                         .done()
                 })
                 .collect()
@@ -707,11 +841,28 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
             .iter()
             .map(|server| {
                 row()
-                    .set("oid", Value::Oid(user_object_oid(FOREIGN_SERVER_OIDS, &field(server, "name"))))
+                    .set(
+                        "oid",
+                        Value::Oid(user_object_oid(FOREIGN_SERVER_OIDS, &field(server, "name"))),
+                    )
                     .set("srvname", Value::Text(field(server, "name")))
-                    .set("srvowner", Value::Oid(server_owner_oid(snapshot, &field(server, "name"))))
-                    .set("srvoptions", options_array(snapshot.foreign_options_of(kind::SERVER, &field(server, "name"))))
-                    .set("srvfdw", Value::Oid(user_object_oid(FOREIGN_WRAPPER_OIDS, &field(server, "wrapper"))))
+                    .set(
+                        "srvowner",
+                        Value::Oid(server_owner_oid(snapshot, &field(server, "name"))),
+                    )
+                    .set(
+                        "srvoptions",
+                        options_array(
+                            snapshot.foreign_options_of(kind::SERVER, &field(server, "name")),
+                        ),
+                    )
+                    .set(
+                        "srvfdw",
+                        Value::Oid(user_object_oid(
+                            FOREIGN_WRAPPER_OIDS,
+                            &field(server, "wrapper"),
+                        )),
+                    )
                     .done()
             })
             .collect(),
@@ -719,12 +870,25 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
             .foreign_tables
             .iter()
             .filter_map(|table| {
-                let entry = snapshot.relations.get(snapshot.find_internal(&field(table, "name"))?)?;
+                let entry = snapshot
+                    .relations
+                    .get(snapshot.find_internal(&field(table, "name"))?)?;
                 Some(
                     row()
                         .set("ftrelid", Value::Oid(entry.oid))
-                        .set("ftserver", Value::Oid(user_object_oid(FOREIGN_SERVER_OIDS, &field(table, "server"))))
-                        .set("ftoptions", options_array(snapshot.foreign_options_of(kind::TABLE, &field(table, "name"))))
+                        .set(
+                            "ftserver",
+                            Value::Oid(user_object_oid(
+                                FOREIGN_SERVER_OIDS,
+                                &field(table, "server"),
+                            )),
+                        )
+                        .set(
+                            "ftoptions",
+                            options_array(
+                                snapshot.foreign_options_of(kind::TABLE, &field(table, "name")),
+                            ),
+                        )
                         .done(),
                 )
             })
@@ -740,7 +904,37 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     .done()
             })
             .collect(),
-        MonitoringRelation::Opfamily => super::operator_families::family_rows(&snapshot.operator_classes),
+        MonitoringRelation::Opfamily => {
+            super::operator_families::family_rows(&snapshot.operator_classes)
+        }
+        MonitoringRelation::Subscription => subscription_rows(snapshot),
+        MonitoringRelation::SubscriptionRel => snapshot
+            .subscriptions
+            .iter()
+            .flat_map(|subscription| {
+                subscription
+                    .tables
+                    .iter()
+                    .map(move |followed| (subscription.oid, followed))
+            })
+            .filter_map(|(subscription, followed)| {
+                Some(
+                    row()
+                        .set("srsubid", Value::Oid(subscription))
+                        .set("srrelid", Value::Oid(snapshot.table_oid(&followed.table)?))
+                        .set("srsubstate", Value::Text(followed.state.code().to_string()))
+                        .set(
+                            "srsublsn",
+                            if followed.position == 0 {
+                                Value::Null
+                            } else {
+                                crate::log_positions::value(followed.position)
+                            },
+                        )
+                        .done(),
+                )
+            })
+            .collect(),
         MonitoringRelation::PartitionedTable => super::relations::partitioned_table_rows(snapshot)
             .into_iter()
             .map(|(relation, strategy, columns)| {
@@ -777,7 +971,13 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
             let mut rows = cast_rows(row);
             rows.extend(snapshot.user_casts.iter().map(|cast| {
                 row()
-                    .set("oid", Value::Oid(user_object_oid(USER_CAST_OIDS, &format!("{}\0{}", cast.source, cast.target))))
+                    .set(
+                        "oid",
+                        Value::Oid(user_object_oid(
+                            USER_CAST_OIDS,
+                            &format!("{}\0{}", cast.source, cast.target),
+                        )),
+                    )
                     .set("castsource", Value::Oid(cast.source.parse().unwrap_or(0)))
                     .set("casttarget", Value::Oid(cast.target.parse().unwrap_or(0)))
                     .set("castfunc", Value::Oid(0))
@@ -792,14 +992,34 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
             .iter()
             .map(|definition| {
                 row()
-                    .set("aggfnoid", Value::Oid(super::relations::user_aggregate_oid(definition)))
-                    .set("aggkind", Value::Text(if definition.direct_arguments > 0 { "o" } else { "n" }.to_owned()))
-                    .set("aggnumdirectargs", Value::SmallInt(definition.direct_arguments as i16))
+                    .set(
+                        "aggfnoid",
+                        Value::Oid(super::relations::user_aggregate_oid(definition)),
+                    )
+                    .set(
+                        "aggkind",
+                        Value::Text(
+                            if definition.direct_arguments > 0 {
+                                "o"
+                            } else {
+                                "n"
+                            }
+                            .to_owned(),
+                        ),
+                    )
+                    .set(
+                        "aggnumdirectargs",
+                        Value::SmallInt(definition.direct_arguments as i16),
+                    )
                     .set("aggtransfn", Value::Oid(0))
                     .set("aggfinalfn", Value::Oid(0))
                     .set(
                         "aggtranstype",
-                        Value::Oid(definition.option("stype").map_or(0, crate::pg_objects::type_oid_named)),
+                        Value::Oid(
+                            definition
+                                .option("stype")
+                                .map_or(0, crate::pg_objects::type_oid_named),
+                        ),
                     )
                     .done()
             })
@@ -812,7 +1032,10 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     .set("oprname", Value::Text(operator.name.to_owned()))
                     .set("oprnamespace", Value::Oid(oids::PG_CATALOG))
                     .set("oprowner", Value::Oid(oids::SESSION_USER))
-                    .set("oprkind", Value::Text(if operator.left == 0 { "l" } else { "b" }.to_owned()))
+                    .set(
+                        "oprkind",
+                        Value::Text(if operator.left == 0 { "l" } else { "b" }.to_owned()),
+                    )
                     .set("oprcanmerge", Value::Boolean(operator.merges))
                     .set("oprcanhash", Value::Boolean(operator.hashes))
                     .set("oprleft", Value::Oid(operator.left))
@@ -831,15 +1054,62 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                     .set("oprname", Value::Text(operator.symbol.clone()))
                     .set("oprnamespace", Value::Oid(oids::PUBLIC))
                     .set("oprowner", Value::Oid(oids::SESSION_USER))
-                    .set("oprkind", Value::Text(if operator.left.is_some() { "b" } else { "l" }.to_owned()))
-                    .set("oprleft", Value::Oid(operator.left.as_deref().map_or(0, crate::pg_objects::type_oid_named)))
-                    .set("oprright", Value::Oid(operator.right.as_deref().map_or(0, crate::pg_objects::type_oid_named)))
+                    .set(
+                        "oprkind",
+                        Value::Text(if operator.left.is_some() { "b" } else { "l" }.to_owned()),
+                    )
+                    .set(
+                        "oprleft",
+                        Value::Oid(
+                            operator
+                                .left
+                                .as_deref()
+                                .map_or(0, crate::pg_objects::type_oid_named),
+                        ),
+                    )
+                    .set(
+                        "oprright",
+                        Value::Oid(
+                            operator
+                                .right
+                                .as_deref()
+                                .map_or(0, crate::pg_objects::type_oid_named),
+                        ),
+                    )
                     .set("oprcanmerge", Value::Boolean(false))
                     .set("oprcanhash", Value::Boolean(false))
-                    .set("oprresult", Value::Oid(user_operator_function(snapshot, operator).map_or(0, |(_, result)| result)))
-                    .set("oprcom", Value::Oid(related_operator(snapshot, operator, operator.commutator.as_deref(), true)))
-                    .set("oprnegate", Value::Oid(related_operator(snapshot, operator, operator.negator.as_deref(), false)))
-                    .set("oprcode", procedure(user_operator_function(snapshot, operator).map_or(0, |(function, _)| function)))
+                    .set(
+                        "oprresult",
+                        Value::Oid(
+                            user_operator_function(snapshot, operator)
+                                .map_or(0, |(_, result)| result),
+                        ),
+                    )
+                    .set(
+                        "oprcom",
+                        Value::Oid(related_operator(
+                            snapshot,
+                            operator,
+                            operator.commutator.as_deref(),
+                            true,
+                        )),
+                    )
+                    .set(
+                        "oprnegate",
+                        Value::Oid(related_operator(
+                            snapshot,
+                            operator,
+                            operator.negator.as_deref(),
+                            false,
+                        )),
+                    )
+                    .set(
+                        "oprcode",
+                        procedure(
+                            user_operator_function(snapshot, operator)
+                                .map_or(0, |(function, _)| function),
+                        ),
+                    )
                     .set("oprrest", procedure(0))
                     .set("oprjoin", procedure(0))
                     .done()
@@ -868,7 +1138,10 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
             .iter()
             .map(|configuration| {
                 row()
-                    .set("oid", Value::Oid(ts_object_oid(TS_CONFIG_OIDS, configuration)))
+                    .set(
+                        "oid",
+                        Value::Oid(ts_object_oid(TS_CONFIG_OIDS, configuration)),
+                    )
                     .set("cfgname", Value::Text(configuration.name.clone()))
                     .set("cfgnamespace", Value::Oid(ts_namespace(configuration)))
                     .set("cfgowner", Value::Oid(oids::SESSION_USER))
@@ -919,7 +1192,10 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MonitoringRelation) -> 
                         .position(|(name, _)| *name == mapping.token_type)
                         .map_or(0, |at| at + 1);
                     row()
-                        .set("mapcfg", Value::Oid(configuration_oid(&mapping.configuration)))
+                        .set(
+                            "mapcfg",
+                            Value::Oid(configuration_oid(&mapping.configuration)),
+                        )
                         .set("maptokentype", Value::Integer(token_type as i32))
                         .set("mapseqno", Value::Integer(mapping.position as i32))
                         .set("mapdict", Value::Oid(dictionary_oid(&mapping.dictionary)))
@@ -1056,12 +1332,18 @@ const FOREIGN_SERVER_OIDS: u32 = 0x5B00_0000;
 pub(super) fn user_operator_oid(operator: &crate::pg_objects::StoredOperator) -> u32 {
     user_object_oid(
         USER_OPERATOR_OIDS,
-        &format!("{}\0{:?}\0{:?}", operator.symbol, operator.left, operator.right),
+        &format!(
+            "{}\0{:?}\0{:?}",
+            operator.symbol, operator.left, operator.right
+        ),
     )
 }
 
 fn procedure(oid: u32) -> Value {
-    Value::Reg(Box::new(super::snapshot::reg_from_oid(super::RegKind::Proc, oid)))
+    Value::Reg(Box::new(super::snapshot::reg_from_oid(
+        super::RegKind::Proc,
+        oid,
+    )))
 }
 
 /// The function behind a user's operator, with the type it answers with.
@@ -1081,7 +1363,10 @@ fn user_operator_function(
         .find(|routine| super::snapshot::input_argument_oids(&routine.definition) == operands)
         .or(named.first());
     if let Some(routine) = found {
-        return Some((routine.oid, super::routines::result_type_oid(snapshot, &routine.definition)));
+        return Some((
+            routine.oid,
+            super::routines::result_type_oid(snapshot, &routine.definition),
+        ));
     }
     super::builtin_functions::named(name)
         .find(|function| function.argument_types == operands)
@@ -1114,13 +1399,19 @@ pub(super) fn options_array(options: &[(String, String)]) -> Value {
     if options.is_empty() {
         return Value::Null;
     }
-    let shown: Vec<String> = options.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    let shown: Vec<String> = options
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
     super::text_array(shown.iter().map(String::as_str))
 }
 
 /// The role that owns the foreign server `name`, when `ALTER SERVER` named one.
 pub(crate) fn server_owner<'s>(snapshot: &'s CatalogSnapshot, name: &str) -> &'s str {
-    let owner = snapshot.foreign_options_of(kind::OWNER, &crate::foreign_tables::mapping_object("server", name));
+    let owner = snapshot.foreign_options_of(
+        kind::OWNER,
+        &crate::foreign_tables::mapping_object("server", name),
+    );
     crate::foreign_tables::option(owner, "role").unwrap_or(&snapshot.user)
 }
 
@@ -1149,7 +1440,11 @@ pub(crate) fn user_mappings(snapshot: &CatalogSnapshot) -> Vec<UserMappingRow<'_
                 server,
                 server_oid: user_object_oid(FOREIGN_SERVER_OIDS, server),
                 role,
-                user_oid: if role.is_empty() { 0 } else { super::server_relations::role_oid_of(snapshot, role) },
+                user_oid: if role.is_empty() {
+                    0
+                } else {
+                    super::server_relations::role_oid_of(snapshot, role)
+                },
                 options,
             })
         })
@@ -1157,9 +1452,9 @@ pub(crate) fn user_mappings(snapshot: &CatalogSnapshot) -> Vec<UserMappingRow<'_
 }
 
 fn user_object_oid(base: u32, text: &str) -> u32 {
-    let hash = text
-        .bytes()
-        .fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
+    let hash = text.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
     base + (hash & 0x00ff_ffff)
 }
 
@@ -1218,7 +1513,8 @@ pub(crate) fn session_belongs_to_any(wanted: &[&str]) -> bool {
     let Some(role) = super::statement_settings().checked_role.clone() else {
         return true;
     };
-    super::current_snapshot().is_some_and(|snapshot| belongs_to_any(&snapshot.stored_roles, &role, wanted))
+    super::current_snapshot()
+        .is_some_and(|snapshot| belongs_to_any(&snapshot.stored_roles, &role, wanted))
 }
 
 /// Whether the session's role reads what every session does.
@@ -1333,7 +1629,9 @@ fn event_trigger_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .iter()
                 .find(|routine| {
                     routine.name == name
-                        && schema.as_ref().is_none_or(|schema| *schema == routine.schema)
+                        && schema
+                            .as_ref()
+                            .is_none_or(|schema| *schema == routine.schema)
                         && routine.definition.returns
                             == crate::routines::RoutineReturns::One(
                                 crate::routines::ReturnType::EventTrigger,
@@ -1431,8 +1729,14 @@ fn statistics_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         statistics.correlation.map_or(Value::Null, Value::Real),
                     )
                     .set("most_common_elems", texts(&statistics.elements.common))
-                    .set("most_common_elem_freqs", reals(&statistics.elements.frequencies))
-                    .set("elem_count_histogram", reals(&statistics.elements.count_histogram))
+                    .set(
+                        "most_common_elem_freqs",
+                        reals(&statistics.elements.frequencies),
+                    )
+                    .set(
+                        "elem_count_histogram",
+                        reals(&statistics.elements.count_histogram),
+                    )
                     .done(),
             );
         }
@@ -1614,7 +1918,9 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         crate::event_triggers::TABLE_REWRITE_OID | crate::event_triggers::TABLE_REWRITE_REASON => {
             crate::event_triggers::table_rewrite_value(name)
         }
-        "pg_backend_pid" => Ok(Value::Integer(snapshot::statement_settings().transaction.backend_pid())),
+        "pg_backend_pid" => Ok(Value::Integer(
+            snapshot::statement_settings().transaction.backend_pid(),
+        )),
         "pg_postmaster_start_time" | "pg_conf_load_time" => Ok(started_at().clone()),
         "pg_tablespace_location" => Ok(Value::Text(String::new())),
         "current_query" => Ok(crate::current_query::current().map_or(Value::Null, Value::Text)),

@@ -6,8 +6,8 @@
 use super::monitoring::MonitoringRelation;
 use super::operator_families::{amop_rows, amproc_rows};
 use super::relations::{
-    flag, hashed_oid, int, labeled_object, list, oid, other_database_oid, regproc, regproc_none, relation_owner,
-    small, text,
+    flag, hashed_oid, int, labeled_object, list, oid, other_database_oid, regproc, regproc_none,
+    relation_owner, small, text,
 };
 use super::snapshot::{CatalogSnapshot, RelationEntry, RelationSource, session_is_superuser};
 use super::{CatalogColumn, CatalogRelation, oids, routines};
@@ -54,12 +54,36 @@ const PROGRESS_VIEWS: [(&str, &str); 6] = [
 ];
 /// The events a session of EggDB can wait for, as `pg_stat_activity` names them.
 const WAIT_EVENTS: [(&str, &str, &str); 6] = [
-    ("Activity", "WalSenderMain", "The session sends changes to a subscriber and has none to send."),
-    ("Client", "ClientRead", "The session is idle: the client has not sent its next statement."),
-    ("Lock", "advisory", "The session waits for an advisory lock that another session holds."),
-    ("Lock", "applytransaction", "The session waits for a transaction that applies changes of a subscription."),
-    ("Lock", "tuple", "The session waits for a row that another transaction has locked."),
-    ("Lock", "userlock", "The session waits for an application lock that another session holds."),
+    (
+        "Activity",
+        "WalSenderMain",
+        "The session sends changes to a subscriber and has none to send.",
+    ),
+    (
+        "Client",
+        "ClientRead",
+        "The session is idle: the client has not sent its next statement.",
+    ),
+    (
+        "Lock",
+        "advisory",
+        "The session waits for an advisory lock that another session holds.",
+    ),
+    (
+        "Lock",
+        "applytransaction",
+        "The session waits for a transaction that applies changes of a subscription.",
+    ),
+    (
+        "Lock",
+        "tuple",
+        "The session waits for a row that another transaction has locked.",
+    ),
+    (
+        "Lock",
+        "userlock",
+        "The session waits for an application lock that another session holds.",
+    ),
 ];
 
 /// One of the declared relations, by its place in the list.
@@ -75,10 +99,21 @@ struct Definition {
 }
 
 fn columns_of(pairs: impl IntoIterator<Item = (&'static str, SqlType)>) -> Vec<CatalogColumn> {
-    pairs.into_iter().map(|(name, sql_type)| CatalogColumn { name, sql_type }).collect()
+    pairs
+        .into_iter()
+        .map(|(name, sql_type)| CatalogColumn { name, sql_type })
+        .collect()
 }
 
-fn declared(line: &'static str) -> Vec<(&'static str, bool, u32, Vec<CatalogColumn>, Option<&'static str>)> {
+fn declared(
+    line: &'static str,
+) -> Vec<(
+    &'static str,
+    bool,
+    u32,
+    Vec<CatalogColumn>,
+    Option<&'static str>,
+)> {
     let Some((kind, rest)) = line.split_once(' ') else {
         return Vec::new();
     };
@@ -111,13 +146,15 @@ fn definitions() -> &'static [Definition] {
             .lines()
             .flat_map(declared)
             .zip(FIRST_VIEW_OID..)
-            .map(|((name, view, own_oid, columns, function), view_oid)| Definition {
-                name,
-                oid: if view { view_oid } else { own_oid },
-                view,
-                columns,
-                function,
-            })
+            .map(
+                |((name, view, own_oid, columns, function), view_oid)| Definition {
+                    name,
+                    oid: if view { view_oid } else { own_oid },
+                    view,
+                    columns,
+                    function,
+                },
+            )
             .collect()
     })
 }
@@ -128,12 +165,17 @@ impl ServerRelation {
     }
 
     pub(crate) fn named(name: &str) -> Option<Self> {
-        (0u16..).zip(definitions()).find(|(_, definition)| definition.name == name).map(|(at, _)| Self(at))
+        (0u16..)
+            .zip(definitions())
+            .find(|(_, definition)| definition.name == name)
+            .map(|(at, _)| Self(at))
     }
 
     fn definition(self) -> &'static Definition {
         let definitions = definitions();
-        definitions.get(usize::from(self.0)).unwrap_or(&definitions[0])
+        definitions
+            .get(usize::from(self.0))
+            .unwrap_or(&definitions[0])
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -160,7 +202,12 @@ fn each<I>(
 ) -> Vec<Vec<Value>> {
     items
         .into_iter()
-        .map(|item| columns.iter().map(|column| value(&item, column.name)).collect())
+        .map(|item| {
+            columns
+                .iter()
+                .map(|column| value(&item, column.name))
+                .collect()
+        })
         .collect()
 }
 
@@ -176,7 +223,9 @@ fn check_may_read(definition: &Definition) -> SqlResult<()> {
 }
 
 fn is_system_schema(schema: &str) -> bool {
-    schema == crate::schemas::CATALOG_SCHEMA || schema == crate::schemas::INFORMATION_SCHEMA || schema == "pg_toast"
+    schema == crate::schemas::CATALOG_SCHEMA
+        || schema == crate::schemas::INFORMATION_SCHEMA
+        || schema == "pg_toast"
 }
 
 fn in_scope(view: &str, schema: &str) -> bool {
@@ -190,7 +239,10 @@ fn in_scope(view: &str, schema: &str) -> bool {
 }
 
 /// The rows of the relation, built for one statement.
-pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlResult<Vec<Vec<Value>>> {
+pub(super) fn rows(
+    snapshot: &CatalogSnapshot,
+    relation: ServerRelation,
+) -> SqlResult<Vec<Vec<Value>>> {
     let definition = relation.definition();
     check_may_read(definition)?;
     if let Some(function) = definition.function {
@@ -201,7 +253,12 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
     if let Some((_, command)) = PROGRESS_VIEWS.iter().find(|(view, _)| *view == name) {
         return Ok(progress_rows(snapshot, columns, command));
     }
-    let relations = || snapshot.relations.iter().filter(|entry| in_scope(name, &entry.schema));
+    let relations = || {
+        snapshot
+            .relations
+            .iter()
+            .filter(|entry| in_scope(name, &entry.schema))
+    };
     if name.ends_with("_tables") && name.starts_with("pg_stat") {
         let usage = figures::usage(name.contains("_xact_"));
         let tables = relations().filter(|entry| match &entry.source {
@@ -215,14 +272,16 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
     }
     if name.ends_with("_indexes") && name.starts_with("pg_stat") {
         let usage = figures::usage(false);
-        let indexes = relations().filter(|entry| matches!(entry.source, RelationSource::Index { .. }));
+        let indexes =
+            relations().filter(|entry| matches!(entry.source, RelationSource::Index { .. }));
         return Ok(each(columns, indexes, |entry, column| {
             figures::index_figure(snapshot, &usage, entry, column)
         }));
     }
     if name.ends_with("_sequences") {
         let usage = figures::usage(false);
-        let sequences = relations().filter(|entry| matches!(entry.source, RelationSource::Sequence(_)));
+        let sequences =
+            relations().filter(|entry| matches!(entry.source, RelationSource::Sequence(_)));
         return Ok(each(columns, sequences, |entry, column| {
             figures::table_figure(snapshot, &usage, entry, column)
         }));
@@ -230,32 +289,44 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
     Ok(match name {
         "pg_stat_user_functions" | "pg_stat_xact_user_functions" => {
             let in_transaction = name.contains("_xact_");
-            let called = snapshot
-                .routines
-                .iter()
-                .filter(|routine| figures::function_figure(routine, in_transaction, "calls").is_some());
+            let called = snapshot.routines.iter().filter(|routine| {
+                figures::function_figure(routine, in_transaction, "calls").is_some()
+            });
             each(columns, called, |routine, column| {
                 figures::function_figure(routine, in_transaction, column).unwrap_or(Value::Null)
             })
         }
         "pg_stat_database" | "pg_stat_database_conflicts" => {
             let usage = figures::usage(false);
-            each(columns, [()], |_, column| figures::database_figure(snapshot, &usage, column))
-        }
-        "pg_stat_activity" | "pg_stat_ssl" | "pg_stat_gssapi" => {
-            each(columns, figures::connected_anywhere(snapshot), |session, column| {
-                figures::session_figure(snapshot, session, column)
+            each(columns, [()], |_, column| {
+                figures::database_figure(snapshot, &usage, column)
             })
         }
+        "pg_stat_activity" | "pg_stat_ssl" | "pg_stat_gssapi" => each(
+            columns,
+            figures::connected_anywhere(snapshot),
+            |session, column| figures::session_figure(snapshot, session, column),
+        ),
         "pg_stat_replication" => {
-            let senders =
-                figures::connected_anywhere(snapshot).into_iter().filter(|session| session.sender.is_some());
-            each(columns, senders, |session, column| figures::sender_figure(snapshot, session, column))
+            let senders = figures::connected_anywhere(snapshot)
+                .into_iter()
+                .filter(|session| session.sender.is_some());
+            each(columns, senders, |session, column| {
+                figures::sender_figure(snapshot, session, column)
+            })
         }
         "pg_stat_bgwriter" | "pg_stat_checkpointer" => {
             each(columns, [()], |_, column| figures::writer_figure(column))
         }
         "pg_replication_slots" => slot_rows(snapshot)?,
+        "pg_stat_subscription" => each(columns, &snapshot.subscriptions, |subscription, column| {
+            crate::usage_functions::subscription_figure(subscription, column)
+        }),
+        "pg_stat_subscription_stats" => {
+            each(columns, &snapshot.subscriptions, |subscription, column| {
+                crate::usage_functions::subscription_count(subscription, column)
+            })
+        }
         "pg_stat_replication_slots" => snapshot
             .replication_slots
             .iter()
@@ -268,7 +339,9 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
         "pg_statistic_ext_data" => extended_data_rows(snapshot, columns),
         "pg_statistic" => statistic_rows(snapshot, columns),
         "pg_publication_tables" => publication_table_rows(snapshot),
-        "pg_available_extensions" | "pg_available_extension_versions" => extension_rows(snapshot, columns),
+        "pg_available_extensions" | "pg_available_extension_versions" => {
+            extension_rows(snapshot, columns)
+        }
         "pg_user_mappings" => super::monitoring::user_mappings(snapshot)
             .into_iter()
             .map(|mapping| {
@@ -279,8 +352,14 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
                         "srvid" => oid(mapping.server_oid),
                         "srvname" => text(mapping.server),
                         "umuser" => oid(mapping.user_oid),
-                        "usename" => text(if mapping.role.is_empty() { "public" } else { mapping.role }),
-                        _ if mapping.role == snapshot.user || snapshot.settings.checked_role.is_none() => {
+                        "usename" => text(if mapping.role.is_empty() {
+                            "public"
+                        } else {
+                            mapping.role
+                        }),
+                        _ if mapping.role == snapshot.user
+                            || snapshot.settings.checked_role.is_none() =>
+                        {
                             super::monitoring::options_array(mapping.options)
                         }
                         _ => Value::Null,
@@ -290,10 +369,14 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
             .collect(),
         "pg_amop" => amop_rows(),
         "pg_amproc" => amproc_rows(),
-        "pg_replication_origin" => each(columns, &snapshot.replication_origins, |origin, column| match column {
-            "roident" => oid(u32::from(origin.id)),
-            _ => text(&origin.name),
-        }),
+        "pg_replication_origin" => each(
+            columns,
+            &snapshot.replication_origins,
+            |origin, column| match column {
+                "roident" => oid(u32::from(origin.id)),
+                _ => text(&origin.name),
+            },
+        ),
         "pg_shdepend" => shared_dependency_rows(snapshot, columns),
         "pg_shseclabel" => shared_label_rows(snapshot),
         "pg_transform" => transform_rows(snapshot, columns),
@@ -301,7 +384,11 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, relation: ServerRelation) -> SqlR
     })
 }
 
-fn progress_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn], command: &str) -> Vec<Vec<Value>> {
+fn progress_rows(
+    snapshot: &CatalogSnapshot,
+    columns: &[CatalogColumn],
+    command: &str,
+) -> Vec<Vec<Value>> {
     crate::progress::listed(command, figures::store())
         .iter()
         .map(|progress| {
@@ -313,7 +400,11 @@ fn progress_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn], command:
                     "datname" => text(&snapshot.database),
                     "relid" => oid(snapshot.table_oid(&progress.table).unwrap_or(0)),
                     name => {
-                        let said = progress.texts.iter().find(|(found, _)| *found == name).map(|(_, said)| text(said));
+                        let said = progress
+                            .texts
+                            .iter()
+                            .find(|(found, _)| *found == name)
+                            .map(|(_, said)| text(said));
                         let counted = progress
                             .counts
                             .iter()
@@ -368,7 +459,8 @@ fn roles_of(snapshot: &CatalogSnapshot) -> Vec<RoleFacts<'_>> {
         connections: -1,
         verifier: None,
     };
-    let own = (!stored(&snapshot.user)).then(|| unstored(snapshot.user.as_str(), oids::SESSION_USER, true));
+    let own = (!stored(&snapshot.user))
+        .then(|| unstored(snapshot.user.as_str(), oids::SESSION_USER, true));
     let predefined = oids::PREDEFINED_ROLES
         .into_iter()
         .filter(|(_, name)| *name != snapshot.user && !stored(name))
@@ -380,7 +472,10 @@ fn roles_of(snapshot: &CatalogSnapshot) -> Vec<RoleFacts<'_>> {
         create_database: role.superuser || role.create_database,
         login: role.login,
         bypasses_policies: role.superuser || role.bypass_row_security,
-        connections: snapshot.role_connection_limits.get(&role.name).map_or(-1, |limit| i64::from(*limit)),
+        connections: snapshot
+            .role_connection_limits
+            .get(&role.name)
+            .map_or(-1, |limit| i64::from(*limit)),
         verifier: role.scram_verifier.as_deref(),
     });
     own.into_iter().chain(predefined).chain(kept).collect()
@@ -405,7 +500,10 @@ fn settings_of_role(snapshot: &CatalogSnapshot, name: &str) -> Value {
         .map_or(Value::Null, |(_, _, settings)| {
             list(
                 ArrayElement::Text,
-                settings.into_iter().map(|(name, value)| Value::Text(format!("{name}={value}"))).collect(),
+                settings
+                    .into_iter()
+                    .map(|(name, value)| Value::Text(format!("{name}={value}")))
+                    .collect(),
             )
         })
 }
@@ -446,25 +544,33 @@ fn role_rows(snapshot: &CatalogSnapshot, view: &str, columns: &[CatalogColumn]) 
 /// The rows of `pg_auth_members`: each stored role and the roles it is a member of.
 pub(super) fn membership_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     const MEMBERSHIP_OIDS: u32 = 0x5700_0000;
-    let pairs = snapshot
-        .stored_roles
-        .iter()
-        .flat_map(|role| role.member_of.iter().map(move |group| (role.name.as_str(), group.as_str())));
-    each(CatalogRelation::AuthMembers.columns(), pairs, |(member, group), column| match column {
-        "oid" => oid(hashed_oid(MEMBERSHIP_OIDS, &format!("{group}\0{member}"))),
-        "roleid" => oid(role_oid_of(snapshot, group)),
-        "member" => oid(role_oid_of(snapshot, member)),
-        "grantor" => oid(oids::SESSION_USER),
-        "admin_option" => flag(false),
-        _ => flag(true),
-    })
+    let pairs = snapshot.stored_roles.iter().flat_map(|role| {
+        role.member_of
+            .iter()
+            .map(move |group| (role.name.as_str(), group.as_str()))
+    });
+    each(
+        CatalogRelation::AuthMembers.columns(),
+        pairs,
+        |(member, group), column| match column {
+            "oid" => oid(hashed_oid(MEMBERSHIP_OIDS, &format!("{group}\0{member}"))),
+            "roleid" => oid(role_oid_of(snapshot, group)),
+            "member" => oid(role_oid_of(snapshot, member)),
+            "grantor" => oid(oids::SESSION_USER),
+            "admin_option" => flag(false),
+            _ => flag(true),
+        },
+    )
 }
 
 fn index_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<Vec<Value>> {
-    let indexes = snapshot.relations.iter().filter_map(|entry| match &entry.source {
-        RelationSource::Index { table, .. } => Some((entry, snapshot.relations.get(*table)?)),
-        _ => None,
-    });
+    let indexes = snapshot
+        .relations
+        .iter()
+        .filter_map(|entry| match &entry.source {
+            RelationSource::Index { table, .. } => Some((entry, snapshot.relations.get(*table)?)),
+            _ => None,
+        });
     each(columns, indexes, |(entry, owner), column| match column {
         "schemaname" => text(&entry.schema),
         "tablename" => text(&owner.name),
@@ -491,8 +597,9 @@ impl StatisticsObject<'_> {
 
     fn distinct(&self) -> Value {
         self.object.distinct.map_or(Value::Null, |distinct| {
-            let numbers: Vec<String> =
-                (0..self.object.columns.len()).map(|slot| self.attribute(slot).to_string()).collect();
+            let numbers: Vec<String> = (0..self.object.columns.len())
+                .map(|slot| self.attribute(slot).to_string())
+                .collect();
             Value::Text(format!("{{\"{}\": {distinct:.0}}}", numbers.join(", ")))
         })
     }
@@ -506,7 +613,11 @@ impl StatisticsObject<'_> {
             .dependencies
             .iter()
             .map(|(from, to, degree)| {
-                format!("\"{} => {}\": {degree:.6}", self.attribute(*from), self.attribute(*to))
+                format!(
+                    "\"{} => {}\": {degree:.6}",
+                    self.attribute(*from),
+                    self.attribute(*to)
+                )
             })
             .collect();
         Value::Text(format!("{{{}}}", shown.join(", ")))
@@ -515,11 +626,18 @@ impl StatisticsObject<'_> {
     /// How often a combination would be found if its columns had nothing to do with each other.
     fn independent_frequency(&self, snapshot: &CatalogSnapshot, values: &[String]) -> Option<f64> {
         let columns = snapshot.column_statistics.get(&self.object.table)?;
-        self.object.columns.iter().zip(values).try_fold(1.0, |product, (column, value)| {
-            let statistics = columns.iter().find(|found| found.column == *column)?;
-            let at = statistics.most_common_values.iter().position(|common| common == value)?;
-            Some(product * f64::from(*statistics.most_common_frequencies.get(at)?))
-        })
+        self.object
+            .columns
+            .iter()
+            .zip(values)
+            .try_fold(1.0, |product, (column, value)| {
+                let statistics = columns.iter().find(|found| found.column == *column)?;
+                let at = statistics
+                    .most_common_values
+                    .iter()
+                    .position(|common| common == value)?;
+                Some(product * f64::from(*statistics.most_common_frequencies.get(at)?))
+            })
     }
 }
 
@@ -528,8 +646,14 @@ fn statistics_objects(snapshot: &CatalogSnapshot) -> Vec<StatisticsObject<'_>> {
         .extended_statistics
         .iter()
         .filter_map(|(table, objects)| {
-            let owner = snapshot.table_named(table).and_then(|at| snapshot.relations.get(at))?;
-            Some(objects.iter().map(move |object| StatisticsObject { object, owner }))
+            let owner = snapshot
+                .table_named(table)
+                .and_then(|at| snapshot.relations.get(at))?;
+            Some(
+                objects
+                    .iter()
+                    .map(move |object| StatisticsObject { object, owner }),
+            )
         })
         .flatten()
         .collect();
@@ -541,13 +665,24 @@ fn doubles(items: impl Iterator<Item = f64>) -> Value {
     list(ArrayElement::Double, items.map(Value::Double).collect())
 }
 
-fn extended_statistics_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<Vec<Value>> {
-    let analyzed = statistics_objects(snapshot)
-        .into_iter()
-        .filter(|found| found.object.distinct.is_some() || !found.object.dependencies.is_empty() || !found.object.mcv.is_empty());
+fn extended_statistics_rows(
+    snapshot: &CatalogSnapshot,
+    columns: &[CatalogColumn],
+) -> Vec<Vec<Value>> {
+    let analyzed = statistics_objects(snapshot).into_iter().filter(|found| {
+        found.object.distinct.is_some()
+            || !found.object.dependencies.is_empty()
+            || !found.object.mcv.is_empty()
+    });
     each(columns, analyzed, |found, column| {
         let object = found.object;
-        let common = |build: &dyn Fn() -> Value| if object.mcv.is_empty() { Value::Null } else { build() };
+        let common = |build: &dyn Fn() -> Value| {
+            if object.mcv.is_empty() {
+                Value::Null
+            } else {
+                build()
+            }
+        };
         match column {
             "schemaname" => text(&found.owner.schema),
             "tablename" => text(&found.owner.name),
@@ -556,7 +691,10 @@ fn extended_statistics_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn
             "statistics_owner" => snapshot
                 .role_name(relation_owner(snapshot, &found.owner.internal))
                 .map_or(Value::Null, Value::Text),
-            "attnames" => list(ArrayElement::Name, object.columns.iter().map(|column| text(column)).collect()),
+            "attnames" => list(
+                ArrayElement::Name,
+                object.columns.iter().map(|column| text(column)).collect(),
+            ),
             "kinds" => super::relations::statistics_kinds(object.kinds),
             "inherited" => flag(false),
             "n_distinct" => found.distinct(),
@@ -568,12 +706,17 @@ fn extended_statistics_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn
                         .mcv
                         .iter()
                         .map(|(values, _)| {
-                            list(ArrayElement::Text, values.iter().map(|value| text(value)).collect())
+                            list(
+                                ArrayElement::Text,
+                                values.iter().map(|value| text(value)).collect(),
+                            )
                         })
                         .collect(),
                 )
             }),
-            "most_common_freqs" => common(&|| doubles(object.mcv.iter().map(|(_, frequency)| *frequency))),
+            "most_common_freqs" => {
+                common(&|| doubles(object.mcv.iter().map(|(_, frequency)| *frequency)))
+            }
             "most_common_base_freqs" => common(&|| {
                 object
                     .mcv
@@ -617,14 +760,18 @@ fn combinations_text(snapshot: &CatalogSnapshot, found: &StatisticsObject<'_>) -
 }
 
 fn extended_data_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<Vec<Value>> {
-    each(columns, statistics_objects(snapshot), |found, column| match column {
-        "stxoid" => oid(super::relations::statistics_object_oid(&found.object.name)),
-        "stxdinherit" => flag(false),
-        "stxdndistinct" => found.distinct(),
-        "stxddependencies" => found.dependencies(),
-        "stxdmcv" => combinations_text(snapshot, found),
-        _ => Value::Null,
-    })
+    each(
+        columns,
+        statistics_objects(snapshot),
+        |found, column| match column {
+            "stxoid" => oid(super::relations::statistics_object_oid(&found.object.name)),
+            "stxdinherit" => flag(false),
+            "stxdndistinct" => found.distinct(),
+            "stxddependencies" => found.dependencies(),
+            "stxdmcv" => combinations_text(snapshot, found),
+            _ => Value::Null,
+        },
+    )
 }
 
 struct StatisticsSlot {
@@ -634,17 +781,37 @@ struct StatisticsSlot {
     values: Value,
 }
 
-fn slots_of(column: &crate::encoding::Column, statistics: &crate::column_statistics::ColumnStatistics) -> Vec<StatisticsSlot> {
-    let reals = |items: &[f32]| list(ArrayElement::Real, items.iter().map(|item| Value::Real(*item)).collect());
-    let texts = |items: &[String]| list(ArrayElement::Text, items.iter().map(|item| text(item)).collect());
+fn slots_of(
+    column: &crate::encoding::Column,
+    statistics: &crate::column_statistics::ColumnStatistics,
+) -> Vec<StatisticsSlot> {
+    let reals = |items: &[f32]| {
+        list(
+            ArrayElement::Real,
+            items.iter().map(|item| Value::Real(*item)).collect(),
+        )
+    };
+    let texts = |items: &[String]| {
+        list(
+            ArrayElement::Text,
+            items.iter().map(|item| text(item)).collect(),
+        )
+    };
     let comparing = |name| super::operators::comparing(name, column.sql_type).unwrap_or(0);
     let element = match column.sql_type {
-        SqlType::Array(element) => super::operators::comparing("=", element.sql_type()).unwrap_or(0),
+        SqlType::Array(element) => {
+            super::operators::comparing("=", element.sql_type()).unwrap_or(0)
+        }
         _ => 0,
     };
     let mut slots = Vec::new();
     let mut add = |kind, operator, numbers, values| {
-        slots.push(StatisticsSlot { kind, operator, numbers, values });
+        slots.push(StatisticsSlot {
+            kind,
+            operator,
+            numbers,
+            values,
+        });
     };
     if !statistics.most_common_values.is_empty() {
         add(
@@ -655,10 +822,20 @@ fn slots_of(column: &crate::encoding::Column, statistics: &crate::column_statist
         );
     }
     if !statistics.histogram_bounds.is_empty() {
-        add(HISTOGRAM, comparing("<"), Value::Null, texts(&statistics.histogram_bounds));
+        add(
+            HISTOGRAM,
+            comparing("<"),
+            Value::Null,
+            texts(&statistics.histogram_bounds),
+        );
     }
     if let Some(correlation) = statistics.correlation {
-        add(CORRELATION, comparing("<"), reals(&[correlation]), Value::Null);
+        add(
+            CORRELATION,
+            comparing("<"),
+            reals(&[correlation]),
+            Value::Null,
+        );
     }
     if !statistics.elements.common.is_empty() {
         add(
@@ -669,7 +846,12 @@ fn slots_of(column: &crate::encoding::Column, statistics: &crate::column_statist
         );
     }
     if !statistics.elements.count_histogram.is_empty() {
-        add(DISTINCT_ELEMENTS, element, reals(&statistics.elements.count_histogram), Value::Null);
+        add(
+            DISTINCT_ELEMENTS,
+            element,
+            reals(&statistics.elements.count_histogram),
+            Value::Null,
+        );
     }
     slots.truncate(DEFAULT_STATISTICS_SLOTS);
     slots
@@ -689,7 +871,8 @@ fn statistic_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<
                 continue;
             };
             let slots = slots_of(column, statistics);
-            let collation = oids::builtin_type(oids::type_oid(column.sql_type)).map_or(0, |found| found.collation);
+            let collation = oids::builtin_type(oids::type_oid(column.sql_type))
+                .map_or(0, |found| found.collation);
             rows.extend(each(columns, [()], |_, name| {
                 let slot = name
                     .strip_prefix("sta")
@@ -705,7 +888,9 @@ fn statistic_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<
                     _ if name.starts_with("stakind") => small(slot.map_or(0, |slot| slot.kind)),
                     _ if name.starts_with("staop") => oid(slot.map_or(0, |slot| slot.operator)),
                     _ if name.starts_with("stacoll") => oid(slot.map_or(0, |_| collation)),
-                    _ if name.starts_with("stanumbers") => slot.map_or(Value::Null, |slot| slot.numbers.clone()),
+                    _ if name.starts_with("stanumbers") => {
+                        slot.map_or(Value::Null, |slot| slot.numbers.clone())
+                    }
                     _ => slot.map_or(Value::Null, |slot| slot.values.clone()),
                 }
             }));
@@ -724,12 +909,16 @@ fn publication_table_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             let published = if publication.all_tables {
                 !is_system_schema(&entry.schema) && entry.schema != "eggdb_internal"
             } else {
-                publication.tables.contains(&table.name) || publication.schemas.contains(&entry.schema)
+                publication.tables.contains(&table.name)
+                    || publication.schemas.contains(&entry.schema)
             };
             if !published {
                 continue;
             }
-            let chosen = publication.column_lists.iter().find(|(listed, _)| *listed == table.name);
+            let chosen = publication
+                .column_lists
+                .iter()
+                .find(|(listed, _)| *listed == table.name);
             let names = table
                 .columns
                 .iter()
@@ -763,7 +952,13 @@ fn extension_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<
         match column {
             "name" => text(extension.name),
             "default_version" | "version" => text(extension.version),
-            "installed_version" => if installed() { text(extension.version) } else { Value::Null },
+            "installed_version" => {
+                if installed() {
+                    text(extension.version)
+                } else {
+                    Value::Null
+                }
+            }
             "installed" => flag(installed()),
             "superuser" | "relocatable" => flag(false),
             "trusted" => flag(true),
@@ -774,7 +969,10 @@ fn extension_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<
     })
 }
 
-fn shared_dependency_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<Vec<Value>> {
+fn shared_dependency_rows(
+    snapshot: &CatalogSnapshot,
+    columns: &[CatalogColumn],
+) -> Vec<Vec<Value>> {
     let owned = snapshot.relations.iter().filter_map(|entry| {
         let owner = crate::roles::owner_of(&snapshot.access, &entry.internal).ok()??;
         (owner != snapshot.user).then(|| (entry.oid, role_oid_of(snapshot, &owner)))
@@ -794,10 +992,21 @@ fn shared_label_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     snapshot
         .security_labels
         .iter()
-        .filter(|label| matches!(label.object_kind.as_str(), "role" | "tablespace" | "database"))
+        .filter(|label| {
+            matches!(
+                label.object_kind.as_str(),
+                "role" | "tablespace" | "database"
+            )
+        })
         .map(|label| {
-            let (object, class, ..) = labeled_object(snapshot, &label.object_kind, &label.object_name);
-            vec![oid(object), oid(class), text(crate::pg_objects::LABEL_PROVIDER), text(&label.label)]
+            let (object, class, ..) =
+                labeled_object(snapshot, &label.object_kind, &label.object_name);
+            vec![
+                oid(object),
+                oid(class),
+                text(crate::pg_objects::LABEL_PROVIDER),
+                text(&label.label),
+            ]
         })
         .collect()
 }
@@ -805,25 +1014,29 @@ fn shared_label_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
 fn transform_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<Vec<Value>> {
     let function = |name: Option<&String>| {
         name.map_or_else(regproc_none, |name| {
-            let found = snapshot
-                .routines
-                .iter()
-                .find(|routine| routine.name == *name || format!("{}.{}", routine.schema, routine.name) == *name);
+            let found = snapshot.routines.iter().find(|routine| {
+                routine.name == *name || format!("{}.{}", routine.schema, routine.name) == *name
+            });
             regproc(found.map_or(0, |routine| routine.oid), name)
         })
     };
-    each(columns, &snapshot.transforms, |transform, column| match column {
-        "oid" => oid(hashed_oid(TRANSFORM_OIDS, &format!("{}\0{}", transform.type_name, transform.language))),
-        "trftype" => oid(crate::pg_objects::type_oid_named(&transform.type_name)),
-        "trflang" => oid(
-            routines::LANGUAGES
+    each(
+        columns,
+        &snapshot.transforms,
+        |transform, column| match column {
+            "oid" => oid(hashed_oid(
+                TRANSFORM_OIDS,
+                &format!("{}\0{}", transform.type_name, transform.language),
+            )),
+            "trftype" => oid(crate::pg_objects::type_oid_named(&transform.type_name)),
+            "trflang" => oid(routines::LANGUAGES
                 .iter()
                 .find(|language| language.name == transform.language)
-                .map_or(0, |language| language.oid),
-        ),
-        "trffromsql" => function(transform.from_sql.as_ref()),
-        _ => function(transform.to_sql.as_ref()),
-    })
+                .map_or(0, |language| language.oid)),
+            "trffromsql" => function(transform.from_sql.as_ref()),
+            _ => function(transform.to_sql.as_ref()),
+        },
+    )
 }
 
 fn rows_as(
@@ -848,7 +1061,12 @@ fn rows_as(
         .map(|row| {
             places
                 .iter()
-                .map(|(place, otherwise)| place.and_then(|at| row.get(at)).unwrap_or(otherwise).clone())
+                .map(|(place, otherwise)| {
+                    place
+                        .and_then(|at| row.get(at))
+                        .unwrap_or(otherwise)
+                        .clone()
+                })
                 .collect()
         })
         .collect())
@@ -890,14 +1108,21 @@ fn page_cache_bytes() -> i64 {
     })
 }
 
-fn publication_function_rows(snapshot: &CatalogSnapshot, names: &[Value]) -> SqlResult<Vec<Vec<Value>>> {
+fn publication_function_rows(
+    snapshot: &CatalogSnapshot,
+    names: &[Value],
+) -> SqlResult<Vec<Vec<Value>>> {
     let mut rows = Vec::new();
     for name in names.iter().flat_map(|names| match names {
         Value::Array(array) => array.items.clone(),
         other => vec![other.clone()],
     }) {
         let name = name.to_text().unwrap_or_default();
-        if !snapshot.publications.iter().any(|publication| publication.name == name) {
+        if !snapshot
+            .publications
+            .iter()
+            .any(|publication| publication.name == name)
+        {
             return Err(SqlError::new(
                 SqlState::UNDEFINED_OBJECT,
                 format!("publication \"{name}\" does not exist"),
@@ -949,7 +1174,9 @@ pub(crate) fn function_rows(name: &str, values: &[Value]) -> Option<SqlResult<Ve
     let relation = match name {
         "pg_show_all_settings" => Some(CatalogRelation::Settings),
         "pg_lock_status" => Some(CatalogRelation::Monitoring(MonitoringRelation::Locks)),
-        "pg_prepared_xact" => Some(CatalogRelation::Monitoring(MonitoringRelation::PreparedXacts)),
+        "pg_prepared_xact" => Some(CatalogRelation::Monitoring(
+            MonitoringRelation::PreparedXacts,
+        )),
         "pg_available_extensions" | "pg_available_extension_versions" => {
             ServerRelation::named(name).map(CatalogRelation::Server)
         }
@@ -969,7 +1196,13 @@ pub(crate) fn function_rows(name: &str, values: &[Value]) -> Option<SqlResult<Ve
             vec![vec![text("page cache"), Value::Null, bytes.clone(), bytes]]
         }
         "pg_get_backend_memory_contexts" => {
-            let mut row = vec![text("session"), Value::Null, text("statement"), int(1), list(ArrayElement::Integer, vec![int(1)])];
+            let mut row = vec![
+                text("session"),
+                Value::Null,
+                text("statement"),
+                int(1),
+                list(ArrayElement::Integer, vec![int(1)]),
+            ];
             row.extend(std::iter::repeat_n(Value::Null, 5));
             vec![row]
         }
@@ -984,7 +1217,11 @@ pub(crate) fn function_rows(name: &str, values: &[Value]) -> Option<SqlResult<Ve
 
 /// The database a name in `pg_database` stands for.
 fn database_oid(snapshot: &CatalogSnapshot, name: &str) -> u32 {
-    if name == snapshot.database { oids::DATABASE } else { other_database_oid(name) }
+    if name == snapshot.database {
+        oids::DATABASE
+    } else {
+        other_database_oid(name)
+    }
 }
 
 #[cfg(test)]
@@ -999,7 +1236,11 @@ mod tests {
         for relation in ServerRelation::every() {
             assert!(!relation.columns().is_empty(), "{}", relation.name());
             assert!(names.insert(relation.name()), "{} twice", relation.name());
-            assert!(numbers.insert(relation.oid()), "{} shares its OID", relation.name());
+            assert!(
+                numbers.insert(relation.oid()),
+                "{} shares its OID",
+                relation.name()
+            );
             assert_eq!(ServerRelation::named(relation.name()), Some(relation));
         }
         assert!(names.contains("pg_stat_sys_tables") && names.contains("pg_transform"));
@@ -1008,9 +1249,15 @@ mod tests {
     #[test]
     fn every_declared_column_has_a_type_the_engine_knows() {
         for line in DECLARATIONS.lines().filter(|line| line.ends_with(')')) {
-            let columns = line.split_once('(').map_or("", |(_, columns)| columns).trim_end_matches(')');
+            let columns = line
+                .split_once('(')
+                .map_or("", |(_, columns)| columns)
+                .trim_end_matches(')');
             for (name, written) in crate::server_functions::pairs(columns) {
-                assert!(crate::server_functions::type_called(written).is_some(), "{name} {written}: {line}");
+                assert!(
+                    crate::server_functions::type_called(written).is_some(),
+                    "{name} {written}: {line}"
+                );
             }
         }
     }

@@ -99,6 +99,14 @@ pub(crate) fn dynamic_predicate(schema: &str, object: &str, policy: &str) -> Dyn
     })
 }
 
+/// A policy `DBMS_RLS.ADD_POLICY` made, by the names it was given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OraclePolicy {
+    pub(crate) schema: String,
+    pub(crate) object: String,
+    pub(crate) name: String,
+}
+
 /// A dynamic Oracle VPD policy as a stored row-security condition: its predicate is asked for
 /// at every statement.
 pub(crate) fn oracle_dynamic_condition(schema: &str, object: &str, policy: &str) -> String {

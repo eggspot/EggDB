@@ -607,6 +607,7 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) synonyms: Vec<crate::synonyms::StoredSynonym>,
     pub(crate) role_connection_limits: HashMap<String, u32>,
     pub(crate) publications: Vec<crate::publications::StoredPublication>,
+    pub(crate) subscriptions: Vec<crate::subscriptions::StoredSubscription>,
     pub(crate) large_objects: Vec<crate::large_objects::StoredLargeObject>,
     pub(crate) large_object_pages: Vec<crate::large_objects::StoredPage>,
     pub(crate) tablespaces: Vec<crate::pg_objects::StoredTablespace>,
@@ -1036,6 +1037,7 @@ impl CatalogSnapshot {
                 limits
             },
             publications: crate::publications::every_publication(reader)?,
+            subscriptions: crate::subscriptions::every(reader)?,
             large_objects: crate::large_objects::every_large_object(reader)?,
             large_object_pages: if crate::large_objects::pages_wanted() {
                 crate::large_objects::every_page(reader)?

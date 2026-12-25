@@ -279,6 +279,14 @@ impl PartitionCatalog {
         self.records.is_empty()
     }
 
+    /// The tables that are partitions of another.
+    pub(crate) fn partitions(&self) -> impl Iterator<Item = &str> {
+        self.records
+            .iter()
+            .filter(|(_, record)| record.parent.is_some())
+            .map(|(name, _)| name.as_str())
+    }
+
     pub(crate) fn record(&self, table: &str) -> Option<&PartitionRecord> {
         self.records.get(table)
     }
@@ -2403,6 +2411,74 @@ pub(crate) fn highest_range_end(
         }
     }
     Ok(highest.map(|(_, texts)| texts))
+}
+
+/// Where the first run of range partitions with no gap between them ends: the transition point
+/// of interval partitioning, past which rows make their own partitions.
+pub(crate) fn end_of_first_run(
+    catalog: &PartitionCatalog,
+    parent: &str,
+    types: &[SqlType],
+) -> SqlResult<Option<Vec<BoundText>>> {
+    let mut ranges: Vec<(Vec<Edge>, Vec<Edge>, Vec<BoundText>)> = Vec::new();
+    for (_, bound) in catalog.children_of(parent) {
+        let PartitionBound::Range { to: texts, .. } = bound else {
+            continue;
+        };
+        if let TypedBound::Range { from, to } = typed(bound, types)? {
+            ranges.push((from, to, texts.clone()));
+        }
+    }
+    ranges.sort_by(|left, right| compare_edge_lists(&left.0, &right.0));
+    let mut run: Option<(Vec<Edge>, Vec<BoundText>)> = None;
+    for (from, to, texts) in ranges {
+        let continues = run
+            .as_ref()
+            .is_none_or(|(end, _)| compare_edge_lists(&from, end) == Ordering::Equal);
+        if !continues {
+            break;
+        }
+        run = Some((to, texts));
+    }
+    Ok(run.map(|(_, texts)| texts))
+}
+
+/// The part of `[from, to)` around `wanted` that no range partition of `parent` takes yet, for a
+/// key of one column.
+pub(crate) fn free_range_within(
+    catalog: &PartitionCatalog,
+    parent: &str,
+    wanted: &BoundText,
+    from: BoundText,
+    to: BoundText,
+    types: &[SqlType],
+) -> (BoundText, BoundText) {
+    let order = |left: &BoundText, right: &BoundText| {
+        compare_bound_texts(
+            std::slice::from_ref(left),
+            std::slice::from_ref(right),
+            types,
+        )
+    };
+    let (mut low, mut high) = (from, to);
+    for (_, bound) in catalog.children_of(parent) {
+        let PartitionBound::Range { from, to } = bound else {
+            continue;
+        };
+        if let [end] = to.as_slice()
+            && order(end, wanted) != Ordering::Greater
+            && order(end, &low) == Ordering::Greater
+        {
+            low = end.clone();
+        }
+        if let [start] = from.as_slice()
+            && order(start, wanted) == Ordering::Greater
+            && order(start, &high) == Ordering::Less
+        {
+            high = start.clone();
+        }
+    }
+    (low, high)
 }
 
 pub(crate) fn range_bound_from(

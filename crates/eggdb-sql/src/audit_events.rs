@@ -58,7 +58,13 @@ static AUDITED_TABLES: OnceLock<Vec<String>> = OnceLock::new();
 /// [`AuditKind::AuditedRead`]: a column or alias of the same name is recorded too, so the audit
 /// errs toward more records, and a read through a view of another name is not seen.
 pub fn set_audited_tables(names: Vec<String>) {
-    let _ = AUDITED_TABLES.set(names.into_iter().map(|name| name.to_lowercase()).filter(|name| !name.is_empty()).collect());
+    let _ = AUDITED_TABLES.set(
+        names
+            .into_iter()
+            .map(|name| name.to_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect(),
+    );
 }
 
 pub(crate) fn names_audited_table(tokens: &[crate::lexer::Token<'_>]) -> bool {
@@ -68,7 +74,9 @@ pub(crate) fn names_audited_table(tokens: &[crate::lexer::Token<'_>]) -> bool {
     };
     tokens.iter().any(|token| match &token.kind {
         TokenKind::Word(word) => tables.iter().any(|table| table.eq_ignore_ascii_case(word)),
-        TokenKind::QuotedIdentifier(name) => tables.iter().any(|table| table == &name.to_lowercase()),
+        TokenKind::QuotedIdentifier(name) => {
+            tables.iter().any(|table| table == &name.to_lowercase())
+        }
         _ => false,
     })
 }
@@ -91,7 +99,14 @@ pub fn record(event: &AuditEvent<'_>) {
 }
 
 /// Records a login by `user` to `database` over `protocol` from `client` with `method`.
-pub fn record_login(user: &str, database: &str, protocol: &str, client: &str, method: &str, succeeded: bool) {
+pub fn record_login(
+    user: &str,
+    database: &str,
+    protocol: &str,
+    client: &str,
+    method: &str,
+    succeeded: bool,
+) {
     if !wanted() {
         return;
     }
@@ -111,9 +126,13 @@ pub(crate) fn statement_kind(statement: &crate::ast::Statement) -> Option<AuditK
     match statement {
         Statement::Role(_)
         | Statement::RowSecurity(_)
-        | Statement::SqlServer(crate::ast::SqlServerStatement::SecurityPolicy(_)) => Some(AuditKind::PrivilegeChange),
+        | Statement::SqlServer(crate::ast::SqlServerStatement::SecurityPolicy(_)) => {
+            Some(AuditKind::PrivilegeChange)
+        }
         Statement::SqlServer(crate::ast::SqlServerStatement::DdlTrigger(_))
-        | Statement::SqlServer(crate::ast::SqlServerStatement::PartitionScheme(_)) => Some(AuditKind::SchemaChange),
+        | Statement::SqlServer(crate::ast::SqlServerStatement::PartitionScheme(_)) => {
+            Some(AuditKind::SchemaChange)
+        }
         Statement::CreateTable(_)
         | Statement::DropTable { .. }
         | Statement::Truncate(_)
@@ -152,6 +171,7 @@ pub(crate) fn statement_kind(statement: &crate::ast::Statement) -> Option<AuditK
         | Statement::TextSearch(_)
         | Statement::PgObject(_)
         | Statement::Publication(_)
+        | Statement::Subscription(_)
         | Statement::OracleSystemTrigger(_)
         | Statement::ForeignData(_)
         | Statement::CreatePackage(_)
@@ -169,12 +189,20 @@ mod tests {
     #[test]
     fn ddl_and_grants_are_classified_and_reads_are_not() {
         let kind = |sql: &str| {
-            let tokens = crate::lexer::tokenize_in(sql, crate::dialect::Dialect::PostgreSql).expect("tokens");
-            let mut parser = crate::parser::Parser::new(sql, &tokens).in_dialect(crate::dialect::Dialect::PostgreSql);
+            let tokens = crate::lexer::tokenize_in(sql, crate::dialect::Dialect::PostgreSql)
+                .expect("tokens");
+            let mut parser = crate::parser::Parser::new(sql, &tokens)
+                .in_dialect(crate::dialect::Dialect::PostgreSql);
             statement_kind(&parser.statement().expect("parsed"))
         };
-        assert_eq!(kind("CREATE TABLE t (a int)"), Some(AuditKind::SchemaChange));
-        assert_eq!(kind("CREATE INDEX t_a ON t (a)"), Some(AuditKind::SchemaChange));
+        assert_eq!(
+            kind("CREATE TABLE t (a int)"),
+            Some(AuditKind::SchemaChange)
+        );
+        assert_eq!(
+            kind("CREATE INDEX t_a ON t (a)"),
+            Some(AuditKind::SchemaChange)
+        );
         assert_eq!(kind("CREATE ROLE reader"), Some(AuditKind::PrivilegeChange));
         assert_eq!(kind("SELECT 1"), None);
         assert_eq!(kind("INSERT INTO t VALUES (1)"), None);
@@ -185,7 +213,8 @@ mod tests {
     fn chosen_tables_are_found_by_name_in_any_case() {
         set_audited_tables(vec!["Salaries".to_owned()]);
         let names = |sql: &str| {
-            let tokens = crate::lexer::tokenize_in(sql, crate::dialect::Dialect::PostgreSql).expect("tokens");
+            let tokens = crate::lexer::tokenize_in(sql, crate::dialect::Dialect::PostgreSql)
+                .expect("tokens");
             names_audited_table(&tokens)
         };
         assert!(names("SELECT * FROM salaries"));

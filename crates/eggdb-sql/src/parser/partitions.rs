@@ -1,8 +1,9 @@
 use super::{Parser, TypedColumns};
 use crate::ast::{
-    AlterAction, AlterTable, ColumnDefinition, ConstraintSpec, CreateTable, ExprKind, IndexSpec, Name, NamedPartition, NamedPartitionBound,
-    OnCommit, PartitionBoundSpec, PartitionBoundValue, PartitionBy, PartitionKeyPart, PartitionOf,
-    PartitionSelection, PartitionStrategy, SplitPoint, Statement, SubpartitionBy,
+    AlterAction, AlterTable, ColumnDefinition, ConstraintSpec, CreateTable, ExprKind, IndexSpec,
+    Name, NamedPartition, NamedPartitionBound, OnCommit, PartitionBoundSpec, PartitionBoundValue,
+    PartitionBy, PartitionKeyPart, PartitionOf, PartitionSelection, PartitionStrategy, SplitPoint,
+    Statement, SubpartitionBy,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
@@ -83,7 +84,8 @@ impl Parser<'_> {
                 None
             };
             if self.is_word("unique") {
-                own.indexes.push(self.unique_constraint(constraint, position)?);
+                own.indexes
+                    .push(self.unique_constraint(constraint, position)?);
             } else if self.is_word("primary") && self.is_word_at(1, "key") {
                 self.at += 2;
                 let periods_apart = self.columns_without_overlaps()?;
@@ -106,7 +108,8 @@ impl Parser<'_> {
                 own.constraints
                     .push(self.table_constraint_body(constraint, position)?);
             } else if self.at_exclusion_constraint() {
-                own.indexes.push(self.exclusion_constraint(constraint, position)?);
+                own.indexes
+                    .push(self.exclusion_constraint(constraint, position)?);
             } else if constraint.is_some() || self.is_word("exclude") {
                 return Err(self.table_constraint_not_supported());
             } else {
@@ -117,7 +120,8 @@ impl Parser<'_> {
             }
         }
         self.typed_columns = None;
-        own.indexes.extend(super::deferrable_column_keys(&mut own.columns));
+        own.indexes
+            .extend(super::deferrable_column_keys(&mut own.columns));
         self.expect(&TokenKind::RightParen)?;
         Ok(own)
     }
@@ -183,7 +187,10 @@ impl Parser<'_> {
         if self.postgresql() {
             return Ok(partition_by);
         }
-        if self.oracle() && self.is_word("interval") && self.peek_kind_at(1) == &TokenKind::LeftParen {
+        if self.oracle()
+            && self.is_word("interval")
+            && self.peek_kind_at(1) == &TokenKind::LeftParen
+        {
             self.at += 2;
             let start = self.position();
             self.expression()?;
@@ -492,26 +499,24 @@ impl Parser<'_> {
     pub(super) fn partition_definition(&mut self) -> SqlResult<NamedPartition> {
         self.take_word("partition");
         let name = self.name()?;
-        let bound = if self.is_word("values")
-            && self.is_word_at(1, "less")
-            && self.is_word_at(2, "than")
-        {
-            self.at += 3;
-            if self.take_word("maxvalue") {
-                NamedPartitionBound::LessThan(vec![PartitionBoundValue::MaxValue])
+        let bound =
+            if self.is_word("values") && self.is_word_at(1, "less") && self.is_word_at(2, "than") {
+                self.at += 3;
+                if self.take_word("maxvalue") {
+                    NamedPartitionBound::LessThan(vec![PartitionBoundValue::MaxValue])
+                } else {
+                    NamedPartitionBound::LessThan(self.bound_values()?)
+                }
+            } else if self.take_word("values") {
+                if self.oracle() && self.take_oracle_default_values() {
+                    NamedPartitionBound::In(Vec::new())
+                } else {
+                    self.take_word("in");
+                    NamedPartitionBound::In(self.bound_values()?)
+                }
             } else {
-                NamedPartitionBound::LessThan(self.bound_values()?)
-            }
-        } else if self.take_word("values") {
-            if self.oracle() && self.take_oracle_default_values() {
-                NamedPartitionBound::In(Vec::new())
-            } else {
-                self.take_word("in");
-                NamedPartitionBound::In(self.bound_values()?)
-            }
-        } else {
-            NamedPartitionBound::Hash
-        };
+                NamedPartitionBound::Hash
+            };
         self.skip_partition_options()?;
         Ok(NamedPartition {
             name,
@@ -684,6 +689,28 @@ impl Parser<'_> {
             if let Some(enabled) = self.oracle_row_movement() {
                 actions.push(AlterAction::RowMovement(enabled));
             }
+            return Ok(true);
+        }
+        if self.oracle()
+            && self.is_word("set")
+            && self.is_word_at(1, "interval")
+            && self.peek_kind_at(2) == &TokenKind::LeftParen
+        {
+            self.at += 3;
+            let text = if self.peek_kind() == &TokenKind::RightParen {
+                None
+            } else {
+                let start = self.position();
+                self.expression()?;
+                Some(
+                    self.text
+                        .get(start..self.previous_end())
+                        .unwrap_or("")
+                        .to_owned(),
+                )
+            };
+            self.expect(&TokenKind::RightParen)?;
+            actions.push(AlterAction::SetInterval { text, position });
             return Ok(true);
         }
         if self.oracle() && self.is_word("merge") && self.is_word_at(1, "partitions") {

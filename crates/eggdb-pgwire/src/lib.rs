@@ -41,6 +41,7 @@ pub mod messages;
 mod notifications;
 pub mod replication;
 mod server;
+pub mod subscriber;
 pub mod types;
 mod walsender;
 mod wire;

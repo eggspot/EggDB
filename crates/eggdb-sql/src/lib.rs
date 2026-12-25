@@ -340,6 +340,9 @@ mod stored_expressions;
 mod streams;
 mod string_functions;
 mod subquery;
+#[cfg(test)]
+mod subscription_tests;
+mod subscriptions;
 pub mod sync_tables;
 mod synonyms;
 mod system_columns;
@@ -642,6 +645,7 @@ pub use session::database_switch::DatabaseSwitch;
 pub use session::freshness::{Freshness, set_replication_hooks};
 use session::server_actions;
 pub use session::shard_move::{set_database_move_hook, set_shard_move_hook, set_tenant_move_hook};
+pub use session::subscriptions::{SubscribedTable, Subscription};
 pub use session::switchover::set_switchover_hook;
 pub use session::{
     BatchStep, IdleLimit, InfoMessage, NamedParameter, OneStatementError, OneStatementRefusal,
@@ -658,6 +662,7 @@ pub use store::{
     KeyValueStore, KeyValueWrite, PageLookups, PreparedTransactionInfo, ScanDirection,
     SnapshotHandle, StoreBackup, StoreCompaction, StoreFailure,
 };
+pub use subscriptions::{ConflictCounts, TableState, WorkerActivity};
 pub use time_zones::TimeZone;
 pub use type_affinity::TypeAffinity;
 pub use types::{DefinedKind, DefinedType, DefinedValue, NumericModifier, SqlType, Value};

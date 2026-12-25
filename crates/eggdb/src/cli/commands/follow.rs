@@ -16,10 +16,10 @@ use eggdb_pgwire::replication::{
     server_major_version, standby_status_update,
 };
 use eggdb_platform::stop_signals;
+use eggdb_platform::time::Instant;
 use eggdb_sql::{
     CopyChannel, CopyStart, Dialect, RelationKind, SqlError, SqlResult, SqlState, Value,
 };
-use eggdb_platform::time::Instant;
 use std::time::Duration;
 
 const DEFAULT_PUBLICATION: &str = "eggdb_follow";
@@ -1601,6 +1601,7 @@ impl Session<'_> {
                 StreamMessage::Keepalive {
                     wal_end,
                     reply_requested,
+                    ..
                 } => {
                     applying.server_end = applying.server_end.max(wal_end);
                     if !applying.in_transaction && in_stream.is_none() {
@@ -1958,8 +1959,10 @@ impl Session<'_> {
             }
             Change::CommitPrepared { gid, end_lsn, .. } => {
                 let kept = self.prepared_statements(applying, &gid)?;
-                let statements: Vec<String> =
-                    kept.iter().map(|(_, statement)| statement.clone()).collect();
+                let statements: Vec<String> = kept
+                    .iter()
+                    .map(|(_, statement)| statement.clone())
+                    .collect();
                 let forget: Vec<String> = kept
                     .iter()
                     .map(|(item, _)| delete_state_statement(item))
@@ -2052,7 +2055,9 @@ impl Session<'_> {
         let mut rows = Vec::new();
         applying
             .session
-            .execute(PREPARED_STATEMENTS_STATEMENT, &mut |result| rows = result.rows)
+            .execute(PREPARED_STATEMENTS_STATEMENT, &mut |result| {
+                rows = result.rows
+            })
             .map_err(|error| {
                 source_failed(format!(
                     "cannot read the prepared transaction {gid} kept in {}: {}",
@@ -2644,7 +2649,10 @@ fn spill_prefix(file: &std::path::Path) -> String {
 }
 
 fn prepared_item(gid: &str, index: usize) -> String {
-    format!("{PREPARED_ITEM_PREFIX}{gid} {index:0width$}", width = PREPARED_INDEX_DIGITS)
+    format!(
+        "{PREPARED_ITEM_PREFIX}{gid} {index:0width$}",
+        width = PREPARED_INDEX_DIGITS
+    )
 }
 
 fn prepared_items_of(items: &[(String, String)], gid: &str) -> Vec<(String, String)> {
@@ -3267,7 +3275,10 @@ mod tests {
     #[test]
     fn source_types_become_binary_type_descriptions() {
         let row = |values: [&str; 7]| -> Vec<Option<String>> {
-            values.iter().map(|value| Some((*value).to_owned())).collect()
+            values
+                .iter()
+                .map(|value| Some((*value).to_owned()))
+                .collect()
         };
         assert_eq!(
             source_type_of(&row(["70000", "e", "0", "0", "E", "0", "0"])),

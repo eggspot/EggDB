@@ -34,42 +34,49 @@ use crate::types::SqlType;
 use crate::information_schema::InformationRelation;
 use crate::oracle_dictionary::OracleRelation;
 use crate::sqlserver_catalog::SqlServerRelation;
+pub(crate) use builtin_functions::{
+    BuiltinFunction, named as builtin_functions_named, with_oid as builtin_function,
+};
 pub(crate) use deparse::{check_text, default_text};
 pub(crate) use functions::foreign_key_columns;
 pub(crate) use functions::{
-    PARTITION_TREE, PARTITION_TREE_COLUMNS, argument_types, constraint_definition, function, partition_ancestors_rows,
-    partition_ancestors_type, partition_tree_records, partition_tree_rows, partition_tree_type,
-    result_type,
+    PARTITION_TREE, PARTITION_TREE_COLUMNS, argument_types, constraint_definition, function,
+    partition_ancestors_rows, partition_ancestors_type, partition_tree_records,
+    partition_tree_rows, partition_tree_type, result_type,
 };
 pub(crate) use monitoring::{
     function as monitoring_function, result_type as monitoring_result_type, sees_every_statement,
     session_belongs_to_any, started_at,
 };
-pub(crate) use builtin_functions::{BuiltinFunction, named as builtin_functions_named, with_oid as builtin_function};
+pub(crate) use monitoring::{server_owner, user_mappings};
 pub(crate) use object_functions::{
     changed_by_triggers, function as object_function, updatable_and_insertable, updatable_columns,
 };
-pub(crate) use monitoring::{server_owner, user_mappings};
-pub(crate) use operators::{
-    BuiltinOperator, every as builtin_operators, plain as operand_type_oid, with_symbol as builtin_operators_written,
+pub(crate) use oids::{
+    DATABASE as DATABASE_OID, DEFAULT_TABLESPACE, SESSION_USER as SESSION_USER_OID,
 };
-pub(crate) use oids::{DATABASE as DATABASE_OID, DEFAULT_TABLESPACE, SESSION_USER as SESSION_USER_OID};
 pub(crate) use oids::{OidRequest, Space as OidSpace, assign as assign_oids};
 pub(crate) use oids::{
     PREDEFINED_ROLES, builtin_type, builtin_type_named, format_type, type_modifier,
 };
+pub(crate) use operators::{
+    BuiltinOperator, every as builtin_operators, plain as operand_type_oid,
+    with_symbol as builtin_operators_written,
+};
 pub(crate) use privilege_inquiry::is_inquiry as is_privilege_inquiry;
 pub(crate) use relations::{generated_rows, hashed_oid, other_database_oid};
-pub(crate) use server_relations::function_rows as server_relation_rows;
-pub(crate) use routines::{definition_text as routine_definition_text, dollar_quote_tag, setting_value};
 pub(crate) use relations::{index_columns, index_is_unique, index_sort_options};
+pub(crate) use routines::{
+    definition_text as routine_definition_text, dollar_quote_tag, setting_value,
+};
+pub(crate) use server_relations::function_rows as server_relation_rows;
 pub(crate) use snapshot::{
     CatalogSnapshot, ConstraintSource, IndexSource, PackageEntry, RelationEntry, RelationKind,
     RelationSource, RoutineEntry, TriggerEntry, current as current_snapshot, enter_statement,
-    load_for_stored_expressions, load_for_stored_text, load_for_tokens, load_if_wanted, require as require_snapshot,
-    session_is_superuser,
-    mentions_catalog, names_non_sequence_relation, reload_if_loaded, routine_oid, session_user,
-    snapshot_for, statement_settings, text_needs_catalog,
+    load_for_stored_expressions, load_for_stored_text, load_for_tokens, load_if_wanted,
+    mentions_catalog, names_non_sequence_relation, reload_if_loaded, require as require_snapshot,
+    routine_oid, session_is_superuser, session_user, snapshot_for, statement_settings,
+    text_needs_catalog,
 };
 pub use types::{CatalogType, PseudoType, RegKind, RegValue};
 
@@ -77,7 +84,10 @@ pub use types::{CatalogType, PseudoType, RegKind, RegValue};
 pub(crate) fn text_array<'t>(items: impl IntoIterator<Item = &'t str>) -> crate::types::Value {
     crate::types::Value::Array(Box::new(crate::arrays::ArrayValue::new(
         ArrayElement::Text,
-        items.into_iter().map(|item| crate::types::Value::Text(item.to_owned())).collect(),
+        items
+            .into_iter()
+            .map(|item| crate::types::Value::Text(item.to_owned()))
+            .collect(),
     )))
 }
 
@@ -915,7 +925,7 @@ const COLLATION_COLUMNS: [CatalogColumn; 12] = [
     column("collversion", SqlType::Text),
 ];
 
-const PUBLICATION_COLUMNS: [CatalogColumn; 9] = [
+const PUBLICATION_COLUMNS: [CatalogColumn; 10] = [
     column("oid", OID),
     column("pubname", NAME),
     column("pubowner", OID),
@@ -925,6 +935,7 @@ const PUBLICATION_COLUMNS: [CatalogColumn; 9] = [
     column("pubdelete", SqlType::Boolean),
     column("pubtruncate", SqlType::Boolean),
     column("pubviaroot", SqlType::Boolean),
+    column("pubgencols", SqlType::Catalog(CatalogType::InternalChar)),
 ];
 
 const PUBLICATION_REL_COLUMNS: [CatalogColumn; 5] = [

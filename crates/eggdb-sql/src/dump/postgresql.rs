@@ -22,6 +22,7 @@ use crate::pg_objects::{self, AccessMethodKind};
 use crate::relations::Relation;
 use crate::roles::{self, ObjectKind, Privilege};
 use crate::routines::{ReturnType, RoutineDefinition, RoutineReturns};
+use crate::row_security::OraclePolicy;
 use crate::schemas::{self, DEFAULT_SCHEMA, base_name, is_qualified, schema_of, sql_name};
 use crate::session::Session;
 use crate::store::{KeyValueRead, ScanDirection};
@@ -1280,11 +1281,15 @@ impl Catalog<'_> {
                 );
             }
             if let Some(interval) = &record.interval {
-                script.note(&format!(
-                    "{} makes its partitions by INTERVAL ({})",
-                    sql_name(name),
-                    interval.text
-                ));
+                script.foreign(
+                    Dialect::Oracle,
+                    schema_of(name),
+                    &format!(
+                        "ALTER TABLE {} SET INTERVAL ({});",
+                        name_in(Dialect::Oracle, base_name(name)),
+                        interval.text
+                    ),
+                );
             }
         }
         script.under_base_path();
@@ -1661,7 +1666,11 @@ impl Catalog<'_> {
         Ok(())
     }
 
-    fn write_row_security(&self, script: &mut Script) -> SqlResult<()> {
+    fn write_row_security(
+        &self,
+        script: &mut Script,
+        oracle_policies: &[OraclePolicy],
+    ) -> SqlResult<()> {
         use crate::row_security::{
             ORACLE_DYNAMIC_PREDICATE, ORACLE_PREDICATE, PolicyCommand, policies, switch_state,
         };
@@ -1673,10 +1682,6 @@ impl Catalog<'_> {
                     text.contains(ORACLE_PREDICATE) || text.contains(ORACLE_DYNAMIC_PREDICATE)
                 });
                 if made_by_oracle {
-                    script.note(&format!(
-                        "the policy {} on {name}, which DBMS_RLS.ADD_POLICY made",
-                        quote_ident(&policy.name)
-                    ));
                     continue;
                 }
                 let command = match policy.command {
@@ -1729,6 +1734,20 @@ impl Catalog<'_> {
                 }
             }
         }
+        for policy in oracle_policies {
+            script.foreign(
+                Dialect::Oracle,
+                DEFAULT_SCHEMA,
+                &format!(
+                    "BEGIN DBMS_RLS.ENABLE_POLICY({}, {}, {}, TRUE); END;",
+                    sql_string(&policy.schema),
+                    sql_string(&policy.object),
+                    sql_string(&policy.name)
+                ),
+            );
+            script.report.policies += 1;
+        }
+        script.under_base_path();
         Ok(())
     }
 
@@ -1777,12 +1796,66 @@ impl Catalog<'_> {
             .filter(|(sent, _)| *sent)
             .map(|(_, word)| word)
             .collect();
+            let mut options = format!("publish = {}", sql_string(&actions.join(", ")));
+            if publication.publishes_via_partition_root() {
+                options.push_str(", publish_via_partition_root = true");
+            }
+            if publication.publishes_generated_columns() {
+                options.push_str(", publish_generated_columns = stored");
+            }
             script.line(&format!(
-                "CREATE PUBLICATION {}{from} WITH (publish = {});",
-                quote_ident(&publication.name),
-                sql_string(&actions.join(", "))
+                "CREATE PUBLICATION {}{from} WITH ({options});",
+                quote_ident(&publication.name)
             ));
             script.report.objects += 1;
+        }
+        Ok(())
+    }
+
+    fn write_subscriptions(&self, script: &mut Script) -> SqlResult<()> {
+        for subscription in crate::subscriptions::every(self.reader)? {
+            let mut options = vec![
+                "connect = false".to_owned(),
+                match &subscription.slot {
+                    Some(slot) => format!("slot_name = {}", sql_string(slot)),
+                    None => "slot_name = NONE".to_owned(),
+                },
+                format!("streaming = {}", subscription.streaming.option()),
+                format!(
+                    "synchronous_commit = {}",
+                    sql_string(&subscription.synchronous_commit)
+                ),
+            ];
+            for (set, usual, name) in [
+                (subscription.binary, false, "binary"),
+                (subscription.two_phase, false, "two_phase"),
+                (subscription.disables_on_error, false, "disable_on_error"),
+                (subscription.needs_password, true, "password_required"),
+                (subscription.runs_as_owner, false, "run_as_owner"),
+                (subscription.failover, false, "failover"),
+            ] {
+                if set != usual {
+                    options.push(format!("{name} = {set}"));
+                }
+            }
+            if subscription.skips_foreign_changes {
+                options.push("origin = none".to_owned());
+            }
+            script.line(&format!(
+                "CREATE SUBSCRIPTION {} CONNECTION {} PUBLICATION {} WITH ({});",
+                quote_ident(&subscription.name),
+                sql_string(&subscription.connection),
+                idents(subscription.publications.iter().map(String::as_str)),
+                options.join(", ")
+            ));
+            script.report.objects += 1;
+            if self.is_role(&subscription.owner) {
+                script.line(&format!(
+                    "ALTER SUBSCRIPTION {} OWNER TO {};",
+                    quote_ident(&subscription.name),
+                    quote_ident(&subscription.owner)
+                ));
+            }
         }
         Ok(())
     }
@@ -2015,11 +2088,34 @@ impl Catalog<'_> {
         }
         script.under_base_path();
         for endpoint in pg_objects::every_endpoint(self.reader)? {
-            script.note(&format!(
-                "the endpoint {}, which belongs to the server",
-                quote_ident(&endpoint.name)
-            ));
+            let named = |name: &str| name_in(Dialect::SqlServer, name);
+            let owner = if endpoint.owner.is_empty() {
+                String::new()
+            } else {
+                format!(" AUTHORIZATION {}", named(&endpoint.owner))
+            };
+            let mut listener = Vec::new();
+            if let Some(port) = endpoint.port {
+                listener.push(format!("LISTENER_PORT = {port}"));
+            }
+            if let Some(address) = &endpoint.address {
+                listener.push(format!("LISTENER_IP = ('{address}')"));
+            }
+            script.foreign(
+                Dialect::SqlServer,
+                DEFAULT_SCHEMA,
+                &format!(
+                    "CREATE ENDPOINT {}{owner} STATE = {} AS {} ({}) FOR {} ();",
+                    named(&endpoint.name),
+                    endpoint.state,
+                    endpoint.protocol,
+                    listener.join(", "),
+                    endpoint.payload
+                ),
+            );
+            script.report.objects += 1;
         }
+        script.under_base_path();
         Ok(())
     }
 
@@ -2069,6 +2165,7 @@ fn plan(
     reader: &dyn KeyValueRead,
     cache: &mut crate::execute::TableCache,
     event_triggers: &[EventTrigger],
+    oracle_policies: &[OraclePolicy],
 ) -> SqlResult<Plan> {
     let registry = Arc::new(Registry::load(reader)?.always_qualified());
     let _types = crate::user_types::enter(Some(Arc::clone(&registry)));
@@ -2188,8 +2285,9 @@ fn plan(
         after.report.objects += 1;
     }
     catalog.write_triggers(&mut after, &rule_routines)?;
-    catalog.write_row_security(&mut after)?;
+    catalog.write_row_security(&mut after, oracle_policies)?;
     catalog.write_publications(&mut after)?;
+    catalog.write_subscriptions(&mut after)?;
     catalog.write_comments(&mut after)?;
     catalog.write_owners(&mut after)?;
     catalog.write_table_grants(&mut after)?;
@@ -2328,11 +2426,12 @@ fn write_script(
     with_statistics: bool,
 ) -> SqlResult<DumpReport> {
     let event_triggers = session.stored_event_triggers()?;
+    let oracle_policies = session.enabled_oracle_policies()?;
     let Plan {
         before_rows,
         rows,
         after_rows,
-    } = session.read(|reader, cache| plan(reader, cache, &event_triggers))?;
+    } = session.read(|reader, cache| plan(reader, cache, &event_triggers, &oracle_policies))?;
     let relations: BTreeMap<String, Relation> = session
         .relations()?
         .into_iter()

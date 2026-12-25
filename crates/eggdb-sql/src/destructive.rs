@@ -1166,6 +1166,7 @@ fn altered(table: &Name, actions: &[AlterAction]) -> Option<DestructiveStatement
             | AlterAction::MergePartitionSpan { .. }
             | AlterAction::ModifyPartitionValues { .. }
             | AlterAction::RowMovement(_)
+            | AlterAction::SetInterval { .. }
             | AlterAction::AttachIndex(_)
             | AlterAction::MoveColumn { .. }
             | AlterAction::AddIndex(_)

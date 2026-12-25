@@ -8,7 +8,9 @@
 //! committed by `COMMIT PREPARED` is sent with its prepare and its commit prepared (#318).
 
 use crate::replication::{format_lsn, parse_lsn};
-use eggdb_sql::logical_decoding::{DecodedChange, DecodedMessage, DecodedOperation, DecodedTransaction};
+use eggdb_sql::logical_decoding::{
+    DecodedChange, DecodedMessage, DecodedOperation, DecodedTransaction,
+};
 use eggdb_sql::{Session, SqlType, TimeZone, Value};
 use std::collections::HashSet;
 
@@ -20,9 +22,18 @@ const PLUGIN: &str = "pgoutput";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReplicationCommand {
     IdentifySystem,
-    CreateSlot { name: String, export_snapshot: bool },
-    DropSlot { name: String },
-    StartReplication { slot: String, lsn: u64, options: Vec<(String, String)> },
+    CreateSlot {
+        name: String,
+        export_snapshot: bool,
+    },
+    DropSlot {
+        name: String,
+    },
+    StartReplication {
+        slot: String,
+        lsn: u64,
+        options: Vec<(String, String)>,
+    },
 }
 
 /// The highest `pgoutput` protocol version a subscriber may ask for: version 2 adds streamed
@@ -47,6 +58,8 @@ pub(crate) struct OutputOptions {
     pub(crate) streaming: bool,
     pub(crate) two_phase: bool,
     pub(crate) messages: bool,
+    /// Whether changes that came here from another server are left out (`origin 'none'`).
+    pub(crate) skips_foreign_changes: bool,
     pub(crate) stream_above_bytes: usize,
 }
 
@@ -70,7 +83,11 @@ fn switch(options: &[(String, String)], name: &str) -> Result<Option<bool>, Stri
 /// asked of a protocol version without them, with PostgreSQL's messages.
 pub(crate) fn output_options(options: &[(String, String)]) -> Result<OutputOptions, String> {
     let version = protocol_version(options)?;
-    let streaming = match options.iter().find(|(key, _)| key == "streaming").map(|(_, value)| value.to_ascii_lowercase()) {
+    let streaming = match options
+        .iter()
+        .find(|(key, _)| key == "streaming")
+        .map(|(_, value)| value.to_ascii_lowercase())
+    {
         Some(value) if value == "parallel" => {
             if version < PARALLEL_STREAMING_VERSION {
                 return Err(format!(
@@ -83,19 +100,37 @@ pub(crate) fn output_options(options: &[(String, String)]) -> Result<OutputOptio
         None => false,
     };
     if streaming && version < STREAMING_VERSION {
-        return Err(format!("requested proto_version={version} does not support streaming, need {STREAMING_VERSION} or higher"));
+        return Err(format!(
+            "requested proto_version={version} does not support streaming, need {STREAMING_VERSION} or higher"
+        ));
     }
     let two_phase = switch(options, "two_phase")?.unwrap_or(false);
     if two_phase && version < TWO_PHASE_VERSION {
-        return Err(format!("requested proto_version={version} does not support two-phase commit, need {TWO_PHASE_VERSION} or higher"));
+        return Err(format!(
+            "requested proto_version={version} does not support two-phase commit, need {TWO_PHASE_VERSION} or higher"
+        ));
     }
     Ok(OutputOptions {
         binary: binary(options),
         streaming,
         two_phase,
         messages: switch(options, "messages")?.unwrap_or(false),
+        skips_foreign_changes: skips_foreign_changes(options)?,
         stream_above_bytes: LOGICAL_DECODING_WORK_MEM,
     })
+}
+
+fn skips_foreign_changes(options: &[(String, String)]) -> Result<bool, String> {
+    match options
+        .iter()
+        .find(|(key, _)| key == "origin")
+        .map(|(_, value)| value.to_ascii_lowercase())
+    {
+        None => Ok(false),
+        Some(origin) if origin == "any" => Ok(false),
+        Some(origin) if origin == "none" => Ok(true),
+        Some(origin) => Err(format!("unrecognized origin value: \"{origin}\"")),
+    }
 }
 
 /// The options in parentheses after `START_REPLICATION ... LOGICAL <lsn>`, as name and value
@@ -104,7 +139,11 @@ fn replication_options(text: &str) -> Vec<(String, String)> {
     let Some(open) = text.find('(') else {
         return Vec::new();
     };
-    let inside = text[open + 1..].trim_end().trim_end_matches(';').trim_end().trim_end_matches(')');
+    let inside = text[open + 1..]
+        .trim_end()
+        .trim_end_matches(';')
+        .trim_end()
+        .trim_end_matches(')');
     let mut options = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -152,9 +191,14 @@ pub(crate) fn publication_names(options: &[(String, String)]) -> Result<Vec<Stri
         .split(',')
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map(|name| match name.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
-            Some(quoted) => quoted.replace("\"\"", "\""),
-            None => name.to_ascii_lowercase(),
+        .map(|name| {
+            match name
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix('"'))
+            {
+                Some(quoted) => quoted.replace("\"\"", "\""),
+                None => name.to_ascii_lowercase(),
+            }
         })
         .collect();
     if names.is_empty() {
@@ -166,19 +210,31 @@ pub(crate) fn publication_names(options: &[(String, String)]) -> Result<Vec<Stri
 /// `transaction` with only the changes `filter` publishes, and its messages when the
 /// subscriber asked for them; `None` when nothing is left, since an empty transaction is not
 /// sent.
-pub(crate) fn published(transaction: &DecodedTransaction, filter: &eggdb_sql::PublicationFilter, options: &OutputOptions) -> Option<DecodedTransaction> {
+pub(crate) fn published(
+    transaction: &DecodedTransaction,
+    filter: &eggdb_sql::PublicationFilter,
+    options: &OutputOptions,
+) -> Option<DecodedTransaction> {
+    if options.skips_foreign_changes && transaction.origin.is_some() {
+        return None;
+    }
     let changes: Vec<_> = transaction
         .changes
         .iter()
         .filter(|change| filter.publishes(change))
         .map(|change| filter.narrowed(change))
         .collect();
-    let messages = if options.messages { transaction.messages.clone() } else { Vec::new() };
+    let messages = if options.messages {
+        transaction.messages.clone()
+    } else {
+        Vec::new()
+    };
     (!changes.is_empty() || !messages.is_empty()).then(|| DecodedTransaction {
         lsn: transaction.lsn,
         changes,
         messages,
         gid: transaction.gid.clone(),
+        origin: transaction.origin.clone(),
     })
 }
 
@@ -231,18 +287,30 @@ fn words(text: &str) -> Vec<String> {
 pub(crate) fn replication_command(text: &str) -> Option<ReplicationCommand> {
     let words = words(text);
     let upper: Vec<String> = words.iter().map(|word| word.to_ascii_uppercase()).collect();
-    match upper.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+    match upper
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
         ["IDENTIFY_SYSTEM"] => Some(ReplicationCommand::IdentifySystem),
-        ["CREATE_REPLICATION_SLOT", _, rest @ ..] if rest.contains(&"LOGICAL") => Some(ReplicationCommand::CreateSlot {
+        ["CREATE_REPLICATION_SLOT", _, rest @ ..] if rest.contains(&"LOGICAL") => {
+            Some(ReplicationCommand::CreateSlot {
+                name: words[1].clone(),
+                export_snapshot: !rest.contains(&"NOEXPORT_SNAPSHOT")
+                    && !rest.contains(&"USE_SNAPSHOT"),
+            })
+        }
+        ["DROP_REPLICATION_SLOT", _, ..] => Some(ReplicationCommand::DropSlot {
             name: words[1].clone(),
-            export_snapshot: !rest.contains(&"NOEXPORT_SNAPSHOT") && !rest.contains(&"USE_SNAPSHOT"),
         }),
-        ["DROP_REPLICATION_SLOT", _, ..] => Some(ReplicationCommand::DropSlot { name: words[1].clone() }),
-        ["START_REPLICATION", "SLOT", _, "LOGICAL", lsn, ..] => Some(ReplicationCommand::StartReplication {
-            slot: words[2].clone(),
-            lsn: parse_lsn(lsn).unwrap_or(0),
-            options: replication_options(text),
-        }),
+        ["START_REPLICATION", "SLOT", _, "LOGICAL", lsn, ..] => {
+            Some(ReplicationCommand::StartReplication {
+                slot: words[2].clone(),
+                lsn: parse_lsn(lsn).unwrap_or(0),
+                options: replication_options(text),
+            })
+        }
         _ => None,
     }
 }
@@ -283,16 +351,27 @@ fn relation_message(change: &DecodedChange, xid: Option<u32>) -> Vec<u8> {
 
 /// Whether `START_REPLICATION`'s options ask for `binary` tuples (D1263).
 pub(crate) fn binary(options: &[(String, String)]) -> bool {
-    options
-        .iter()
-        .any(|(key, value)| key == "binary" && matches!(value.to_ascii_lowercase().as_str(), "true" | "on" | "1" | "yes"))
+    options.iter().any(|(key, value)| {
+        key == "binary"
+            && matches!(
+                value.to_ascii_lowercase().as_str(),
+                "true" | "on" | "1" | "yes"
+            )
+    })
 }
 
 fn binary_column(value: &Value, sql_type: SqlType) -> Option<Vec<u8>> {
-    eggdb_sql::encode_pg_binary(value, type_oid(sql_type), TimeZone::UTC).ok().flatten()
+    eggdb_sql::encode_pg_binary(value, type_oid(sql_type), TimeZone::UTC)
+        .ok()
+        .flatten()
 }
 
-fn tuple(out: &mut Vec<u8>, values: &[Value], only: Option<&[usize]>, binary_types: Option<&[(String, SqlType)]>) {
+fn tuple(
+    out: &mut Vec<u8>,
+    values: &[Value],
+    only: Option<&[usize]>,
+    binary_types: Option<&[(String, SqlType)]>,
+) {
     out.extend_from_slice(&(values.len() as u16).to_be_bytes());
     for (index, value) in values.iter().enumerate() {
         let wanted = only.is_none_or(|columns| columns.contains(&index));
@@ -330,7 +409,12 @@ fn change_message(change: &DecodedChange, binary: bool, xid: Option<u32>) -> Vec
         DecodedOperation::Insert => {
             out.extend_from_slice(&change.table_id.to_be_bytes());
             out.push(b'N');
-            tuple(&mut out, change.after.as_deref().unwrap_or_default(), None, types);
+            tuple(
+                &mut out,
+                change.after.as_deref().unwrap_or_default(),
+                None,
+                types,
+            );
         }
         DecodedOperation::Update => {
             out.extend_from_slice(&change.table_id.to_be_bytes());
@@ -339,12 +423,22 @@ fn change_message(change: &DecodedChange, binary: bool, xid: Option<u32>) -> Vec
                 tuple(&mut out, before, None, types);
             }
             out.push(b'N');
-            tuple(&mut out, change.after.as_deref().unwrap_or_default(), None, types);
+            tuple(
+                &mut out,
+                change.after.as_deref().unwrap_or_default(),
+                None,
+                types,
+            );
         }
         DecodedOperation::Delete => {
             out.extend_from_slice(&change.table_id.to_be_bytes());
             out.push(b'O');
-            tuple(&mut out, change.before.as_deref().unwrap_or_default(), None, types);
+            tuple(
+                &mut out,
+                change.before.as_deref().unwrap_or_default(),
+                None,
+                types,
+            );
         }
         DecodedOperation::Truncate => {
             out.extend_from_slice(&1u32.to_be_bytes());
@@ -360,7 +454,11 @@ fn emitted_message(message: &DecodedMessage, lsn: u64, xid: Option<u32>) -> Vec<
     out.push(u8::from(message.transactional));
     out.extend_from_slice(&lsn.to_be_bytes());
     put_string(&mut out, &message.prefix);
-    out.extend_from_slice(&u32::try_from(message.content.len()).unwrap_or(u32::MAX).to_be_bytes());
+    out.extend_from_slice(
+        &u32::try_from(message.content.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes(),
+    );
     out.extend_from_slice(&message.content);
     out
 }
@@ -393,7 +491,9 @@ pub(crate) fn install_binary_plugin() {
 fn now_postgres_micros() -> i64 {
     let unix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| i64::try_from(since.as_micros()).unwrap_or(i64::MAX));
+        .map_or(0, |since| {
+            i64::try_from(since.as_micros()).unwrap_or(i64::MAX)
+        });
     unix - POSTGRES_EPOCH_MICROS
 }
 
@@ -477,7 +577,12 @@ fn stream_commit_message(xid: u32, lsn: u64, time: i64) -> Vec<u8> {
 
 /// The relation and change messages of `transaction`, each with the transaction ID when it is
 /// streamed, in the order they are sent.
-fn change_messages(transaction: &DecodedTransaction, described: &mut HashSet<u32>, binary: bool, xid: Option<u32>) -> Vec<(bool, Vec<u8>)> {
+fn change_messages(
+    transaction: &DecodedTransaction,
+    described: &mut HashSet<u32>,
+    binary: bool,
+    xid: Option<u32>,
+) -> Vec<(bool, Vec<u8>)> {
     let mut messages = Vec::with_capacity(transaction.changes.len() + 1);
     for change in &transaction.changes {
         if described.insert(change.table_id) {
@@ -486,7 +591,12 @@ fn change_messages(transaction: &DecodedTransaction, described: &mut HashSet<u32
         messages.push((true, change_message(change, binary, xid)));
     }
     let lsn = commit_lsn(transaction.lsn);
-    messages.extend(transaction.messages.iter().map(|message| (true, emitted_message(message, lsn, xid))));
+    messages.extend(
+        transaction
+            .messages
+            .iter()
+            .map(|message| (true, emitted_message(message, lsn, xid))),
+    );
     messages
 }
 
@@ -518,12 +628,25 @@ fn streamed_size(transaction: &DecodedTransaction) -> usize {
 ///   Prepare, its changes and Prepare (or its stream blocks and Stream Prepare), then Commit
 ///   Prepared. Its changes are captured at the commit, so its prepare is sent then too, as
 ///   PostgreSQL does for a transaction prepared before the slot enabled two-phase decoding.
-pub(crate) fn transaction_messages(transaction: &DecodedTransaction, described: &mut HashSet<u32>, options: &OutputOptions) -> Vec<(u64, Vec<u8>)> {
+pub(crate) fn transaction_messages(
+    transaction: &DecodedTransaction,
+    described: &mut HashSet<u32>,
+    options: &OutputOptions,
+) -> Vec<(u64, Vec<u8>)> {
     let lsn = commit_lsn(transaction.lsn);
     let time = now_postgres_micros();
     let xid = xid_of(transaction.lsn);
-    if transaction.changes.is_empty() && transaction.messages.iter().all(|message| !message.transactional) {
-        return transaction.messages.iter().map(|message| (lsn, emitted_message(message, lsn, None))).collect();
+    if transaction.changes.is_empty()
+        && transaction
+            .messages
+            .iter()
+            .all(|message| !message.transactional)
+    {
+        return transaction
+            .messages
+            .iter()
+            .map(|message| (lsn, emitted_message(message, lsn, None)))
+            .collect();
     }
     let gid = transaction.gid.as_deref().filter(|_| options.two_phase);
     let streamed = options.streaming && streamed_size(transaction) > options.stream_above_bytes;
@@ -563,7 +686,11 @@ pub(crate) fn transaction_messages(transaction: &DecodedTransaction, described: 
         Some(gid) => messages.push((lsn, begin_prepare_message(lsn, time, xid, gid))),
         None => messages.push((lsn, begin_message(lsn, time, xid))),
     }
-    messages.extend(change_messages(transaction, described, options.binary, None).into_iter().map(|(_, message)| (lsn, message)));
+    messages.extend(
+        change_messages(transaction, described, options.binary, None)
+            .into_iter()
+            .map(|(_, message)| (lsn, message)),
+    );
     match gid {
         Some(gid) => {
             messages.push((lsn + 1, prepare_message(b'P', lsn, time, xid, gid)));
@@ -618,13 +745,24 @@ pub(crate) fn status_positions(data: &[u8]) -> Option<StatusPositions> {
 /// The row `IDENTIFY_SYSTEM` answers with: system id, timeline, current position, database.
 pub(crate) fn identify_row(session: &mut Session<'_>, database: &str) -> Vec<Option<String>> {
     let lsn = session.current_capture_lsn().map(commit_lsn).unwrap_or(0);
-    vec![Some(eggdb_sql::SYSTEM_IDENTIFIER.to_string()), Some("1".to_owned()), Some(format_lsn(lsn)), Some(database.to_owned())]
+    vec![
+        Some(eggdb_sql::SYSTEM_IDENTIFIER.to_string()),
+        Some("1".to_owned()),
+        Some(format_lsn(lsn)),
+        Some(database.to_owned()),
+    ]
 }
 
 /// The row `CREATE_REPLICATION_SLOT` answers with: slot name, consistent point, snapshot name
-/// and output plugin.
+/// and output plugin. The consistent point lies past the commit of every transaction the snapshot
+/// sees, so a subscriber that copied the snapshot skips exactly those.
 pub(crate) fn slot_row(name: &str, lsn: u64, snapshot: Option<String>) -> Vec<Option<String>> {
-    vec![Some(name.to_owned()), Some(format_lsn(commit_lsn(lsn))), snapshot, Some(PLUGIN.to_owned())]
+    vec![
+        Some(name.to_owned()),
+        Some(format_lsn(commit_lsn(lsn) + 1)),
+        snapshot,
+        Some(PLUGIN.to_owned()),
+    ]
 }
 
 #[cfg(test)]
@@ -633,23 +771,43 @@ mod tests {
 
     #[test]
     fn replication_commands_read_as_subscribers_send_them() {
-        assert_eq!(replication_command("IDENTIFY_SYSTEM"), Some(ReplicationCommand::IdentifySystem));
         assert_eq!(
-            replication_command("CREATE_REPLICATION_SLOT \"follow_1\" LOGICAL pgoutput EXPORT_SNAPSHOT"),
-            Some(ReplicationCommand::CreateSlot { name: "follow_1".into(), export_snapshot: true })
+            replication_command("IDENTIFY_SYSTEM"),
+            Some(ReplicationCommand::IdentifySystem)
         );
         assert_eq!(
-            replication_command("START_REPLICATION SLOT \"s\" LOGICAL 0/10 (proto_version '1', publication_names '\"p\"')"),
+            replication_command(
+                "CREATE_REPLICATION_SLOT \"follow_1\" LOGICAL pgoutput EXPORT_SNAPSHOT"
+            ),
+            Some(ReplicationCommand::CreateSlot {
+                name: "follow_1".into(),
+                export_snapshot: true
+            })
+        );
+        assert_eq!(
+            replication_command(
+                "START_REPLICATION SLOT \"s\" LOGICAL 0/10 (proto_version '1', publication_names '\"p\"')"
+            ),
             Some(ReplicationCommand::StartReplication {
                 slot: "s".into(),
                 lsn: 16,
-                options: vec![("proto_version".into(), "1".into()), ("publication_names".into(), "\"p\"".into())],
+                options: vec![
+                    ("proto_version".into(), "1".into()),
+                    ("publication_names".into(), "\"p\"".into())
+                ],
             })
         );
         assert_eq!(replication_command("SELECT 1"), None);
         assert_eq!(
-            status_positions(&[b'r', 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x30, 0, 0, 0, 0, 0, 0, 0, 0x20]),
-            Some(StatusPositions { written: 0x40, flushed: 0x30, applied: 0x20 })
+            status_positions(&[
+                b'r', 0, 0, 0, 0, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 0x30, 0, 0, 0, 0, 0, 0, 0,
+                0x20
+            ]),
+            Some(StatusPositions {
+                written: 0x40,
+                flushed: 0x30,
+                applied: 0x20
+            })
         );
         assert_eq!(status_positions(&[b'r', 0, 0]), None);
         assert_eq!(status_positions(b"h"), None);
@@ -658,8 +816,14 @@ mod tests {
     #[test]
     fn publication_names_are_read_as_postgresql_writes_them() {
         let options = |value: &str| vec![("publication_names".to_owned(), value.to_owned())];
-        assert_eq!(publication_names(&options("\"Orders\",audit")), Ok(vec!["Orders".to_owned(), "audit".to_owned()]));
-        assert_eq!(publication_names(&options("FEED")), Ok(vec!["feed".to_owned()]));
+        assert_eq!(
+            publication_names(&options("\"Orders\",audit")),
+            Ok(vec!["Orders".to_owned(), "audit".to_owned()])
+        );
+        assert_eq!(
+            publication_names(&options("FEED")),
+            Ok(vec!["feed".to_owned()])
+        );
         assert!(publication_names(&[]).is_err());
         assert!(publication_names(&options("")).is_err());
     }
@@ -670,11 +834,19 @@ mod tests {
             Some(ReplicationCommand::StartReplication { options, .. }) => options,
             other => panic!("{other:?}"),
         };
-        let four = options("START_REPLICATION SLOT \"s\" LOGICAL 0/10 (proto_version '4', publication_names '\"p\"', streaming 'parallel', binary 'true')");
+        let four = options(
+            "START_REPLICATION SLOT \"s\" LOGICAL 0/10 (proto_version '4', publication_names '\"p\"', streaming 'parallel', binary 'true')",
+        );
         assert_eq!(protocol_version(&four), Ok(4));
         assert!(four.contains(&("streaming".to_owned(), "parallel".to_owned())));
-        let five = options("START_REPLICATION SLOT \"s\" LOGICAL 0/10 (proto_version '5', publication_names '\"p\"')");
-        assert!(protocol_version(&five).unwrap_err().contains("only supports protocol 4"));
+        let five = options(
+            "START_REPLICATION SLOT \"s\" LOGICAL 0/10 (proto_version '5', publication_names '\"p\"')",
+        );
+        assert!(
+            protocol_version(&five)
+                .unwrap_err()
+                .contains("only supports protocol 4")
+        );
         assert!(protocol_version(&options("START_REPLICATION SLOT \"s\" LOGICAL 0/10")).is_err());
         assert!(binary(&four));
         assert!(!binary(&five));
@@ -686,8 +858,12 @@ mod tests {
             table_id: 7,
             schema: "public".to_owned(),
             table: "eggs".to_owned(),
-            columns: vec![("id".to_owned(), SqlType::Integer), ("colour".to_owned(), SqlType::Text)],
+            columns: vec![
+                ("id".to_owned(), SqlType::Integer),
+                ("colour".to_owned(), SqlType::Text),
+            ],
             key_columns: vec![0],
+            generated_columns: Vec::new(),
             operation: DecodedOperation::Insert,
             before: None,
             after: Some(vec![Value::Integer(5), Value::Null]),
@@ -702,9 +878,19 @@ mod tests {
         let text = change_message(&change, false, None);
         assert_eq!(text[8], b't');
         assert_eq!(&text[13..14], b"5");
-        let truncate = DecodedChange { operation: DecodedOperation::Truncate, after: None, ..change };
-        assert_eq!(change_message(&truncate, false, None), [b'T', 0, 0, 0, 1, 0, 0, 0, 0, 7]);
-        assert_eq!(change_message(&truncate, false, Some(9))[..5], [b'T', 0, 0, 0, 9]);
+        let truncate = DecodedChange {
+            operation: DecodedOperation::Truncate,
+            after: None,
+            ..change
+        };
+        assert_eq!(
+            change_message(&truncate, false, None),
+            [b'T', 0, 0, 0, 1, 0, 0, 0, 0, 7]
+        );
+        assert_eq!(
+            change_message(&truncate, false, Some(9))[..5],
+            [b'T', 0, 0, 0, 9]
+        );
     }
 
     fn eggs_transaction(rows: i32, gid: Option<&str>) -> DecodedTransaction {
@@ -717,6 +903,7 @@ mod tests {
                     table: "eggs".to_owned(),
                     columns: vec![("id".to_owned(), SqlType::Integer)],
                     key_columns: vec![0],
+                    generated_columns: Vec::new(),
                     operation: DecodedOperation::Insert,
                     before: None,
                     after: Some(vec![Value::Integer(row)]),
@@ -724,11 +911,15 @@ mod tests {
                 .collect(),
             messages: Vec::new(),
             gid: gid.map(str::to_owned),
+            origin: None,
         }
     }
 
     fn kinds(messages: &[(u64, Vec<u8>)]) -> String {
-        messages.iter().map(|(_, message)| char::from(message[0])).collect()
+        messages
+            .iter()
+            .map(|(_, message)| char::from(message[0]))
+            .collect()
     }
 
     fn sent_options(text: &str) -> Result<OutputOptions, String> {
@@ -741,11 +932,26 @@ mod tests {
     #[test]
     fn streaming_and_two_phase_are_refused_below_their_protocol_versions() {
         let start = "START_REPLICATION SLOT \"s\" LOGICAL 0/10 (publication_names '\"p\"', ";
-        assert!(sent_options(&format!("{start}proto_version '1', streaming 'on')")).unwrap_err().contains("need 2 or higher"));
-        assert!(sent_options(&format!("{start}proto_version '3', streaming 'parallel')")).unwrap_err().contains("need 4 or higher"));
-        assert!(sent_options(&format!("{start}proto_version '2', two_phase 'on')")).unwrap_err().contains("need 3 or higher"));
+        assert!(
+            sent_options(&format!("{start}proto_version '1', streaming 'on')"))
+                .unwrap_err()
+                .contains("need 2 or higher")
+        );
+        assert!(
+            sent_options(&format!("{start}proto_version '3', streaming 'parallel')"))
+                .unwrap_err()
+                .contains("need 4 or higher")
+        );
+        assert!(
+            sent_options(&format!("{start}proto_version '2', two_phase 'on')"))
+                .unwrap_err()
+                .contains("need 3 or higher")
+        );
         assert!(sent_options(&format!("{start}proto_version '2', streaming 'maybe')")).is_err());
-        let four = sent_options(&format!("{start}proto_version '4', streaming 'parallel', two_phase 'on')")).unwrap();
+        let four = sent_options(&format!(
+            "{start}proto_version '4', streaming 'parallel', two_phase 'on')"
+        ))
+        .unwrap();
         assert!(four.streaming && four.two_phase && !four.binary);
         let one = sent_options(&format!("{start}proto_version '1')")).unwrap();
         assert!(!one.streaming && !one.two_phase);
@@ -753,34 +959,67 @@ mod tests {
 
     #[test]
     fn large_transactions_stream_in_blocks_before_their_stream_commit() {
-        let options = OutputOptions { binary: false, streaming: true, two_phase: false, messages: false, stream_above_bytes: 0 };
+        let options = OutputOptions {
+            binary: false,
+            streaming: true,
+            two_phase: false,
+            messages: false,
+            skips_foreign_changes: false,
+            stream_above_bytes: 0,
+        };
         let rows = i32::try_from(STREAM_BLOCK_CHANGES).unwrap() + 1;
-        let messages = transaction_messages(&eggs_transaction(rows, None), &mut HashSet::new(), &options);
+        let messages =
+            transaction_messages(&eggs_transaction(rows, None), &mut HashSet::new(), &options);
         let sent = kinds(&messages);
         let block = "I".repeat(STREAM_BLOCK_CHANGES - 1);
         assert_eq!(sent, format!("SRI{block}ESIEc"));
         assert_eq!(&messages[0].1, &[b'S', 0, 0, 0, 3, 1]);
         assert_eq!(&messages[1].1[..5], &[b'R', 0, 0, 0, 3]);
         assert_eq!(&messages[2].1[..5], &[b'I', 0, 0, 0, 3]);
-        let second_start = messages.iter().filter(|(_, message)| message[0] == b'S').nth(1).unwrap();
+        let second_start = messages
+            .iter()
+            .filter(|(_, message)| message[0] == b'S')
+            .nth(1)
+            .unwrap();
         assert_eq!(second_start.1[5], 0);
         let commit = &messages.last().unwrap().1;
         assert_eq!(&commit[..6], &[b'c', 0, 0, 0, 3, 0]);
         assert_eq!(&commit[6..14], &48u64.to_be_bytes());
-        let small = OutputOptions { stream_above_bytes: usize::MAX, ..options };
-        assert_eq!(kinds(&transaction_messages(&eggs_transaction(2, None), &mut HashSet::new(), &small)), "BRIIC");
+        let small = OutputOptions {
+            stream_above_bytes: usize::MAX,
+            ..options
+        };
+        assert_eq!(
+            kinds(&transaction_messages(
+                &eggs_transaction(2, None),
+                &mut HashSet::new(),
+                &small
+            )),
+            "BRIIC"
+        );
     }
 
     #[test]
     fn prepared_transactions_send_their_prepare_and_commit_prepared_when_two_phase_is_on() {
-        let options = OutputOptions { binary: false, streaming: false, two_phase: true, messages: false, stream_above_bytes: usize::MAX };
+        let options = OutputOptions {
+            binary: false,
+            streaming: false,
+            two_phase: true,
+            messages: false,
+            stream_above_bytes: usize::MAX,
+        };
         let transaction = eggs_transaction(1, Some("order-7"));
         let messages = transaction_messages(&transaction, &mut HashSet::new(), &options);
         assert_eq!(kinds(&messages), "bRIPK");
         let begin = crate::replication::parse_logical_message(&messages[0].1).unwrap();
         assert_eq!(
             begin,
-            crate::replication::LogicalMessage::BeginPrepare { prepare_lsn: 48, end_lsn: 49, xid: 3, gid: "order-7".to_owned() }
+            crate::replication::LogicalMessage::BeginPrepare {
+                prepare_lsn: 48,
+                end_lsn: 49,
+                xid: 3,
+                gid: "order-7".to_owned()
+            }
         );
         assert!(matches!(
             crate::replication::parse_logical_message(&messages[3].1).unwrap(),
@@ -790,16 +1029,47 @@ mod tests {
             crate::replication::parse_logical_message(&messages[4].1).unwrap(),
             crate::replication::LogicalMessage::CommitPrepared { commit_lsn: 50, ref gid, .. } if gid == "order-7"
         ));
-        let whole = OutputOptions { two_phase: false, ..options };
-        assert_eq!(kinds(&transaction_messages(&transaction, &mut HashSet::new(), &whole)), "BRIC");
-        let streamed = OutputOptions { streaming: true, stream_above_bytes: 0, ..options };
-        assert_eq!(kinds(&transaction_messages(&transaction, &mut HashSet::new(), &streamed)), "SRIEpK");
+        let whole = OutputOptions {
+            two_phase: false,
+            ..options
+        };
+        assert_eq!(
+            kinds(&transaction_messages(
+                &transaction,
+                &mut HashSet::new(),
+                &whole
+            )),
+            "BRIC"
+        );
+        let streamed = OutputOptions {
+            streaming: true,
+            stream_above_bytes: 0,
+            ..options
+        };
+        assert_eq!(
+            kinds(&transaction_messages(
+                &transaction,
+                &mut HashSet::new(),
+                &streamed
+            )),
+            "SRIEpK"
+        );
     }
 
     #[test]
     fn emitted_messages_are_sent_inside_their_transaction_or_on_their_own() {
-        let options = OutputOptions { binary: false, streaming: false, two_phase: false, messages: true, stream_above_bytes: usize::MAX };
-        let message = |transactional| DecodedMessage { transactional, prefix: "audit".to_owned(), content: b"hi".to_vec() };
+        let options = OutputOptions {
+            binary: false,
+            streaming: false,
+            two_phase: false,
+            messages: true,
+            stream_above_bytes: usize::MAX,
+        };
+        let message = |transactional| DecodedMessage {
+            transactional,
+            prefix: "audit".to_owned(),
+            content: b"hi".to_vec(),
+        };
         let mut transaction = eggs_transaction(1, None);
         transaction.messages.push(message(true));
         let sent = transaction_messages(&transaction, &mut HashSet::new(), &options);
@@ -808,7 +1078,14 @@ mod tests {
         assert_eq!(body[1], 1);
         assert_eq!(&body[2..10], &48u64.to_be_bytes());
         assert_eq!(&body[10..], b"audit\0\0\0\0\x02hi");
-        let alone = DecodedTransaction { changes: Vec::new(), messages: vec![message(false)], ..transaction };
-        assert_eq!(kinds(&transaction_messages(&alone, &mut HashSet::new(), &options)), "M");
+        let alone = DecodedTransaction {
+            changes: Vec::new(),
+            messages: vec![message(false)],
+            ..transaction
+        };
+        assert_eq!(
+            kinds(&transaction_messages(&alone, &mut HashSet::new(), &options)),
+            "M"
+        );
     }
 }

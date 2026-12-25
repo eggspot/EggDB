@@ -1,8 +1,10 @@
 use super::Parser;
 use crate::ast::{Name, Statement};
-use crate::error::SqlResult;
+use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
-use crate::publications::{PublicationCommand, PublishedFrom, PublishedTable, TableChange};
+use crate::publications::{
+    PublicationCommand, PublicationOptions, PublishedFrom, PublishedTable, TableChange,
+};
 
 impl Parser<'_> {
     fn publication_tables(&mut self) -> SqlResult<(Vec<PublishedTable>, Vec<Name>)> {
@@ -36,7 +38,11 @@ impl Parser<'_> {
                     filter = Some(self.source_text(first));
                     self.expect(&TokenKind::RightParen)?;
                 }
-                tables.push(PublishedTable { name, columns, filter });
+                tables.push(PublishedTable {
+                    name,
+                    columns,
+                    filter,
+                });
             }
             if !self.take(&TokenKind::Comma) {
                 break;
@@ -45,38 +51,79 @@ impl Parser<'_> {
         Ok((tables, schemas))
     }
 
-    fn publication_option_list(&mut self) -> SqlResult<Option<String>> {
+    /// The options in parentheses, each a name with the text of its value, if it has one.
+    pub(super) fn named_options(&mut self) -> SqlResult<Vec<(Name, Option<String>)>> {
         self.expect(&TokenKind::LeftParen)?;
-        let mut publish = None;
+        let mut options = Vec::new();
         loop {
-            let option = self.name()?.text.to_ascii_lowercase();
-            if !self.take_operator("=") {
-                return Err(self.unexpected());
-            }
-            let value = match self.peek_kind() {
-                TokenKind::String(text) => text.to_string(),
-                TokenKind::Word(word) => word.to_string(),
-                _ => return Err(self.unexpected()),
+            let name = self.name()?;
+            let value = if self.take_operator("=") {
+                let value = match self.peek_kind() {
+                    TokenKind::String(text) => text.to_string(),
+                    TokenKind::Word(word) => word.to_string(),
+                    TokenKind::QuotedIdentifier(name) => name.clone(),
+                    TokenKind::Integer(number) | TokenKind::Decimal(number) => (*number).to_owned(),
+                    _ => return Err(self.unexpected()),
+                };
+                self.at += 1;
+                Some(value)
+            } else {
+                None
             };
-            self.at += 1;
-            match option.as_str() {
-                "publish" => publish = Some(value),
-                "publish_via_partition_root" | "publish_generated_columns" => {}
-                _ => return Err(self.not_supported(&format!("publication option \"{option}\""))),
-            }
+            options.push((name, value));
             if !self.take(&TokenKind::Comma) {
                 break;
             }
         }
         self.expect(&TokenKind::RightParen)?;
-        Ok(publish)
+        Ok(options)
     }
 
-    fn publication_options(&mut self) -> SqlResult<Option<String>> {
+    fn publication_option_list(&mut self) -> SqlResult<PublicationOptions> {
+        let mut options = PublicationOptions::default();
+        for (option, value) in self.named_options()? {
+            let given = value.as_deref();
+            let unreadable = || {
+                SqlError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!(
+                        "invalid value for publication parameter \"{}\"",
+                        option.text
+                    ),
+                )
+                .at(option.position)
+            };
+            match option.text.to_ascii_lowercase().as_str() {
+                "publish" => options.publish = Some(value.ok_or_else(unreadable)?),
+                "publish_via_partition_root" => {
+                    options.via_partition_root =
+                        Some(crate::subscriptions::switch(given).ok_or_else(unreadable)?);
+                }
+                "publish_generated_columns" => {
+                    options.generated_columns =
+                        Some(match given.map(str::to_ascii_lowercase).as_deref() {
+                            None | Some("stored") => true,
+                            Some("none") => false,
+                            other => crate::subscriptions::switch(other).ok_or_else(unreadable)?,
+                        });
+                }
+                _ => {
+                    return Err(SqlError::new(
+                        SqlState::SYNTAX_ERROR,
+                        format!("unrecognized publication parameter: \"{}\"", option.text),
+                    )
+                    .at(option.position));
+                }
+            }
+        }
+        Ok(options)
+    }
+
+    fn publication_options(&mut self) -> SqlResult<PublicationOptions> {
         if self.take_word("with") {
             self.publication_option_list()
         } else {
-            Ok(None)
+            Ok(PublicationOptions::default())
         }
     }
 
@@ -97,8 +144,12 @@ impl Parser<'_> {
                 schemas: Vec::new(),
             }
         };
-        let publish = self.publication_options()?;
-        Ok(Statement::Publication(PublicationCommand::Create { name, from, publish }))
+        let options = self.publication_options()?;
+        Ok(Statement::Publication(PublicationCommand::Create {
+            name,
+            from,
+            options,
+        }))
     }
 
     pub(super) fn alter_publication(&mut self) -> SqlResult<Statement> {
@@ -116,20 +167,28 @@ impl Parser<'_> {
         };
         if let Some(change) = change {
             let (tables, schemas) = self.publication_tables()?;
-            return Ok(Statement::Publication(PublicationCommand::AlterTables { name, change, tables, schemas }));
+            return Ok(Statement::Publication(PublicationCommand::AlterTables {
+                name,
+                change,
+                tables,
+                schemas,
+            }));
         }
         if self.is_word("set") {
             self.at += 1;
-            let publish = self.publication_option_list()?;
-            return Ok(Statement::Publication(PublicationCommand::AlterPublish {
+            let options = self.publication_option_list()?;
+            return Ok(Statement::Publication(PublicationCommand::SetOptions {
                 name,
-                publish: publish.unwrap_or_else(|| "insert, update, delete, truncate".to_owned()),
+                options,
             }));
         }
         if self.take_word("rename") {
             self.expect_word("to")?;
             let to = self.name()?;
-            return Ok(Statement::Publication(PublicationCommand::Rename { name, to }));
+            return Ok(Statement::Publication(PublicationCommand::Rename {
+                name,
+                to,
+            }));
         }
         if self.take_word("owner") {
             self.expect_word("to")?;
@@ -152,6 +211,9 @@ impl Parser<'_> {
         if !self.take_word("restrict") {
             self.take_word("cascade");
         }
-        Ok(Statement::Publication(PublicationCommand::Drop { names, if_exists }))
+        Ok(Statement::Publication(PublicationCommand::Drop {
+            names,
+            if_exists,
+        }))
     }
 }

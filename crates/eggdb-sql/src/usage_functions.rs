@@ -6,20 +6,159 @@
 use crate::diagnostics::cache;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::log_positions::value as position;
-use crate::pg_catalog::{CatalogSnapshot, IndexSource, RelationEntry, RelationSource, RoutineEntry};
+use crate::pg_catalog::{
+    CatalogSnapshot, IndexSource, RelationEntry, RelationSource, RoutineEntry,
+};
 use crate::session_activity::SessionActivity;
+use crate::subscriptions::StoredSubscription;
 use crate::types::{Conversion, SqlType, Value, convert};
 use crate::usage_counters::{Maintenance, PRIMARY_KEY, Usage, UsageOfStore};
 
-const HIDDEN_QUERY: &str = "<insufficient privilege>";
-const SHARED_TARGETS: [&str; 7] =
-    ["archiver", "bgwriter", "checkpointer", "io", "recovery_prefetch", "slru", "wal"];
-const PROGRESS_COLUMNS: [(&str, &[&str]); 3] = [
-    ("COPY", &["bytes_processed", "bytes_total", "tuples_processed", "tuples_excluded", "tuples_skipped"]),
-    ("ANALYZE", &["sample_blks_total", "sample_blks_scanned", "ext_stats_total", "ext_stats_computed"]),
-    ("CREATE INDEX", &["blocks_total", "blocks_done", "tuples_total", "tuples_done"]),
+/// Microseconds from the Unix epoch to PostgreSQL's epoch, 2000-01-01.
+const POSTGRES_EPOCH_MICROS: i64 = 946_684_800_000_000;
+
+/// What the view column `column` of `pg_stat_subscription` shows for `subscription`.
+pub(crate) fn subscription_figure(subscription: &StoredSubscription, column: &str) -> Value {
+    let activity = crate::subscriptions::activity(identity().store(), subscription.oid);
+    let stamp = |micros: i64| {
+        if micros == 0 {
+            Value::Null
+        } else {
+            Value::TimestampTz(micros.saturating_sub(POSTGRES_EPOCH_MICROS))
+        }
+    };
+    let place = |at: u64| if at == 0 { Value::Null } else { position(at) };
+    match column {
+        "subid" => return Value::Oid(subscription.oid),
+        "subname" => return Value::Text(subscription.name.clone()),
+        _ if !activity.runs => return Value::Null,
+        _ => {}
+    }
+    match column {
+        "worker_type" => Value::Text("apply".to_owned()),
+        "pid" => i32::try_from(std::process::id()).map_or(Value::Null, Value::Integer),
+        "received_lsn" => place(activity.received),
+        "last_msg_send_time" => stamp(activity.sent_at),
+        "last_msg_receipt_time" => stamp(activity.received_at),
+        "latest_end_lsn" => place(activity.reported),
+        "latest_end_time" => stamp(activity.reported_at),
+        _ => Value::Null,
+    }
+}
+
+/// What the view column `column` of `pg_stat_subscription_stats` shows for `subscription`.
+pub(crate) fn subscription_count(subscription: &StoredSubscription, column: &str) -> Value {
+    let counts = crate::subscriptions::activity(identity().store(), subscription.oid).counts;
+    let count = match column {
+        "subid" => return Value::Oid(subscription.oid),
+        "subname" => return Value::Text(subscription.name.clone()),
+        "stats_reset" => return Value::Null,
+        "apply_error_count" => counts.apply_errors,
+        "sync_error_count" => counts.copy_errors,
+        "confl_insert_exists" => counts.insert_exists,
+        "confl_update_missing" => counts.update_missing,
+        "confl_delete_missing" => counts.delete_missing,
+        _ => 0,
+    };
+    Value::BigInt(i64::try_from(count).unwrap_or(i64::MAX))
+}
+
+const SUBSCRIPTION_FIGURES: [&str; 10] = [
+    "subid",
+    "relid",
+    "pid",
+    "leader_pid",
+    "received_lsn",
+    "last_msg_send_time",
+    "last_msg_receipt_time",
+    "latest_end_lsn",
+    "latest_end_time",
+    "worker_type",
 ];
-const PROGRESS_COMMANDS: [&str; 6] = ["VACUUM", "ANALYZE", "CLUSTER", "CREATE INDEX", "BASEBACKUP", "COPY"];
+const SUBSCRIPTION_COUNTS: [&str; 11] = [
+    "subid",
+    "apply_error_count",
+    "sync_error_count",
+    "confl_insert_exists",
+    "confl_update_origin_differs",
+    "confl_update_exists",
+    "confl_update_missing",
+    "confl_delete_origin_differs",
+    "confl_delete_missing",
+    "confl_multiple_unique_conflicts",
+    "stats_reset",
+];
+
+/// The rows of the functions behind the subscription views: for one subscription, or for each
+/// when the argument is NULL.
+fn subscription_rows(
+    snapshot: &CatalogSnapshot,
+    name: &str,
+    wanted: Option<&Value>,
+) -> Vec<Vec<Value>> {
+    snapshot
+        .subscriptions
+        .iter()
+        .filter(|subscription| !matches!(wanted, Some(Value::Oid(oid)) if *oid != subscription.oid))
+        .map(|subscription| {
+            if name == "pg_stat_get_subscription" {
+                SUBSCRIPTION_FIGURES
+                    .iter()
+                    .map(|column| subscription_figure(subscription, column))
+                    .collect()
+            } else {
+                SUBSCRIPTION_COUNTS
+                    .iter()
+                    .map(|column| subscription_count(subscription, column))
+                    .collect()
+            }
+        })
+        .collect()
+}
+
+const HIDDEN_QUERY: &str = "<insufficient privilege>";
+const SHARED_TARGETS: [&str; 7] = [
+    "archiver",
+    "bgwriter",
+    "checkpointer",
+    "io",
+    "recovery_prefetch",
+    "slru",
+    "wal",
+];
+const PROGRESS_COLUMNS: [(&str, &[&str]); 3] = [
+    (
+        "COPY",
+        &[
+            "bytes_processed",
+            "bytes_total",
+            "tuples_processed",
+            "tuples_excluded",
+            "tuples_skipped",
+        ],
+    ),
+    (
+        "ANALYZE",
+        &[
+            "sample_blks_total",
+            "sample_blks_scanned",
+            "ext_stats_total",
+            "ext_stats_computed",
+        ],
+    ),
+    (
+        "CREATE INDEX",
+        &["blocks_total", "blocks_done", "tuples_total", "tuples_done"],
+    ),
+];
+const PROGRESS_COMMANDS: [&str; 6] = [
+    "VACUUM",
+    "ANALYZE",
+    "CLUSTER",
+    "CREATE INDEX",
+    "BASEBACKUP",
+    "COPY",
+];
 
 /// The columns of the table and index views that a function over a relation's OID reads.
 const RELATION_FIGURES: [(&str, &str, &str); 27] = [
@@ -75,7 +214,8 @@ fn count(count: u64) -> Value {
 }
 
 fn stamp(at: Option<i64>) -> Value {
-    at.filter(|at| *at != 0).map_or(Value::Null, Value::TimestampTz)
+    at.filter(|at| *at != 0)
+        .map_or(Value::Null, Value::TimestampTz)
 }
 
 fn text(value: &str) -> Value {
@@ -111,7 +251,10 @@ pub(crate) fn usage(in_transaction: bool) -> UsageOfStore {
 }
 
 /// The table an index entry is on, and the number its scans are counted under.
-fn counted_index<'s>(snapshot: &'s CatalogSnapshot, entry: &RelationEntry) -> Option<(&'s RelationEntry, u32)> {
+fn counted_index<'s>(
+    snapshot: &'s CatalogSnapshot,
+    entry: &RelationEntry,
+) -> Option<(&'s RelationEntry, u32)> {
     let RelationSource::Index { table, index } = &entry.source else {
         return None;
     };
@@ -125,13 +268,19 @@ fn counted_index<'s>(snapshot: &'s CatalogSnapshot, entry: &RelationEntry) -> Op
 
 /// The figure `name` of a table, by its column in `pg_stat_all_tables` or
 /// `pg_statio_all_tables`; every figure of a catalog is zero.
-pub(crate) fn table_figure(snapshot: &CatalogSnapshot, usage: &UsageOfStore, entry: &RelationEntry, name: &str) -> Value {
+pub(crate) fn table_figure(
+    snapshot: &CatalogSnapshot,
+    usage: &UsageOfStore,
+    entry: &RelationEntry,
+    name: &str,
+) -> Value {
     let table = entry.table();
     let id = table.map(|table| table.id);
     let own = id.map_or(Usage::default(), |id| usage.table(id));
     let indexes = id.map_or(Usage::default(), |id| usage.indexes(id));
     let kept = id.map_or(Maintenance::default(), |id| usage.maintenance(id));
-    let is_indexed = table.is_some_and(|table| !table.primary_key.is_empty() || !table.indexes.is_empty());
+    let is_indexed =
+        table.is_some_and(|table| !table.primary_key.is_empty() || !table.indexes.is_empty());
     let of_index = |value: Value| if is_indexed { value } else { Value::Null };
     match name {
         "relid" => Value::Oid(entry.oid),
@@ -147,7 +296,11 @@ pub(crate) fn table_figure(snapshot: &CatalogSnapshot, usage: &UsageOfStore, ent
         "n_tup_upd" => count(own.updated),
         "n_tup_del" => count(own.deleted),
         "n_live_tup" => {
-            let analyzed = snapshot.row_counts.get(&entry.internal).copied().unwrap_or(0);
+            let analyzed = snapshot
+                .row_counts
+                .get(&entry.internal)
+                .copied()
+                .unwrap_or(0);
             let analyzed = i64::try_from(analyzed).unwrap_or(i64::MAX);
             Value::BigInt(analyzed.saturating_add(own.grown).max(0))
         }
@@ -157,21 +310,29 @@ pub(crate) fn table_figure(snapshot: &CatalogSnapshot, usage: &UsageOfStore, ent
         "last_analyze" => stamp(kept.analyzed_at),
         "vacuum_count" => count(kept.vacuums),
         "analyze_count" => count(kept.analyzes),
-        "total_vacuum_time" | "total_autovacuum_time" | "total_autoanalyze_time" => Value::Double(0.0),
-        "total_analyze_time" => Value::Double(kept.analyze_ms),
-        "n_tup_hot_upd" | "n_tup_newpage_upd" | "n_dead_tup" | "autovacuum_count" | "autoanalyze_count" => {
-            Value::BigInt(0)
+        "total_vacuum_time" | "total_autovacuum_time" | "total_autoanalyze_time" => {
+            Value::Double(0.0)
         }
+        "total_analyze_time" => Value::Double(kept.analyze_ms),
+        "n_tup_hot_upd" | "n_tup_newpage_upd" | "n_dead_tup" | "autovacuum_count"
+        | "autoanalyze_count" => Value::BigInt(0),
         _ => Value::Null,
     }
 }
 
 /// The figure `name` of an index, by its column in `pg_stat_all_indexes`.
-pub(crate) fn index_figure(snapshot: &CatalogSnapshot, usage: &UsageOfStore, entry: &RelationEntry, name: &str) -> Value {
+pub(crate) fn index_figure(
+    snapshot: &CatalogSnapshot,
+    usage: &UsageOfStore,
+    entry: &RelationEntry,
+    name: &str,
+) -> Value {
     let Some((owner, number)) = counted_index(snapshot, entry) else {
         return Value::Null;
     };
-    let own = owner.table().map_or(Usage::default(), |table| usage.index(table.id, number));
+    let own = owner
+        .table()
+        .map_or(Usage::default(), |table| usage.index(table.id, number));
     match name {
         "relid" => Value::Oid(owner.oid),
         "indexrelid" => Value::Oid(entry.oid),
@@ -188,13 +349,19 @@ pub(crate) fn index_figure(snapshot: &CatalogSnapshot, usage: &UsageOfStore, ent
 
 /// The figure `name` of the database, by its column in `pg_stat_database` or
 /// `pg_stat_database_conflicts`.
-pub(crate) fn database_figure(snapshot: &CatalogSnapshot, usage: &UsageOfStore, name: &str) -> Value {
+pub(crate) fn database_figure(
+    snapshot: &CatalogSnapshot,
+    usage: &UsageOfStore,
+    name: &str,
+) -> Value {
     let total = usage.total();
     let sessions = crate::session_activity::sessions_of(&snapshot.database);
     match name {
         "datid" => Value::Oid(crate::pg_catalog::DATABASE_OID),
         "datname" => text(&snapshot.database),
-        "numbackends" => Value::Integer(i32::try_from(connected(snapshot).len()).unwrap_or(i32::MAX)),
+        "numbackends" => {
+            Value::Integer(i32::try_from(connected(snapshot).len()).unwrap_or(i32::MAX))
+        }
         "xact_commit" => count(usage.transactions.committed),
         "xact_rollback" => count(usage.transactions.rolled_back),
         "blks_read" => count(cache().map_or(0, |summary| summary.misses)),
@@ -219,7 +386,11 @@ pub(crate) fn database_figure(snapshot: &CatalogSnapshot, usage: &UsageOfStore, 
 
 /// The figure `name` of a function, by its column in `pg_stat_user_functions`; `None` when no
 /// call of it was counted.
-pub(crate) fn function_figure(entry: &RoutineEntry, in_transaction: bool, name: &str) -> Option<Value> {
+pub(crate) fn function_figure(
+    entry: &RoutineEntry,
+    in_transaction: bool,
+    name: &str,
+) -> Option<Value> {
     let calls = crate::usage_counters::calls_of(
         identity().store(),
         &crate::plpgsql::usage_name(&entry.definition),
@@ -262,7 +433,10 @@ fn address_of(session: &SessionActivity) -> Option<(Value, i32)> {
     let (address, port) = session.client.rsplit_once(':')?;
     let inet = crate::server_functions::type_called("inet")?;
     let address = Value::Text(address.trim_matches(['[', ']']).to_owned());
-    Some((convert(address, inet, Conversion::Explicit).ok()?, port.parse().ok()?))
+    Some((
+        convert(address, inet, Conversion::Explicit).ok()?,
+        port.parse().ok()?,
+    ))
 }
 
 /// Whether the session's user sees what `session` does: its own sessions, and all of them for a
@@ -276,12 +450,21 @@ fn lag(micros: Option<i64>) -> Value {
         return Value::Null;
     };
     let seconds = micros as f64 / 1_000_000.0;
-    convert(Value::Text(format!("{seconds:.6} seconds")), SqlType::INTERVAL, Conversion::Explicit).unwrap_or(Value::Null)
+    convert(
+        Value::Text(format!("{seconds:.6} seconds")),
+        SqlType::INTERVAL,
+        Conversion::Explicit,
+    )
+    .unwrap_or(Value::Null)
 }
 
 /// What a session's row says under `name`, a column of `pg_stat_activity`, `pg_stat_ssl`,
 /// `pg_stat_gssapi`, `pg_stat_replication` or the functions behind them.
-pub(crate) fn session_figure(snapshot: &CatalogSnapshot, session: &SessionActivity, name: &str) -> Value {
+pub(crate) fn session_figure(
+    snapshot: &CatalogSnapshot,
+    session: &SessionActivity,
+    name: &str,
+) -> Value {
     let idle = session.state.starts_with("idle");
     let waits_for = || crate::advisory_locks::wait_of(session.pid);
     let figure = match name {
@@ -304,7 +487,11 @@ pub(crate) fn session_figure(snapshot: &CatalogSnapshot, session: &SessionActivi
         "usename" => return text(&session.user),
         "application_name" => return text(&session.application),
         "backend_type" => {
-            return text(if session.sender.is_some() { "walsender" } else { "client backend" });
+            return text(if session.sender.is_some() {
+                "walsender"
+            } else {
+                "client backend"
+            });
         }
         "client_addr" => address_of(session).map_or(Value::Null, |(address, _)| address),
         "client_port" => Value::Integer(address_of(session).map_or(-1, |(_, port)| port)),
@@ -323,27 +510,51 @@ pub(crate) fn session_figure(snapshot: &CatalogSnapshot, session: &SessionActivi
         "ssl" => Value::Boolean(session.tls.is_some()),
         "version" | "sslversion" => optional(session.tls.as_ref().map(|tls| &tls.version)),
         "cipher" | "sslcipher" => optional(session.tls.as_ref().map(|tls| &tls.cipher)),
-        "bits" | "sslbits" => session.tls.as_ref().map_or(Value::Null, |tls| Value::Integer(tls.bits)),
-        "client_dn" | "ssl_client_dn" => optional(session.tls.as_ref().and_then(|tls| tls.client_subject.as_ref())),
-        "issuer_dn" | "ssl_issuer_dn" => optional(session.tls.as_ref().and_then(|tls| tls.client_issuer.as_ref())),
+        "bits" | "sslbits" => session
+            .tls
+            .as_ref()
+            .map_or(Value::Null, |tls| Value::Integer(tls.bits)),
+        "client_dn" | "ssl_client_dn" => optional(
+            session
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.client_subject.as_ref()),
+        ),
+        "issuer_dn" | "ssl_issuer_dn" => optional(
+            session
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.client_issuer.as_ref()),
+        ),
         "client_serial" | "ssl_client_serial" => {
-            let serial = optional(session.tls.as_ref().and_then(|tls| tls.client_serial.as_ref()));
+            let serial = optional(
+                session
+                    .tls
+                    .as_ref()
+                    .and_then(|tls| tls.client_serial.as_ref()),
+            );
             convert(serial, SqlType::Numeric(None), Conversion::Explicit).unwrap_or(Value::Null)
         }
-        "gss_authenticated" | "gss_auth" | "encrypted" | "gss_enc" | "credentials_delegated" | "gss_delegation" => {
-            Value::Boolean(false)
-        }
-        _ => session.sender.as_ref().map_or(Value::Null, |sender| match name {
-            "sent_lsn" => position(sender.sent),
-            "write_lsn" => sender.written.map_or(Value::Null, position),
-            "flush_lsn" => sender.flushed.map_or(Value::Null, position),
-            "replay_lsn" => sender.applied.map_or(Value::Null, position),
-            "write_lag" | "flush_lag" | "replay_lag" => lag(sender.lag),
-            "sync_priority" => Value::Integer(0),
-            "sync_state" => text("async"),
-            "reply_time" => stamp(sender.replied_at),
-            _ => Value::Null,
-        }),
+        "gss_authenticated"
+        | "gss_auth"
+        | "encrypted"
+        | "gss_enc"
+        | "credentials_delegated"
+        | "gss_delegation" => Value::Boolean(false),
+        _ => session
+            .sender
+            .as_ref()
+            .map_or(Value::Null, |sender| match name {
+                "sent_lsn" => position(sender.sent),
+                "write_lsn" => sender.written.map_or(Value::Null, position),
+                "flush_lsn" => sender.flushed.map_or(Value::Null, position),
+                "replay_lsn" => sender.applied.map_or(Value::Null, position),
+                "write_lag" | "flush_lag" | "replay_lag" => lag(sender.lag),
+                "sync_priority" => Value::Integer(0),
+                "sync_state" => text("async"),
+                "reply_time" => stamp(sender.replied_at),
+                _ => Value::Null,
+            }),
     };
     if sees(snapshot, session) {
         figure
@@ -356,9 +567,17 @@ pub(crate) fn session_figure(snapshot: &CatalogSnapshot, session: &SessionActivi
 
 /// The figure `name` of a session that sends its database's changes; its state is how far the
 /// receiver is.
-pub(crate) fn sender_figure(snapshot: &CatalogSnapshot, session: &SessionActivity, name: &str) -> Value {
+pub(crate) fn sender_figure(
+    snapshot: &CatalogSnapshot,
+    session: &SessionActivity,
+    name: &str,
+) -> Value {
     match (&session.sender, name) {
-        (Some(sender), "state") => text(if sender.caught_up { "streaming" } else { "catchup" }),
+        (Some(sender), "state") => text(if sender.caught_up {
+            "streaming"
+        } else {
+            "catchup"
+        }),
         _ => session_figure(snapshot, session, name),
     }
 }
@@ -428,7 +647,10 @@ fn progress_rows(snapshot: &CatalogSnapshot, command: &str) -> SqlResult<Vec<Vec
             format!("invalid command name: \"{}\"", command.to_ascii_lowercase()),
         ));
     }
-    let columns = PROGRESS_COLUMNS.iter().find(|(named, _)| *named == command).map_or(&[][..], |(_, columns)| columns);
+    let columns = PROGRESS_COLUMNS
+        .iter()
+        .find(|(named, _)| *named == command)
+        .map_or(&[][..], |(_, columns)| columns);
     Ok(crate::progress::listed(&command, identity().store())
         .into_iter()
         .map(|progress| {
@@ -459,13 +681,25 @@ fn check_superuser(function: &str) -> SqlResult<()> {
 }
 
 fn oid_of(value: &Value) -> u32 {
-    value.as_integer().and_then(|oid| u32::try_from(oid).ok()).unwrap_or(0)
+    value
+        .as_integer()
+        .and_then(|oid| u32::try_from(oid).ok())
+        .unwrap_or(0)
 }
 
-fn relation_value(snapshot: &CatalogSnapshot, oid: u32, figure: &str, in_transaction: bool) -> Option<Value> {
+fn relation_value(
+    snapshot: &CatalogSnapshot,
+    oid: u32,
+    figure: &str,
+    in_transaction: bool,
+) -> Option<Value> {
     let (_, of_table, of_index) = RELATION_FIGURES.iter().find(|(name, ..)| *name == figure)?;
     let Some(entry) = snapshot.relation(oid) else {
-        return Some(if figure.contains("last") { Value::Null } else { Value::BigInt(0) });
+        return Some(if figure.contains("last") {
+            Value::Null
+        } else {
+            Value::BigInt(0)
+        });
     };
     let usage = usage(in_transaction);
     Some(match &entry.source {
@@ -476,11 +710,17 @@ fn relation_value(snapshot: &CatalogSnapshot, oid: u32, figure: &str, in_transac
 
 fn database_value(snapshot: &CatalogSnapshot, oid: u32, figure: &str) -> Value {
     if oid != crate::pg_catalog::DATABASE_OID {
-        return if figure == "numbackends" { Value::Integer(0) } else { Value::Null };
+        return if figure == "numbackends" {
+            Value::Integer(0)
+        } else {
+            Value::Null
+        };
     }
     let usage = usage(false);
     match figure {
-        "blocks_fetched" => count(cache().map_or(0, |summary| summary.hits.saturating_add(summary.misses))),
+        "blocks_fetched" => {
+            count(cache().map_or(0, |summary| summary.hits.saturating_add(summary.misses)))
+        }
         "stat_reset_time" => database_figure(snapshot, &usage, "stats_reset"),
         _ => {
             let column = DATABASE_FIGURES
@@ -494,7 +734,10 @@ fn database_value(snapshot: &CatalogSnapshot, oid: u32, figure: &str) -> Value {
 
 fn backend_value(snapshot: &CatalogSnapshot, number: i64, figure: &str) -> Value {
     let sessions = connected_anywhere(snapshot);
-    let Some(session) = usize::try_from(number - 1).ok().and_then(|at| sessions.get(at)) else {
+    let Some(session) = usize::try_from(number - 1)
+        .ok()
+        .and_then(|at| sessions.get(at))
+    else {
         return Value::Null;
     };
     let column = match figure {
@@ -518,7 +761,9 @@ fn has_stats(snapshot: &CatalogSnapshot, kind: &str, object: &Value) -> SqlResul
                 RelationSource::Index { .. } => counted_index(snapshot, entry)
                     .and_then(|(owner, number)| Some(usage.index(owner.table()?.id, number)))
                     .is_some_and(|own| own != Usage::default()),
-                _ => entry.table().is_some_and(|table| usage.table(table.id) != Usage::default()),
+                _ => entry
+                    .table()
+                    .is_some_and(|table| usage.table(table.id) != Usage::default()),
             }
         })),
         "function" => Ok(snapshot
@@ -571,8 +816,18 @@ fn reset(name: &str, values: &[Value]) -> SqlResult<Value> {
         }
         ("pg_stat_reset_single_function_counters", [function]) => {
             if let Some(routine) = snapshot.routine(oid_of(function)) {
-                crate::usage_counters::reset_calls(store, &crate::plpgsql::usage_name(&routine.definition));
+                crate::usage_counters::reset_calls(
+                    store,
+                    &crate::plpgsql::usage_name(&routine.definition),
+                );
             }
+        }
+        ("pg_stat_reset_subscription_stats", [subscription]) => {
+            let oid = match subscription {
+                Value::Oid(oid) => Some(*oid),
+                _ => None,
+            };
+            crate::subscriptions::forget_counts(store, oid);
         }
         ("pg_stat_reset_replication_slot", [slot]) => {
             crate::replication_slots::reset_decoded(slot.to_text().as_deref())?;
@@ -588,13 +843,16 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         return Some(reset(name, values));
     }
     match name {
-        "pg_stat_clear_snapshot" | "pg_stat_force_next_flush" => return Some(Ok(Value::Text(String::new()))),
+        "pg_stat_clear_snapshot" | "pg_stat_force_next_flush" => {
+            return Some(Ok(Value::Text(String::new())));
+        }
         "pg_stat_have_stats" => {
             let [kind, _, object] = values else {
                 return None;
             };
             return Some(crate::pg_catalog::require_snapshot().and_then(|snapshot| {
-                has_stats(&snapshot, &kind.to_text().unwrap_or_default(), object).map(Value::Boolean)
+                has_stats(&snapshot, &kind.to_text().unwrap_or_default(), object)
+                    .map(Value::Boolean)
             }));
         }
         _ => {}
@@ -627,7 +885,11 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         return Some(Ok(database_value(&snapshot, oid_of(argument), figure)));
     }
     if let Some(figure) = figure.strip_prefix("backend_") {
-        return Some(Ok(backend_value(&snapshot, argument.as_integer().unwrap_or(0), figure)));
+        return Some(Ok(backend_value(
+            &snapshot,
+            argument.as_integer().unwrap_or(0),
+            figure,
+        )));
     }
     let (in_transaction, figure) = match figure.strip_prefix("xact_") {
         Some(rest) => (true, rest),
@@ -643,7 +905,8 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
 }
 
 fn session_rows(snapshot: &CatalogSnapshot, name: &str, values: &[Value]) -> Vec<Vec<Value>> {
-    let columns = crate::server_functions::named(name).map_or(&[][..], |function| function.columns());
+    let columns =
+        crate::server_functions::named(name).map_or(&[][..], |function| function.columns());
     let wanted = values.first().and_then(Value::as_integer);
     connected_anywhere(snapshot)
         .iter()
@@ -672,8 +935,11 @@ pub(crate) fn rows(name: &str, values: &[Value]) -> Option<SqlResult<Vec<Vec<Val
     Some(Ok(match name {
         "pg_stat_get_backend_idset" => {
             return with_catalog(&|snapshot| {
-                let sessions = i32::try_from(connected_anywhere(snapshot).len()).unwrap_or(i32::MAX);
-                Ok((1..=sessions).map(|number| vec![Value::Integer(number)]).collect())
+                let sessions =
+                    i32::try_from(connected_anywhere(snapshot).len()).unwrap_or(i32::MAX);
+                Ok((1..=sessions)
+                    .map(|number| vec![Value::Integer(number)])
+                    .collect())
             });
         }
         "pg_stat_get_activity" | "pg_stat_get_wal_senders" => {
@@ -707,8 +973,10 @@ pub(crate) fn rows(name: &str, values: &[Value]) -> Option<SqlResult<Vec<Vec<Val
             Value::Null,
             crate::pg_catalog::started_at().clone(),
         ]],
-        "pg_stat_get_subscription_stats" => vec![vec![Value::Null; 11]],
-        "pg_stat_get_backend_io" | "pg_stat_get_slru" | "pg_stat_get_subscription" => Vec::new(),
+        "pg_stat_get_subscription_stats" | "pg_stat_get_subscription" => {
+            return with_catalog(&|snapshot| Ok(subscription_rows(snapshot, name, values.first())));
+        }
+        "pg_stat_get_backend_io" | "pg_stat_get_slru" => Vec::new(),
         _ => return None,
     }))
 }

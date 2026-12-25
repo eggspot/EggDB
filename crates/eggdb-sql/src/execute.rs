@@ -844,6 +844,7 @@ pub(crate) fn erase_tables(
             }
         }
         usage_counters::forget_table(table.id);
+        crate::subscriptions::rename_table(writer, &table.name, None)?;
         indexes::delete_every_index_entry(writer, &table)?;
         if let Some(shadow) = &table.rebuild {
             let mut leftover = crate::online_rebuild::LeftoverData {

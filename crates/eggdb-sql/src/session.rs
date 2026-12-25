@@ -41,6 +41,7 @@ pub(crate) mod sqlserver_agent;
 mod sqlserver_ddl_triggers;
 mod sqlserver_partitions;
 mod sqlserver_security;
+pub(crate) mod subscriptions;
 pub(crate) mod switchover;
 mod transaction_settings;
 mod triggers;
@@ -4668,6 +4669,7 @@ impl<'s> Session<'s> {
             Statement::Publication(command) => self.write(command.tag(), |writer, tables| {
                 crate::publications::run(writer, tables, &command)
             }),
+            Statement::Subscription(command) => self.run_subscription(&command),
             Statement::OracleSystemTrigger(create) => self.create_system_trigger(&create),
             Statement::ForeignData(command) => self.run_foreign_data(&command),
             Statement::Synonym(command) => {

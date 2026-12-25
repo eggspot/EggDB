@@ -143,6 +143,7 @@ pub(crate) enum Statement {
     TextSearch(crate::text_search_catalog::TextSearchCommand),
     PgObject(crate::pg_objects::ObjectCommand),
     Publication(crate::publications::PublicationCommand),
+    Subscription(crate::subscriptions::SubscriptionCommand),
     OracleSystemTrigger(Box<crate::oracle_system_triggers::CreateSystemTrigger>),
     ForeignData(Box<crate::foreign_tables::ForeignDataCommand>),
     CreatePackage(Box<CreatePackage>),
@@ -1330,6 +1331,12 @@ pub(crate) enum AlterAction {
         adding: bool,
     },
     RowMovement(bool),
+    /// Oracle's `SET INTERVAL (expression)`: rows past the last partition make their own; `None`
+    /// for `SET INTERVAL ()`, which stops that.
+    SetInterval {
+        text: Option<String>,
+        position: usize,
+    },
     AttachIndex(Name),
     MoveColumn {
         column: Name,

@@ -21,9 +21,17 @@ impl Entry {
         match text.split_once(ROLES_MARK) {
             Some((prefix, roles)) => Self {
                 prefix: prefix.trim().to_owned(),
-                roles: roles.split('+').map(str::trim).filter(|role| !role.is_empty()).map(str::to_owned).collect(),
+                roles: roles
+                    .split('+')
+                    .map(str::trim)
+                    .filter(|role| !role.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
             },
-            None => Self { prefix: text.trim().to_owned(), roles: Vec::new() },
+            None => Self {
+                prefix: text.trim().to_owned(),
+                roles: Vec::new(),
+            },
         }
     }
 }
@@ -36,8 +44,16 @@ struct Limits {
 
 impl Limits {
     fn from_environment() -> Self {
-        let number = |name: &str| std::env::var(name).ok().and_then(|text| text.trim().parse::<u64>().ok()).filter(|number| *number > 0);
-        Self { rows: number(ROW_LIMIT), timeout: number(TIMEOUT_SECONDS).map(std::time::Duration::from_secs) }
+        let number = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .filter(|number| *number > 0)
+        };
+        Self {
+            rows: number(ROW_LIMIT),
+            timeout: number(TIMEOUT_SECONDS).map(std::time::Duration::from_secs),
+        }
     }
 
     fn read(
@@ -55,12 +71,17 @@ impl Limits {
             if let Some(most) = limits.rows
                 && counted > most
             {
-                return Err(format!("the source gave more than {most} rows ({ROW_LIMIT})"));
+                return Err(format!(
+                    "the source gave more than {most} rows ({ROW_LIMIT})"
+                ));
             }
             if let Some(timeout) = limits.timeout
                 && started.elapsed() > timeout
             {
-                return Err(format!("the read took longer than {} seconds ({TIMEOUT_SECONDS})", timeout.as_secs()));
+                return Err(format!(
+                    "the read took longer than {} seconds ({TIMEOUT_SECONDS})",
+                    timeout.as_secs()
+                ));
             }
             row(text)
         })
@@ -108,7 +129,11 @@ fn password_from_file(host: &str, port: u16, database: &str, user: &str) -> Opti
     use std::io::Read;
     let path = std::env::var(PASSWORD_FILE).ok()?;
     let mut text = String::new();
-    std::fs::File::open(path).ok()?.take(MOST_PASSWORD_FILE_BYTES).read_to_string(&mut text).ok()?;
+    std::fs::File::open(path)
+        .ok()?
+        .take(MOST_PASSWORD_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
     password_in(&text, host, port, database, user)
 }
 const MOST_CSV_BYTES: u64 = 1 << 30;
@@ -135,18 +160,47 @@ pub(super) fn allow_from_environment() {
     let prefixes: Vec<String> = entries.iter().map(|entry| entry.prefix.clone()).collect();
     let limits = Limits::from_environment();
     let entries = std::sync::Arc::new(entries);
+    let _ = PUBLISHERS.set(std::sync::Arc::clone(&entries));
     let connectable = std::sync::Arc::clone(&entries);
     eggdb_sql::set_remote_connector(Box::new(move |request| connect(&connectable, request)));
     eggdb_sql::set_foreign_source(Box::new(move |request, row| {
         if let Some(role) = request.role
             && !role_may_read(&entries, role, request.source)
         {
-            return Err(eggdb_sql::ForeignFailure::Denied(shown_source(request.source)));
+            return Err(eggdb_sql::ForeignFailure::Denied(shown_source(
+                request.source,
+            )));
         }
         limits
             .read(&prefixes, request.source, request.query, row)
             .map_err(eggdb_sql::ForeignFailure::Failed)
     }));
+}
+
+static PUBLISHERS: std::sync::OnceLock<std::sync::Arc<Vec<Entry>>> = std::sync::OnceLock::new();
+
+/// Connects a subscription's worker to its publisher, which `EGGDB_FOREIGN_SOURCES` must allow.
+pub(super) fn connect_to_publisher(
+    publisher: &eggdb_pgwire::subscriber::Publisher<'_>,
+) -> Result<eggdb_pgwire::client::PgClient, String> {
+    let is_allowed = PUBLISHERS.get().is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| allows(&entry.prefix, publisher.source))
+    });
+    if !is_allowed {
+        return Err(format!(
+            "{VARIABLE} does not allow {}",
+            shown_source(publisher.source)
+        ));
+    }
+    let mut options = eggdb_pgwire::client::parse_postgres_url(publisher.source)?;
+    options.password = publisher
+        .password
+        .map(str::to_owned)
+        .or_else(|| configured_password(&options));
+    options.replication = publisher.replication;
+    eggdb_pgwire::client::PgClient::connect(&options).map_err(|error| error.to_string())
 }
 
 /// A connection `dblink` and writable foreign tables keep, over EggDB's PostgreSQL client.
@@ -156,7 +210,9 @@ struct PostgresConnection {
 
 fn remote_failure(error: eggdb_pgwire::client::ClientError) -> eggdb_sql::RemoteFailure {
     match error {
-        eggdb_pgwire::client::ClientError::Server { code, message } => eggdb_sql::RemoteFailure::Server { code, message },
+        eggdb_pgwire::client::ClientError::Server { code, message } => {
+            eggdb_sql::RemoteFailure::Server { code, message }
+        }
         other => eggdb_sql::RemoteFailure::Lost(other.to_string()),
     }
 }
@@ -169,7 +225,9 @@ impl eggdb_sql::RemoteConnection for PostgresConnection {
 
     fn canceller(&self) -> Option<eggdb_sql::RemoteCanceller> {
         let request = self.client.cancel_request()?;
-        Some(Box::new(move || request.send().map_err(|error| error.to_string())))
+        Some(Box::new(move || {
+            request.send().map_err(|error| error.to_string())
+        }))
     }
 
     fn notifications(&mut self) -> Vec<eggdb_sql::RemoteNotification> {
@@ -210,13 +268,15 @@ fn connect(
     let is_allowed = is_postgresql(request.source)
         && match request.role {
             Some(role) => role_may_read(entries, role, request.source),
-            None => entries.iter().any(|entry| allows(&entry.prefix, request.source)),
+            None => entries
+                .iter()
+                .any(|entry| allows(&entry.prefix, request.source)),
         };
     if !is_allowed {
         return Err(refused());
     }
-    let mut options =
-        eggdb_pgwire::client::parse_postgres_url(request.source).map_err(eggdb_sql::RemoteFailure::Lost)?;
+    let mut options = eggdb_pgwire::client::parse_postgres_url(request.source)
+        .map_err(eggdb_sql::RemoteFailure::Lost)?;
     if let Some(password) = request.password {
         options.password = Some(password.to_owned());
     }
@@ -228,14 +288,19 @@ fn connect(
 }
 
 fn configured_password(options: &eggdb_pgwire::client::ConnectOptions) -> Option<String> {
-    password_from_file(&options.host, options.port, &options.database, &options.user)
-        .or_else(|| std::env::var("PGPASSWORD").ok())
+    password_from_file(
+        &options.host,
+        options.port,
+        &options.database,
+        &options.user,
+    )
+    .or_else(|| std::env::var("PGPASSWORD").ok())
 }
 
 fn role_may_read(entries: &[Entry], role: &str, source: &str) -> bool {
-    entries
-        .iter()
-        .any(|entry| entry.roles.iter().any(|allowed| allowed == role) && allows(&entry.prefix, source))
+    entries.iter().any(|entry| {
+        entry.roles.iter().any(|allowed| allowed == role) && allows(&entry.prefix, source)
+    })
 }
 
 fn object(names: &[String], values: impl Iterator<Item = String>) -> String {
@@ -303,7 +368,10 @@ fn read_parquet(
     parquet_rows(&bytes, row)
 }
 
-fn parquet_rows(bytes: &[u8], row: &mut dyn FnMut(String) -> Result<(), String>) -> Result<(), String> {
+fn parquet_rows(
+    bytes: &[u8],
+    row: &mut dyn FnMut(String) -> Result<(), String>,
+) -> Result<(), String> {
     let columns: Vec<Column> = eggdb_parquet::read(bytes).map_err(|error| error.to_string())?;
     let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
     let count = columns.first().map_or(0, |column| column.cells.len());
@@ -342,7 +410,9 @@ fn read_postgresql(
     else {
         return Ok(());
     };
-    eggdb_sql::rows_as_objects(&remote_result(answer)).into_iter().try_for_each(row)
+    eggdb_sql::rows_as_objects(&remote_result(answer))
+        .into_iter()
+        .try_for_each(row)
 }
 
 fn read_sql_server(
@@ -352,12 +422,23 @@ fn read_sql_server(
 ) -> Result<(), String> {
     let mut options = eggdb_tdswire::client::parse_sql_server_url(url)?;
     if options.password.is_none() {
-        options.password = password_from_file(&options.host, options.port, &options.database, &options.user)
-            .or_else(|| std::env::var(SQL_SERVER_PASSWORD).ok());
+        options.password = password_from_file(
+            &options.host,
+            options.port,
+            &options.database,
+            &options.user,
+        )
+        .or_else(|| std::env::var(SQL_SERVER_PASSWORD).ok());
     }
-    let mut client = eggdb_tdswire::client::TdsClient::connect(&options).map_err(|error| error.to_string())?;
-    let statement = format!("{} FOR JSON PATH, INCLUDE_NULL_VALUES", query.trim().trim_end_matches(';'));
-    let results = client.batch(&statement).map_err(|error| error.to_string())?;
+    let mut client =
+        eggdb_tdswire::client::TdsClient::connect(&options).map_err(|error| error.to_string())?;
+    let statement = format!(
+        "{} FOR JSON PATH, INCLUDE_NULL_VALUES",
+        query.trim().trim_end_matches(';')
+    );
+    let results = client
+        .batch(&statement)
+        .map_err(|error| error.to_string())?;
     let mut joined = String::new();
     for rows in &results {
         for values in rows {
@@ -369,12 +450,15 @@ fn read_sql_server(
     if joined.trim().is_empty() {
         return Ok(());
     }
-    let document = eggdb_sql::json::parse_document(&joined).map_err(|error| format!("SQL Server's FOR JSON answer: {}", error.message))?;
+    let document = eggdb_sql::json::parse_document(&joined)
+        .map_err(|error| format!("SQL Server's FOR JSON answer: {}", error.message))?;
     let eggdb_sql::json::Json::Array(items) = document.value else {
         return Err("SQL Server's FOR JSON answer is not an array".to_owned());
     };
     for item in items {
-        let text = joined.get(item.start..item.end).ok_or_else(|| "SQL Server's FOR JSON answer is cut".to_owned())?;
+        let text = joined
+            .get(item.start..item.end)
+            .ok_or_else(|| "SQL Server's FOR JSON answer is cut".to_owned())?;
         row(text.to_owned())?;
     }
     Ok(())
@@ -387,18 +471,32 @@ fn read_mysql(
 ) -> Result<(), String> {
     let mut options = eggdb_mysqlwire::client::parse_mysql_url(url)?;
     if options.password.is_none() {
-        options.password = password_from_file(&options.host, options.port, &options.database, &options.user)
-            .or_else(|| std::env::var(MYSQL_PASSWORD).ok());
+        options.password = password_from_file(
+            &options.host,
+            options.port,
+            &options.database,
+            &options.user,
+        )
+        .or_else(|| std::env::var(MYSQL_PASSWORD).ok());
     }
-    let mut client = eggdb_mysqlwire::client::MySqlClient::connect(&options, REMOTE_TIMEOUT).map_err(|error| error.to_string())?;
+    let mut client = eggdb_mysqlwire::client::MySqlClient::connect(&options, REMOTE_TIMEOUT)
+        .map_err(|error| error.to_string())?;
     let results = client.query(query).map_err(|error| error.to_string())?;
-    let Some(answer) = results.into_iter().rev().find(|result| !result.columns.is_empty()) else {
+    let Some(answer) = results
+        .into_iter()
+        .rev()
+        .find(|result| !result.columns.is_empty())
+    else {
         return Ok(());
     };
     for values in &answer.rows {
         row(object(
             &answer.columns,
-            values.iter().map(|value| value.as_deref().map_or_else(|| "null".to_owned(), json_string)),
+            values.iter().map(|value| {
+                value
+                    .as_deref()
+                    .map_or_else(|| "null".to_owned(), json_string)
+            }),
         ))?;
     }
     Ok(())
@@ -435,7 +533,8 @@ fn read_csv(
     if !query.trim().is_empty() && query.trim() != "*" {
         return Err("a CSV source reads every column: give '*' as the query".to_owned());
     }
-    let file = std::fs::File::open(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let reader = std::io::BufReader::new(file.take(MOST_CSV_BYTES));
     csv_rows(reader, &path.display().to_string(), row)
 }
@@ -462,9 +561,14 @@ fn csv_rows(
                 if record.len() == 1 && record[0].is_empty() {
                     continue;
                 }
-                row(object(header, header.iter().enumerate().map(|(index, _)| {
-                    record.get(index).map_or_else(|| "null".to_owned(), |value| json_string(value))
-                })))?;
+                row(object(
+                    header,
+                    header.iter().enumerate().map(|(index, _)| {
+                        record
+                            .get(index)
+                            .map_or_else(|| "null".to_owned(), |value| json_string(value))
+                    }),
+                ))?;
             }
         }
     }
@@ -480,18 +584,36 @@ fn is_web(source: &str) -> bool {
 }
 
 pub(super) fn web_allowed(allowed: &str, source: &str) -> bool {
-    let (Ok(entry), Ok(wanted)) = (eggdb_http::parse_http_url(allowed), eggdb_http::parse_http_url(source)) else {
+    let (Ok(entry), Ok(wanted)) = (
+        eggdb_http::parse_http_url(allowed),
+        eggdb_http::parse_http_url(source),
+    ) else {
         return false;
     };
     let path = wanted.path.split('?').next().unwrap_or_default();
-    let climbs = path.split('/').any(|segment| segment == ".." || segment == ".");
-    let prefix = if entry.path.ends_with('/') { entry.path.clone() } else { format!("{}/", entry.path) };
-    entry.host.eq_ignore_ascii_case(&wanted.host) && entry.port == wanted.port && entry.tls == wanted.tls && !climbs && (path.starts_with(&prefix) || path == entry.path)
+    let climbs = path
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".");
+    let prefix = if entry.path.ends_with('/') {
+        entry.path.clone()
+    } else {
+        format!("{}/", entry.path)
+    };
+    entry.host.eq_ignore_ascii_case(&wanted.host)
+        && entry.port == wanted.port
+        && entry.tls == wanted.tls
+        && !climbs
+        && (path.starts_with(&prefix) || path == entry.path)
 }
 
-fn json_rows(bytes: &[u8], shown: &str, row: &mut dyn FnMut(String) -> Result<(), String>) -> Result<(), String> {
+fn json_rows(
+    bytes: &[u8],
+    shown: &str,
+    row: &mut dyn FnMut(String) -> Result<(), String>,
+) -> Result<(), String> {
     let text = std::str::from_utf8(bytes).map_err(|_| format!("{shown} is not UTF-8"))?;
-    let document = eggdb_sql::json::parse_document(text).map_err(|error| format!("{shown}: {}", error.message))?;
+    let document = eggdb_sql::json::parse_document(text)
+        .map_err(|error| format!("{shown}: {}", error.message))?;
     let eggdb_sql::json::Json::Array(items) = document.value else {
         return Err(format!("{shown} is not a JSON array of objects"));
     };
@@ -499,19 +621,34 @@ fn json_rows(bytes: &[u8], shown: &str, row: &mut dyn FnMut(String) -> Result<()
         if !matches!(item.value, eggdb_sql::json::Json::Object(_)) {
             return Err(format!("{shown} holds a value that is not an object"));
         }
-        row(text.get(item.start..item.end).ok_or_else(|| format!("{shown} is cut"))?.to_owned())?;
+        row(text
+            .get(item.start..item.end)
+            .ok_or_else(|| format!("{shown} is cut"))?
+            .to_owned())?;
     }
     Ok(())
 }
 
-fn read_web(source: &str, query: &str, row: &mut dyn FnMut(String) -> Result<(), String>) -> Result<(), String> {
+fn read_web(
+    source: &str,
+    query: &str,
+    row: &mut dyn FnMut(String) -> Result<(), String>,
+) -> Result<(), String> {
     if !query.trim().is_empty() && query.trim() != "*" {
         return Err("an HTTP source reads every column: give '*' as the query".to_owned());
     }
     let target = eggdb_http::parse_http_url(source)?;
     let largest = usize::try_from(MOST_CSV_BYTES).unwrap_or(usize::MAX);
-    let response = eggdb_http::request(&target, "GET", &target.path, &[], &[], REMOTE_TIMEOUT, largest)
-        .map_err(|error| format!("cannot read {source}: {error}"))?;
+    let response = eggdb_http::request(
+        &target,
+        "GET",
+        &target.path,
+        &[],
+        &[],
+        REMOTE_TIMEOUT,
+        largest,
+    )
+    .map_err(|error| format!("cannot read {source}: {error}"))?;
     if response.status != 200 {
         return Err(format!("{source} answered HTTP {}", response.status));
     }
@@ -541,16 +678,29 @@ fn object_allowed(allowed: &str, source: &str) -> bool {
         return false;
     };
     let entry = entry.trim_end_matches('/');
-    let climbs = wanted.split('/').any(|segment| segment == ".." || segment == ".");
-    !entry.is_empty() && !climbs && wanted.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+    let climbs = wanted
+        .split('/')
+        .any(|segment| segment == ".." || segment == ".");
+    !entry.is_empty()
+        && !climbs
+        && wanted
+            .strip_prefix(entry)
+            .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
 }
 
-fn read_object(source: &str, query: &str, row: &mut dyn FnMut(String) -> Result<(), String>) -> Result<(), String> {
+fn read_object(
+    source: &str,
+    query: &str,
+    row: &mut dyn FnMut(String) -> Result<(), String>,
+) -> Result<(), String> {
     if !query.trim().is_empty() && query.trim() != "*" {
-        return Err("an object storage source reads every column: give '*' as the query".to_owned());
+        return Err(
+            "an object storage source reads every column: give '*' as the query".to_owned(),
+        );
     }
     let largest = usize::try_from(MOST_CSV_BYTES).unwrap_or(usize::MAX);
-    let location = eggdb_s3::client::Location::parse(source, &|name| std::env::var(name).ok(), largest)?;
+    let location =
+        eggdb_s3::client::Location::parse(source, &|name| std::env::var(name).ok(), largest)?;
     let bytes = location
         .bucket
         .get(&location.prefix)?
@@ -592,9 +742,15 @@ fn read(
         let checked = prefixes
             .iter()
             .find_map(|allowed| allowed_file(allowed, source))
-            .ok_or_else(|| format!("{} is not among the sources {VARIABLE} allows", shown_source(source)))?;
+            .ok_or_else(|| {
+                format!(
+                    "{} is not among the sources {VARIABLE} allows",
+                    shown_source(source)
+                )
+            })?;
         let mut file = std::io::BufReader::new(
-            std::fs::File::open(&checked).map_err(|error| format!("cannot read {}: {error}", checked.display()))?,
+            std::fs::File::open(&checked)
+                .map_err(|error| format!("cannot read {}: {error}", checked.display()))?,
         );
         return eggdb_sql::read_delimited_rows(&mut file, query, row);
     }
@@ -604,7 +760,12 @@ fn read(
         let checked = prefixes
             .iter()
             .find_map(|allowed| allowed_file(allowed, source))
-            .ok_or_else(|| format!("{} is not among the sources {VARIABLE} allows", shown_source(source)))?;
+            .ok_or_else(|| {
+                format!(
+                    "{} is not among the sources {VARIABLE} allows",
+                    shown_source(source)
+                )
+            })?;
         return read_csv(&checked, query, row);
     }
     if let Some(path) = source
@@ -669,7 +830,8 @@ fn allows(allowed: &str, source: &str) -> bool {
             && entry.user == wanted.user
             && (!names_database(allowed) || entry.database == wanted.database)
             && (entry.trust_server_certificate || !wanted.trust_server_certificate)
-            && (wanted.root_certificate.is_none() || wanted.root_certificate == entry.root_certificate);
+            && (wanted.root_certificate.is_none()
+                || wanted.root_certificate == entry.root_certificate);
     }
     if is_postgresql(allowed) && is_postgresql(source) {
         let (Ok(entry), Ok(wanted)) = (
@@ -799,43 +961,83 @@ mod tests {
 
     #[test]
     fn mysql_entries_allow_their_own_host_port_user_and_database() {
-        assert!(allows("mysql://reader@db.internal:3306/shop", "mysql://reader@DB.internal:3306/shop"));
-        assert!(!allows("mysql://reader@db.internal:3306/shop", "mysql://reader@db.internal:3306/hr"));
-        assert!(!allows("mysql://reader@db.internal:3306/shop", "mysql://root@db.internal:3306/shop"));
-        assert!(allows("mysql://reader@db.internal", "mysql://reader@db.internal:3306/any"));
-        assert!(!allows("mysql://reader@db.internal", "postgresql://reader@db.internal/any"));
+        assert!(allows(
+            "mysql://reader@db.internal:3306/shop",
+            "mysql://reader@DB.internal:3306/shop"
+        ));
+        assert!(!allows(
+            "mysql://reader@db.internal:3306/shop",
+            "mysql://reader@db.internal:3306/hr"
+        ));
+        assert!(!allows(
+            "mysql://reader@db.internal:3306/shop",
+            "mysql://root@db.internal:3306/shop"
+        ));
+        assert!(allows(
+            "mysql://reader@db.internal",
+            "mysql://reader@db.internal:3306/any"
+        ));
+        assert!(!allows(
+            "mysql://reader@db.internal",
+            "postgresql://reader@db.internal/any"
+        ));
     }
 
     #[test]
     fn web_entries_allow_only_the_paths_under_them() {
-        assert!(allows("http://data.internal/exports/", "http://data.internal/exports/2026/orders.csv"));
-        assert!(!allows("http://data.internal/exports/", "http://data.internal/exportsx/orders.csv"));
-        assert!(!allows("http://data.internal/exports/", "http://data.internal/exports/../admin.json"));
-        assert!(!allows("http://data.internal/exports/", "http://data.internal:8080/exports/orders.csv"));
-        assert!(!allows("http://data.internal/exports/", "http://evil.example/exports/orders.csv"));
+        assert!(allows(
+            "http://data.internal/exports/",
+            "http://data.internal/exports/2026/orders.csv"
+        ));
+        assert!(!allows(
+            "http://data.internal/exports/",
+            "http://data.internal/exportsx/orders.csv"
+        ));
+        assert!(!allows(
+            "http://data.internal/exports/",
+            "http://data.internal/exports/../admin.json"
+        ));
+        assert!(!allows(
+            "http://data.internal/exports/",
+            "http://data.internal:8080/exports/orders.csv"
+        ));
+        assert!(!allows(
+            "http://data.internal/exports/",
+            "http://evil.example/exports/orders.csv"
+        ));
         let mut rows = Vec::new();
         json_rows(br#"[{"id": 1}, {"id": 2}]"#, "test", &mut |row| {
             rows.push(row);
             Ok(())
         })
         .unwrap();
-        assert_eq!(rows, vec!["{\"id\": 1}".to_owned(), "{\"id\": 2}".to_owned()]);
+        assert_eq!(
+            rows,
+            vec!["{\"id\": 1}".to_owned(), "{\"id\": 2}".to_owned()]
+        );
         assert!(json_rows(b"[1]", "test", &mut |_| Ok(())).is_err());
     }
 
     #[test]
     fn object_entries_allow_only_the_objects_under_them() {
-        assert!(allows("s3://lake/sales/", "s3://lake/sales/2026/orders.parquet"));
+        assert!(allows(
+            "s3://lake/sales/",
+            "s3://lake/sales/2026/orders.parquet"
+        ));
         assert!(allows("s3://lake/sales", "s3://lake/sales/orders.csv"));
         assert!(!allows("s3://lake/sales/", "s3://lake/salesman/orders.csv"));
         assert!(!allows("s3://lake/sales/", "s3://lake/sales/../hr/pay.csv"));
         assert!(!allows("s3://lake/sales/", "s3://other/sales/orders.csv"));
         assert!(!allows("file:/data/", "s3://lake/sales/orders.csv"));
         let mut rows = Vec::new();
-        csv_rows(std::io::Cursor::new(b"id,name\n1,\"a, b\"\n".to_vec()), "test", &mut |row| {
-            rows.push(row);
-            Ok(())
-        })
+        csv_rows(
+            std::io::Cursor::new(b"id,name\n1,\"a, b\"\n".to_vec()),
+            "test",
+            &mut |row| {
+                rows.push(row);
+                Ok(())
+            },
+        )
         .unwrap();
         assert_eq!(rows, vec!["{\"id\":\"1\",\"name\":\"a, b\"}".to_owned()]);
     }
@@ -843,16 +1045,39 @@ mod tests {
     #[test]
     fn sql_server_entries_and_csv_records() {
         let entry = "sqlserver://reader@mssql.internal:1433/sales";
-        assert!(allows(entry, "sqlserver://reader@mssql.internal:1433/sales"));
+        assert!(allows(
+            entry,
+            "sqlserver://reader@mssql.internal:1433/sales"
+        ));
         assert!(!allows(entry, "sqlserver://reader@mssql.internal:1433/hr"));
         assert!(!allows(entry, "sqlserver://sa@mssql.internal:1433/sales"));
-        assert!(!allows(entry, "sqlserver://reader@mssql.internal:1433/sales?trustServerCertificate=true"));
+        assert!(!allows(
+            entry,
+            "sqlserver://reader@mssql.internal:1433/sales?trustServerCertificate=true"
+        ));
         let mut fields = Vec::new();
         let mut field = String::new();
         let mut quoted = false;
-        assert!(!csv_fields("1,\"two, \"\"quoted\"\"", &mut fields, &mut field, &mut quoted));
-        assert!(csv_fields("lines\",3", &mut fields, &mut field, &mut quoted));
-        assert_eq!(fields, vec!["1".to_owned(), "two, \"quoted\"\nlines".to_owned(), "3".to_owned()]);
+        assert!(!csv_fields(
+            "1,\"two, \"\"quoted\"\"",
+            &mut fields,
+            &mut field,
+            &mut quoted
+        ));
+        assert!(csv_fields(
+            "lines\",3",
+            &mut fields,
+            &mut field,
+            &mut quoted
+        ));
+        assert_eq!(
+            fields,
+            vec![
+                "1".to_owned(),
+                "two, \"quoted\"\nlines".to_owned(),
+                "3".to_owned()
+            ]
+        );
     }
 
     #[test]
@@ -862,12 +1087,34 @@ mod tests {
             Entry::parse("file:/data/lake/"),
         ];
         assert_eq!(entries[0].prefix, "postgresql://reader@crm.internal/sales");
-        assert!(role_may_read(&entries, "etl", "postgresql://reader@crm.internal/sales"));
-        assert!(!role_may_read(&entries, "intern", "postgresql://reader@crm.internal/sales"));
-        assert!(!role_may_read(&entries, "analyst", "postgresql://reader@crm.internal/hr"));
-        let passwords = "# comment\ncrm.internal:5432:sales:reader:s3cr\\:et\n*:*:*:reader:fallback\n";
-        assert_eq!(password_in(passwords, "crm.internal", 5432, "sales", "reader").as_deref(), Some("s3cr:et"));
-        assert_eq!(password_in(passwords, "other.internal", 5432, "x", "reader").as_deref(), Some("fallback"));
-        assert_eq!(password_in(passwords, "crm.internal", 5432, "sales", "admin"), None);
+        assert!(role_may_read(
+            &entries,
+            "etl",
+            "postgresql://reader@crm.internal/sales"
+        ));
+        assert!(!role_may_read(
+            &entries,
+            "intern",
+            "postgresql://reader@crm.internal/sales"
+        ));
+        assert!(!role_may_read(
+            &entries,
+            "analyst",
+            "postgresql://reader@crm.internal/hr"
+        ));
+        let passwords =
+            "# comment\ncrm.internal:5432:sales:reader:s3cr\\:et\n*:*:*:reader:fallback\n";
+        assert_eq!(
+            password_in(passwords, "crm.internal", 5432, "sales", "reader").as_deref(),
+            Some("s3cr:et")
+        );
+        assert_eq!(
+            password_in(passwords, "other.internal", 5432, "x", "reader").as_deref(),
+            Some("fallback")
+        );
+        assert_eq!(
+            password_in(passwords, "crm.internal", 5432, "sales", "admin"),
+            None
+        );
     }
 }

@@ -11,7 +11,8 @@ use crate::store::KeyValueRead;
 use crate::string_functions::quote_literal;
 use crate::types::Value;
 
-const UNLIKE_LIST: &str = "remote query result rowtype does not match the specified FROM clause rowtype";
+const UNLIKE_LIST: &str =
+    "remote query result rowtype does not match the specified FROM clause rowtype";
 const OK: &str = "OK";
 
 fn text(value: Option<&Value>) -> Option<String> {
@@ -31,7 +32,11 @@ fn no_connection(name: Option<&str>) -> SqlError {
 }
 
 fn malformed(what: impl Into<String>) -> SqlError {
-    SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid connection string").with_detail(what)
+    SqlError::new(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid connection string",
+    )
+    .with_detail(what)
 }
 
 /// The `key = value` pairs of a libpq connection string.
@@ -39,24 +44,41 @@ fn connection_pairs(written: &str) -> SqlResult<Vec<(String, String)>> {
     let mut pairs = Vec::new();
     let mut characters = written.chars().peekable();
     loop {
-        while characters.next_if(|character| character.is_whitespace()).is_some() {}
+        while characters
+            .next_if(|character| character.is_whitespace())
+            .is_some()
+        {}
         if characters.peek().is_none() {
             return Ok(pairs);
         }
         let mut key = String::new();
-        while let Some(character) = characters.next_if(|character| *character != '=' && !character.is_whitespace()) {
+        while let Some(character) =
+            characters.next_if(|character| *character != '=' && !character.is_whitespace())
+        {
             key.push(character);
         }
-        while characters.next_if(|character| character.is_whitespace()).is_some() {}
+        while characters
+            .next_if(|character| character.is_whitespace())
+            .is_some()
+        {}
         if characters.next() != Some('=') {
-            return Err(malformed(format!("Missing \"=\" after \"{key}\" in the connection string.")));
+            return Err(malformed(format!(
+                "Missing \"=\" after \"{key}\" in the connection string."
+            )));
         }
-        while characters.next_if(|character| character.is_whitespace()).is_some() {}
+        while characters
+            .next_if(|character| character.is_whitespace())
+            .is_some()
+        {}
         let quoted = characters.next_if_eq(&'\'').is_some();
         let mut value = String::new();
         loop {
             match characters.next() {
-                None if quoted => return Err(malformed("A quoted value in the connection string has no end.")),
+                None if quoted => {
+                    return Err(malformed(
+                        "A quoted value in the connection string has no end.",
+                    ));
+                }
                 None => break,
                 Some('\'') if quoted => break,
                 Some('\\') => value.extend(characters.next()),
@@ -91,7 +113,11 @@ fn percent_decoded(text: &str) -> SqlResult<String> {
         let digit = |byte: Option<u8>| byte.and_then(|byte| char::from(byte).to_digit(16));
         match (digit(bytes.next()), digit(bytes.next())) {
             (Some(high), Some(low)) => out.push(u8::try_from(high * 16 + low).unwrap_or(b'?')),
-            _ => return Err(malformed("A percent-encoded character in the URL is incomplete.")),
+            _ => {
+                return Err(malformed(
+                    "A percent-encoded character in the URL is incomplete.",
+                ));
+            }
         }
     }
     String::from_utf8(out).map_err(|_| malformed("The URL is not UTF-8."))
@@ -110,25 +136,42 @@ fn without_password(url: &str) -> SqlResult<(String, Option<String>)> {
     let Some((user, password)) = user_part.split_once(':') else {
         return Ok((url.to_owned(), None));
     };
-    Ok((format!("{scheme}://{user}@{host}{tail}"), Some(percent_decoded(password)?)))
+    Ok((
+        format!("{scheme}://{user}@{host}{tail}"),
+        Some(percent_decoded(password)?),
+    ))
 }
 
 /// Where the connection string `written` leads: a URL, `key = value` pairs, or the name of a
 /// foreign server.
-fn target_of(written: &str, reader: &dyn KeyValueRead) -> SqlResult<(String, Option<String>)> {
+pub(crate) fn target_of(
+    written: &str,
+    reader: &dyn KeyValueRead,
+) -> SqlResult<(String, Option<String>)> {
     let written = written.trim();
     let user = crate::foreign_tables::current_user();
     if written.starts_with("postgresql://") || written.starts_with("postgres://") {
         let (source, password) = without_password(written)?;
-        return Ok((crate::foreign_tables::with_default_user(&source, &user), password));
+        return Ok((
+            crate::foreign_tables::with_default_user(&source, &user),
+            password,
+        ));
     }
     if !written.contains('=') {
         let server = crate::foreign_tables::server_named(reader, written)?.ok_or_else(|| {
-            malformed(format!("\"{written}\" is neither a connection string nor a foreign server's name."))
+            malformed(format!(
+                "\"{written}\" is neither a connection string nor a foreign server's name."
+            ))
         })?;
         return Ok((server.source_for(reader, &user)?, None));
     }
-    let mut parts = (String::from("localhost"), String::from("5432"), None, None, None);
+    let mut parts = (
+        String::from("localhost"),
+        String::from("5432"),
+        None,
+        None,
+        None,
+    );
     let mut parameters = Vec::new();
     for (key, value) in connection_pairs(written)? {
         match key.as_str() {
@@ -137,17 +180,38 @@ fn target_of(written: &str, reader: &dyn KeyValueRead) -> SqlResult<(String, Opt
             "dbname" => parts.2 = Some(value),
             "user" => parts.3 = Some(value),
             "password" => parts.4 = Some(value),
-            "sslmode" | "sslrootcert" => parameters.push(format!("{key}={}", percent_encoded(&value))),
-            "application_name" | "fallback_application_name" | "connect_timeout" | "client_encoding" | "options"
-            | "keepalives" | "keepalives_idle" | "keepalives_interval" | "keepalives_count" | "target_session_attrs"
-            | "gssencmode" | "channel_binding" | "sslnegotiation" | "passfile" => {}
+            "sslmode" | "sslrootcert" => {
+                parameters.push(format!("{key}={}", percent_encoded(&value)))
+            }
+            "application_name"
+            | "fallback_application_name"
+            | "connect_timeout"
+            | "client_encoding"
+            | "options"
+            | "keepalives"
+            | "keepalives_idle"
+            | "keepalives_interval"
+            | "keepalives_count"
+            | "target_session_attrs"
+            | "gssencmode"
+            | "channel_binding"
+            | "sslnegotiation"
+            | "passfile" => {}
             _ => return Err(malformed(format!("invalid connection option \"{key}\""))),
         }
     }
     let (host, port, database, given_user, password) = parts;
     let user = given_user.unwrap_or(user);
-    let host = if host.contains(':') { format!("[{host}]") } else { host };
-    let query = if parameters.is_empty() { String::new() } else { format!("?{}", parameters.join("&")) };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let query = if parameters.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", parameters.join("&"))
+    };
     let source = format!(
         "postgresql://{}@{host}:{port}/{}{query}",
         percent_encoded(&user),
@@ -183,7 +247,7 @@ fn reported<T>(outcome: SqlResult<T>, fails: bool) -> SqlResult<Option<T>> {
     }
 }
 
-fn run(link: &mut Link, sql: &str) -> SqlResult<Vec<RemoteResult>> {
+pub(crate) fn run(link: &mut Link, sql: &str) -> SqlResult<Vec<RemoteResult>> {
     match link.run(sql)? {
         Ok(results) => {
             link.last_error = None;
@@ -200,7 +264,12 @@ fn run(link: &mut Link, sql: &str) -> SqlResult<Vec<RemoteResult>> {
 
 /// Runs `sql` on the named connection, on the unnamed one, or on a new one that a connection
 /// string describes.
-fn run_on(remotes: &RemoteLinks, at: Option<&str>, sql: &str, reader: &dyn KeyValueRead) -> SqlResult<Vec<RemoteResult>> {
+fn run_on(
+    remotes: &RemoteLinks,
+    at: Option<&str>,
+    sql: &str,
+    reader: &dyn KeyValueRead,
+) -> SqlResult<Vec<RemoteResult>> {
     let mut links = remotes.links();
     match at {
         Some(name) if !links.named.contains_key(name) => {
@@ -218,19 +287,32 @@ fn as_rows(result: RemoteResult) -> Vec<Vec<Value>> {
     result
         .rows
         .into_iter()
-        .map(|row| row.into_iter().map(|value| value.map_or(Value::Null, Value::Text)).collect())
+        .map(|row| {
+            row.into_iter()
+                .map(|value| value.map_or(Value::Null, Value::Text))
+                .collect()
+        })
         .collect()
 }
 
 fn listed(rows: Vec<Vec<Value>>) -> FunctionRows {
-    FunctionRows { rows, fit: Fit::Exact(UNLIKE_LIST) }
+    FunctionRows {
+        rows,
+        fit: Fit::Exact(UNLIKE_LIST),
+    }
 }
 
 /// The last of `results` with rows, or the last status.
 fn answer(results: Vec<RemoteResult>) -> FunctionRows {
-    let with_rows = results.iter().rposition(|result| !result.columns.is_empty());
+    let with_rows = results
+        .iter()
+        .rposition(|result| !result.columns.is_empty());
     let at = with_rows.or(results.len().checked_sub(1));
-    listed(at.and_then(|at| results.into_iter().nth(at)).map(as_rows).unwrap_or_default())
+    listed(
+        at.and_then(|at| results.into_iter().nth(at))
+            .map(as_rows)
+            .unwrap_or_default(),
+    )
 }
 
 /// The arguments of `dblink` and `dblink_exec`: where, what, and whether an error is one.
@@ -239,9 +321,11 @@ fn query_arguments(values: &[Value]) -> Option<(Option<String>, String, bool)> {
     match (values.get(1), values.get(2)) {
         (None, _) => Some((None, first, true)),
         (Some(Value::Boolean(fails)), _) => Some((None, first, *fails)),
-        (Some(sql), fails) => {
-            Some((Some(first), sql.to_text()?, !matches!(fails, Some(Value::Boolean(false)))))
-        }
+        (Some(sql), fails) => Some((
+            Some(first),
+            sql.to_text()?,
+            !matches!(fails, Some(Value::Boolean(false))),
+        )),
     }
 }
 
@@ -271,11 +355,20 @@ fn cursor_arguments(values: &[Value], takes_more: bool) -> Option<CursorArgument
     } else {
         None
     };
-    let rest = if takes_more { Some(values.get(1)?.clone()) } else { None };
+    let rest = if takes_more {
+        Some(values.get(1)?.clone())
+    } else {
+        None
+    };
     if rest.as_ref().is_some_and(Value::is_null) {
         return None;
     }
-    Some(CursorArguments { connection, cursor: text(values.first())?, rest, fails })
+    Some(CursorArguments {
+        connection,
+        cursor: text(values.first())?,
+        rest,
+        fails,
+    })
 }
 
 fn open_cursor(remotes: &RemoteLinks, arguments: &CursorArguments) -> SqlResult<()> {
@@ -286,7 +379,13 @@ fn open_cursor(remotes: &RemoteLinks, arguments: &CursorArguments) -> SqlResult<
         run(link, "BEGIN")?;
         link.cursors_in_own_transaction = Some(0);
     }
-    run(link, &format!("DECLARE {} CURSOR FOR {sql}", quote_ident(&arguments.cursor)))?;
+    run(
+        link,
+        &format!(
+            "DECLARE {} CURSOR FOR {sql}",
+            quote_ident(&arguments.cursor)
+        ),
+    )?;
     if let Some(open) = &mut link.cursors_in_own_transaction {
         *open += 1;
     }
@@ -318,7 +417,9 @@ fn next_result(remotes: &RemoteLinks, name: &str) -> SqlResult<Option<RemoteResu
                 link.results = results.into();
             }
             Err(failure) => {
-                if let RemoteFailure::Server { message, .. } | RemoteFailure::Lost(message) = &failure {
+                if let RemoteFailure::Server { message, .. } | RemoteFailure::Lost(message) =
+                    &failure
+                {
                     link.last_error = Some(message.clone());
                 }
                 return Err(sql_error(failure, "a query sent with dblink_send_query"));
@@ -344,7 +445,10 @@ fn local_relation(reader: &dyn KeyValueRead, written: &str) -> SqlResult<LocalRe
         ),
     )?;
     let row = facts.rows.first().ok_or_else(|| {
-        SqlError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{written}\" does not exist"))
+        SqlError::new(
+            SqlState::UNDEFINED_TABLE,
+            format!("relation \"{written}\" does not exist"),
+        )
     })?;
     let columns = crate::plpgsql::read_query(
         reader,
@@ -356,7 +460,11 @@ fn local_relation(reader: &dyn KeyValueRead, written: &str) -> SqlResult<LocalRe
         written: text(row.get(2)).unwrap_or_default(),
         schema: text(row.first()).unwrap_or_default(),
         name: text(row.get(1)).unwrap_or_default(),
-        columns: columns.rows.iter().filter_map(|row| text(row.first())).collect(),
+        columns: columns
+            .rows
+            .iter()
+            .filter_map(|row| text(row.first()))
+            .collect(),
     })
 }
 
@@ -376,19 +484,38 @@ fn primary_key(reader: &dyn KeyValueRead, written: &str) -> SqlResult<Vec<Vec<Va
 fn array_texts(value: Option<&Value>) -> SqlResult<Vec<Option<String>>> {
     match value {
         Some(Value::Array(array)) => Ok(array.items.iter().map(Value::to_text).collect()),
-        _ => Err(SqlError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "the key values must be an array of text")),
+        _ => Err(SqlError::new(
+            SqlState::NULL_VALUE_NOT_ALLOWED,
+            "the key values must be an array of text",
+        )),
     }
 }
 
 /// The columns the attribute numbers in `numbers` name, the first `count` of them.
-fn key_columns<'r>(relation: &'r LocalRelation, numbers: Option<&Value>, count: Option<&Value>) -> SqlResult<Vec<&'r str>> {
-    let count = text(count).and_then(|count| count.parse::<usize>().ok()).filter(|count| *count > 0).ok_or_else(|| {
-        SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "number of key attributes must be > 0")
-    })?;
+fn key_columns<'r>(
+    relation: &'r LocalRelation,
+    numbers: Option<&Value>,
+    count: Option<&Value>,
+) -> SqlResult<Vec<&'r str>> {
+    let count = text(count)
+        .and_then(|count| count.parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .ok_or_else(|| {
+            SqlError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "number of key attributes must be > 0",
+            )
+        })?;
     let written = text(numbers).unwrap_or_default();
-    let numbers: Vec<&str> = written.split(|character: char| !character.is_ascii_digit() && character != '-').filter(|part| !part.is_empty()).collect();
+    let numbers: Vec<&str> = written
+        .split(|character: char| !character.is_ascii_digit() && character != '-')
+        .filter(|part| !part.is_empty())
+        .collect();
     if numbers.len() < count {
-        return Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "fewer attribute numbers were given than the count says"));
+        return Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "fewer attribute numbers were given than the count says",
+        ));
     }
     numbers
         .iter()
@@ -400,7 +527,12 @@ fn key_columns<'r>(relation: &'r LocalRelation, numbers: Option<&Value>, count: 
                 .and_then(|number| number.checked_sub(1))
                 .and_then(|at| relation.columns.get(at))
                 .map(String::as_str)
-                .ok_or_else(|| SqlError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid attribute number {number}")))
+                .ok_or_else(|| {
+                    SqlError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid attribute number {number}"),
+                    )
+                })
         })
         .collect()
 }
@@ -435,24 +567,42 @@ fn build_sql(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> SqlResu
     let written = &relation.written;
     if name == "dblink_build_sql_delete" {
         let target = array_texts(values.get(3))?;
-        return Ok(Value::Text(format!("DELETE FROM {written} WHERE {}", key_condition(&columns, &target, "target")?)));
+        return Ok(Value::Text(format!(
+            "DELETE FROM {written} WHERE {}",
+            key_condition(&columns, &target, "target")?
+        )));
     }
     let source = array_texts(values.get(3))?;
     let target = array_texts(values.get(4))?;
     let from = key_condition(&columns, &source, "source")?;
     let to = key_condition(&columns, &target, "target")?;
-    let found = crate::plpgsql::read_query(reader, &format!("SELECT * FROM {written} WHERE {from}"))?;
+    let found =
+        crate::plpgsql::read_query(reader, &format!("SELECT * FROM {written} WHERE {from}"))?;
     let row = match found.rows.as_slice() {
         [row] => row,
-        [] => return Err(SqlError::new(SqlState::CARDINALITY_VIOLATION, "source row not found")),
-        _ => return Err(SqlError::new(SqlState::CARDINALITY_VIOLATION, "source criteria matched more than one record")),
+        [] => {
+            return Err(SqlError::new(
+                SqlState::CARDINALITY_VIOLATION,
+                "source row not found",
+            ));
+        }
+        _ => {
+            return Err(SqlError::new(
+                SqlState::CARDINALITY_VIOLATION,
+                "source criteria matched more than one record",
+            ));
+        }
     };
     let shown: Vec<(String, String)> = relation
         .columns
         .iter()
         .enumerate()
         .map(|(at, column)| {
-            let own = columns.iter().position(|key| key == column).and_then(|at| target.get(at)).cloned();
+            let own = columns
+                .iter()
+                .position(|key| key == column)
+                .and_then(|at| target.get(at))
+                .cloned();
             let value = own.unwrap_or_else(|| text(row.get(at)));
             (quote_ident(column), literal_or_null(value.as_deref()))
         })
@@ -460,14 +610,25 @@ fn build_sql(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> SqlResu
     Ok(Value::Text(if name == "dblink_build_sql_insert" {
         let names: Vec<&str> = shown.iter().map(|(column, _)| column.as_str()).collect();
         let given: Vec<&str> = shown.iter().map(|(_, value)| value.as_str()).collect();
-        format!("INSERT INTO {written}({}) VALUES({})", names.join(","), given.join(","))
+        format!(
+            "INSERT INTO {written}({}) VALUES({})",
+            names.join(","),
+            given.join(",")
+        )
     } else {
-        let changes: Vec<String> = shown.iter().map(|(column, value)| format!("{column} = {value}")).collect();
+        let changes: Vec<String> = shown
+            .iter()
+            .map(|(column, value)| format!("{column} = {value}"))
+            .collect();
         format!("UPDATE {written} SET {} WHERE {to}", changes.join(", "))
     }))
 }
 
-fn connect_kept(remotes: &RemoteLinks, values: &[Value], reader: &dyn KeyValueRead) -> SqlResult<Value> {
+fn connect_kept(
+    remotes: &RemoteLinks,
+    values: &[Value],
+    reader: &dyn KeyValueRead,
+) -> SqlResult<Value> {
     let (name, written) = match values {
         [written] => (None, text(Some(written))),
         [name, written, ..] => (text(Some(name)), text(Some(written))),
@@ -479,7 +640,10 @@ fn connect_kept(remotes: &RemoteLinks, values: &[Value], reader: &dyn KeyValueRe
     if let Some(name) = &name
         && remotes.links().named.contains_key(name)
     {
-        return Err(SqlError::new(SqlState::DUPLICATE_OBJECT, "duplicate connection name"));
+        return Err(SqlError::new(
+            SqlState::DUPLICATE_OBJECT,
+            "duplicate connection name",
+        ));
     }
     let link = connect(&written, reader)?;
     let mut links = remotes.links();
@@ -498,7 +662,9 @@ fn disconnect(remotes: &RemoteLinks, name: Option<&str>) -> SqlResult<Value> {
         Some(name) => links.named.remove(name),
         None => links.unnamed.take(),
     };
-    closed.map(|_| answered(OK)).ok_or_else(|| no_connection(name))
+    closed
+        .map(|_| answered(OK))
+        .ok_or_else(|| no_connection(name))
 }
 
 fn execute(remotes: &RemoteLinks, values: &[Value], reader: &dyn KeyValueRead) -> SqlResult<Value> {
@@ -509,9 +675,10 @@ fn execute(remotes: &RemoteLinks, values: &[Value], reader: &dyn KeyValueRead) -
         return Ok(answered("ERROR"));
     };
     match results.into_iter().next_back() {
-        Some(result) if !result.columns.is_empty() => {
-            Err(SqlError::new(state("2F003"), "statement returning results not allowed"))
-        }
+        Some(result) if !result.columns.is_empty() => Err(SqlError::new(
+            state("2F003"),
+            "statement returning results not allowed",
+        )),
         Some(result) => Ok(Value::Text(result.tag)),
         None => Ok(answered("")),
     }
@@ -519,7 +686,11 @@ fn execute(remotes: &RemoteLinks, values: &[Value], reader: &dyn KeyValueRead) -
 
 /// The value of a function that returns one; `None` for a name that is not of dblink's or
 /// postgres_fdw's.
-pub(crate) fn value(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> Option<SqlResult<Value>> {
+pub(crate) fn value(
+    name: &str,
+    values: &[Value],
+    reader: &dyn KeyValueRead,
+) -> Option<SqlResult<Value>> {
     let session = of_session();
     let remotes = session.remotes();
     let first = text(values.first());
@@ -558,17 +729,23 @@ pub(crate) fn value(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> 
                 }
             })
         }
-        "dblink_is_busy" => kept(&mut remotes.links(), first.as_deref()).map(|link| Value::Integer(i32::from(link.is_busy()))),
+        "dblink_is_busy" => kept(&mut remotes.links(), first.as_deref())
+            .map(|link| Value::Integer(i32::from(link.is_busy()))),
         "dblink_cancel_query" => kept(&mut remotes.links(), first.as_deref())
             .map(|link| Value::Text(link.cancel().err().unwrap_or_else(|| OK.to_owned()))),
         "dblink_build_sql_insert" | "dblink_build_sql_delete" | "dblink_build_sql_update" => {
             build_sql(name, values, reader)
         }
-        "dblink_current_query" => Ok(crate::current_query::current().map_or(Value::Null, Value::Text)),
+        "dblink_current_query" => {
+            Ok(crate::current_query::current().map_or(Value::Null, Value::Text))
+        }
         "postgres_fdw_disconnect" => {
             let server = first.unwrap_or_default();
             match crate::foreign_tables::server_named(reader, &server) {
-                Ok(None) => Err(SqlError::new(SqlState::UNDEFINED_OBJECT, format!("server \"{server}\" does not exist"))),
+                Ok(None) => Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("server \"{server}\" does not exist"),
+                )),
                 Ok(Some(_)) => Ok(disconnect_foreign(remotes, Some(&server))),
                 Err(error) => Err(error),
             }
@@ -593,7 +770,11 @@ fn disconnect_foreign(remotes: &RemoteLinks, server: Option<&str>) -> Value {
 
 /// The rows of a function that returns some; `None` for a name that is not of dblink's or
 /// postgres_fdw's.
-pub(crate) fn load(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> Option<SqlResult<FunctionRows>> {
+pub(crate) fn load(
+    name: &str,
+    values: &[Value],
+    reader: &dyn KeyValueRead,
+) -> Option<SqlResult<FunctionRows>> {
     let session = of_session();
     let remotes = session.remotes();
     let nothing = || Ok(listed(Vec::new()));
@@ -604,11 +785,15 @@ pub(crate) fn load(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> O
                 .map(|results| results.map_or_else(|| listed(Vec::new()), answer))
         }),
         "dblink_fetch" => cursor_arguments(values, true).map_or_else(nothing, |arguments| {
-            let count = text(arguments.rest.as_ref()).and_then(|count| count.parse::<i64>().ok()).unwrap_or(0);
+            let count = text(arguments.rest.as_ref())
+                .and_then(|count| count.parse::<i64>().ok())
+                .unwrap_or(0);
             let sql = format!("FETCH {count} FROM {}", quote_ident(&arguments.cursor));
             let mut links = remotes.links();
-            let fetched = kept(&mut links, arguments.connection.as_deref()).and_then(|link| run(link, &sql));
-            reported(fetched, arguments.fails).map(|results| results.map_or_else(|| listed(Vec::new()), answer))
+            let fetched =
+                kept(&mut links, arguments.connection.as_deref()).and_then(|link| run(link, &sql));
+            reported(fetched, arguments.fails)
+                .map(|results| results.map_or_else(|| listed(Vec::new()), answer))
         }),
         "dblink_get_result" => {
             let fails = !matches!(values.get(1), Some(Value::Boolean(false)));
@@ -625,7 +810,13 @@ pub(crate) fn load(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> O
             Ok(FunctionRows::from(
                 link.notifications()
                     .into_iter()
-                    .map(|sent| vec![Value::Text(sent.channel), Value::Integer(sent.process_id), Value::Text(sent.payload)])
+                    .map(|sent| {
+                        vec![
+                            Value::Text(sent.channel),
+                            Value::Integer(sent.process_id),
+                            Value::Text(sent.payload),
+                        ]
+                    })
                     .collect::<Vec<_>>(),
             ))
         }),
@@ -645,7 +836,11 @@ pub(crate) fn load(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> O
                             Value::Text(connection.target.user),
                             Value::Boolean(connection.is_usable),
                             Value::Boolean(connection.in_transaction),
-                            if checks { Value::Boolean(!connection.is_usable) } else { Value::Null },
+                            if checks {
+                                Value::Boolean(!connection.is_usable)
+                            } else {
+                                Value::Null
+                            },
                             connection.backend_pid.map_or(Value::Null, Value::Integer),
                         ]
                     })

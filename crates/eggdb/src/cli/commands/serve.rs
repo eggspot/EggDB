@@ -117,13 +117,15 @@ impl Session<'_> {
         if let Some(url) = &options.restore_from
             && std::fs::symlink_metadata(&self.request.file).is_err()
         {
-            let (file, _, _) = super::archive::restore_from_bucket_into(url, None, &self.request.file)
-                .map_err(|message| {
-                    Failure::database(
-                        format!("--restore-from {url}: {message}"),
-                        Exit::DatabaseError,
-                    )
-                })?;
+            let (file, _, _) =
+                super::archive::restore_from_bucket_into(url, None, &self.request.file).map_err(
+                    |message| {
+                        Failure::database(
+                            format!("--restore-from {url}: {message}"),
+                            Exit::DatabaseError,
+                        )
+                    },
+                )?;
             self.out
                 .text(&format!("restored {file} from {url} into {}\n", self.file));
         }
@@ -150,20 +152,46 @@ impl Session<'_> {
             Some(address),
             options.mysql_listen,
             options.tds_listen,
-            options.mcp_listen, options.resp_listen, options.es_listen, options.mongo_listen, options.bolt_listen, options.gremlin_listen, options.amqp_listen, options.mqtt_listen, options.sqs_listen, options.s3_listen, options.dynamodb_listen, options.observability_listen, options.trino_listen, options.flight_listen, options.grpc_listen, options.smtp_listen, options.imap_listen, options.jmap_listen, options.dav_listen, options.sparql_listen, options.clickhouse_listen, options.rest_listen, options.cql_listen, options.stomp_listen, options.nats_listen,
+            options.mcp_listen,
+            options.resp_listen,
+            options.es_listen,
+            options.mongo_listen,
+            options.bolt_listen,
+            options.gremlin_listen,
+            options.amqp_listen,
+            options.mqtt_listen,
+            options.sqs_listen,
+            options.s3_listen,
+            options.dynamodb_listen,
+            options.observability_listen,
+            options.trino_listen,
+            options.flight_listen,
+            options.grpc_listen,
+            options.smtp_listen,
+            options.imap_listen,
+            options.jmap_listen,
+            options.dav_listen,
+            options.sparql_listen,
+            options.clickhouse_listen,
+            options.rest_listen,
+            options.cql_listen,
+            options.stomp_listen,
+            options.nats_listen,
         ]
-            .into_iter()
-            .flatten()
-            .map(|listen| listen.ip())
-            .collect();
+        .into_iter()
+        .flatten()
+        .map(|listen| listen.ip())
+        .collect();
         let tls = tls_setup(&options, &listen_hosts)?;
         let with_tls = tls.is_some();
         missing_socket_directory(&options).map_or(Ok(()), |message| Err(usage(message)))?;
         let listener = match eggdb_platform::socket_activation::inherited_tcp_listener() {
             Some(inherited) => {
-                let local = inherited
-                    .local_addr()
-                    .map_err(|error| usage(format!("the socket the service manager passed is not usable: {error}")))?;
+                let local = inherited.local_addr().map_err(|error| {
+                    usage(format!(
+                        "the socket the service manager passed is not usable: {error}"
+                    ))
+                })?;
                 if !local.ip().is_loopback() && !with_tls {
                     return Err(usage(format!(
                         "the service manager passed a socket on {local}; clients outside this machine connect over TLS, so give --tls-certificate and --tls-key, or --tls-self-signed"
@@ -222,12 +250,9 @@ impl Session<'_> {
             }
         };
         let resp_listener = match options.resp_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--resp-listen",
-                "RESP",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--resp-listen", "RESP", tls.as_ref())?)
+            }
             None => None,
         };
         let memcached_listener = match options.memcached_listen {
@@ -254,7 +279,10 @@ impl Session<'_> {
                     )));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for Kafka Connect on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for Kafka Connect on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
@@ -267,7 +295,10 @@ impl Session<'_> {
                     )));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for etcd clients on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for etcd clients on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
@@ -289,12 +320,9 @@ impl Session<'_> {
             None => None,
         };
         let es_listener = match options.es_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--es-listen",
-                "the REST API",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--es-listen", "the REST API", tls.as_ref())?)
+            }
             None => None,
         };
         let es_password = eggdb_crypto::sha256(password.as_bytes());
@@ -308,12 +336,9 @@ impl Session<'_> {
             None => None,
         };
         let bolt_listener = match options.bolt_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--bolt-listen",
-                "Bolt",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--bolt-listen", "Bolt", tls.as_ref())?)
+            }
             None => None,
         };
         let gremlin_listener = match options.gremlin_listen {
@@ -336,7 +361,10 @@ impl Session<'_> {
                     return Err(usage("--replication-listen replicates one database file, not a directory of databases".to_owned()));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for replicas on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for replicas on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
@@ -352,7 +380,10 @@ impl Session<'_> {
                     return Err(usage("--moves-listen moves databases of a data directory; serve a directory (eggdb serve <directory>)".to_owned()));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for database moves on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for database moves on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
@@ -360,16 +391,22 @@ impl Session<'_> {
         let cluster = match &options.cluster {
             Some(text) => {
                 let members = super::serve_cluster::parse_members(text).map_err(usage)?;
-                let node = options
-                    .cluster_node
-                    .ok_or_else(|| usage("--cluster needs --cluster-node <id>, this server's id in it".to_owned()))?;
-                if options.replication_listen.is_some() || options.replica_of.is_some() || options.standby_of.is_some() {
+                let node = options.cluster_node.ok_or_else(|| {
+                    usage("--cluster needs --cluster-node <id>, this server's id in it".to_owned())
+                })?;
+                if options.replication_listen.is_some()
+                    || options.replica_of.is_some()
+                    || options.standby_of.is_some()
+                {
                     return Err(usage(
                         "--cluster replicates through its own consensus; it goes without --replication-listen, --replica-of and --standby-of".to_owned(),
                     ));
                 }
                 if !self.request.file.is_file() && self.request.file.exists() {
-                    return Err(usage("--cluster replicates one database file, not a directory of databases".to_owned()));
+                    return Err(usage(
+                        "--cluster replicates one database file, not a directory of databases"
+                            .to_owned(),
+                    ));
                 }
                 let settings = super::serve_cluster::ClusterSettings {
                     node,
@@ -378,7 +415,11 @@ impl Session<'_> {
                 };
                 let address = settings
                     .own_address()
-                    .ok_or_else(|| usage(format!("--cluster-node {node} is not one of the ids in --cluster")))?
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "--cluster-node {node} is not one of the ids in --cluster"
+                        ))
+                    })?
                     .to_owned();
                 if !super::serve_cluster::is_loopback(&address) && tls.is_none() {
                     return Err(usage(format!(
@@ -386,13 +427,22 @@ impl Session<'_> {
                     )));
                 }
                 let listener = std::net::TcpListener::bind(&address).map_err(|error| {
-                    Failure::database(format!("cannot listen for the cluster's peers on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for the cluster's peers on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?;
                 Some((settings, listener))
             }
             None => {
-                if options.cluster_node.is_some() || options.cluster_seed || (options.cluster_ca.is_some() && options.quorum.is_none()) {
-                    return Err(usage("--cluster-node, --cluster-seed and --cluster-ca go with --cluster".to_owned()));
+                if options.cluster_node.is_some()
+                    || options.cluster_seed
+                    || (options.cluster_ca.is_some() && options.quorum.is_none())
+                {
+                    return Err(usage(
+                        "--cluster-node, --cluster-seed and --cluster-ca go with --cluster"
+                            .to_owned(),
+                    ));
                 }
                 None
             }
@@ -401,17 +451,31 @@ impl Session<'_> {
             (Some(text), Some(node)) => {
                 let peers = super::serve_multi_primary::parse_peers(text).map_err(usage)?;
                 if peers.contains_key(node) {
-                    return Err(usage(format!("--multi-primary lists the other servers; {node} is this one")));
+                    return Err(usage(format!(
+                        "--multi-primary lists the other servers; {node} is this one"
+                    )));
                 }
-                if options.cluster.is_some() || options.replica_of.is_some() || options.standby_of.is_some() {
+                if options.cluster.is_some()
+                    || options.replica_of.is_some()
+                    || options.standby_of.is_some()
+                {
                     return Err(usage("--multi-primary takes writes on every server; it goes without --cluster, --replica-of and --standby-of".to_owned()));
                 }
                 Some((node.clone(), peers))
             }
             (None, None) => None,
-            _ => return Err(usage("--multi-primary and --multi-primary-node go together".to_owned())),
+            _ => {
+                return Err(usage(
+                    "--multi-primary and --multi-primary-node go together".to_owned(),
+                ));
+            }
         };
-        if options.edge_of.is_some() && (options.page_store.is_some() || options.restore_from.is_some() || options.cluster.is_some() || options.replica_of.is_some()) {
+        if options.edge_of.is_some()
+            && (options.page_store.is_some()
+                || options.restore_from.is_some()
+                || options.cluster.is_some()
+                || options.replica_of.is_some())
+        {
             return Err(usage(
                 "--edge-of serves the archived copies of a bucket read-only; it goes without --page-store, --restore-from, --cluster and --replica-of".to_owned(),
             ));
@@ -419,26 +483,35 @@ impl Session<'_> {
         if options.edge_cache.is_some() && options.edge_of.is_none() {
             return Err(usage("--edge-cache goes with --edge-of".to_owned()));
         }
-        if options.idle_exit_seconds.is_some() && options.restore_from.is_none() && options.page_store.is_none() {
+        if options.idle_exit_seconds.is_some()
+            && options.restore_from.is_none()
+            && options.page_store.is_none()
+        {
             return Err(usage(
                 "--idle-exit stops a server whose state lives elsewhere: give --restore-from s3://..., which it archives into before stopping, or --page-store s3://...".to_owned(),
             ));
         }
-        if options.page_store.is_some() && (options.restore_from.is_some() || options.cluster.is_some() || options.replica_of.is_some()) {
+        if options.page_store.is_some()
+            && (options.restore_from.is_some()
+                || options.cluster.is_some()
+                || options.replica_of.is_some())
+        {
             return Err(usage(
                 "--page-store keeps the database in object storage itself; it goes without --restore-from, --cluster and --replica-of".to_owned(),
             ));
         }
         let quorum = match &options.quorum {
             Some(text) => {
-                let members = super::serve_cluster::parse_members(text).map_err(|message| usage(message.replace("--cluster", "--quorum")))?;
-                let node = options
-                    .quorum_node
-                    .ok_or_else(|| usage("--quorum needs --quorum-node <id>, this server's id in it".to_owned()))?;
-                let address = members
-                    .get(&node)
-                    .cloned()
-                    .ok_or_else(|| usage(format!("--quorum-node {node} is not one of the ids in --quorum")))?;
+                let members = super::serve_cluster::parse_members(text)
+                    .map_err(|message| usage(message.replace("--cluster", "--quorum")))?;
+                let node = options.quorum_node.ok_or_else(|| {
+                    usage("--quorum needs --quorum-node <id>, this server's id in it".to_owned())
+                })?;
+                let address = members.get(&node).cloned().ok_or_else(|| {
+                    usage(format!(
+                        "--quorum-node {node} is not one of the ids in --quorum"
+                    ))
+                })?;
                 if !super::serve_cluster::is_loopback(&address) && tls.is_none() {
                     return Err(usage(format!(
                         "--quorum: node {node} listens on {address}, and nodes and clients outside this machine connect over TLS; give --tls-certificate and --tls-key, or --tls-self-signed"
@@ -446,23 +519,40 @@ impl Session<'_> {
                 }
                 let settings = super::serve_quorum::QuorumSettings {
                     node,
-                    replicas: options.quorum_replicas.unwrap_or_else(|| super::serve_quorum::default_replicas(members.len())),
+                    replicas: options
+                        .quorum_replicas
+                        .unwrap_or_else(|| super::serve_quorum::default_replicas(members.len())),
                     members,
-                    resolution: super::serve_quorum::resolution_named(options.quorum_resolution.as_deref()),
+                    resolution: super::serve_quorum::resolution_named(
+                        options.quorum_resolution.as_deref(),
+                    ),
                     ca_file: options.cluster_ca.clone(),
                 };
-                settings
-                    .config()
-                    .validate()
-                    .map_err(|_| usage("--quorum-replicas n,r,w needs 1 <= r, w <= n <= the nodes in --quorum".to_owned()))?;
+                settings.config().validate().map_err(|_| {
+                    usage(
+                        "--quorum-replicas n,r,w needs 1 <= r, w <= n <= the nodes in --quorum"
+                            .to_owned(),
+                    )
+                })?;
                 let listener = std::net::TcpListener::bind(&address).map_err(|error| {
-                    Failure::database(format!("cannot listen for the quorum's nodes and clients on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!(
+                            "cannot listen for the quorum's nodes and clients on {address}: {error}"
+                        ),
+                        Exit::DatabaseError,
+                    )
                 })?;
                 Some((settings, listener))
             }
             None => {
-                if options.quorum_node.is_some() || options.quorum_replicas.is_some() || options.quorum_resolution.is_some() {
-                    return Err(usage("--quorum-node, --quorum-replicas and --quorum-resolution go with --quorum".to_owned()));
+                if options.quorum_node.is_some()
+                    || options.quorum_replicas.is_some()
+                    || options.quorum_resolution.is_some()
+                {
+                    return Err(usage(
+                        "--quorum-node, --quorum-replicas and --quorum-resolution go with --quorum"
+                            .to_owned(),
+                    ));
                 }
                 None
             }
@@ -493,40 +583,28 @@ impl Session<'_> {
             credentials: Some((user.clone(), eggdb_crypto::sha256(password.as_bytes()))),
         };
         let amqp_listener = match options.amqp_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--amqp-listen",
-                "AMQP clients",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--amqp-listen", "AMQP clients", tls.as_ref())?)
+            }
             None => None,
         };
         let mqtt_listener = match options.mqtt_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--mqtt-listen",
-                "MQTT clients",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--mqtt-listen", "MQTT clients", tls.as_ref())?)
+            }
             None => None,
         };
         let sqs_listener = match options.sqs_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--sqs-listen",
-                "SQS clients",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--sqs-listen", "SQS clients", tls.as_ref())?)
+            }
             None => None,
         };
         let sqs_secret = sqs_listener.as_ref().map(|_| password.clone());
         let s3_listener = match options.s3_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--s3-listen",
-                "S3 clients",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--s3-listen", "S3 clients", tls.as_ref())?)
+            }
             None => None,
         };
         let s3_secret = s3_listener.as_ref().map(|_| password.clone());
@@ -548,7 +626,10 @@ impl Session<'_> {
                     )));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for the tenant API on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for the tenant API on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
@@ -561,13 +642,20 @@ impl Session<'_> {
                     )));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for the fleet's servers on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for the fleet's servers on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
         };
-        if options.fleet_report.is_none() && (options.fleet_cluster.is_some() || options.fleet_class.is_some()) {
-            return Err(usage("--fleet-cluster and --fleet-class go with --fleet-report".to_owned()));
+        if options.fleet_report.is_none()
+            && (options.fleet_cluster.is_some() || options.fleet_class.is_some())
+        {
+            return Err(usage(
+                "--fleet-cluster and --fleet-class go with --fleet-report".to_owned(),
+            ));
         }
         let couch_listener = match options.couch_listen {
             Some(address) => {
@@ -577,7 +665,10 @@ impl Session<'_> {
                     )));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for CouchDB clients on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for CouchDB clients on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
@@ -590,7 +681,10 @@ impl Session<'_> {
                     )));
                 }
                 Some(std::net::TcpListener::bind(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for syncing devices on {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for syncing devices on {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?)
             }
             None => None,
@@ -624,12 +718,9 @@ impl Session<'_> {
             None => None,
         };
         let grpc_listener = match options.grpc_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--grpc-listen",
-                "the gRPC API",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--grpc-listen", "the gRPC API", tls.as_ref())?)
+            }
             None => None,
         };
         let smtp_listener = match options.smtp_listen {
@@ -639,12 +730,7 @@ impl Session<'_> {
                         "--smtp-listen {address}: a read-only server cannot store the mail it receives"
                     )));
                 }
-                Some(tls_relays.listener(
-                    address,
-                    "--smtp-listen",
-                    "SMTP",
-                    tls.as_ref(),
-                )?)
+                Some(tls_relays.listener(address, "--smtp-listen", "SMTP", tls.as_ref())?)
             }
             None => None,
         };
@@ -655,12 +741,7 @@ impl Session<'_> {
                         "--imap-listen {address}: IMAP changes flags and mailboxes, which a read-only server cannot"
                     )));
                 }
-                Some(tls_relays.listener(
-                    address,
-                    "--imap-listen",
-                    "IMAP",
-                    tls.as_ref(),
-                )?)
+                Some(tls_relays.listener(address, "--imap-listen", "IMAP", tls.as_ref())?)
             }
             None => None,
         };
@@ -671,31 +752,20 @@ impl Session<'_> {
                         "--jmap-listen {address}: JMAP changes mailboxes and keywords, which a read-only server cannot"
                     )));
                 }
-                Some(tls_relays.listener(
-                    address,
-                    "--jmap-listen",
-                    "JMAP",
-                    tls.as_ref(),
-                )?)
+                Some(tls_relays.listener(address, "--jmap-listen", "JMAP", tls.as_ref())?)
             }
             None => None,
         };
         let dav_listener = match options.dav_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--dav-listen",
-                "WebDAV",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--dav-listen", "WebDAV", tls.as_ref())?)
+            }
             None => None,
         };
         let sparql_listener = match options.sparql_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--sparql-listen",
-                "SPARQL",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--sparql-listen", "SPARQL", tls.as_ref())?)
+            }
             None => None,
         };
         let clickhouse_listener = match options.clickhouse_listen {
@@ -721,7 +791,10 @@ impl Session<'_> {
                     )));
                 }
                 let socket = OsNetwork::new().bind_datagram(address).map_err(|error| {
-                    Failure::database(format!("cannot listen for HTTP/3 on UDP {address}: {error}"), Exit::DatabaseError)
+                    Failure::database(
+                        format!("cannot listen for HTTP/3 on UDP {address}: {error}"),
+                        Exit::DatabaseError,
+                    )
                 })?;
                 let mut config = (*tls.relayed).clone();
                 config.application_protocols = vec![eggdb_quic::http3::ALPN.to_vec()];
@@ -729,21 +802,15 @@ impl Session<'_> {
             }
         };
         let rest_listener = match options.rest_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--rest-listen",
-                "the REST API",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--rest-listen", "the REST API", tls.as_ref())?)
+            }
             None => None,
         };
         let cql_listener = match options.cql_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--cql-listen",
-                "CQL clients",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--cql-listen", "CQL clients", tls.as_ref())?)
+            }
             None => None,
         };
         let mut cql_config = eggdb_cql::ServerConfig {
@@ -769,12 +836,9 @@ impl Session<'_> {
             memory_budget: Arc::clone(&memory_budget),
         };
         let nats_listener = match options.nats_listen {
-            Some(address) => Some(tls_relays.listener(
-                address,
-                "--nats-listen",
-                "NATS clients",
-                tls.as_ref(),
-            )?),
+            Some(address) => {
+                Some(tls_relays.listener(address, "--nats-listen", "NATS clients", tls.as_ref())?)
+            }
             None => None,
         };
         let syslog_sockets = match options.syslog_listen {
@@ -927,7 +991,11 @@ impl Session<'_> {
         {
             let primary = super::serve_replication::PrimaryAddress {
                 address: address.clone(),
-                tls: super::serve_replication::client_tls(address, options.replica_of_ca.as_deref()).map_err(usage)?,
+                tls: super::serve_replication::client_tls(
+                    address,
+                    options.replica_of_ca.as_deref(),
+                )
+                .map_err(usage)?,
             };
             let credentials = super::serve_replication::ReplicationCredentials {
                 user: user.clone(),
@@ -939,8 +1007,12 @@ impl Session<'_> {
         if let Some((settings, _)) = &cluster
             && options.cluster_seed
         {
-            super::serve_cluster::seed_from_cluster(settings, &self.request.file, &replication_credentials)
-                .map_err(|message| Failure::database(message, Exit::DatabaseError))?;
+            super::serve_cluster::seed_from_cluster(
+                settings,
+                &self.request.file,
+                &replication_credentials,
+            )
+            .map_err(|message| Failure::database(message, Exit::DatabaseError))?;
         }
         drop(password);
         let read_only = self.request.read_only || options.edge_of.is_some();
@@ -960,7 +1032,9 @@ impl Session<'_> {
             }
             let placement = super::serve_numa::NumaPlacement::of_this_machine();
             if placement.is_none() {
-                eprintln!("eggdb serve: --numa: this process can use fewer than two NUMA nodes here, so databases are not placed");
+                eprintln!(
+                    "eggdb serve: --numa: this process can use fewer than two NUMA nodes here, so databases are not placed"
+                );
             }
             placement
         } else {
@@ -1089,7 +1163,9 @@ impl Session<'_> {
         self.out.finish()?;
         let _ = stop_signals::watch();
         let follow_options = match options.page_store_disk {
-            Some(bytes) => self.database_options(Access::ReadOnly, None).page_store_disk_bytes(bytes),
+            Some(bytes) => self
+                .database_options(Access::ReadOnly, None)
+                .page_store_disk_bytes(bytes),
             None => self.database_options(Access::ReadOnly, None),
         };
         let store = DatabaseStore(&db);
@@ -1098,14 +1174,24 @@ impl Session<'_> {
                 if !self.request.file.is_dir() {
                     return Err(usage("--tenant-databases keeps a database per tenant in a served directory; serve a directory (eggdb serve <directory>)".to_owned()));
                 }
-                let refused = super::serve_tenants::refused_tenants(&store)
-                    .map_err(|message| Failure::database(format!("cannot read the tenant registry: {message}"), Exit::DatabaseError))?;
-                Some(super::serve_databases::TenantFiles::new(&self.request.file, max_open, refused))
+                let refused = super::serve_tenants::refused_tenants(&store).map_err(|message| {
+                    Failure::database(
+                        format!("cannot read the tenant registry: {message}"),
+                        Exit::DatabaseError,
+                    )
+                })?;
+                Some(super::serve_databases::TenantFiles::new(
+                    &self.request.file,
+                    max_open,
+                    refused,
+                ))
             }
             None => None,
         };
         if options.tenant_api_listen.is_some() && tenant_files.is_none() {
-            return Err(usage("--tenant-api-listen goes with --tenant-databases".to_owned()));
+            return Err(usage(
+                "--tenant-api-listen goes with --tenant-databases".to_owned(),
+            ));
         }
         let served_databases = ServedDirectory::new(ServedDirectorySetup {
             default_name: &config.database,
@@ -1124,6 +1210,7 @@ impl Session<'_> {
         self.fire_instance_triggers(&store, InstanceEvent::Startup);
         let (events, received) = std::sync::mpsc::channel::<String>();
         let mysql_events = events.clone();
+        let subscription_events = events.clone();
         let tds_events = events.clone();
         let endpoint_events = events.clone();
         let syslog_events = events.clone();
@@ -1251,7 +1338,8 @@ impl Session<'_> {
             &config.database,
         );
         let mcp_opener = super::serve_mcp::SharedOpener { db: &db };
-        let mcp_oauth = super::serve_mcp::oauth_from_environment().map_err(|message| Failure::usage(message, Some(CommandName::Serve)))?;
+        let mcp_oauth = super::serve_mcp::oauth_from_environment()
+            .map_err(|message| Failure::usage(message, Some(CommandName::Serve)))?;
         let mcp_endpoint = match mcp_listener.as_ref() {
             None => None,
             Some((_, tokens)) => {
@@ -1290,8 +1378,12 @@ impl Session<'_> {
         };
         let es_readers = match &options.es_users {
             Some(path) => {
-                let text = std::fs::read_to_string(path)
-                    .map_err(|error| usage(format!("cannot read --es-users {}: {error}", path.display())))?;
+                let text = std::fs::read_to_string(path).map_err(|error| {
+                    usage(format!(
+                        "cannot read --es-users {}: {error}",
+                        path.display()
+                    ))
+                })?;
                 eggdb_esrest::parse_search_users(&text)
                     .map_err(|reason| usage(format!("--es-users {}: {reason}", path.display())))?
             }
@@ -1300,38 +1392,61 @@ impl Session<'_> {
         let es_logins = super::serve_resp::RoleLogins { db: &db };
         let es_api = eggdb_esrest::Api::new(&es_database, &config.user, es_password)
             .with_memory_budget(Arc::clone(&memory_budget))
-            .with_search_users(es_readers, options.es_permission_field.as_deref().unwrap_or("readers"))
+            .with_search_users(
+                es_readers,
+                options.es_permission_field.as_deref().unwrap_or("readers"),
+            )
             .with_role_logins(&es_logins);
         let replication_mode = match options.synchronous_replicas {
             Some(acknowledgements) => eggdb::ReplicationMode::Synchronous { acknowledgements },
             None => eggdb::ReplicationMode::Asynchronous,
         };
         let replication_tls = tls.as_ref().map(|setup| Arc::clone(&setup.postgresql));
-        let peer_address = |address: &String| -> Result<super::serve_replication::PrimaryAddress, Failure> {
-            Ok(super::serve_replication::PrimaryAddress {
-                address: address.clone(),
-                tls: super::serve_replication::client_tls(address, options.replica_of_ca.as_deref()).map_err(usage)?,
-            })
-        };
+        let peer_address =
+            |address: &String| -> Result<super::serve_replication::PrimaryAddress, Failure> {
+                Ok(super::serve_replication::PrimaryAddress {
+                    address: address.clone(),
+                    tls: super::serve_replication::client_tls(
+                        address,
+                        options.replica_of_ca.as_deref(),
+                    )
+                    .map_err(usage)?,
+                })
+            };
         if let Some((settings, _)) = &cluster {
-            db.fence(format!("this server is joining its cluster as node {}; retry the write shortly", settings.node));
+            db.fence(format!(
+                "this server is joining its cluster as node {}; retry the write shortly",
+                settings.node
+            ));
         }
         let replicates = replication_listener.is_some() || options.replica_of.is_some();
         let following = options.replica_of.as_ref().map(&peer_address).transpose()?;
         if let Some(primary) = &following {
-            db.fence(format!("this server is a replica of {}; send writes to the primary", primary.address));
+            db.fence(format!(
+                "this server is a replica of {}; send writes to the primary",
+                primary.address
+            ));
         }
         let starting_primary = match (&replication_listener, &following) {
             (Some(_), None) => Some(db.start_primary(replication_mode).map_err(|error| {
-                Failure::database(format!("cannot start replicating {}: {error}", self.file), Exit::DatabaseError)
+                Failure::database(
+                    format!("cannot start replicating {}: {error}", self.file),
+                    Exit::DatabaseError,
+                )
             })?),
             _ => None,
         };
-        let peers = options.replication_peers.iter().map(&peer_address).collect::<Result<Vec<_>, Failure>>()?;
-        let advertise = options
-            .replication_advertise
-            .clone()
-            .or_else(|| options.replication_listen.filter(|address| !address.ip().is_unspecified()).map(|address| address.to_string()));
+        let peers = options
+            .replication_peers
+            .iter()
+            .map(&peer_address)
+            .collect::<Result<Vec<_>, Failure>>()?;
+        let advertise = options.replication_advertise.clone().or_else(|| {
+            options
+                .replication_listen
+                .filter(|address| !address.ip().is_unspecified())
+                .map(|address| address.to_string())
+        });
         let replication_node = super::serve_failover::ReplicationNode::new(
             &db,
             replication_credentials.clone(),
@@ -1340,7 +1455,9 @@ impl Session<'_> {
             following,
             peers,
             advertise,
-            options.failover_after_seconds.map(std::time::Duration::from_secs),
+            options
+                .failover_after_seconds
+                .map(std::time::Duration::from_secs),
             super::serve_replication::replica_id_of(&self.request.file),
             options.replica_of_ca.clone(),
         );
@@ -1359,18 +1476,33 @@ impl Session<'_> {
             Some((settings, _)) => settings.node,
             None => u64::from(super::serve_replication::replica_id_of(&self.request.file)),
         };
-        let shard_ca = options.cluster_ca.clone().or_else(|| options.replica_of_ca.clone());
-        if options.cdc_capture_engine && !options.pg_replication && options.cdc_webhook.is_none() && options.cdc_topic.is_none() && options.cdc_queue.is_none() {
+        let shard_ca = options
+            .cluster_ca
+            .clone()
+            .or_else(|| options.replica_of_ca.clone());
+        if options.cdc_capture_engine
+            && !options.pg_replication
+            && options.cdc_webhook.is_none()
+            && options.cdc_topic.is_none()
+            && options.cdc_queue.is_none()
+        {
             return Err(usage("--cdc-capture engine captures every change for a sink: give --cdc-webhook, --cdc-topic or --cdc-queue too".to_owned()));
         }
         if options.cdc_capture_engine || options.pg_replication {
-            db.capture_rows(eggdb_sql::cdc::is_captured_key).map_err(|error| {
-                Failure::database(format!("cannot capture changes in {}: {error}", self.file), Exit::DatabaseError)
-            })?;
+            db.capture_rows(eggdb_sql::cdc::is_captured_key)
+                .map_err(|error| {
+                    Failure::database(
+                        format!("cannot capture changes in {}: {error}", self.file),
+                        Exit::DatabaseError,
+                    )
+                })?;
         }
         if replicates {
             replication_node.publish_role();
-            eggdb_sql::set_replication_hooks(super::serve_failover::freshness_hook, super::serve_failover::token_hook);
+            eggdb_sql::set_replication_hooks(
+                super::serve_failover::freshness_hook,
+                super::serve_failover::token_hook,
+            );
         }
         if let Some(directory) = &options.standby_of {
             if replicates {
@@ -1379,7 +1511,9 @@ impl Session<'_> {
             db.fence(format!("this server is a standby fed by the change archive in {}; send writes to the primary", directory.display()));
         }
         if options.apply_delay_seconds.is_some() && options.standby_of.is_none() {
-            return Err(usage("--apply-delay delays a standby; give --standby-of <archive directory>".to_owned()));
+            return Err(usage(
+                "--apply-delay delays a standby; give --standby-of <archive directory>".to_owned(),
+            ));
         }
         let graph_database = super::serve_resp::DatabaseKeyspace {
             db: &db,
@@ -1398,7 +1532,10 @@ impl Session<'_> {
             password_sha256: server_password_sha256,
             max_connections,
             max_message_bytes: 25 << 20,
-            domain: options.mail_domain.clone().unwrap_or_else(|| "localhost".to_owned()),
+            domain: options
+                .mail_domain
+                .clone()
+                .unwrap_or_else(|| "localhost".to_owned()),
             relay: options.smtp_relay.clone(),
             tls: tls.as_ref().map(|setup| Arc::clone(&setup.postgresql)),
         };
@@ -1407,7 +1544,12 @@ impl Session<'_> {
             db: &db,
             prefix: super::serve_resp::DAV_COLLECTIONS,
         };
-        let dav_endpoint = eggdb_dav::Endpoint::new(&dav_database, &config.user, server_password_sha256, read_only);
+        let dav_endpoint = eggdb_dav::Endpoint::new(
+            &dav_database,
+            &config.user,
+            server_password_sha256,
+            read_only,
+        );
         let sparql_endpoint = eggdb_rdf::Endpoint::new(
             &rdf_database,
             0,
@@ -1549,7 +1691,8 @@ impl Session<'_> {
                     &eggdb_http::Limits::new(
                         eggdb_observability::MAX_REQUEST_BYTES,
                         &memory_budget,
-                    ).with_rate_limit(rate_limiter.as_ref())
+                    )
+                    .with_rate_limit(rate_limiter.as_ref())
                     .decoding_content_encoding_of(eggdb_observability::wants_content_decoded),
                 ),
                 None => Ok(()),
@@ -1559,7 +1702,8 @@ impl Session<'_> {
                     listener,
                     &|request| rest_endpoint.reply(request),
                     &stop_signals::requested,
-                    &eggdb_http::Limits::new(eggdb_api::MAX_REQUEST_BYTES, &memory_budget).with_rate_limit(rate_limiter.as_ref())
+                    &eggdb_http::Limits::new(eggdb_api::MAX_REQUEST_BYTES, &memory_budget)
+                        .with_rate_limit(rate_limiter.as_ref())
                         .decoding_content_encoding(),
                 ),
                 None => Ok(()),
@@ -1585,11 +1729,21 @@ impl Session<'_> {
                 None => Ok(()),
             });
             let smtp_server = scope.spawn(|| match &smtp_listener {
-                Some(listener) => eggdb_mail::serve_smtp(&mail_database, listener, &mail_config, &stop_signals::requested),
+                Some(listener) => eggdb_mail::serve_smtp(
+                    &mail_database,
+                    listener,
+                    &mail_config,
+                    &stop_signals::requested,
+                ),
                 None => Ok(()),
             });
             let imap_server = scope.spawn(|| match &imap_listener {
-                Some(listener) => eggdb_mail::serve_imap(&mail_database, listener, &mail_config, &stop_signals::requested),
+                Some(listener) => eggdb_mail::serve_imap(
+                    &mail_database,
+                    listener,
+                    &mail_config,
+                    &stop_signals::requested,
+                ),
                 None => Ok(()),
             });
             let jmap_push = scope.spawn(|| {
@@ -1599,7 +1753,11 @@ impl Session<'_> {
             });
             let tenant_api = scope.spawn(|| match &tenant_api_listener {
                 Some(listener) => {
-                    let api = super::serve_tenants::TenantApi { registry: &store, served: &served_databases, password: &password };
+                    let api = super::serve_tenants::TenantApi {
+                        registry: &store,
+                        served: &served_databases,
+                        password: &password,
+                    };
                     eggdb_http::serve_with_limits(
                         listener,
                         &|request| api.answer(request),
@@ -1613,12 +1771,19 @@ impl Session<'_> {
             });
             let tenant_keeper = scope.spawn(|| {
                 if served_databases.tenant_files().is_some() && !read_only {
-                    super::serve_tenants::keep_tenants(&store, &served_databases, &stop_signals::requested);
+                    super::serve_tenants::keep_tenants(
+                        &store,
+                        &served_databases,
+                        &stop_signals::requested,
+                    );
                 }
             });
             let fleet_server = scope.spawn(|| match &fleet_listener {
                 Some(listener) => {
-                    let keyspace = eggdb::keyspace::DatabaseKeyspace { db: &db, prefix: eggdb::keyspace::FLEET_COLLECTIONS };
+                    let keyspace = eggdb::keyspace::DatabaseKeyspace {
+                        db: &db,
+                        prefix: eggdb::keyspace::FLEET_COLLECTIONS,
+                    };
                     let endpoint = eggdb_fleet::FleetEndpoint::new(&keyspace, &password);
                     eggdb_http::serve_with_limits(
                         listener,
@@ -1646,11 +1811,19 @@ impl Session<'_> {
             });
             let couch_server = scope.spawn(|| match &couch_listener {
                 Some(listener) => {
-                    let keyspace = eggdb::keyspace::DatabaseKeyspace { db: &db, prefix: eggdb::keyspace::COUCH_COLLECTIONS };
-                    let authenticate = |name: &str, given: &str| {
-                        name == config.user && eggdb_crypto::constant_time_eq(&eggdb_crypto::sha256(given.as_bytes()), &server_password_sha256)
+                    let keyspace = eggdb::keyspace::DatabaseKeyspace {
+                        db: &db,
+                        prefix: eggdb::keyspace::COUCH_COLLECTIONS,
                     };
-                    let endpoint = eggdb_couch::CouchEndpoint::new(&keyspace, &authenticate, &config.database);
+                    let authenticate = |name: &str, given: &str| {
+                        name == config.user
+                            && eggdb_crypto::constant_time_eq(
+                                &eggdb_crypto::sha256(given.as_bytes()),
+                                &server_password_sha256,
+                            )
+                    };
+                    let endpoint =
+                        eggdb_couch::CouchEndpoint::new(&keyspace, &authenticate, &config.database);
                     eggdb_http::serve_with_limits(
                         listener,
                         &|request| endpoint.answer(request),
@@ -1664,9 +1837,16 @@ impl Session<'_> {
             });
             let sync_server = scope.spawn(|| match &sync_listener {
                 Some(listener) => {
-                    let keyspace = eggdb::keyspace::DatabaseKeyspace { db: &db, prefix: eggdb::keyspace::SYNC_COLLECTIONS };
+                    let keyspace = eggdb::keyspace::DatabaseKeyspace {
+                        db: &db,
+                        prefix: eggdb::keyspace::SYNC_COLLECTIONS,
+                    };
                     let authenticate = |token: &str| super::serve_jobs::app_user_of(&store, token);
-                    let endpoint = eggdb_sync::http::SyncEndpoint { keyspace: &keyspace, server_id: 0, authenticate: &authenticate };
+                    let endpoint = eggdb_sync::http::SyncEndpoint {
+                        keyspace: &keyspace,
+                        server_id: 0,
+                        authenticate: &authenticate,
+                    };
                     eggdb_http::serve_with_limits(
                         listener,
                         &|request| endpoint.answer(request),
@@ -1774,15 +1954,21 @@ impl Session<'_> {
                 None => Ok(()),
             });
             let flight_server = scope.spawn(|| match &flight_listener {
-                Some(listener) => {
-                    eggdb_flight::serve(&flight_endpoint, listener, max_connections, &stop_signals::requested)
-                }
+                Some(listener) => eggdb_flight::serve(
+                    &flight_endpoint,
+                    listener,
+                    max_connections,
+                    &stop_signals::requested,
+                ),
                 None => Ok(()),
             });
             let grpc_server = scope.spawn(|| match &grpc_listener {
-                Some(listener) => {
-                    eggdb_api::serve_grpc(&rest_endpoint, listener, max_connections, &stop_signals::requested)
-                }
+                Some(listener) => eggdb_api::serve_grpc(
+                    &rest_endpoint,
+                    listener,
+                    max_connections,
+                    &stop_signals::requested,
+                ),
                 None => Ok(()),
             });
             let cql_server = scope.spawn(|| match &cql_listener {
@@ -1795,8 +1981,23 @@ impl Session<'_> {
                 .spawn(|| super::serve_jobs::run_scheduled_jobs(&store, &stop_signals::requested));
             let report_delivery = scope
                 .spawn(|| super::serve_jobs::deliver_reports(&store, &stop_signals::requested));
-            let mail_delivery = scope
-                .spawn(|| super::serve_jobs::deliver_database_mail(&store, &stop_signals::requested));
+            let mail_delivery = scope.spawn(|| {
+                super::serve_jobs::deliver_database_mail(&store, &stop_signals::requested)
+            });
+            scope.spawn(|| {
+                if read_only {
+                    return;
+                }
+                let log = move |line: &str| {
+                    let _ = subscription_events.send(stamped(line));
+                };
+                eggdb_pgwire::subscriber::apply_subscriptions(
+                    &served_databases,
+                    &super::foreign::connect_to_publisher,
+                    &stop_signals::requested,
+                    &log,
+                );
+            });
             let cdc_delivery = scope.spawn(|| {
                 if let Some(url) = &options.cdc_webhook {
                     super::serve_jobs::deliver_changes(
@@ -1839,7 +2040,8 @@ impl Session<'_> {
                         })
                     },
                     &stop_signals::requested,
-                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget).with_rate_limit(rate_limiter.as_ref()),
+                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget)
+                        .with_rate_limit(rate_limiter.as_ref()),
                 ),
                 None => Ok(()),
             });
@@ -1848,7 +2050,8 @@ impl Session<'_> {
                     listener,
                     &|request| endpoint.answer(request),
                     &stop_signals::requested,
-                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget).with_rate_limit(rate_limiter.as_ref()),
+                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget)
+                        .with_rate_limit(rate_limiter.as_ref()),
                 ),
                 _ => Ok(()),
             });
@@ -1865,7 +2068,12 @@ impl Session<'_> {
                 None => Ok(()),
             });
             let connect_server = scope.spawn(|| match &connect_listener {
-                Some(listener) => eggdb_connect::serve(listener, &connect_database, &kafka_database, &stop_signals::requested),
+                Some(listener) => eggdb_connect::serve(
+                    listener,
+                    &connect_database,
+                    &kafka_database,
+                    &stop_signals::requested,
+                ),
                 None => Ok(()),
             });
             let etcd_server = scope.spawn(|| match &etcd_listener {
@@ -1874,7 +2082,10 @@ impl Session<'_> {
                     listener,
                     &eggdb_etcd::ServerConfig {
                         max_connections: config.max_connections,
-                        client_url: listener.local_addr().map(|address| format!("http://{address}")).unwrap_or_default(),
+                        client_url: listener
+                            .local_addr()
+                            .map(|address| format!("http://{address}"))
+                            .unwrap_or_default(),
                         ..eggdb_etcd::ServerConfig::default()
                     },
                     &stop_signals::requested,
@@ -1898,7 +2109,8 @@ impl Session<'_> {
                     listener,
                     &|request| es_api.reply(request),
                     &stop_signals::requested,
-                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget).with_rate_limit(rate_limiter.as_ref())
+                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget)
+                        .with_rate_limit(rate_limiter.as_ref())
                         .answering_over_budget_with(eggdb_esrest::over_memory_budget)
                         .decoding_content_encoding(),
                 ),
@@ -1994,9 +2206,12 @@ impl Session<'_> {
                 modbus_poller.serve(&stop_signals::requested, &log);
             });
             let nats_server = scope.spawn(|| match &nats_listener {
-                Some(listener) => {
-                    eggdb_nats::serve_with_jetstream(&nats_database, listener, &nats_config, &stop_signals::requested)
-                }
+                Some(listener) => eggdb_nats::serve_with_jetstream(
+                    &nats_database,
+                    listener,
+                    &nats_config,
+                    &stop_signals::requested,
+                ),
                 None => Ok(()),
             });
             let dynamodb_server = scope.spawn(|| match (&dynamodb_listener, &dynamodb_endpoint) {
@@ -2004,7 +2219,8 @@ impl Session<'_> {
                     listener,
                     &|request| endpoint.answer(request),
                     &stop_signals::requested,
-                    &eggdb_http::Limits::new(16 << 20, &memory_budget).with_rate_limit(rate_limiter.as_ref())
+                    &eggdb_http::Limits::new(16 << 20, &memory_budget)
+                        .with_rate_limit(rate_limiter.as_ref())
                         .answering_over_budget_with(eggdb_dynamodb::over_memory_budget),
                 ),
                 _ => Ok(()),
@@ -2014,7 +2230,8 @@ impl Session<'_> {
                     listener,
                     &|request| endpoint.reply(request),
                     &stop_signals::requested,
-                    &eggdb_http::Limits::new(eggdb_s3::MAX_REQUEST_BYTES, &memory_budget).with_rate_limit(rate_limiter.as_ref())
+                    &eggdb_http::Limits::new(eggdb_s3::MAX_REQUEST_BYTES, &memory_budget)
+                        .with_rate_limit(rate_limiter.as_ref())
                         .answering_over_budget_with(eggdb_s3::over_memory_budget)
                         .with_body_streamer(endpoint),
                 ),
@@ -2025,7 +2242,8 @@ impl Session<'_> {
                     listener,
                     &|request| endpoint.answer(request),
                     &stop_signals::requested,
-                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget).with_rate_limit(rate_limiter.as_ref()),
+                    &eggdb_http::Limits::new(eggdb_http::MAX_BODY_BYTES, &memory_budget)
+                        .with_rate_limit(rate_limiter.as_ref()),
                 ),
                 _ => Ok(()),
             });
@@ -2069,7 +2287,10 @@ impl Session<'_> {
                 if !replicates {
                     return Ok(());
                 }
-                let outcome = super::serve_replication::follow_primary(&replication_node, &stop_signals::requested);
+                let outcome = super::serve_replication::follow_primary(
+                    &replication_node,
+                    &stop_signals::requested,
+                );
                 if let Err(message) = &outcome {
                     eprintln!("eggdb serve: the replica stopped following its primary: {message}");
                 }
@@ -2127,23 +2348,53 @@ impl Session<'_> {
             let idle_stopper = scope.spawn(|| {
                 if let Some(seconds) = options.idle_exit_seconds {
                     let archive_to = options.restore_from.as_deref().filter(|_| !read_only);
-                    exit_when_idle(&db, std::time::Duration::from_secs(seconds), archive_to, &self.request.file);
+                    exit_when_idle(
+                        &db,
+                        std::time::Duration::from_secs(seconds),
+                        archive_to,
+                        &self.request.file,
+                    );
                 }
             });
-            let placement_keeper = scope.spawn(|| super::serve_jobs::keep_placement(&store, options.region.as_deref().filter(|_| !read_only), &stop_signals::requested));
+            let placement_keeper = scope.spawn(|| {
+                super::serve_jobs::keep_placement(
+                    &store,
+                    options.region.as_deref().filter(|_| !read_only),
+                    &stop_signals::requested,
+                )
+            });
             let edge_follower = scope.spawn(|| {
                 if let Some(url) = &options.edge_of {
-                    super::archive::follow_edge(&db, url, options.region.as_deref(), db.path(), options.edge_cache, &follow_options, &stop_signals::requested);
+                    super::archive::follow_edge(
+                        &db,
+                        url,
+                        options.region.as_deref(),
+                        db.path(),
+                        options.edge_cache,
+                        &follow_options,
+                        &stop_signals::requested,
+                    );
                 }
             });
             let page_store_follower = scope.spawn(|| {
                 if let Some(url) = options.page_store.as_deref().filter(|_| read_only) {
-                    super::archive::follow_page_store(&db, url, &follow_options, &stop_signals::requested);
+                    super::archive::follow_page_store(
+                        &db,
+                        url,
+                        &follow_options,
+                        &stop_signals::requested,
+                    );
                 }
             });
             let multi_primary_puller = scope.spawn(|| match &multi_primary {
                 Some((node, peers)) => {
-                    let outcome = super::serve_multi_primary::pull_peers(&store, node, peers, &password, &stop_signals::requested);
+                    let outcome = super::serve_multi_primary::pull_peers(
+                        &store,
+                        node,
+                        peers,
+                        &password,
+                        &stop_signals::requested,
+                    );
                     if let Err(message) = &outcome {
                         eprintln!("eggdb serve: multi-primary replication stopped: {message}");
                     }
@@ -2478,7 +2729,9 @@ impl Session<'_> {
             .map(|path| {
                 let name = database_name_of(&path);
                 let options = match numa {
-                    Some(placement) => placement.options_for(&name, self.database_options(access, None)),
+                    Some(placement) => {
+                        placement.options_for(&name, self.database_options(access, None))
+                    }
                     None => self.database_options(access, None),
                 };
                 eggdb::Database::open_with(&path, options)
@@ -2798,7 +3051,13 @@ impl Session<'_> {
 fn bind_syslog(
     address: SocketAddr,
     secured: bool,
-) -> Result<(Option<eggdb_platform::OsDatagramSocket>, std::net::TcpListener), Failure> {
+) -> Result<
+    (
+        Option<eggdb_platform::OsDatagramSocket>,
+        std::net::TcpListener,
+    ),
+    Failure,
+> {
     if !address.ip().is_loopback() && !secured {
         return Err(Failure::usage(
             format!(
@@ -2822,8 +3081,8 @@ fn bind_syslog(
         )
     };
     if !address.ip().is_loopback() {
-        let listener =
-            std::net::TcpListener::bind(address).map_err(|error| cannot_listen(error.to_string()))?;
+        let listener = std::net::TcpListener::bind(address)
+            .map_err(|error| cannot_listen(error.to_string()))?;
         return Ok((None, listener));
     }
     let datagrams = OsNetwork::new()
@@ -2972,7 +3231,8 @@ const AUDIT_KEEP_DAYS_VARIABLE: &str = "EGGDB_AUDIT_KEEP_DAYS";
 const AUDIT_SIGNING_KEY_VARIABLE: &str = "EGGDB_AUDIT_SIGNING_KEY";
 
 fn audit_signing_key() -> Result<Option<[u8; eggdb_crypto::ED25519_SEED_BYTES]>, String> {
-    let Some(path) = std::env::var_os(AUDIT_SIGNING_KEY_VARIABLE).filter(|path| !path.is_empty()) else {
+    let Some(path) = std::env::var_os(AUDIT_SIGNING_KEY_VARIABLE).filter(|path| !path.is_empty())
+    else {
         return Ok(None);
     };
     let shown = std::path::Path::new(&path).display().to_string();
@@ -2989,7 +3249,11 @@ fn audit_signing_key() -> Result<Option<[u8; eggdb_crypto::ED25519_SEED_BYTES]>,
         *slot = std::str::from_utf8(pair)
             .ok()
             .and_then(|pair| u8::from_str_radix(pair, 16).ok())
-            .ok_or_else(|| format!("{AUDIT_SIGNING_KEY_VARIABLE} {shown} holds a digit that is not hexadecimal"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{AUDIT_SIGNING_KEY_VARIABLE} {shown} holds a digit that is not hexadecimal"
+                )
+            })?;
     }
     Ok(Some(seed))
 }
@@ -2997,7 +3261,8 @@ const DEFAULT_AUDIT_ROTATE_BYTES: u64 = 512 << 20;
 static AUDIT_RECORDS_WRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn audit_server_events_from_environment(database: &std::path::Path) -> Result<(), String> {
-    let wanted = std::env::var(AUDIT_VARIABLE).is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "on"));
+    let wanted = std::env::var(AUDIT_VARIABLE)
+        .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "on"));
     if !wanted {
         return Ok(());
     }
@@ -3007,17 +3272,28 @@ fn audit_server_events_from_environment(database: &std::path::Path) -> Result<()
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        eprintln!("eggdb serve: audit chain signed every {AUDIT_DIGEST_EVERY} records by key {public}");
+        eprintln!(
+            "eggdb serve: audit chain signed every {AUDIT_DIGEST_EVERY} records by key {public}"
+        );
     }
     if let Ok(tables) = std::env::var(AUDIT_TABLES_VARIABLE) {
-        eggdb_sql::audit_events::set_audited_tables(tables.split(',').map(|name| name.trim().to_owned()).collect());
+        eggdb_sql::audit_events::set_audited_tables(
+            tables
+                .split(',')
+                .map(|name| name.trim().to_owned())
+                .collect(),
+        );
     }
     let log = eggdb_mcp::audit::AuditLog::new(eggdb_mcp::audit::audit_path_for(database));
     let rotate_bytes = std::env::var(AUDIT_ROTATE_VARIABLE)
         .ok()
         .and_then(|megabytes| megabytes.parse::<u64>().ok())
-        .map_or(DEFAULT_AUDIT_ROTATE_BYTES, |megabytes| megabytes.saturating_mul(1 << 20).max(1 << 20));
-    let keep_days = std::env::var(AUDIT_KEEP_DAYS_VARIABLE).ok().and_then(|days| days.parse::<u64>().ok());
+        .map_or(DEFAULT_AUDIT_ROTATE_BYTES, |megabytes| {
+            megabytes.saturating_mul(1 << 20).max(1 << 20)
+        });
+    let keep_days = std::env::var(AUDIT_KEEP_DAYS_VARIABLE)
+        .ok()
+        .and_then(|days| days.parse::<u64>().ok());
     eggdb_sql::audit_events::set_audit_sink(Box::new(move |event| {
         let record = eggdb_mcp::audit::server_event_record(
             event.kind.name(),
@@ -3029,9 +3305,14 @@ fn audit_server_events_from_environment(database: &std::path::Path) -> Result<()
         );
         if log.size() >= rotate_bytes {
             match log.rotate() {
-                Ok(Some(archived)) => eprintln!("eggdb serve: audit file moved aside to {}", archived.display()),
+                Ok(Some(archived)) => eprintln!(
+                    "eggdb serve: audit file moved aside to {}",
+                    archived.display()
+                ),
                 Ok(None) => {}
-                Err(failure) => eprintln!("eggdb serve: the audit file could not be moved aside: {failure}"),
+                Err(failure) => {
+                    eprintln!("eggdb serve: the audit file could not be moved aside: {failure}")
+                }
             }
             if let Some(days) = keep_days
                 && let Err(failure) = log.remove_rotated_older_than(days)
@@ -3041,7 +3322,8 @@ fn audit_server_events_from_environment(database: &std::path::Path) -> Result<()
         }
         match log.append_with_digest(&record) {
             Ok(digest) => {
-                let written = AUDIT_RECORDS_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                let written =
+                    AUDIT_RECORDS_WRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if written % AUDIT_DIGEST_EVERY == 0 {
                     eprintln!("eggdb serve: audit digest after {written} records: {digest}");
                     if let Some(seed) = &signing_key
@@ -3057,14 +3339,18 @@ fn audit_server_events_from_environment(database: &std::path::Path) -> Result<()
     Ok(())
 }
 
-
 fn connection_share(limit: usize) -> usize {
     limit / 4
 }
 
 const IDLE_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn exit_when_idle(db: &eggdb::Database, idle: std::time::Duration, archive_to: Option<&str>, file: &std::path::Path) {
+fn exit_when_idle(
+    db: &eggdb::Database,
+    idle: std::time::Duration,
+    archive_to: Option<&str>,
+    file: &std::path::Path,
+) {
     while !stop_signals::requested() {
         std::thread::sleep(IDLE_CHECK_EVERY);
         if eggdb_platform::activity::idle_for().is_none_or(|idle_for| idle_for < idle) {
@@ -3072,9 +3358,14 @@ fn exit_when_idle(db: &eggdb::Database, idle: std::time::Duration, archive_to: O
         }
         if let Some(url) = archive_to {
             match super::archive::archive_open_database(db, url, file) {
-                Ok(name) => eprintln!("eggdb serve: idle for {}s; archived {name} into {url} and stopping", idle.as_secs()),
+                Ok(name) => eprintln!(
+                    "eggdb serve: idle for {}s; archived {name} into {url} and stopping",
+                    idle.as_secs()
+                ),
                 Err(message) => {
-                    eprintln!("eggdb serve: idle, but archiving into {url} failed, so the server keeps running: {message}");
+                    eprintln!(
+                        "eggdb serve: idle, but archiving into {url} failed, so the server keeps running: {message}"
+                    );
                     continue;
                 }
             }

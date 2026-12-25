@@ -824,3 +824,7 @@ Stored values are kept exactly as the key space stores them, a time to live incl
 - Overflow pages (type 4, layout 1) and the overflow reference arrive within version 1 before
   v0.2.0 ships, with no feature flag (D88). From the v0.2.0 sample file on, a change to their
   layout needs a new layout number behind a feature flag.
+
+A view's flag byte has `64` when `ALTER VIEW ... ALTER COLUMN ... SET DEFAULT` gave columns defaults of their
+own: their count, then each column's position and its SQL text, in column order, follow the names of
+the relations it reads. An older release refuses such a view as damaged.

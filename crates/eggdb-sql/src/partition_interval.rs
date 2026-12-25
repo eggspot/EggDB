@@ -55,11 +55,7 @@ struct Grid {
 }
 
 impl Grid {
-    fn new(
-        interval: &IntervalPartitioning,
-        sql_type: SqlType,
-        position: usize,
-    ) -> SqlResult<Self> {
+    fn new(interval: &IntervalPartitioning, sql_type: SqlType, position: usize) -> SqlResult<Self> {
         let expr = partitions::parse_key_expression(&interval.text, Dialect::Oracle)
             .map_err(|_| not_constant(position))?;
         let Some(BoundText::Value(transition)) = interval.transition.first() else {
@@ -149,7 +145,7 @@ pub(crate) fn validated(
     }
     let types = partitions::key_types(table, key)?;
     let catalog = partitions::catalog(writer, tables)?;
-    let Some(transition) = partitions::highest_range_end(&catalog, &table.name, &types)? else {
+    let Some(transition) = partitions::end_of_first_run(&catalog, &table.name, &types)? else {
         return Err(SqlError::new(
             SqlState::INVALID_TABLE_DEFINITION,
             "an interval partitioned table needs at least one range partition",
@@ -157,7 +153,10 @@ pub(crate) fn validated(
         .with_oracle_code(14757)
         .at(position));
     };
-    if transition.iter().any(|edge| !matches!(edge, BoundText::Value(_))) {
+    if transition
+        .iter()
+        .any(|edge| !matches!(edge, BoundText::Value(_)))
+    {
         return Err(SqlError::new(
             SqlState::INVALID_TABLE_DEFINITION,
             "MAXVALUE partition cannot be specified for Interval partitioned objects",
@@ -179,6 +178,30 @@ pub(crate) fn validated(
         return Err(not_constant(position));
     }
     Ok(interval)
+}
+
+/// Oracle's `ALTER TABLE ... SET INTERVAL`: `text` is the new interval, `None` ends interval
+/// partitioning and keeps the partitions there are.
+pub(crate) fn set(
+    writer: &mut dyn KeyValueWrite,
+    tables: &mut TableCache,
+    table: &TableDefinition,
+    text: Option<&str>,
+    position: usize,
+) -> SqlResult<()> {
+    let mut record = partitions::stored(writer, &table.name)?;
+    let Some(key) = record.key.clone() else {
+        return Err(SqlError::new(
+            SqlState::INVALID_TABLE_DEFINITION,
+            "object is not partitioned",
+        )
+        .with_oracle_code(14501)
+        .at(position));
+    };
+    record.interval = text
+        .map(|text| validated(writer, tables, table, &key, text, position))
+        .transpose()?;
+    partitions::save(writer, &table.name, &record)
 }
 
 pub(crate) fn create_for(
@@ -234,6 +257,9 @@ pub(crate) fn create_for(
         grid.edge(low, position)?
     };
     let to = grid.edge(high, position)?;
+    let catalog = partitions::catalog(writer, tables)?;
+    let (from, to) =
+        partitions::free_range_within(&catalog, &parent.name, &wanted, from, to, &grid.types);
     let bound = checked_range(vec![from], vec![to], &grid.types, position)?;
     let name = system_name(writer, tables, parent)?;
     crate::partition_alter::create_child(writer, tables, parent, &name, bound, dialect)?;
