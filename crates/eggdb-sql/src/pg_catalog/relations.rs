@@ -1127,6 +1127,7 @@ fn user_type_row(snapshot: &CatalogSnapshot, found: &crate::user_types::UserType
         TypeBody::Enum(_) => ('e', 'E', 4, true, 'i', 'p'),
         TypeBody::Composite(_) => ('c', 'C', -1, false, 'd', 'x'),
         TypeBody::Range { .. } => ('r', 'R', -1, false, 'd', 'x'),
+        TypeBody::Base(base) => ('b', char::from(base.category), -1, false, 'i', 'x'),
         TypeBody::Domain(_) => {
             let builtin = base_facts
                 .as_ref()
@@ -1150,8 +1151,11 @@ fn user_type_row(snapshot: &CatalogSnapshot, found: &crate::user_types::UserType
         .set("typbyval", flag(by_value))
         .set("typtype", Value::Text(kind.to_string()))
         .set("typcategory", Value::Text(category.to_string()))
-        .set("typispreferred", flag(false))
-        .set("typisdefined", flag(true))
+        .set(
+            "typispreferred",
+            flag(matches!(&found.body, TypeBody::Base(base) if base.preferred)),
+        )
+        .set("typisdefined", flag(!found.is_shell()))
         .set("typdelim", text(","))
         .set(
             "typrelid",

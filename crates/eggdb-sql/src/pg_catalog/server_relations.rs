@@ -967,6 +967,21 @@ fn extension_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<
             _ => Value::Null,
         }
     })
+    .into_iter()
+    .chain(each(
+        columns,
+        snapshot.module_extensions.iter(),
+        |extension, column| match column {
+            "name" => text(&extension.name),
+            "default_version" | "version" | "installed_version" => text(&extension.version),
+            "installed" | "superuser" => flag(true),
+            "relocatable" | "trusted" => flag(false),
+            "schema" => text(&extension.schema),
+            "comment" => text(&extension.comment),
+            _ => Value::Null,
+        },
+    ))
+    .collect()
 }
 
 fn shared_dependency_rows(

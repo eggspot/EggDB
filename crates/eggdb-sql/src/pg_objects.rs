@@ -244,6 +244,7 @@ pub(crate) enum ObjectCommand {
     DropExtension {
         names: Vec<Name>,
         if_exists: bool,
+        cascade: bool,
     },
     AlterExtension {
         name: Name,
@@ -404,10 +405,16 @@ fn split(bytes: &[u8]) -> SqlResult<Vec<String>> {
             .get(at..at + 4)
             .and_then(|four| <[u8; 4]>::try_from(four).ok())
             .map(u32::from_be_bytes)
-            .ok_or_else(|| crate::encoding::corrupt("catalog object"))? as usize;
+            .ok_or_else(|| crate::encoding::corrupt("catalog object"))?
+            as usize;
         at += 4;
-        let part = bytes.get(at..at + length).ok_or_else(|| crate::encoding::corrupt("catalog object"))?;
-        parts.push(String::from_utf8(part.to_vec()).map_err(|_| crate::encoding::corrupt("catalog object"))?);
+        let part = bytes
+            .get(at..at + length)
+            .ok_or_else(|| crate::encoding::corrupt("catalog object"))?;
+        parts.push(
+            String::from_utf8(part.to_vec())
+                .map_err(|_| crate::encoding::corrupt("catalog object"))?,
+        );
         at += length;
     }
     Ok(parts)
@@ -417,19 +424,25 @@ fn entries(reader: &dyn KeyValueRead, kind: u8) -> SqlResult<Vec<(String, Vec<St
     let start = kind_prefix(kind);
     let mut found = Vec::new();
     let mut failure = None;
-    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, value| {
-        let name = String::from_utf8_lossy(key.get(start.len()..).unwrap_or_default()).into_owned();
-        match split(value) {
-            Ok(parts) => {
-                found.push((name, parts));
-                Ok(true)
+    reader.scan(
+        &start,
+        &prefix_end(&start),
+        ScanDirection::Forward,
+        &mut |key, value| {
+            let name =
+                String::from_utf8_lossy(key.get(start.len()..).unwrap_or_default()).into_owned();
+            match split(value) {
+                Ok(parts) => {
+                    found.push((name, parts));
+                    Ok(true)
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    Ok(false)
+                }
             }
-            Err(error) => {
-                failure = Some(error);
-                Ok(false)
-            }
-        }
-    })?;
+        },
+    )?;
     match failure {
         Some(error) => Err(error),
         None => Ok(found),
@@ -447,12 +460,31 @@ pub(crate) fn every_tablespace(reader: &dyn KeyValueRead) -> SqlResult<Vec<Store
         .collect())
 }
 
+/// The index methods users made, each with the built-in one its handler stands for.
+pub(crate) fn every_index_method(
+    reader: &dyn KeyValueRead,
+) -> SqlResult<Vec<(String, crate::encoding::IndexMethod)>> {
+    Ok(every_access_method(reader)?
+        .into_iter()
+        .filter_map(|method| {
+            let (_, built_in) = INDEX_HANDLERS
+                .iter()
+                .find(|(handler, _)| *handler == method.handler)?;
+            Some((method.name, crate::encoding::IndexMethod::named(built_in)?))
+        })
+        .collect())
+}
+
 pub(crate) fn every_access_method(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredAccessMethod>> {
     Ok(entries(reader, ACCESS_METHOD)?
         .into_iter()
         .map(|(name, parts)| StoredAccessMethod {
             name,
-            kind: if parts.first().map(String::as_str) == Some("t") { AccessMethodKind::Table } else { AccessMethodKind::Index },
+            kind: if parts.first().map(String::as_str) == Some("t") {
+                AccessMethodKind::Table
+            } else {
+                AccessMethodKind::Index
+            },
             handler: parts.get(1).cloned().unwrap_or_default(),
         })
         .collect())
@@ -473,15 +505,23 @@ pub(crate) fn every_label(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredLabe
 }
 
 fn current_user() -> String {
-    crate::pg_catalog::statement_settings().get("session_authorization").unwrap_or_default()
+    crate::pg_catalog::statement_settings()
+        .get("session_authorization")
+        .unwrap_or_default()
 }
 
 fn undefined(what: &str, name: &str) -> SqlError {
-    SqlError::new(SqlState::UNDEFINED_OBJECT, format!("{what} \"{name}\" does not exist"))
+    SqlError::new(
+        SqlState::UNDEFINED_OBJECT,
+        format!("{what} \"{name}\" does not exist"),
+    )
 }
 
 fn duplicate(what: &str, name: &str) -> SqlError {
-    SqlError::new(SqlState::DUPLICATE_OBJECT, format!("{what} \"{name}\" already exists"))
+    SqlError::new(
+        SqlState::DUPLICATE_OBJECT,
+        format!("{what} \"{name}\" already exists"),
+    )
 }
 
 fn reserved_tablespace(name: &str) -> bool {
@@ -492,18 +532,31 @@ fn language_exists(name: &str) -> bool {
     LANGUAGES.contains(&name) || crate::script_routines::ScriptLanguage::named(name).is_some()
 }
 
-pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> SqlResult<crate::session::QueryResult> {
+pub(crate) fn run(
+    writer: &mut dyn KeyValueWrite,
+    command: &ObjectCommand,
+) -> SqlResult<crate::session::QueryResult> {
     let mut done = crate::session::QueryResult::command(command.tag());
     match command {
-        ObjectCommand::CreateAggregate { definition, or_replace } => {
+        ObjectCommand::CreateAggregate {
+            definition,
+            or_replace,
+        } => {
             crate::user_aggregates::create(writer, definition, *or_replace)?;
         }
-        ObjectCommand::DropAggregate { aggregates, if_exists } => {
+        ObjectCommand::DropAggregate {
+            aggregates,
+            if_exists,
+        } => {
             for (name, arguments) in aggregates {
                 crate::user_aggregates::drop(writer, &name.text, arguments.as_deref(), *if_exists)?;
             }
         }
-        ObjectCommand::CreateTablespace { name, owner, location } => {
+        ObjectCommand::CreateTablespace {
+            name,
+            owner,
+            location,
+        } => {
             if reserved_tablespace(&name.text) {
                 return Err(SqlError::new(
                     SqlState::RESERVED_NAME,
@@ -512,8 +565,14 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 .with_detail("The prefix \"pg_\" is reserved for system tablespaces.")
                 .at(name.position));
             }
-            if !location.is_empty() && !location.starts_with('/') && !location.chars().nth(1).is_some_and(|second| second == ':') {
-                return Err(SqlError::new(SqlState::INVALID_OBJECT_DEFINITION, "tablespace location must be an absolute path"));
+            if !location.is_empty()
+                && !location.starts_with('/')
+                && !location.chars().nth(1).is_some_and(|second| second == ':')
+            {
+                return Err(SqlError::new(
+                    SqlState::INVALID_OBJECT_DEFINITION,
+                    "tablespace location must be an absolute path",
+                ));
             }
             let stored_key = key(TABLESPACE, &name.text);
             if writer.get(&stored_key)?.is_some() {
@@ -522,7 +581,11 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             let owner = owner.clone().unwrap_or_else(current_user);
             writer.put(&stored_key, &joined(&[&owner, location]))?;
         }
-        ObjectCommand::AlterTablespace { name, rename_to, owner } => {
+        ObjectCommand::AlterTablespace {
+            name,
+            rename_to,
+            owner,
+        } => {
             let stored_key = key(TABLESPACE, &name.text);
             let Some(stored) = writer.get(&stored_key)? else {
                 return Err(undefined("tablespace", &name.text).at(name.position));
@@ -536,7 +599,10 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             match rename_to {
                 Some(new_name) => {
                     if reserved_tablespace(new_name) {
-                        return Err(SqlError::new(SqlState::RESERVED_NAME, format!("unacceptable tablespace name \"{new_name}\"")));
+                        return Err(SqlError::new(
+                            SqlState::RESERVED_NAME,
+                            format!("unacceptable tablespace name \"{new_name}\""),
+                        ));
                     }
                     let new_key = key(TABLESPACE, new_name);
                     if writer.get(&new_key)?.is_some() {
@@ -553,7 +619,10 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 if !*if_exists {
                     return Err(undefined("tablespace", &name.text).at(name.position));
                 }
-                return Ok(done.with_notice(format!("NOTICE:  tablespace \"{}\" does not exist, skipping", name.text)));
+                return Ok(done.with_notice(format!(
+                    "NOTICE:  tablespace \"{}\" does not exist, skipping",
+                    name.text
+                )));
             }
         }
         ObjectCommand::CreateLanguage { name, or_replace } => {
@@ -594,23 +663,39 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             if writer.get(&stored_key)?.is_some() && !*or_replace {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_OBJECT,
-                    format!("transform for type {type_name} language \"{language}\" already exists"),
+                    format!(
+                        "transform for type {type_name} language \"{language}\" already exists"
+                    ),
                 ));
             }
             writer.put(
                 &stored_key,
-                &joined(&[from_sql.as_deref().unwrap_or_default(), to_sql.as_deref().unwrap_or_default()]),
+                &joined(&[
+                    from_sql.as_deref().unwrap_or_default(),
+                    to_sql.as_deref().unwrap_or_default(),
+                ]),
             )?;
         }
-        ObjectCommand::DropTransform { type_name, language, if_exists } => {
-            if !writer.delete(&key(TRANSFORM, &format!("{type_name}\0{language}")))? && !*if_exists {
+        ObjectCommand::DropTransform {
+            type_name,
+            language,
+            if_exists,
+        } => {
+            if !writer.delete(&key(TRANSFORM, &format!("{type_name}\0{language}")))? && !*if_exists
+            {
                 return Err(SqlError::new(
                     SqlState::UNDEFINED_OBJECT,
-                    format!("transform for type {type_name} language \"{language}\" does not exist"),
+                    format!(
+                        "transform for type {type_name} language \"{language}\" does not exist"
+                    ),
                 ));
             }
         }
-        ObjectCommand::CreateAccessMethod { name, kind, handler } => {
+        ObjectCommand::CreateAccessMethod {
+            name,
+            kind,
+            handler,
+        } => {
             let known = match kind {
                 AccessMethodKind::Table => TABLE_HANDLERS.contains(&handler.as_str()),
                 AccessMethodKind::Index => INDEX_HANDLERS.iter().any(|(known, _)| known == handler),
@@ -622,7 +707,9 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 )
                 .with_hint("An access method's handler is one of the built-in ones: heap_tableam_handler, bthandler, hashhandler, gisthandler, ginhandler, spghandler or brinhandler."));
             }
-            let builtin = ["heap", "btree", "hash", "gist", "gin", "spgist", "brin", "bloom"];
+            let builtin = [
+                "heap", "btree", "hash", "gist", "gin", "spgist", "brin", "bloom",
+            ];
             let stored_key = key(ACCESS_METHOD, &name.text);
             if builtin.contains(&name.text.as_str()) || writer.get(&stored_key)?.is_some() {
                 return Err(duplicate("access method", &name.text).at(name.position));
@@ -670,7 +757,10 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                     "operator right argument type must be specified",
                 ));
             }
-            let stored_key = key(OPERATOR, &operator_key(symbol, left.as_deref(), right.as_deref()));
+            let stored_key = key(
+                OPERATOR,
+                &operator_key(symbol, left.as_deref(), right.as_deref()),
+            );
             if writer.get(&stored_key)?.is_some() {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_FUNCTION,
@@ -686,9 +776,17 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 ]),
             )?;
         }
-        ObjectCommand::DropOperator { operators, if_exists } => {
+        ObjectCommand::DropOperator {
+            operators,
+            if_exists,
+        } => {
             for (symbol, left, right) in operators {
-                let user = crate::operator_classes::class_with_operator(&*writer, symbol, left.as_deref(), right.as_deref())?;
+                let user = crate::operator_classes::class_with_operator(
+                    &*writer,
+                    symbol,
+                    left.as_deref(),
+                    right.as_deref(),
+                )?;
                 if let Some(class) = user {
                     return Err(SqlError::new(
                         SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
@@ -700,7 +798,11 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                     ))
                     .with_hint("Drop the operator class first."));
                 }
-                if !writer.delete(&key(OPERATOR, &operator_key(symbol, left.as_deref(), right.as_deref())))? && !*if_exists {
+                if !writer.delete(&key(
+                    OPERATOR,
+                    &operator_key(symbol, left.as_deref(), right.as_deref()),
+                ))? && !*if_exists
+                {
                     return Err(SqlError::new(
                         SqlState::UNDEFINED_FUNCTION,
                         format!(
@@ -726,7 +828,10 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             if writer.get(&stored_key)?.is_some() {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_OBJECT,
-                    format!("operator class \"{}\" for access method \"{method}\" already exists", name.text),
+                    format!(
+                        "operator class \"{}\" for access method \"{method}\" already exists",
+                        name.text
+                    ),
                 ));
             }
             let class = crate::operator_classes::NewClass {
@@ -749,6 +854,7 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                     items: items.clone(),
                     comparison,
                     operators: operators.clone(),
+                    parts: crate::extension_indexes::functions_of(&*writer, &class)?,
                 }),
             )?;
         }
@@ -757,16 +863,25 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             if writer.get(&stored_key)?.is_some() {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_OBJECT,
-                    format!("operator family \"{}\" for access method \"{method}\" already exists", name.text),
+                    format!(
+                        "operator family \"{}\" for access method \"{method}\" already exists",
+                        name.text
+                    ),
                 ));
             }
             writer.put(&stored_key, &joined(&[]))?;
         }
         ObjectCommand::AlterOperatorFamily { name, method } => {
-            if writer.get(&key(OPERATOR_FAMILY, &format!("{method}\0{}", name.text)))?.is_none() {
+            if writer
+                .get(&key(OPERATOR_FAMILY, &format!("{method}\0{}", name.text)))?
+                .is_none()
+            {
                 return Err(SqlError::new(
                     SqlState::UNDEFINED_OBJECT,
-                    format!("operator family \"{}\" does not exist for access method \"{method}\"", name.text),
+                    format!(
+                        "operator family \"{}\" does not exist for access method \"{method}\"",
+                        name.text
+                    ),
                 ));
             }
         }
@@ -777,12 +892,18 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             if_exists,
             cascade,
         } => {
-            if !*family && method == crate::operator_classes::BTREE {
-                for notice in crate::operator_classes::release_class(writer, &name.text, *cascade)? {
+            if !*family {
+                for notice in
+                    crate::operator_classes::release_class(writer, method, &name.text, *cascade)?
+                {
                     done = done.with_notice(notice);
                 }
             }
-            let kind = if *family { OPERATOR_FAMILY } else { OPERATOR_CLASS };
+            let kind = if *family {
+                OPERATOR_FAMILY
+            } else {
+                OPERATOR_CLASS
+            };
             if !writer.delete(&key(kind, &format!("{method}\0{}", name.text)))? && !*if_exists {
                 return Err(SqlError::new(
                     SqlState::UNDEFINED_OBJECT,
@@ -810,10 +931,18 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             }
             writer.put(
                 &stored_key,
-                &joined(&[function.as_deref().unwrap_or_default(), method.code(), context.code()]),
+                &joined(&[
+                    function.as_deref().unwrap_or_default(),
+                    method.code(),
+                    context.code(),
+                ]),
             )?;
         }
-        ObjectCommand::DropCast { source, target, if_exists } => {
+        ObjectCommand::DropCast {
+            source,
+            target,
+            if_exists,
+        } => {
             if !writer.delete(&key(CAST, &format!("{target}\0{source}")))? && !*if_exists {
                 return Err(SqlError::new(
                     SqlState::UNDEFINED_OBJECT,
@@ -834,7 +963,12 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             }
             writer.put(
                 &stored_key,
-                &joined(&[source_encoding, target_encoding, function, if *default { "t" } else { "f" }]),
+                &joined(&[
+                    source_encoding,
+                    target_encoding,
+                    function,
+                    if *default { "t" } else { "f" },
+                ]),
             )?;
         }
         ObjectCommand::DropConversion { name, if_exists } => {
@@ -851,9 +985,13 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             deterministic,
         } => {
             let stored_key = key(COLLATION, &name.text);
-            if writer.get(&stored_key)?.is_some() || crate::collations::named(&name.text).is_some() {
+            if writer.get(&stored_key)?.is_some() || crate::collations::named(&name.text).is_some()
+            {
                 if *if_not_exists {
-                    return Ok(done.with_notice(format!("NOTICE:  collation \"{}\" already exists, skipping", name.text)));
+                    return Ok(done.with_notice(format!(
+                        "NOTICE:  collation \"{}\" already exists, skipping",
+                        name.text
+                    )));
                 }
                 return Err(duplicate("collation", &name.text).at(name.position));
             }
@@ -864,9 +1002,15 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                 },
                 None => {
                     let locale = locale.clone().ok_or_else(|| {
-                        SqlError::new(SqlState::INVALID_OBJECT_DEFINITION, "parameter \"locale\" must be specified")
+                        SqlError::new(
+                            SqlState::INVALID_OBJECT_DEFINITION,
+                            "parameter \"locale\" must be specified",
+                        )
                     })?;
-                    let target = if matches!(locale.as_str(), "C" | "POSIX" | "c" | "posix" | "C.UTF-8" | "C.utf8") {
+                    let target = if matches!(
+                        locale.as_str(),
+                        "C" | "POSIX" | "c" | "posix" | "C.UTF-8" | "C.utf8"
+                    ) {
                         "C".to_owned()
                     } else if crate::collations::named(&locale).is_some() {
                         locale
@@ -877,10 +1021,17 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
                         )
                         .with_hint("EggDB orders text by the Unicode root collation and the languages that use it (und, en, de, fr, it, pt, nl, ru, id), and by bytes for C and POSIX."));
                     };
-                    (target, provider.clone().unwrap_or_else(|| "libc".to_owned()), *deterministic)
+                    (
+                        target,
+                        provider.clone().unwrap_or_else(|| "libc".to_owned()),
+                        *deterministic,
+                    )
                 }
             };
-            writer.put(&stored_key, &joined(&[&target, &provider, if deterministic { "t" } else { "f" }]))?;
+            writer.put(
+                &stored_key,
+                &joined(&[&target, &provider, if deterministic { "t" } else { "f" }]),
+            )?;
         }
         ObjectCommand::AlterCollation { name, rename_to } => {
             let stored_key = key(COLLATION, &name.text);
@@ -913,16 +1064,27 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             if writer.get(&stored_key)?.is_some() && !*or_replace {
                 return Err(SqlError::new(
                     SqlState::DUPLICATE_OBJECT,
-                    format!("rule \"{}\" for relation \"{}\" already exists", name.text, table.text),
+                    format!(
+                        "rule \"{}\" for relation \"{}\" already exists",
+                        name.text, table.text
+                    ),
                 ));
             }
             writer.put(&stored_key, &joined(&[event.keyword(), text]))?;
         }
-        ObjectCommand::DropRule { name, table, if_exists } => {
-            if !writer.delete(&key(RULE, &format!("{}\0{}", table.text, name.text)))? && !*if_exists {
+        ObjectCommand::DropRule {
+            name,
+            table,
+            if_exists,
+        } => {
+            if !writer.delete(&key(RULE, &format!("{}\0{}", table.text, name.text)))? && !*if_exists
+            {
                 return Err(SqlError::new(
                     SqlState::UNDEFINED_OBJECT,
-                    format!("rule \"{}\" for relation \"{}\" does not exist", name.text, table.text),
+                    format!(
+                        "rule \"{}\" for relation \"{}\" does not exist",
+                        name.text, table.text
+                    ),
                 ));
             }
         }
@@ -945,9 +1107,25 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             }
             let port = port.map_or_else(String::new, |port| port.to_string());
             let owner = owner.clone().unwrap_or_else(current_user);
-            writer.put(&stored_key, &joined(&[&name.text, state, protocol, &port, payload, &owner, address.as_deref().unwrap_or_default()]))?;
+            writer.put(
+                &stored_key,
+                &joined(&[
+                    &name.text,
+                    state,
+                    protocol,
+                    &port,
+                    payload,
+                    &owner,
+                    address.as_deref().unwrap_or_default(),
+                ]),
+            )?;
         }
-        ObjectCommand::AlterEndpoint { name, state, port, address } => {
+        ObjectCommand::AlterEndpoint {
+            name,
+            state,
+            port,
+            address,
+        } => {
             let stored_key = key(ENDPOINT, &name.text.to_lowercase());
             let Some(stored) = writer.get(&stored_key)? else {
                 return Err(SqlError::new(
@@ -970,7 +1148,10 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             let borrowed: Vec<&str> = parts.iter().map(String::as_str).collect();
             writer.put(&stored_key, &joined(&borrowed))?;
         }
-        ObjectCommand::CreateExtension { name, if_not_exists } => {
+        ObjectCommand::CreateExtension {
+            name,
+            if_not_exists,
+        } => {
             let stored_key = key(EXTENSION, &name.text);
             if writer.get(&stored_key)?.is_some() {
                 if *if_not_exists {
@@ -983,13 +1164,17 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             }
             writer.put(&stored_key, &joined(&[]))?;
         }
-        ObjectCommand::DropExtension { names, if_exists } => {
+        ObjectCommand::DropExtension {
+            names, if_exists, ..
+        } => {
             let mut done = done;
             for name in names {
                 if let Some(script) = crate::extensions::script_named(&name.text) {
                     return Err(crate::extensions::cannot_drop_script(script).at(name.position));
                 }
-                if writer.delete(&key(EXTENSION, &name.text))? || crate::extensions::is_always_listed(&name.text) {
+                if writer.delete(&key(EXTENSION, &name.text))?
+                    || crate::extensions::is_always_listed(&name.text)
+                {
                     continue;
                 }
                 if !*if_exists {
@@ -1003,7 +1188,8 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
             return Ok(done);
         }
         ObjectCommand::AlterExtension { name, version } => {
-            crate::extensions::check_update(&name.text, version.as_deref()).map_err(|error| error.at(name.position))?;
+            crate::extensions::check_update(&name.text, version.as_deref())
+                .map_err(|error| error.at(name.position))?;
         }
         ObjectCommand::DropEndpoint { name } => {
             if !writer.delete(&key(ENDPOINT, &name.text.to_lowercase()))? {
@@ -1019,7 +1205,11 @@ pub(crate) fn run(writer: &mut dyn KeyValueWrite, command: &ObjectCommand) -> Sq
 }
 
 fn operator_key(symbol: &str, left: Option<&str>, right: Option<&str>) -> String {
-    format!("{symbol}\0{}\0{}", left.unwrap_or_default(), right.unwrap_or_default())
+    format!(
+        "{symbol}\0{}\0{}",
+        left.unwrap_or_default(),
+        right.unwrap_or_default()
+    )
 }
 
 /// A user operator: its argument types (`None` for a prefix operator's left) and function.
@@ -1039,8 +1229,14 @@ pub(crate) fn every_operator(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredO
         .filter_map(|(name, parts)| {
             let mut pieces = name.split('\0');
             let symbol = pieces.next()?.to_owned();
-            let left = pieces.next().filter(|left| !left.is_empty()).map(str::to_owned);
-            let right = pieces.next().filter(|right| !right.is_empty()).map(str::to_owned);
+            let left = pieces
+                .next()
+                .filter(|left| !left.is_empty())
+                .map(str::to_owned);
+            let right = pieces
+                .next()
+                .filter(|right| !right.is_empty())
+                .map(str::to_owned);
             Some(StoredOperator {
                 symbol,
                 left,
@@ -1089,7 +1285,10 @@ pub(crate) fn every_conversion(reader: &dyn KeyValueRead) -> SqlResult<Vec<Store
 
 /// The names of the extensions `CREATE EXTENSION` recorded.
 pub(crate) fn every_extension(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
-    Ok(entries(reader, EXTENSION)?.into_iter().map(|(name, _)| name).collect())
+    Ok(entries(reader, EXTENSION)?
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect())
 }
 
 /// A user transform; its functions are kept as `CREATE TRANSFORM` named them, with their
@@ -1103,7 +1302,12 @@ pub(crate) struct StoredTransform {
 }
 
 pub(crate) fn every_transform(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredTransform>> {
-    let given = |parts: &[String], at: usize| parts.get(at).filter(|function| !function.is_empty()).cloned();
+    let given = |parts: &[String], at: usize| {
+        parts
+            .get(at)
+            .filter(|function| !function.is_empty())
+            .cloned()
+    };
     Ok(entries(reader, TRANSFORM)?
         .into_iter()
         .filter_map(|(key, parts)| {
@@ -1131,6 +1335,9 @@ pub(crate) struct StoredOperatorClass {
     pub(crate) comparison: Option<String>,
     /// Its operators, each with its strategy number.
     pub(crate) operators: Vec<(u16, String)>,
+    /// The user's functions its inverted indexes are made with: the parts of a value, and the
+    /// parts a condition asks for.
+    pub(crate) parts: Option<(String, String)>,
 }
 
 fn joined_class(class: &StoredOperatorClass) -> Vec<u8> {
@@ -1146,17 +1353,31 @@ fn joined_class(class: &StoredOperatorClass) -> Vec<u8> {
         &class.items,
         class.comparison.as_deref().unwrap_or_default(),
         &operators.join(","),
+        class.parts.as_ref().map_or("", |(of_value, _)| of_value),
+        class.parts.as_ref().map_or("", |(_, of_query)| of_query),
     ])
 }
 
-/// Makes `function` the comparison function of a stored class.
-pub(crate) fn set_class_comparison(
+/// Puts `renamed` in place of the functions of a stored class that `is_renamed` picks.
+pub(crate) fn rename_class_function(
     writer: &mut dyn KeyValueWrite,
     class: &StoredOperatorClass,
-    function: &str,
+    is_renamed: &dyn Fn(&str) -> bool,
+    renamed: &str,
 ) -> SqlResult<()> {
+    let after = |function: &String| {
+        if is_renamed(function) {
+            renamed.to_owned()
+        } else {
+            function.clone()
+        }
+    };
     let changed = StoredOperatorClass {
-        comparison: Some(function.to_owned()),
+        comparison: class.comparison.as_ref().map(after),
+        parts: class
+            .parts
+            .as_ref()
+            .map(|(of_value, of_query)| (after(of_value), after(of_query))),
         ..class.clone()
     };
     writer.put(
@@ -1165,7 +1386,9 @@ pub(crate) fn set_class_comparison(
     )
 }
 
-pub(crate) fn every_operator_class(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredOperatorClass>> {
+pub(crate) fn every_operator_class(
+    reader: &dyn KeyValueRead,
+) -> SqlResult<Vec<StoredOperatorClass>> {
     Ok(entries(reader, OPERATOR_CLASS)?
         .into_iter()
         .filter_map(|(name, parts)| {
@@ -1177,7 +1400,10 @@ pub(crate) fn every_operator_class(reader: &dyn KeyValueRead) -> SqlResult<Vec<S
                 default: parts.get(1).map(String::as_str) == Some("t"),
                 family: parts.get(2).cloned().unwrap_or_default(),
                 items: parts.get(3).cloned().unwrap_or_default(),
-                comparison: parts.get(4).filter(|function| !function.is_empty()).cloned(),
+                comparison: parts
+                    .get(4)
+                    .filter(|function| !function.is_empty())
+                    .cloned(),
                 operators: parts
                     .get(5)
                     .into_iter()
@@ -1187,6 +1413,14 @@ pub(crate) fn every_operator_class(reader: &dyn KeyValueRead) -> SqlResult<Vec<S
                         Some((strategy.parse().ok()?, symbol.to_owned()))
                     })
                     .collect(),
+                parts: match (parts.get(6), parts.get(7)) {
+                    (Some(of_value), Some(of_query))
+                        if !of_value.is_empty() && !of_query.is_empty() =>
+                    {
+                        Some((of_value.clone(), of_query.clone()))
+                    }
+                    _ => None,
+                },
             })
         })
         .collect())
@@ -1239,14 +1473,21 @@ pub(crate) fn every_collation(reader: &dyn KeyValueRead) -> SqlResult<Vec<Stored
         .collect())
 }
 
-fn collation_target(reader: &dyn KeyValueRead, name: &str) -> SqlResult<Option<(String, String, bool)>> {
-    if let Some(found) = every_collation(reader)?.into_iter().find(|found| found.name == name) {
+fn collation_target(
+    reader: &dyn KeyValueRead,
+    name: &str,
+) -> SqlResult<Option<(String, String, bool)>> {
+    if let Some(found) = every_collation(reader)?
+        .into_iter()
+        .find(|found| found.name == name)
+    {
         return Ok(Some((found.target, found.provider, found.deterministic)));
     }
     if matches!(name, "C" | "POSIX" | "default" | "ucs_basic") {
         return Ok(Some(("C".to_owned(), "libc".to_owned(), true)));
     }
-    Ok(crate::collations::named(name).map(|collation| (name.to_owned(), "icu".to_owned(), collation.deterministic)))
+    Ok(crate::collations::named(name)
+        .map(|collation| (name.to_owned(), "icu".to_owned(), collation.deterministic)))
 }
 
 /// A rule, as `pg_rules` lists it.
@@ -1272,7 +1513,9 @@ pub(crate) fn every_rule(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredRule>
 }
 
 pub(crate) fn rule_exists(reader: &dyn KeyValueRead, table: &str, name: &str) -> SqlResult<bool> {
-    Ok(reader.get(&key(RULE, &format!("{table}\0{name}")))?.is_some())
+    Ok(reader
+        .get(&key(RULE, &format!("{table}\0{name}")))?
+        .is_some())
 }
 
 /// The internal name of the trigger and trigger function a rule runs through.
@@ -1308,8 +1551,15 @@ pub(crate) fn rule_script(command: &ObjectCommand, on_view: bool) -> SqlResult<S
                 ));
             }
             let routine = rule_routine_name(&table.text, &name.text);
-            let row = if *event == RuleEvent::Delete { "OLD" } else { "NEW" };
-            let body: String = commands.iter().map(|command| format!("    {command};\n")).collect();
+            let row = if *event == RuleEvent::Delete {
+                "OLD"
+            } else {
+                "NEW"
+            };
+            let body: String = commands
+                .iter()
+                .map(|command| format!("    {command};\n"))
+                .collect();
             let finish = if *instead && !on_view { "NULL" } else { row };
             let timing = if on_view {
                 "INSTEAD OF"
@@ -1327,7 +1577,11 @@ pub(crate) fn rule_script(command: &ObjectCommand, on_view: bool) -> SqlResult<S
                 event_name = event.keyword(),
             ))
         }
-        ObjectCommand::DropRule { name, table, if_exists } => {
+        ObjectCommand::DropRule {
+            name,
+            table,
+            if_exists,
+        } => {
             let routine = rule_routine_name(&table.text, &name.text);
             let maybe = if *if_exists { " IF EXISTS" } else { "" };
             Ok(format!(
@@ -1336,7 +1590,10 @@ pub(crate) fn rule_script(command: &ObjectCommand, on_view: bool) -> SqlResult<S
                 table_name = table.text,
             ))
         }
-        _ => Err(SqlError::new(SqlState::INTERNAL_ERROR, "not a rule command")),
+        _ => Err(SqlError::new(
+            SqlState::INTERNAL_ERROR,
+            "not a rule command",
+        )),
     }
 }
 
@@ -1352,10 +1609,16 @@ pub(crate) fn missing_operator(arguments: &[crate::ast::Expr]) -> SqlError {
 
 /// Runs a cast to a type that has user casts: the user cast from the value's own type when
 /// there is one, the built-in conversion otherwise.
-pub(crate) fn user_cast(evaluator: &crate::eval::Evaluator<'_>, arguments: &[crate::ast::Expr]) -> SqlResult<crate::types::Value> {
+pub(crate) fn user_cast(
+    evaluator: &crate::eval::Evaluator<'_>,
+    arguments: &[crate::ast::Expr],
+) -> SqlResult<crate::types::Value> {
     use crate::ast::{Expr, ExprKind, Literal};
     let (Some(packed), Some(original)) = (arguments.get(1), arguments.get(2)) else {
-        return Err(SqlError::new(SqlState::INTERNAL_ERROR, "a user cast lost its parts"));
+        return Err(SqlError::new(
+            SqlState::INTERNAL_ERROR,
+            "a user cast lost its parts",
+        ));
     };
     let ExprKind::Cast { expr, sql_type } = &original.kind else {
         return evaluator.eval(original, None);
@@ -1379,10 +1642,14 @@ pub(crate) fn user_cast(evaluator: &crate::eval::Evaluator<'_>, arguments: &[cra
         },
         position: original.position,
     };
-    let own_type = value.sql_type().map(|own| crate::pg_catalog::type_oid(own).to_string());
+    let own_type = value
+        .sql_type()
+        .map(|own| crate::pg_catalog::type_oid(own).to_string());
     for entry in packed.split('\u{1}').filter(|entry| !entry.is_empty()) {
         let mut fields = entry.split('\u{2}');
-        let (Some(source), Some(function), Some(method), Some(routine)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+        let (Some(source), Some(function), Some(method), Some(routine)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
             continue;
         };
         if own_type.as_deref() != Some(source) {
@@ -1390,7 +1657,12 @@ pub(crate) fn user_cast(evaluator: &crate::eval::Evaluator<'_>, arguments: &[cra
         }
         return match method {
             "f" if routine == "r" => evaluator.eval(
-                &crate::routines::marked_call(function.to_owned(), vec![None], vec![constant(value)], original.position),
+                &crate::routines::marked_call(
+                    function.to_owned(),
+                    vec![None],
+                    vec![constant(value)],
+                    original.position,
+                ),
                 None,
             ),
             "f" => evaluator.eval(
@@ -1403,7 +1675,13 @@ pub(crate) fn user_cast(evaluator: &crate::eval::Evaluator<'_>, arguments: &[cra
                 },
                 None,
             ),
-            "i" => evaluator.eval(&cast_to(cast_to(constant(value), crate::types::SqlType::Text), *sql_type), None),
+            "i" => evaluator.eval(
+                &cast_to(
+                    cast_to(constant(value), crate::types::SqlType::Text),
+                    *sql_type,
+                ),
+                None,
+            ),
             _ => evaluator.eval(&cast_to(constant(value), *sql_type), None),
         };
     }
@@ -1457,7 +1735,10 @@ const FIRST_USER_ENDPOINT_ID: u32 = 65_536;
 
 impl StoredEndpoint {
     pub(crate) fn endpoint_id(&self) -> i64 {
-        i64::from(crate::pg_catalog::hashed_oid(FIRST_USER_ENDPOINT_ID, &self.name.to_lowercase()))
+        i64::from(crate::pg_catalog::hashed_oid(
+            FIRST_USER_ENDPOINT_ID,
+            &self.name.to_lowercase(),
+        ))
     }
 }
 

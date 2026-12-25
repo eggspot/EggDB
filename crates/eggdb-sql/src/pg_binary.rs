@@ -112,7 +112,9 @@ fn no_binary_form(oid: u32) -> SqlError {
 pub fn encode_pg_binary(value: &Value, oid: u32, zone: TimeZone) -> SqlResult<Option<Vec<u8>>> {
     if let Value::Defined(defined) = value {
         match defined.as_ref() {
-            crate::types::DefinedValue::Record(record) => return record_binary(record, zone).map(Some),
+            crate::types::DefinedValue::Record(record) => {
+                return record_binary(record, zone).map(Some);
+            }
             crate::types::DefinedValue::Range(range) => return range_binary(range, zone).map(Some),
             crate::types::DefinedValue::Multirange(multirange) => {
                 return multirange_binary(multirange, zone).map(Some);
@@ -253,7 +255,9 @@ pub fn encode_pg_binary(value: &Value, oid: u32, zone: TimeZone) -> SqlResult<Op
 }
 
 fn field_oid(value: &Value) -> u32 {
-    value.sql_type().map_or(TEXT_OID, crate::pg_catalog::type_oid)
+    value
+        .sql_type()
+        .map_or(TEXT_OID, crate::pg_catalog::type_oid)
 }
 
 fn put_field(out: &mut Vec<u8>, bytes: Option<Vec<u8>>) -> SqlResult<()> {
@@ -284,7 +288,8 @@ fn range_binary(range: &crate::ranges::RangeValue, zone: TimeZone) -> SqlResult<
     let Some(bounds) = &range.bounds else {
         return Ok(vec![RANGE_EMPTY]);
     };
-    let subtype = crate::ranges::builtin(range.type_oid).map(|builtin| crate::pg_catalog::type_oid(builtin.subtype));
+    let subtype = crate::ranges::builtin(range.type_oid)
+        .map(|builtin| crate::pg_catalog::type_oid(builtin.subtype));
     let mut flags = 0u8;
     let mut out = vec![0u8];
     for (bound, inclusive, infinite) in [
@@ -309,7 +314,10 @@ fn range_binary(range: &crate::ranges::RangeValue, zone: TimeZone) -> SqlResult<
     Ok(out)
 }
 
-fn multirange_binary(multirange: &crate::ranges::multiranges::MultirangeValue, zone: TimeZone) -> SqlResult<Vec<u8>> {
+fn multirange_binary(
+    multirange: &crate::ranges::multiranges::MultirangeValue,
+    zone: TimeZone,
+) -> SqlResult<Vec<u8>> {
     let count = i32::try_from(multirange.ranges.len()).map_err(|_| incorrect_binary())?;
     let mut out = count.to_be_bytes().to_vec();
     for range in &multirange.ranges {
@@ -341,18 +349,28 @@ fn multirange_text(bytes: &[u8], subtype: u32) -> SqlResult<String> {
 fn range_text(bytes: &[u8], subtype: u32) -> SqlResult<String> {
     let (&flags, mut rest) = bytes.split_first().ok_or_else(incorrect_binary)?;
     if flags & RANGE_EMPTY != 0 {
-        return if rest.is_empty() { Ok("empty".to_owned()) } else { Err(incorrect_binary()) };
+        return if rest.is_empty() {
+            Ok("empty".to_owned())
+        } else {
+            Err(incorrect_binary())
+        };
     }
     let mut bound = |infinite: u8| -> SqlResult<String> {
         if flags & infinite != 0 {
             return Ok(String::new());
         }
-        let length = rest.get(..4).map(|word| i32::from_be_bytes(four(word))).ok_or_else(incorrect_binary)?;
+        let length = rest
+            .get(..4)
+            .map(|word| i32::from_be_bytes(four(word)))
+            .ok_or_else(incorrect_binary)?;
         let length = usize::try_from(length).map_err(|_| incorrect_binary())?;
         let value = rest.get(4..4 + length).ok_or_else(incorrect_binary)?;
         rest = &rest[4 + length..];
         let text = decode_pg_binary_text(value, subtype)?;
-        Ok(format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")))
+        Ok(format!(
+            "\"{}\"",
+            text.replace('\\', "\\\\").replace('"', "\\\"")
+        ))
     };
     let lower = bound(RANGE_LOWER_INFINITE)?;
     let upper = bound(RANGE_UPPER_INFINITE)?;
@@ -361,8 +379,16 @@ fn range_text(bytes: &[u8], subtype: u32) -> SqlResult<String> {
     }
     Ok(format!(
         "{}{lower},{upper}{}",
-        if flags & RANGE_LOWER_INCLUSIVE != 0 { '[' } else { '(' },
-        if flags & RANGE_UPPER_INCLUSIVE != 0 { ']' } else { ')' }
+        if flags & RANGE_LOWER_INCLUSIVE != 0 {
+            '['
+        } else {
+            '('
+        },
+        if flags & RANGE_UPPER_INCLUSIVE != 0 {
+            ']'
+        } else {
+            ')'
+        }
     ))
 }
 
@@ -678,7 +704,10 @@ fn record_text(bytes: &[u8], depth: usize) -> SqlResult<String> {
         let value = bytes.get(at..at + length).ok_or_else(incorrect_binary)?;
         at += length;
         let text = decode_text(value, oid, depth + 1)?;
-        fields.push(format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\"")));
+        fields.push(format!(
+            "\"{}\"",
+            text.replace('\\', "\\\\").replace('"', "\\\"")
+        ));
     }
     if at != bytes.len() {
         return Err(incorrect_binary());
@@ -748,40 +777,60 @@ fn decode_text(bytes: &[u8], oid: u32, depth: usize) -> SqlResult<String> {
             return hstore_from_binary(bytes).map(|hstore| crate::hstore::to_text(&hstore));
         }
         GEOMETRY_OID => {
-            return crate::geometry_type::from_binary(bytes).map(|ewkb| crate::geometry_type::to_text(&ewkb));
+            return crate::geometry_type::from_binary(bytes)
+                .map(|ewkb| crate::geometry_type::to_text(&ewkb));
         }
         VECTOR_OID => {
             return crate::vector_type::from_binary(bytes)
                 .map(|values| crate::vector_type::to_text(&values));
         }
-        MONEY_OID => return Ok(crate::money::to_text(i64::from_be_bytes(eight(fixed(bytes, 8)?)))),
-        BIT_OID | VARBIT_OID => return crate::bit_strings::text_from_binary(bytes).ok_or_else(incorrect_binary),
+        MONEY_OID => {
+            return Ok(crate::money::to_text(i64::from_be_bytes(eight(fixed(
+                bytes, 8,
+            )?))));
+        }
+        BIT_OID | VARBIT_OID => {
+            return crate::bit_strings::text_from_binary(bytes).ok_or_else(incorrect_binary);
+        }
         oid if crate::geometric_types::GeometricKind::of_oid(oid).is_some() => {
-            let kind = crate::geometric_types::GeometricKind::of_oid(oid).ok_or_else(incorrect_binary)?;
-            return crate::geometric_types::text_from_binary(kind, bytes).ok_or_else(incorrect_binary);
+            let kind =
+                crate::geometric_types::GeometricKind::of_oid(oid).ok_or_else(incorrect_binary)?;
+            return crate::geometric_types::text_from_binary(kind, bytes)
+                .ok_or_else(incorrect_binary);
         }
         INET_OID | CIDR_OID | MACADDR_OID | MACADDR8_OID => {
             let kind = crate::network_types::kind_of_oid(oid).ok_or_else(incorrect_binary)?;
-            return crate::network_types::text_from_binary(bytes, kind).ok_or_else(incorrect_binary);
+            return crate::network_types::text_from_binary(bytes, kind)
+                .ok_or_else(incorrect_binary);
         }
-        oid if TEXT_INPUT_OIDS.contains(&oid) || crate::contrib_types::kind_of_oid(oid).is_some() => {
+        oid if TEXT_INPUT_OIDS.contains(&oid)
+            || crate::contrib_types::kind_of_oid(oid).is_some()
+            || crate::user_types::is_extension_oid(oid) =>
+        {
             return text_of(bytes);
         }
         oid if crate::ranges::multiranges::builtin(oid).is_some() => {
             let subtype = crate::ranges::multiranges::builtin(oid)
                 .and_then(|found| crate::ranges::builtin(found.range))
-                .map_or(TEXT_OID, |builtin| crate::pg_catalog::type_oid(builtin.subtype));
+                .map_or(TEXT_OID, |builtin| {
+                    crate::pg_catalog::type_oid(builtin.subtype)
+                });
             return multirange_text(bytes, subtype);
         }
         oid if crate::ranges::builtin(oid).is_some() => {
-            let subtype = crate::ranges::builtin(oid).map_or(TEXT_OID, |builtin| crate::pg_catalog::type_oid(builtin.subtype));
+            let subtype = crate::ranges::builtin(oid).map_or(TEXT_OID, |builtin| {
+                crate::pg_catalog::type_oid(builtin.subtype)
+            });
             return range_text(bytes, subtype);
         }
         oid if crate::user_types::range_subtype(oid).is_some() => {
-            let subtype = crate::user_types::range_subtype(oid).map_or(TEXT_OID, crate::pg_catalog::type_oid);
+            let subtype =
+                crate::user_types::range_subtype(oid).map_or(TEXT_OID, crate::pg_catalog::type_oid);
             return range_text(bytes, subtype);
         }
-        oid if crate::user_types::composite_attributes(oid).is_some() => return record_text(bytes, depth),
+        oid if crate::user_types::composite_attributes(oid).is_some() => {
+            return record_text(bytes, depth);
+        }
         oid => match ArrayElement::of_array_oid(oid) {
             Some(element) => Value::Array(Box::new(decode_array(bytes, element)?)),
             None => return Err(no_binary_form(oid)),
@@ -815,7 +864,10 @@ pub(crate) fn reads_binary(sql_type: SqlType) -> bool {
             crate::user_types::range_subtype(defined.oid).is_some()
         }
         SqlType::Defined(defined) => {
-            matches!(defined.kind, DefinedKind::Enum | DefinedKind::Base | DefinedKind::Composite)
+            matches!(
+                defined.kind,
+                DefinedKind::Enum | DefinedKind::Base | DefinedKind::Composite
+            )
         }
         SqlType::Array(element) => {
             !matches!(element.sql_type(), SqlType::Array(_)) && reads_binary(element.sql_type())
@@ -1063,7 +1115,9 @@ mod tests {
                 upper: RangeBound::Exclusive(Value::Integer(5)),
             }),
         })));
-        let bytes = encode_pg_binary(&range, 3904, TimeZone::UTC).unwrap().unwrap();
+        let bytes = encode_pg_binary(&range, 3904, TimeZone::UTC)
+            .unwrap()
+            .unwrap();
         let expected = [
             &[RANGE_LOWER_INCLUSIVE][..],
             &4i32.to_be_bytes(),
@@ -1073,11 +1127,20 @@ mod tests {
         ]
         .concat();
         assert_eq!(bytes, expected);
-        assert_eq!(decode_pg_binary_text(&bytes, 3904).unwrap(), "[\"1\",\"5\")");
-        assert_eq!(decode_pg_binary_text(&[RANGE_EMPTY], 3904).unwrap(), "empty");
+        assert_eq!(
+            decode_pg_binary_text(&bytes, 3904).unwrap(),
+            "[\"1\",\"5\")"
+        );
+        assert_eq!(
+            decode_pg_binary_text(&[RANGE_EMPTY], 3904).unwrap(),
+            "empty"
+        );
         assert!(decode_pg_binary_text(&bytes[..6], 3904).is_err());
-        let record = crate::records::record_value(2249, vec![Value::Integer(7), Value::Null], vec![]);
-        let bytes = encode_pg_binary(&record, 2249, TimeZone::UTC).unwrap().unwrap();
+        let record =
+            crate::records::record_value(2249, vec![Value::Integer(7), Value::Null], vec![]);
+        let bytes = encode_pg_binary(&record, 2249, TimeZone::UTC)
+            .unwrap()
+            .unwrap();
         let expected = [
             &2i32.to_be_bytes()[..],
             &INT4_OID.to_be_bytes(),

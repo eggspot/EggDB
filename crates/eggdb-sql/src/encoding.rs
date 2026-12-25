@@ -488,6 +488,11 @@ impl IndexDefinition {
 
     /// Whether some column of the index is kept in the order of a user's comparison function.
     pub(crate) fn has_own_order(&self) -> bool {
+        self.method == IndexMethod::BTree && self.names_own_classes()
+    }
+
+    /// Whether some column of the index uses an operator class made with a user's functions.
+    fn names_own_classes(&self) -> bool {
         self.own_orders.iter().any(Option::is_some)
     }
 
@@ -535,10 +540,9 @@ impl IndexDefinition {
                 && !self.is_exclusion()
                 && self.is_over_columns()
                 && self.columns.iter().all(|&column| {
-                    table
-                        .columns
-                        .get(column)
-                        .is_some_and(|column| crate::indexes::check_orderable(column.sql_type, 0).is_ok())
+                    table.columns.get(column).is_some_and(|column| {
+                        crate::indexes::check_orderable(column.sql_type, 0).is_ok()
+                    })
                 }))
     }
 }
@@ -556,8 +560,15 @@ pub(crate) enum IndexMethod {
 }
 
 impl IndexMethod {
-    const ALL: [Self; 7] =
-        [Self::BTree, Self::Hash, Self::Gist, Self::Gin, Self::SpGist, Self::Brin, Self::Bloom];
+    const ALL: [Self; 7] = [
+        Self::BTree,
+        Self::Hash,
+        Self::Gist,
+        Self::Gin,
+        Self::SpGist,
+        Self::Brin,
+        Self::Bloom,
+    ];
 
     pub(crate) fn named(name: &str) -> Option<Self> {
         Self::ALL
@@ -731,7 +742,9 @@ fn identity_generation(
 ) -> Option<IdentityGeneration> {
     match (column.auto_increment, stored) {
         (true, Some(IdentityGeneration::Always)) => Some(IdentityGeneration::Always),
-        (true, Some(IdentityGeneration::ByDefaultOnNull)) => Some(IdentityGeneration::ByDefaultOnNull),
+        (true, Some(IdentityGeneration::ByDefaultOnNull)) => {
+            Some(IdentityGeneration::ByDefaultOnNull)
+        }
         (true, _) => Some(IdentityGeneration::ByDefault),
         (false, Some(generation)) if column.default.is_some() => Some(generation),
         (false, _) => None,
@@ -826,7 +839,11 @@ impl ConstraintStatus {
     }
 }
 
-fn decode_on_update(reader: &mut Reader<'_>, columns: &[Column], may_be_empty: bool) -> SqlResult<Vec<usize>> {
+fn decode_on_update(
+    reader: &mut Reader<'_>,
+    columns: &[Column],
+    may_be_empty: bool,
+) -> SqlResult<Vec<usize>> {
     let count = reader.count()?;
     if (count == 0 && !may_be_empty) || count > columns.len() {
         return Err(reader.damaged());
@@ -836,7 +853,10 @@ fn decode_on_update(reader: &mut Reader<'_>, columns: &[Column], may_be_empty: b
         let column = usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?;
         let follows = stamped.last().is_none_or(|&last| column > last);
         let stampable = columns.get(column).is_some_and(|found| {
-            matches!(found.sql_type, SqlType::Timestamp(_) | SqlType::TimestampTz(_))
+            matches!(
+                found.sql_type,
+                SqlType::Timestamp(_) | SqlType::TimestampTz(_)
+            )
         });
         if !follows || !stampable {
             return Err(reader.damaged());
@@ -1021,8 +1041,13 @@ impl TableDefinition {
     }
 
     fn status_of(&self, constraint: &str) -> ConstraintStatus {
-        let known = self.constraint_statuses.iter().find(|status| status.name == constraint);
-        known.cloned().unwrap_or_else(|| ConstraintStatus::of(constraint.to_owned()))
+        let known = self
+            .constraint_statuses
+            .iter()
+            .find(|status| status.name == constraint);
+        known
+            .cloned()
+            .unwrap_or_else(|| ConstraintStatus::of(constraint.to_owned()))
     }
 
     pub(crate) fn replace_status(&mut self, status: ConstraintStatus) {
@@ -1122,13 +1147,16 @@ impl TableDefinition {
         let checks = &self.checks;
         let keys = &self.foreign_keys;
         let columns = &self.columns;
-        self.constraint_statuses.retain(|status| match &status.not_null_column {
-            Some(column) => columns.iter().any(|known| known.not_null && known.name == *column),
-            None => {
-                checks.iter().any(|check| check.name == status.name)
-                    || keys.iter().any(|key| key.name == status.name)
-            }
-        });
+        self.constraint_statuses
+            .retain(|status| match &status.not_null_column {
+                Some(column) => columns
+                    .iter()
+                    .any(|known| known.not_null && known.name == *column),
+                None => {
+                    checks.iter().any(|check| check.name == status.name)
+                        || keys.iter().any(|key| key.name == status.name)
+                }
+            });
     }
 
     fn needs_defined_version(&self) -> bool {
@@ -1216,7 +1244,10 @@ impl TableDefinition {
                         !is_check
                             && key.is_none()
                             && status.enforced
-                            && self.columns.iter().any(|known| known.not_null && known.name == *column)
+                            && self
+                                .columns
+                                .iter()
+                                .any(|known| known.not_null && known.name == *column)
                             && self
                                 .constraint_statuses
                                 .iter()
@@ -1377,7 +1408,7 @@ impl TableDefinition {
             if !index.inverted.is_empty() {
                 flags |= INDEX_INVERTED;
             }
-            if index.has_own_order() {
+            if index.names_own_classes() {
                 flags |= INDEX_IN_OWN_ORDER;
             }
             if index.has_computed() {
@@ -1398,13 +1429,19 @@ impl TableDefinition {
                 }
             }
             out.extend(index.inverted.iter().map(|kind| kind.code()));
-            if index.has_own_order() {
+            if index.names_own_classes() {
                 for position in 0..index.columns.len() {
                     match index.own_orders.get(position).and_then(Option::as_ref) {
                         Some(order) => {
                             out.push(1);
                             put_bytes(out, order.class.as_bytes());
                             put_bytes(out, order.function.as_bytes());
+                            if index.method != IndexMethod::BTree {
+                                put_bytes(
+                                    out,
+                                    order.wanted.as_deref().unwrap_or_default().as_bytes(),
+                                );
+                            }
                         }
                         None => out.push(0),
                     }
@@ -1691,9 +1728,12 @@ impl TableDefinition {
             | AFFINITY_FORMAT_VERSION
             | GENERATED_COLUMNS_FORMAT_VERSION
             | IDENTITY_ANYWHERE_FORMAT_VERSION
-            | ON_UPDATE_FORMAT_VERSION => {
-                decode_indexes(&mut reader, columns.len(), true, version >= IDENTITY_AND_INDEX_OPTIONS_FORMAT_VERSION)?
-            },
+            | ON_UPDATE_FORMAT_VERSION => decode_indexes(
+                &mut reader,
+                columns.len(),
+                true,
+                version >= IDENTITY_AND_INDEX_OPTIONS_FORMAT_VERSION,
+            )?,
             _ => Vec::new(),
         };
         let constraints = if version >= CONSTRAINTS_FORMAT_VERSION {
@@ -1864,7 +1904,8 @@ fn decode_defined(reader: &mut Reader<'_>) -> SqlResult<DefinedParts> {
                 return Err(reader.damaged());
             }
             for _ in 0..count {
-                delete_places.push(usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?);
+                delete_places
+                    .push(usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?);
             }
         }
         let not_null_column = if flags & CONSTRAINT_NOT_NULL != 0 {
@@ -1956,7 +1997,8 @@ fn decode_options(
             }
             let mut inverted = Vec::with_capacity(index.columns.len());
             for _ in 0..index.columns.len() {
-                let kind = crate::inverted_index::InvertedKind::of_code(reader.byte()?).ok_or_else(|| reader.damaged())?;
+                let kind = crate::inverted_index::InvertedKind::of_code(reader.byte()?)
+                    .ok_or_else(|| reader.damaged())?;
                 inverted.push(kind);
             }
             index.inverted = inverted;
@@ -1969,11 +2011,20 @@ fn decode_options(
                     1 => Some(crate::operator_classes::OwnOrder {
                         class: reader.text()?,
                         function: reader.text()?,
+                        wanted: if method == IndexMethod::BTree {
+                            None
+                        } else {
+                            Some(reader.text()?)
+                        },
                     }),
                     _ => return Err(reader.damaged()),
                 });
             }
-            if method != IndexMethod::BTree || orders.iter().all(Option::is_none) {
+            let is_own = |kind: &crate::inverted_index::InvertedKind| {
+                *kind == crate::inverted_index::InvertedKind::Own
+            };
+            let fits = method == IndexMethod::BTree || index.inverted.iter().any(is_own);
+            if !fits || orders.iter().all(Option::is_none) {
                 return Err(reader.damaged());
             }
             index.own_orders = orders;
@@ -1981,7 +2032,8 @@ fn decode_options(
         if flags & INDEX_COMPUTED != 0 {
             index.computed = decode_computed(reader, index.columns.len(), column_count)?;
             let constraint = index.is_exclusion() || (index.unique && !without_constraint);
-            let of_columns = index.computed.expressions.is_empty() && index.computed.predicate.is_none();
+            let of_columns =
+                index.computed.expressions.is_empty() && index.computed.predicate.is_none();
             let keyed = index.computed.without_overlaps || (index.unique && !without_constraint);
             let misses_overlaps = index.computed.without_overlaps
                 && (method != IndexMethod::Gist
@@ -2024,7 +2076,9 @@ fn put_expression(out: &mut Vec<u8>, expression: &crate::index_expressions::Inde
     put_type(out, expression.column.sql_type);
 }
 
-fn read_expression(reader: &mut Reader<'_>) -> SqlResult<crate::index_expressions::IndexExpression> {
+fn read_expression(
+    reader: &mut Reader<'_>,
+) -> SqlResult<crate::index_expressions::IndexExpression> {
     let dialect = dialect_of(reader.byte()?).ok_or_else(|| reader.damaged())?;
     let text = reader.text()?;
     let name = reader.name()?;
@@ -2032,7 +2086,9 @@ fn read_expression(reader: &mut Reader<'_>) -> SqlResult<crate::index_expression
     if text.trim().is_empty() {
         return Err(reader.damaged());
     }
-    Ok(crate::index_expressions::IndexExpression::new(dialect, text, name, sql_type))
+    Ok(crate::index_expressions::IndexExpression::new(
+        dialect, text, name, sql_type,
+    ))
 }
 
 fn encode_computed(out: &mut Vec<u8>, computed: &crate::index_expressions::Computed) {
@@ -2043,7 +2099,10 @@ fn encode_computed(out: &mut Vec<u8>, computed: &crate::index_expressions::Compu
             | part(!computed.included.is_empty(), COMPUTED_INCLUDED)
             | part(!computed.operators.is_empty(), COMPUTED_OPERATORS)
             | part(computed.deferral.is_deferrable(), COMPUTED_DEFERRABLE)
-            | part(computed.deferral == Deferral::InitiallyDeferred, COMPUTED_INITIALLY_DEFERRED)
+            | part(
+                computed.deferral == Deferral::InitiallyDeferred,
+                COMPUTED_INITIALLY_DEFERRED,
+            )
             | part(computed.primary, COMPUTED_PRIMARY)
             | part(computed.without_overlaps, COMPUTED_WITHOUT_OVERLAPS),
     );
@@ -2080,7 +2139,10 @@ fn decode_computed(
     if parts == 0 {
         return Err(reader.damaged());
     }
-    computed.deferral = match (parts & COMPUTED_DEFERRABLE != 0, parts & COMPUTED_INITIALLY_DEFERRED != 0) {
+    computed.deferral = match (
+        parts & COMPUTED_DEFERRABLE != 0,
+        parts & COMPUTED_INITIALLY_DEFERRED != 0,
+    ) {
         (false, false) => Deferral::NotDeferrable,
         (true, false) => Deferral::InitiallyImmediate,
         (true, true) => Deferral::InitiallyDeferred,
@@ -2558,8 +2620,14 @@ pub(crate) fn encode_key_value(out: &mut Vec<u8>, value: &Value) {
                 DefinedValue::Money(cents) => {
                     out.extend_from_slice(&((*cents as u64) ^ 0x8000_0000_0000_0000).to_be_bytes());
                 }
-                DefinedValue::Contrib(contrib) if crate::contrib_types::ordering_number(contrib).is_some() => {
-                    out.extend_from_slice(&crate::contrib_types::ordering_number(contrib).unwrap_or(0).to_be_bytes());
+                DefinedValue::Contrib(contrib)
+                    if crate::contrib_types::ordering_number(contrib).is_some() =>
+                {
+                    out.extend_from_slice(
+                        &crate::contrib_types::ordering_number(contrib)
+                            .unwrap_or(0)
+                            .to_be_bytes(),
+                    );
                 }
                 other => push_escaped_text(out, other.to_text().as_bytes()),
             }
@@ -2615,6 +2683,8 @@ const BIT_TAG: u8 = 40;
 const VARBIT_TAG: u8 = 41;
 const GEOMETRIC_TAGS: std::ops::RangeInclusive<u8> = 42..=48;
 const MULTIRANGE_TAG: u8 = 49;
+const CONTRIB_TAG: u8 = 50;
+const EXTENSION_TAG: u8 = 51;
 const HSTORE_NULL_VALUE: u8 = 0;
 const HSTORE_TEXT_VALUE: u8 = 1;
 const RANGE_EMPTY: u8 = 1;
@@ -2713,7 +2783,9 @@ fn put_nested(out: &mut Vec<u8>, value: &Value) {
             | DefinedValue::Bits(_)
             | DefinedValue::Geometric(_)
             | DefinedValue::Multirange(_)
-            | DefinedValue::Collated(_) => encode_row_value(out, value),
+            | DefinedValue::Collated(_)
+            | DefinedValue::Contrib(_)
+            | DefinedValue::Extension(_) => encode_row_value(out, value),
         },
         other => encode_row_value(out, other),
     }
@@ -2812,7 +2884,19 @@ fn encode_row_value(out: &mut Vec<u8>, value: &Value) {
                 out.push(GEOMETRIC_TAGS.start() + geometric.kind.index());
                 put_bytes(out, &crate::geometric_types::encoded(geometric));
             }
-            DefinedValue::Collated(collated) => encode_row_value(out, &Value::Text(collated.text.clone())),
+            DefinedValue::Collated(collated) => {
+                encode_row_value(out, &Value::Text(collated.text.clone()))
+            }
+            DefinedValue::Contrib(contrib) => {
+                out.push(CONTRIB_TAG);
+                out.push(contrib.kind.code());
+                put_bytes(out, contrib.text.as_bytes());
+            }
+            DefinedValue::Extension(value) => {
+                out.push(EXTENSION_TAG);
+                out.extend_from_slice(&value.type_oid.to_le_bytes());
+                put_bytes(out, value.text.as_bytes());
+            }
             DefinedValue::Multirange(multirange) => {
                 out.push(MULTIRANGE_TAG);
                 out.extend_from_slice(&multirange.type_oid.to_le_bytes());
@@ -2965,7 +3049,9 @@ pub(crate) fn decode_row_into(
     }
     for (index, column) in columns[..count].iter().enumerate() {
         let tag = reader.byte()?;
-        let widening = tag != 0 && !column_holds_tag(column.sql_type, tag) && widens_from_tag(column.sql_type, tag);
+        let widening = tag != 0
+            && !column_holds_tag(column.sql_type, tag)
+            && widens_from_tag(column.sql_type, tag);
         if tag != 0 && !column_holds_tag(column.sql_type, tag) && !widening {
             return Err(reader.damaged());
         }
@@ -3004,7 +3090,11 @@ pub(crate) fn decode_row_into(
             CITEXT_TAG if wanted => crate::citext::value(reader.text()?),
             MONEY_TAG => {
                 let cents = i64::from_le_bytes(reader.array()?);
-                if wanted { crate::money::value(cents) } else { Value::Null }
+                if wanted {
+                    crate::money::value(cents)
+                } else {
+                    Value::Null
+                }
             }
             MULTIRANGE_TAG => {
                 let multirange = reader.multirange_body(0)?;
@@ -3019,16 +3109,24 @@ pub(crate) fn decode_row_into(
                     Value::Null
                 }
             }
-            TSVECTOR_TAG | TSQUERY_TAG | JSONPATH_TAG | REFCURSOR_TAG | INET_TAG | CIDR_TAG | MACADDR_TAG
-            | MACADDR8_TAG | BIT_TAG | VARBIT_TAG
+            TSVECTOR_TAG | TSQUERY_TAG | JSONPATH_TAG | REFCURSOR_TAG | INET_TAG | CIDR_TAG
+            | MACADDR_TAG | MACADDR8_TAG | BIT_TAG | VARBIT_TAG
                 if wanted =>
             {
                 stored_text_value(tag, reader.text()?).ok_or_else(|| reader.damaged())?
             }
-            7 | 13 | 14 | 18 | 20 | 21 | CITEXT_TAG | TSVECTOR_TAG | TSQUERY_TAG | JSONPATH_TAG | REFCURSOR_TAG
-            | INET_TAG | CIDR_TAG | MACADDR_TAG | MACADDR8_TAG | BIT_TAG | VARBIT_TAG => {
+            7 | 13 | 14 | 18 | 20 | 21 | CITEXT_TAG | TSVECTOR_TAG | TSQUERY_TAG | JSONPATH_TAG
+            | REFCURSOR_TAG | INET_TAG | CIDR_TAG | MACADDR_TAG | MACADDR8_TAG | BIT_TAG
+            | VARBIT_TAG => {
                 reader.skip_text()?;
                 Value::Null
+            }
+            CONTRIB_TAG | EXTENSION_TAG => {
+                let value = reader.typed_text(tag)?;
+                if value.sql_type() != Some(column.sql_type) {
+                    return Err(reader.damaged());
+                }
+                if wanted { value } else { Value::Null }
             }
             HSTORE_TAG => {
                 let hstore = reader.hstore()?;
@@ -3202,14 +3300,18 @@ fn stored_text_value(tag: u8, text: String) -> Option<Value> {
         CIDR_TAG => network(crate::network_types::NetworkKind::Cidr, text),
         MACADDR_TAG => network(crate::network_types::NetworkKind::MacAddr, text),
         MACADDR8_TAG => network(crate::network_types::NetworkKind::MacAddr8, text),
-        BIT_TAG | VARBIT_TAG => DefinedValue::Bits(crate::bit_strings::BitString { varying: tag == VARBIT_TAG, bits: text }),
+        BIT_TAG | VARBIT_TAG => DefinedValue::Bits(crate::bit_strings::BitString {
+            varying: tag == VARBIT_TAG,
+            bits: text,
+        }),
         _ => return None,
     };
     Some(Value::Defined(Box::new(value)))
 }
 
 fn stored_geometric(tag: u8, bytes: &[u8]) -> Option<Value> {
-    let kind = *crate::geometric_types::GeometricKind::ALL.get(usize::from(tag - GEOMETRIC_TAGS.start()))?;
+    let kind = *crate::geometric_types::GeometricKind::ALL
+        .get(usize::from(tag - GEOMETRIC_TAGS.start()))?;
     crate::geometric_types::decoded(kind, bytes).map(crate::geometric_types::value)
 }
 
@@ -3227,6 +3329,14 @@ fn network_tag(kind: crate::network_types::NetworkKind) -> u8 {
 }
 
 fn value_tag(sql_type: SqlType) -> u8 {
+    if let SqlType::Defined(defined) = sql_type {
+        if crate::contrib_types::kind_of(defined).is_some() {
+            return CONTRIB_TAG;
+        }
+        if crate::user_types::is_extension_type(defined) {
+            return EXTENSION_TAG;
+        }
+    }
     if crate::money::is_money(sql_type) {
         return MONEY_TAG;
     }
@@ -3436,7 +3546,10 @@ impl<'b> Reader<'b> {
                 let oid = self.u32()?;
                 let builtin = match kind {
                     DefinedKind::Base => {
-                        if !base_types_allowed || DefinedType::builtin_base_name(oid).is_none() {
+                        let is_of_extension = oid >= FIRST_USER_TYPE_OID;
+                        if !base_types_allowed
+                            || (!is_of_extension && DefinedType::builtin_base_name(oid).is_none())
+                        {
                             return Err(self.damaged());
                         }
                         true
@@ -3593,7 +3706,9 @@ impl<'b> Reader<'b> {
                 self.escaped_key_text_width()?
             }
             SqlType::Defined(_) if crate::money::is_money(sql_type) => 8,
-            SqlType::Defined(_) if crate::bit_strings::is_bit_type(sql_type) => self.escaped_key_text_width()?,
+            SqlType::Defined(_) if crate::bit_strings::is_bit_type(sql_type) => {
+                self.escaped_key_text_width()?
+            }
             SqlType::Defined(_) if crate::geometric_types::kind_of(sql_type).is_some() => {
                 self.escaped_key_text_width()?
             }
@@ -3721,24 +3836,31 @@ impl<'b> Reader<'b> {
                 let bytes = self.escaped_key_bytes()?;
                 crate::citext::value(String::from_utf8(bytes).map_err(|_| self.damaged())?)
             }
-            SqlType::Defined(_) if crate::money::is_money(sql_type) => {
-                crate::money::value((u64::from_be_bytes(self.array()?) ^ 0x8000_0000_0000_0000) as i64)
-            }
+            SqlType::Defined(_) if crate::money::is_money(sql_type) => crate::money::value(
+                (u64::from_be_bytes(self.array()?) ^ 0x8000_0000_0000_0000) as i64,
+            ),
             SqlType::Defined(_) if crate::geometric_types::kind_of(sql_type).is_some() => {
-                let kind = crate::geometric_types::kind_of(sql_type).ok_or_else(|| self.damaged())?;
+                let kind =
+                    crate::geometric_types::kind_of(sql_type).ok_or_else(|| self.damaged())?;
                 let bytes = self.escaped_key_bytes()?;
                 let text = String::from_utf8(bytes).map_err(|_| self.damaged())?;
-                crate::geometric_types::value(crate::geometric_types::parse(&text, kind).map_err(|_| self.damaged())?)
+                crate::geometric_types::value(
+                    crate::geometric_types::parse(&text, kind).map_err(|_| self.damaged())?,
+                )
             }
             SqlType::Defined(defined) if crate::bit_strings::is_bit_type(sql_type) => {
                 let bytes = self.escaped_key_bytes()?;
                 let bits = String::from_utf8(bytes).map_err(|_| self.damaged())?;
-                crate::bit_strings::value(crate::bit_strings::BitString { varying: defined == DefinedType::VARBIT, bits })
+                crate::bit_strings::value(crate::bit_strings::BitString {
+                    varying: defined == DefinedType::VARBIT,
+                    bits,
+                })
             }
             SqlType::Defined(defined) if crate::network_types::kind_of(defined).is_some() => {
                 let kind = crate::network_types::kind_of(defined).ok_or_else(|| self.damaged())?;
                 let bytes = self.escaped_key_bytes()?;
-                let network = crate::network_types::from_ordered_key(kind, &bytes).ok_or_else(|| self.damaged())?;
+                let network = crate::network_types::from_ordered_key(kind, &bytes)
+                    .ok_or_else(|| self.damaged())?;
                 crate::network_types::value(network)
             }
             SqlType::Array(_) | SqlType::Catalog(_) | SqlType::Defined(_) | SqlType::Dynamic(_) => {
@@ -3815,7 +3937,9 @@ impl<'b> Reader<'b> {
             };
             ranges.push(range);
         }
-        Ok(crate::ranges::multiranges::value(crate::ranges::multiranges::MultirangeValue { type_oid, ranges }))
+        Ok(crate::ranges::multiranges::value(
+            crate::ranges::multiranges::MultirangeValue { type_oid, ranges },
+        ))
     }
 
     fn range_body(&mut self, type_oid: u32, depth: usize) -> SqlResult<Value> {
@@ -3969,13 +4093,31 @@ impl<'b> Reader<'b> {
                 stored_geometric(tag, bytes).ok_or_else(|| self.damaged())?
             }
             HSTORE_TAG => self.hstore()?,
-            TSVECTOR_TAG | TSQUERY_TAG | JSONPATH_TAG | REFCURSOR_TAG | INET_TAG | CIDR_TAG | MACADDR_TAG
-            | MACADDR8_TAG | BIT_TAG | VARBIT_TAG => {
+            CONTRIB_TAG | EXTENSION_TAG => self.typed_text(tag)?,
+            TSVECTOR_TAG | TSQUERY_TAG | JSONPATH_TAG | REFCURSOR_TAG | INET_TAG | CIDR_TAG
+            | MACADDR_TAG | MACADDR8_TAG | BIT_TAG | VARBIT_TAG => {
                 let text = self.text()?;
                 stored_text_value(tag, text).ok_or_else(|| self.damaged())?
             }
             _ => return Err(self.damaged()),
         })
+    }
+
+    fn typed_text(&mut self, tag: u8) -> SqlResult<Value> {
+        let value = if tag == CONTRIB_TAG {
+            let kind = crate::contrib_types::ContribKind::of_code(self.byte()?)
+                .ok_or_else(|| self.damaged())?;
+            DefinedValue::Contrib(crate::contrib_types::ContribValue {
+                kind,
+                text: self.text()?,
+            })
+        } else {
+            DefinedValue::Extension(crate::types::ExtensionValue {
+                type_oid: self.u32()?,
+                text: self.text()?,
+            })
+        };
+        Ok(Value::Defined(Box::new(value)))
     }
 
     fn finish(&self) -> SqlResult<()> {

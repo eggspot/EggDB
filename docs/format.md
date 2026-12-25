@@ -828,3 +828,13 @@ Stored values are kept exactly as the key space stores them, a time to live incl
 A view's flag byte has `64` when `ALTER VIEW ... ALTER COLUMN ... SET DEFAULT` gave columns defaults of their
 own: their count, then each column's position and its SQL text, in column order, follow the names of
 the relations it reads. An older release refuses such a view as damaged.
+
+Rows keep a value of a contrib type (`ltree`, `isbn`, `cube` and the like) as tag `50`, the kind's
+number and its text, and a value of a type an extension made as tag `51`, the type's number
+(4 bytes, little-endian) and its text. A type made with `CREATE TYPE ... (INPUT = ..., OUTPUT = ...)`
+is a type definition of kind 5: for its input and output function a byte `1` with the function's
+name, module and export, or `0` for a shell type; then its category, whether it is preferred, and
+its default. An index of an extension's method has kind `6` for its parts and, for each column, its
+operator class and the class's two functions. An extension that came as a module has two entries in
+key space `0x2D`: `h` and its name (its version, comment, schema, owner and the module's SHA-256,
+then the statements that drop its objects), and `m` and its name (the module's bytes).

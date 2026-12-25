@@ -1034,8 +1034,10 @@ fn with_domain_default(table: &TableDefinition, index: usize, column: &Column) -
     if column.default.is_some() || column.auto_increment {
         return None;
     }
-    let domain = table.domain_of(index)?;
-    let default = crate::user_types::domain_default(domain)?;
+    let of_domain = table
+        .domain_of(index)
+        .and_then(crate::user_types::domain_default);
+    let default = of_domain.or_else(|| crate::user_types::base_default(column.sql_type))?;
     Some(Column {
         default: Some(default),
         ..column.clone()

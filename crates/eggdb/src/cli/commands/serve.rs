@@ -180,6 +180,12 @@ impl Session<'_> {
         ]
         .into_iter()
         .flatten()
+        .chain(
+            options
+                .extension_listens
+                .iter()
+                .map(|(_, address)| *address),
+        )
         .map(|listen| listen.ip())
         .collect();
         let tls = tls_setup(&options, &listen_hosts)?;
@@ -841,6 +847,12 @@ impl Session<'_> {
             }
             None => None,
         };
+        let mut extension_listeners = Vec::with_capacity(options.extension_listens.len());
+        for (extension, address) in &options.extension_listens {
+            let listener =
+                tls_relays.listener(*address, "--extension-listen", extension, tls.as_ref())?;
+            extension_listeners.push((extension.as_str(), listener));
+        }
         let syslog_sockets = match options.syslog_listen {
             Some(address) => Some(bind_syslog(address, tls.is_some())?),
             None => None,
@@ -1211,6 +1223,7 @@ impl Session<'_> {
         let (events, received) = std::sync::mpsc::channel::<String>();
         let mysql_events = events.clone();
         let subscription_events = events.clone();
+        let extension_events = events.clone();
         let tds_events = events.clone();
         let endpoint_events = events.clone();
         let syslog_events = events.clone();
@@ -2205,6 +2218,26 @@ impl Session<'_> {
                 };
                 modbus_poller.serve(&stop_signals::requested, &log);
             });
+            for (extension, listener) in &extension_listeners {
+                let events = extension_events.clone();
+                let (store, config, memory) = (&store, &config, &memory_budget);
+                scope.spawn(move || {
+                    let log = move |line: &str| {
+                        let _ = events.send(stamped(line));
+                    };
+                    super::serve_extensions::ExtensionServer {
+                        extension,
+                        listener,
+                        store,
+                        config,
+                        memory,
+                        stop: &stop_signals::requested,
+                        log: &log,
+                    }
+                    .run();
+                });
+            }
+            drop(extension_events);
             let nats_server = scope.spawn(|| match &nats_listener {
                 Some(listener) => eggdb_nats::serve_with_jetstream(
                     &nats_database,

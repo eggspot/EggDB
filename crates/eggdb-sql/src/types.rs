@@ -328,6 +328,17 @@ pub enum DefinedValue {
     /// A value of a contrib extension's type: `ltree`, `lquery`, `ltxtquery`, `query_int`, an
     /// isn number or a `cube`.
     Contrib(crate::contrib_types::ContribValue),
+    /// A value of a base type an extension made with `CREATE TYPE ... (INPUT = ..., OUTPUT = ...)`.
+    Extension(ExtensionValue),
+}
+
+/// A value of an extension's base type, kept as the text its output function gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionValue {
+    /// Its type.
+    pub type_oid: u32,
+    /// Its text.
+    pub text: String,
 }
 
 impl DefinedValue {
@@ -363,6 +374,10 @@ impl DefinedValue {
             ),
             Self::Collated(_) => SqlType::Text,
             Self::Contrib(contrib) => SqlType::Defined(contrib.kind.defined_type()),
+            Self::Extension(value) => SqlType::Defined(DefinedType {
+                kind: DefinedKind::Base,
+                oid: value.type_oid,
+            }),
         }
     }
 
@@ -387,6 +402,7 @@ impl DefinedValue {
             Self::Multirange(multirange) => crate::ranges::multiranges::format(multirange),
             Self::Collated(collated) => collated.text.clone(),
             Self::Contrib(contrib) => contrib.text.clone(),
+            Self::Extension(value) => value.text.clone(),
         }
     }
 }
@@ -1613,6 +1629,11 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Ordering {
 
 fn compare_defined(left: &DefinedValue, right: &DefinedValue) -> Ordering {
     match (left, right) {
+        (DefinedValue::Extension(a), DefinedValue::Extension(b)) => {
+            (a.type_oid, a.text.as_bytes()).cmp(&(b.type_oid, b.text.as_bytes()))
+        }
+        (DefinedValue::Extension(_), _) => Ordering::Greater,
+        (_, DefinedValue::Extension(_)) => Ordering::Less,
         (DefinedValue::Contrib(a), DefinedValue::Contrib(b)) => crate::contrib_types::compare(a, b),
         (DefinedValue::Contrib(_), _) => Ordering::Greater,
         (_, DefinedValue::Contrib(_)) => Ordering::Less,
@@ -1711,6 +1732,12 @@ pub(crate) fn equality_key(out: &mut Vec<u8>, value: &Value) {
             }
             DefinedValue::Collated(collated) => crate::collations::equality_key(out, collated),
             DefinedValue::Contrib(contrib) => crate::contrib_types::equality_key(out, contrib),
+            DefinedValue::Extension(value) => {
+                out.push(60);
+                out.extend_from_slice(&value.type_oid.to_le_bytes());
+                out.extend_from_slice(&(value.text.len() as u64).to_le_bytes());
+                out.extend_from_slice(value.text.as_bytes());
+            }
             DefinedValue::Multirange(multirange) => {
                 out.push(30);
                 crate::ranges::multiranges::equality_key_of(out, multirange);

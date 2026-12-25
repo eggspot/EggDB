@@ -47,6 +47,7 @@ mod transaction_settings;
 mod triggers;
 mod tsql;
 mod vacuum;
+mod wasm_extensions;
 pub(crate) mod workload;
 
 pub use oracle_over_tds::{PlsqlParameter, PlsqlProcedure};
@@ -3791,6 +3792,18 @@ impl<'s> Session<'s> {
                 name,
                 if_not_exists,
             } => return self.install_extension(name, *if_not_exists),
+            Statement::ModuleExtension(command) => return self.run_module_extension(command),
+            Statement::PgObject(crate::pg_objects::ObjectCommand::DropExtension {
+                names,
+                cascade,
+                ..
+            }) => {
+                let others = self.drop_module_extensions(names, *cascade)?;
+                if others.is_empty() {
+                    return Ok(QueryResult::command("DROP EXTENSION"));
+                }
+                *names = others;
+            }
             Statement::MaterializedView(command) => return self.materialized_view(command, io),
             Statement::EventTrigger(command) => return self.event_trigger(command),
             Statement::Begin {
@@ -4762,6 +4775,7 @@ impl<'s> Session<'s> {
             | Statement::Detach(_)
             | Statement::Savepoint(_)
             | Statement::InstallExtension { .. }
+            | Statement::ModuleExtension(_)
             | Statement::MaterializedView(_)
             | Statement::EventTrigger(_)
             | Statement::Prepared(_)

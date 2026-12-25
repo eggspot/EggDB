@@ -1,8 +1,7 @@
 use super::Parser;
 use crate::ast::{
     AlterDomain, AlterDomainAction, AlterType, AlterTypeAction, AttributeAction, AttributeChange,
-    CreateDomain, CreateType,
-    DomainConstraintSpec, Name, Statement, TypeSpec,
+    CreateDomain, CreateType, DomainConstraintSpec, Name, Statement, TypeSpec,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
@@ -30,9 +29,17 @@ impl Parser<'_> {
     pub(super) fn create_type(&mut self) -> SqlResult<Statement> {
         self.expect_word("type")?;
         let name = self.table_name()?;
-        if !self.take_word("as") {
-            return Err(self.not_supported("CREATE TYPE without AS (base and shell types)"));
+        if self.peek_kind() == &TokenKind::LeftParen {
+            let body = TypeSpec::Base(self.base_type_options()?);
+            return Ok(Statement::CreateType(Box::new(CreateType { name, body })));
         }
+        if matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::End) {
+            return Ok(Statement::CreateType(Box::new(CreateType {
+                name,
+                body: TypeSpec::Shell,
+            })));
+        }
+        self.expect_word("as")?;
         let body = if self.take_word("enum") {
             self.expect(&TokenKind::LeftParen)?;
             let mut labels = Vec::new();
@@ -104,6 +111,63 @@ impl Parser<'_> {
             }
             self.at += 1;
         }
+    }
+
+    fn base_type_options(&mut self) -> SqlResult<crate::ast::BaseTypeOptions> {
+        self.expect(&TokenKind::LeftParen)?;
+        let mut options = crate::ast::BaseTypeOptions::default();
+        loop {
+            let position = self.position();
+            let option = self.label()?.to_lowercase();
+            let has_value = self.take_operator("=");
+            match option.as_str() {
+                "input" if has_value => options.input = Some(self.table_name()?),
+                "output" if has_value => options.output = Some(self.table_name()?),
+                "category" if has_value => {
+                    let written = self.label_literal()?;
+                    options.category = Some(match written.as_bytes() {
+                        [category] if category.is_ascii_graphic() => *category,
+                        _ => {
+                            return Err(SqlError::new(
+                                crate::error::SqlState::INVALID_PARAMETER_VALUE,
+                                format!(
+                                    "invalid type category \"{written}\": must be simple ASCII"
+                                ),
+                            )
+                            .at(position));
+                        }
+                    });
+                }
+                "preferred" => {
+                    options.preferred = !has_value || self.label()?.eq_ignore_ascii_case("true")
+                }
+                "default" if has_value => {
+                    let start = self.position();
+                    self.skip_option_value()?;
+                    let written = self.slice(start, self.previous_end()).trim().to_owned();
+                    options.default = Some(written.trim_matches('\'').replace("''", "'"));
+                }
+                "receive" | "send" | "typmod_in" | "typmod_out" | "analyze" | "subscript"
+                | "internallength" | "alignment" | "storage" | "like" | "element" | "delimiter"
+                | "collatable"
+                    if has_value =>
+                {
+                    self.skip_option_value()?;
+                }
+                "passedbyvalue" | "collatable" => {}
+                _ => {
+                    return Err(SqlError::syntax(
+                        format!("type attribute \"{option}\" not recognized"),
+                        position,
+                    ));
+                }
+            }
+            if !self.take(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok(options)
     }
 
     fn range_options(&mut self) -> SqlResult<TypeSpec> {
@@ -281,9 +345,7 @@ impl Parser<'_> {
     }
 
     /// Reads the name of a composite type: its OID and its attributes.
-    pub(super) fn composite_type(
-        &mut self,
-    ) -> SqlResult<(u32, Vec<crate::user_types::Attribute>)> {
+    pub(super) fn composite_type(&mut self) -> SqlResult<(u32, Vec<crate::user_types::Attribute>)> {
         let position = self.position();
         let sql_type = self.sql_type()?;
         sql_type

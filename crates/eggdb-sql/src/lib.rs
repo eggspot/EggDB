@@ -95,6 +95,8 @@ mod exported_snapshots;
 mod expression_walk;
 mod extended_statistics;
 mod extension_functions;
+mod extension_indexes;
+mod extension_protocols;
 mod extensions;
 mod features;
 mod fhir;
@@ -390,6 +392,9 @@ mod vendor_scalars;
 mod views;
 mod visible_tables;
 mod wal_inspection;
+#[cfg(test)]
+mod wasm_extension_tests;
+mod wasm_extensions;
 mod wasm_routines;
 mod webauthn;
 mod window;
@@ -588,6 +593,7 @@ pub use dump::{DumpReport, dump_sql, dump_sql_with_statistics, is_sql_key};
 pub use eggdb_auth::scram::{ScramParts, parse_scram_verifier};
 pub use enums::EnumValue;
 pub use error::{SqlError, SqlResult, SqlState};
+pub use extension_protocols::{ExtensionProtocol, ProtocolConnection, ProtocolHost};
 pub use foreign::{
     ForeignFailure, ForeignRequest, ForeignSource, RemoteCanceller, RemoteConnection,
     RemoteConnector, RemoteFailure, RemoteNotification, RemoteRequest, RemoteResult,

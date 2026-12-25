@@ -2,8 +2,8 @@ use super::{NAMESPACE, Reader, is_base_type, put_bytes, put_type, put_varint};
 use crate::error::SqlResult;
 use crate::types::{DefinedKind, SqlType};
 use crate::user_types::{
-    Attribute, DomainCheck, DomainDefinition, EnumLabel, MAX_ATTRIBUTES, MAX_DOMAIN_CHECKS,
-    MAX_ENUM_LABELS, MAX_LABEL_BYTES, TypeBody, UserType,
+    Attribute, BaseDefinition, DomainCheck, DomainDefinition, EnumLabel, MAX_ATTRIBUTES,
+    MAX_DOMAIN_CHECKS, MAX_ENUM_LABELS, MAX_LABEL_BYTES, TypeBody, TypeFunction, UserType,
 };
 
 const TYPE_SPACE: u8 = 0x0A;
@@ -57,6 +57,7 @@ fn uses_base_types(body: &TypeBody) -> bool {
             .any(|attribute| is_base_type(attribute.sql_type)),
         TypeBody::Range { subtype } => is_base_type(*subtype),
         TypeBody::Domain(domain) => is_base_type(domain.base),
+        TypeBody::Base(_) => true,
     }
 }
 
@@ -85,6 +86,22 @@ pub(crate) fn encode_user_type(user_type: &UserType) -> Vec<u8> {
             }
         }
         TypeBody::Range { subtype } => put_type(&mut out, *subtype),
+        TypeBody::Base(base) => {
+            for function in [&base.input, &base.output] {
+                out.push(u8::from(function.is_some()));
+                if let Some(function) = function {
+                    for text in [&function.name, &function.module, &function.export] {
+                        put_bytes(&mut out, text.as_bytes());
+                    }
+                }
+            }
+            out.push(base.category);
+            out.push(u8::from(base.preferred));
+            put_bytes(
+                &mut out,
+                base.default.as_deref().unwrap_or_default().as_bytes(),
+            );
+        }
         TypeBody::Domain(domain) => {
             put_type(&mut out, domain.base);
             out.push(if domain.not_null { NOT_NULL_FLAG } else { 0 });
@@ -237,7 +254,38 @@ pub(crate) fn decode_user_type(name: &str, bytes: &[u8]) -> SqlResult<UserType> 
                 checks,
             })
         }
-        DefinedKind::Base => return Err(reader.damaged()),
+        DefinedKind::Base => {
+            let mut functions = [None, None];
+            for function in &mut functions {
+                *function = match reader.byte()? {
+                    0 => None,
+                    1 => Some(TypeFunction {
+                        name: reader.text()?,
+                        module: reader.text()?,
+                        export: reader.text()?,
+                    }),
+                    _ => return Err(reader.damaged()),
+                };
+            }
+            let [input, output] = functions;
+            let category = reader.byte()?;
+            let preferred = match reader.byte()? {
+                0 => false,
+                1 => true,
+                _ => return Err(reader.damaged()),
+            };
+            let default = Some(reader.text()?).filter(|text| !text.is_empty());
+            if input.is_some() != output.is_some() || !category.is_ascii_graphic() {
+                return Err(reader.damaged());
+            }
+            TypeBody::Base(BaseDefinition {
+                input,
+                output,
+                category,
+                preferred,
+                default,
+            })
+        }
     };
     reader.finish()?;
     if base_types_allowed != uses_base_types(&body) {

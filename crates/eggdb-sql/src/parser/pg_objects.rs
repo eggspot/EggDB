@@ -46,10 +46,22 @@ impl Parser<'_> {
         if self.is_word_at(at, "default") && self.is_word_at(at + 1, "conversion") {
             at += 1;
         }
-        ["aggregate", "tablespace", "language", "transform", "operator", "cast", "conversion", "collation", "rule"]
-            .into_iter()
-            .find(|word| self.is_word_at(at, word))
-            .or_else(|| (self.is_word_at(at, "access") && self.is_word_at(at + 1, "method")).then_some("access"))
+        [
+            "aggregate",
+            "tablespace",
+            "language",
+            "transform",
+            "operator",
+            "cast",
+            "conversion",
+            "collation",
+            "rule",
+        ]
+        .into_iter()
+        .find(|word| self.is_word_at(at, word))
+        .or_else(|| {
+            (self.is_word_at(at, "access") && self.is_word_at(at + 1, "method")).then_some("access")
+        })
     }
 
     pub(super) fn at_pg_object(&self) -> bool {
@@ -146,7 +158,11 @@ impl Parser<'_> {
             while !self.at_end() {
                 match self.peek_kind() {
                     TokenKind::Comma | TokenKind::RightParen if depth == 0 => break,
-                    TokenKind::Word(word) if depth == 0 && word.as_ref() == "order" && self.is_word_at(1, "by") => break,
+                    TokenKind::Word(word)
+                        if depth == 0 && word.as_ref() == "order" && self.is_word_at(1, "by") =>
+                    {
+                        break;
+                    }
                     TokenKind::LeftParen => depth += 1,
                     TokenKind::RightParen => depth -= 1,
                     _ => {}
@@ -188,7 +204,11 @@ impl Parser<'_> {
                 )
                 .at(self.previous_start()));
             }
-            let value = if self.take_operator("=") { self.option_value()? } else { String::new() };
+            let value = if self.take_operator("=") {
+                self.option_value()?
+            } else {
+                String::new()
+            };
             if option == "basetype" {
                 if value != "\"any\"" && value != "any" {
                     argument_types = vec![value];
@@ -254,20 +274,31 @@ impl Parser<'_> {
         }
         if self.take_word("tablespace") {
             let name = self.name()?;
-            let owner = if self.take_word("owner") { Some(self.label()?) } else { None };
+            let owner = if self.take_word("owner") {
+                Some(self.label()?)
+            } else {
+                None
+            };
             self.expect_word("location")?;
             let location = self.quoted_text()?;
             if self.take_word("with") {
                 self.skip_parenthesized()?;
             }
-            return Ok(Statement::PgObject(ObjectCommand::CreateTablespace { name, owner, location }));
+            return Ok(Statement::PgObject(ObjectCommand::CreateTablespace {
+                name,
+                owner,
+                location,
+            }));
         }
         if self.take_word("language") {
             let name = self.name()?;
             while !self.at_end() && !matches!(self.peek_kind(), TokenKind::Semicolon) {
                 self.at += 1;
             }
-            return Ok(Statement::PgObject(ObjectCommand::CreateLanguage { name, or_replace }));
+            return Ok(Statement::PgObject(ObjectCommand::CreateLanguage {
+                name,
+                or_replace,
+            }));
         }
         if self.take_word("transform") {
             self.expect_word("for")?;
@@ -323,7 +354,11 @@ impl Parser<'_> {
         };
         self.expect_word("handler")?;
         let handler = self.object_name()?.text;
-        Ok(Statement::PgObject(ObjectCommand::CreateAccessMethod { name, kind, handler }))
+        Ok(Statement::PgObject(ObjectCommand::CreateAccessMethod {
+            name,
+            kind,
+            handler,
+        }))
     }
 
     fn transform_type(&mut self) -> SqlResult<String> {
@@ -359,19 +394,29 @@ impl Parser<'_> {
             let if_exists = self.if_exists()?;
             let (source, target) = self.cast_types()?;
             let _ = self.take_word("cascade") || self.take_word("restrict");
-            return Ok(Statement::PgObject(ObjectCommand::DropCast { source, target, if_exists }));
+            return Ok(Statement::PgObject(ObjectCommand::DropCast {
+                source,
+                target,
+                if_exists,
+            }));
         }
         if self.take_word("conversion") {
             let if_exists = self.if_exists()?;
             let name = self.object_name()?;
             let _ = self.take_word("cascade") || self.take_word("restrict");
-            return Ok(Statement::PgObject(ObjectCommand::DropConversion { name, if_exists }));
+            return Ok(Statement::PgObject(ObjectCommand::DropConversion {
+                name,
+                if_exists,
+            }));
         }
         if self.take_word("collation") {
             let if_exists = self.if_exists()?;
             let name = self.object_name()?;
             let _ = self.take_word("cascade") || self.take_word("restrict");
-            return Ok(Statement::PgObject(ObjectCommand::DropCollation { name, if_exists }));
+            return Ok(Statement::PgObject(ObjectCommand::DropCollation {
+                name,
+                if_exists,
+            }));
         }
         if self.take_word("rule") {
             let if_exists = self.if_exists()?;
@@ -379,7 +424,11 @@ impl Parser<'_> {
             self.expect_word("on")?;
             let table = self.table_name()?;
             let _ = self.take_word("cascade") || self.take_word("restrict");
-            return Ok(Statement::PgObject(ObjectCommand::DropRule { name, table, if_exists }));
+            return Ok(Statement::PgObject(ObjectCommand::DropRule {
+                name,
+                table,
+                if_exists,
+            }));
         }
         if self.take_word("aggregate") {
             let if_exists = self.if_exists()?;
@@ -397,18 +446,27 @@ impl Parser<'_> {
                 }
             }
             let _ = self.take_word("cascade") || self.take_word("restrict");
-            return Ok(Statement::PgObject(ObjectCommand::DropAggregate { aggregates, if_exists }));
+            return Ok(Statement::PgObject(ObjectCommand::DropAggregate {
+                aggregates,
+                if_exists,
+            }));
         }
         if self.take_word("tablespace") {
             let if_exists = self.if_exists()?;
             let name = self.name()?;
-            return Ok(Statement::PgObject(ObjectCommand::DropTablespace { name, if_exists }));
+            return Ok(Statement::PgObject(ObjectCommand::DropTablespace {
+                name,
+                if_exists,
+            }));
         }
         if self.take_word("language") {
             let if_exists = self.if_exists()?;
             let name = self.name()?;
             let _ = self.take_word("cascade") || self.take_word("restrict");
-            return Ok(Statement::PgObject(ObjectCommand::DropLanguage { name, if_exists }));
+            return Ok(Statement::PgObject(ObjectCommand::DropLanguage {
+                name,
+                if_exists,
+            }));
         }
         if self.take_word("transform") {
             let if_exists = self.if_exists()?;
@@ -428,7 +486,10 @@ impl Parser<'_> {
         let if_exists = self.if_exists()?;
         let name = self.name()?;
         let _ = self.take_word("cascade") || self.take_word("restrict");
-        Ok(Statement::PgObject(ObjectCommand::DropAccessMethod { name, if_exists }))
+        Ok(Statement::PgObject(ObjectCommand::DropAccessMethod {
+            name,
+            if_exists,
+        }))
     }
 
     pub(super) fn alter_tablespace(&mut self) -> SqlResult<Statement> {
@@ -437,26 +498,50 @@ impl Parser<'_> {
         if self.take_word("rename") {
             self.expect_word("to")?;
             let rename_to = Some(self.name()?.text);
-            return Ok(Statement::PgObject(ObjectCommand::AlterTablespace { name, rename_to, owner: None }));
+            return Ok(Statement::PgObject(ObjectCommand::AlterTablespace {
+                name,
+                rename_to,
+                owner: None,
+            }));
         }
         if self.take_word("owner") {
             self.expect_word("to")?;
             let owner = Some(self.label()?);
-            return Ok(Statement::PgObject(ObjectCommand::AlterTablespace { name, rename_to: None, owner }));
+            return Ok(Statement::PgObject(ObjectCommand::AlterTablespace {
+                name,
+                rename_to: None,
+                owner,
+            }));
         }
         if self.take_word("set") || self.take_word("reset") {
             self.skip_parenthesized()?;
-            return Ok(Statement::PgObject(ObjectCommand::AlterTablespace { name, rename_to: None, owner: None }));
+            return Ok(Statement::PgObject(ObjectCommand::AlterTablespace {
+                name,
+                rename_to: None,
+                owner: None,
+            }));
         }
         Err(self.unexpected())
     }
 
     pub(super) fn security_label(&mut self) -> SqlResult<Statement> {
         self.at += 2;
-        let provider = if self.take_word("for") { Some(self.label()?.to_lowercase()) } else { None };
+        let provider = if self.take_word("for") {
+            Some(self.label()?.to_lowercase())
+        } else {
+            None
+        };
         self.expect_word("on")?;
         let mut object_kind = self.label()?.to_lowercase();
-        for second in ["view", "table", "wrapper", "method", "object", "trigger", "subscription"] {
+        for second in [
+            "view",
+            "table",
+            "wrapper",
+            "method",
+            "object",
+            "trigger",
+            "subscription",
+        ] {
             if self.take_word(second) {
                 object_kind = format!("{object_kind} {second}");
             }
@@ -467,7 +552,11 @@ impl Parser<'_> {
         }
         let object_name = self.slice(start, self.previous_end()).trim().to_owned();
         self.expect_word("is")?;
-        let label = if self.take_word("null") { None } else { Some(self.quoted_text()?) };
+        let label = if self.take_word("null") {
+            None
+        } else {
+            Some(self.quoted_text()?)
+        };
         Ok(Statement::PgObject(ObjectCommand::SecurityLabel {
             provider,
             object_kind,
@@ -487,7 +576,8 @@ impl Parser<'_> {
             self.expect(&TokenKind::RightParen)?;
             return Ok(written.rsplit('.').next().unwrap_or_default().to_owned());
         }
-        if matches!(self.peek_kind(), TokenKind::Word(_)) && self.peek_kind_at(1) == &TokenKind::Dot {
+        if matches!(self.peek_kind(), TokenKind::Word(_)) && self.peek_kind_at(1) == &TokenKind::Dot
+        {
             self.at += 2;
         }
         match self.peek_kind() {
@@ -504,7 +594,7 @@ impl Parser<'_> {
         if self.take_word("none") {
             return Ok(None);
         }
-        Ok(Some(self.sql_type()?.name()))
+        Ok(Some(crate::user_types::lasting_name(self.sql_type()?)))
     }
 
     fn support_number(&mut self) -> SqlResult<u16> {
@@ -514,6 +604,24 @@ impl Parser<'_> {
         let number = text.parse().map_err(|_| self.unexpected())?;
         self.at += 1;
         Ok(number)
+    }
+
+    /// The access method an operator class is for; one a user made stands for its built-in one.
+    fn operator_class_method(&mut self) -> SqlResult<String> {
+        let position = self.peek().start;
+        let method = self.label()?.to_lowercase();
+        if crate::encoding::IndexMethod::named(&method).is_some() {
+            return Ok(method);
+        }
+        match crate::user_types::index_method_named(&method) {
+            Some(Some(built_in)) => Ok(built_in.name().to_owned()),
+            Some(None) => Ok(method),
+            None => Err(SqlError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("access method \"{method}\" does not exist"),
+            )
+            .at(position)),
+        }
     }
 
     fn operator_class_items(&mut self) -> SqlResult<OperatorClassItems> {
@@ -559,10 +667,14 @@ impl Parser<'_> {
             let default = self.take_word("default");
             self.expect_word("for")?;
             self.expect_word("type")?;
-            let type_name = self.sql_type()?.name();
+            let type_name = crate::user_types::lasting_name(self.sql_type()?);
             self.expect_word("using")?;
-            let method = self.label()?.to_lowercase();
-            let family = if self.take_word("family") { Some(self.object_name()?.text) } else { None };
+            let method = self.operator_class_method()?;
+            let family = if self.take_word("family") {
+                Some(self.object_name()?.text)
+            } else {
+                None
+            };
             self.expect_word("as")?;
             let start = self.peek().start;
             let (operators, functions) = self.operator_class_items()?;
@@ -581,8 +693,11 @@ impl Parser<'_> {
         if self.take_word("family") {
             let name = self.object_name()?;
             self.expect_word("using")?;
-            let method = self.label()?.to_lowercase();
-            return Ok(Statement::PgObject(ObjectCommand::CreateOperatorFamily { name, method }));
+            let method = self.operator_class_method()?;
+            return Ok(Statement::PgObject(ObjectCommand::CreateOperatorFamily {
+                name,
+                method,
+            }));
         }
         let symbol = self.operator_symbol()?;
         self.expect(&TokenKind::LeftParen)?;
@@ -596,8 +711,12 @@ impl Parser<'_> {
             let has_value = self.take_operator("=");
             match option.as_str() {
                 "function" | "procedure" if has_value => function = Some(self.function_name()?),
-                "leftarg" if has_value => left = Some(self.sql_type()?.name()),
-                "rightarg" if has_value => right = Some(self.sql_type()?.name()),
+                "leftarg" if has_value => {
+                    left = Some(crate::user_types::lasting_name(self.sql_type()?))
+                }
+                "rightarg" if has_value => {
+                    right = Some(crate::user_types::lasting_name(self.sql_type()?))
+                }
                 "commutator" if has_value => commutator = Some(self.operator_symbol()?),
                 "negator" if has_value => negator = Some(self.operator_symbol()?),
                 "restrict" | "join" if has_value => {
@@ -618,7 +737,10 @@ impl Parser<'_> {
         }
         self.expect(&TokenKind::RightParen)?;
         let function = function.ok_or_else(|| {
-            SqlError::new(SqlState::INVALID_FUNCTION_DEFINITION, "operator function must be specified")
+            SqlError::new(
+                SqlState::INVALID_FUNCTION_DEFINITION,
+                "operator function must be specified",
+            )
         })?;
         Ok(Statement::PgObject(ObjectCommand::CreateOperator {
             symbol,
@@ -636,7 +758,7 @@ impl Parser<'_> {
             let if_exists = self.if_exists()?;
             let name = self.object_name()?;
             self.expect_word("using")?;
-            let method = self.label()?.to_lowercase();
+            let method = self.operator_class_method()?;
             let cascade = self.take_word("cascade");
             if !cascade {
                 self.take_word("restrict");
@@ -664,18 +786,24 @@ impl Parser<'_> {
             }
         }
         let _ = self.take_word("cascade") || self.take_word("restrict");
-        Ok(Statement::PgObject(ObjectCommand::DropOperator { operators, if_exists }))
+        Ok(Statement::PgObject(ObjectCommand::DropOperator {
+            operators,
+            if_exists,
+        }))
     }
 
     pub(super) fn alter_operator_family(&mut self) -> SqlResult<Statement> {
         self.at += 3;
         let name = self.object_name()?;
         self.expect_word("using")?;
-        let method = self.label()?.to_lowercase();
+        let method = self.operator_class_method()?;
         while !self.at_end() && !matches!(self.peek_kind(), TokenKind::Semicolon) {
             self.at += 1;
         }
-        Ok(Statement::PgObject(ObjectCommand::AlterOperatorFamily { name, method }))
+        Ok(Statement::PgObject(ObjectCommand::AlterOperatorFamily {
+            name,
+            method,
+        }))
     }
 
     fn cast_types(&mut self) -> SqlResult<(String, String)> {
@@ -756,7 +884,10 @@ impl Parser<'_> {
                 "locale" | "lc_collate" => locale = Some(value),
                 "lc_ctype" | "rules" | "version" => {}
                 "provider" => provider = Some(value.to_lowercase()),
-                "deterministic" => deterministic = !matches!(value.to_lowercase().as_str(), "false" | "off" | "no" | "0"),
+                "deterministic" => {
+                    deterministic =
+                        !matches!(value.to_lowercase().as_str(), "false" | "off" | "no" | "0")
+                }
                 _ => {
                     return Err(SqlError::new(
                         SqlState::SYNTAX_ERROR,
@@ -785,12 +916,18 @@ impl Parser<'_> {
         if self.take_word("rename") {
             self.expect_word("to")?;
             let rename_to = Some(self.name()?.text);
-            return Ok(Statement::PgObject(ObjectCommand::AlterCollation { name, rename_to }));
+            return Ok(Statement::PgObject(ObjectCommand::AlterCollation {
+                name,
+                rename_to,
+            }));
         }
         while !self.at_end() && !matches!(self.peek_kind(), TokenKind::Semicolon) {
             self.at += 1;
         }
-        Ok(Statement::PgObject(ObjectCommand::AlterCollation { name, rename_to: None }))
+        Ok(Statement::PgObject(ObjectCommand::AlterCollation {
+            name,
+            rename_to: None,
+        }))
     }
 
     fn rule_command(&mut self) -> SqlResult<String> {
@@ -865,7 +1002,10 @@ impl Parser<'_> {
                 commands.push(self.rule_command()?);
             }
         }
-        let text = self.slice(statement_start, self.previous_end()).trim().to_owned();
+        let text = self
+            .slice(statement_start, self.previous_end())
+            .trim()
+            .to_owned();
         Ok(Statement::PgObject(ObjectCommand::CreateRule {
             name,
             or_replace,

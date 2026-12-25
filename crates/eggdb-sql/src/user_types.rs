@@ -54,12 +54,62 @@ pub(crate) struct DomainDefinition {
     pub(crate) checks: Vec<DomainCheck>,
 }
 
+/// A function of an extension's type, by the module and export its definition named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TypeFunction {
+    pub(crate) name: String,
+    pub(crate) module: String,
+    pub(crate) export: String,
+}
+
+/// A base type of an extension: its input function checks and normalizes a value's text, and what
+/// its output function makes of that is the value. Without them it is only a shell, a name that
+/// functions can mention before the type is complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BaseDefinition {
+    pub(crate) input: Option<TypeFunction>,
+    pub(crate) output: Option<TypeFunction>,
+    pub(crate) category: u8,
+    pub(crate) preferred: bool,
+    pub(crate) default: Option<String>,
+}
+
+const USER_CATEGORY: u8 = b'U';
+
+/// Whether `defined` is a base type an extension made.
+pub(crate) fn is_extension_type(defined: DefinedType) -> bool {
+    defined.kind == DefinedKind::Base && defined.oid >= FIRST_USER_TYPE_OID
+}
+
+/// The default of a column of an extension's type that has none of its own, as a literal.
+pub(crate) fn base_default(sql_type: SqlType) -> Option<String> {
+    let defined = sql_type
+        .defined()
+        .filter(|defined| is_extension_type(*defined))?;
+    match &current()?.of_oid(defined.oid)?.body {
+        TypeBody::Base(base) => base
+            .default
+            .as_ref()
+            .map(|text| format!("'{}'", text.replace('\'', "''"))),
+        _ => None,
+    }
+}
+
+pub(crate) fn is_extension_oid(oid: u32) -> bool {
+    current().is_some_and(|registry| {
+        registry
+            .of_oid(oid)
+            .is_some_and(|found| matches!(found.body, TypeBody::Base(_)))
+    })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TypeBody {
     Enum(Vec<EnumLabel>),
     Composite(Vec<Attribute>),
     Range { subtype: SqlType },
     Domain(DomainDefinition),
+    Base(BaseDefinition),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,6 +126,7 @@ impl UserType {
             TypeBody::Composite(_) => DefinedKind::Composite,
             TypeBody::Range { .. } => DefinedKind::Range,
             TypeBody::Domain(_) => DefinedKind::Domain,
+            TypeBody::Base(_) => DefinedKind::Base,
         }
     }
 
@@ -111,10 +162,15 @@ impl UserType {
         }
     }
 
+    /// Whether it is a base type whose functions are not known yet.
+    pub(crate) fn is_shell(&self) -> bool {
+        matches!(&self.body, TypeBody::Base(base) if base.input.is_none())
+    }
+
     fn mentions(&self, oid: u32) -> bool {
         let names = |sql_type: SqlType| sql_type.defined().is_some_and(|found| found.oid == oid);
         match &self.body {
-            TypeBody::Enum(_) => false,
+            TypeBody::Enum(_) | TypeBody::Base(_) => false,
             TypeBody::Composite(attributes) => {
                 attributes.iter().any(|attribute| names(attribute.sql_type))
             }
@@ -132,6 +188,8 @@ pub(crate) struct Registry {
     path: Vec<String>,
     tablespaces: Vec<String>,
     collations: Vec<(String, String)>,
+    access_methods: Vec<(String, crate::encoding::IndexMethod)>,
+    modules: HashMap<u32, [Arc<eggdb_wasm_vm::Module>; 2]>,
 }
 
 impl Registry {
@@ -177,10 +235,28 @@ impl Registry {
             .into_iter()
             .map(|collation| (collation.name, collation.target))
             .collect();
+        let access_methods = crate::pg_objects::every_index_method(reader)?;
+        let mut modules = HashMap::new();
+        for user_type in &found {
+            if let TypeBody::Base(BaseDefinition {
+                input: Some(input),
+                output: Some(output),
+                ..
+            }) = &user_type.body
+                && let (Ok(input), Ok(output)) = (
+                    crate::wasm_routines::module_of(reader, &input.module),
+                    crate::wasm_routines::module_of(reader, &output.module),
+                )
+            {
+                modules.insert(user_type.oid, [input, output]);
+            }
+        }
         let mut registry = Self {
             path,
             tablespaces,
             collations,
+            access_methods,
+            modules,
             ..Self::default()
         };
         for user_type in found {
@@ -420,6 +496,67 @@ pub(crate) fn tablespace_exists(name: &str) -> Option<bool> {
     }
 }
 
+/// The built-in index method the user access method `name` stands for: `Some(None)` when there
+/// is no such method, `None` when the catalog is not loaded yet (the statement is then parsed
+/// again with it).
+pub(crate) fn index_method_named(name: &str) -> Option<Option<crate::encoding::IndexMethod>> {
+    match current() {
+        Some(registry) => Some(
+            registry
+                .access_methods
+                .iter()
+                .find(|(known, _)| known == name)
+                .map(|(_, method)| *method),
+        ),
+        None => {
+            WANTED.with(|wanted| wanted.set(true));
+            None
+        }
+    }
+}
+
+/// The value of the extension's type `defined` written as `text`: what its output function gives
+/// for what its input function makes of the text.
+fn extension_value(text: &str, defined: DefinedType) -> SqlResult<Value> {
+    let registry = registry()?;
+    let shown = type_name(defined);
+    let Some(TypeBody::Base(BaseDefinition {
+        input: Some(input),
+        output: Some(output),
+        ..
+    })) = registry.of_oid(defined.oid).map(|found| &found.body)
+    else {
+        return Err(SqlError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("type \"{shown}\" is only a shell"),
+        ));
+    };
+    let [reads, writes] = registry.modules.get(&defined.oid).ok_or_else(|| {
+        SqlError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("the WebAssembly module of type \"{shown}\" is missing"),
+        )
+    })?;
+    let accepted =
+        crate::wasm_routines::text_through(reads, &input.export, text).map_err(|error| {
+            if error.state() != SqlState::EXTERNAL_ROUTINE_EXCEPTION {
+                return error;
+            }
+            SqlError::new(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                format!("invalid input syntax for type {shown}: \"{text}\""),
+            )
+            .with_detail(error.message().to_owned())
+        })?;
+    let text = crate::wasm_routines::text_through(writes, &output.export, &accepted)?;
+    Ok(Value::Defined(Box::new(DefinedValue::Extension(
+        crate::types::ExtensionValue {
+            type_oid: defined.oid,
+            text,
+        },
+    ))))
+}
+
 /// The linguistic collation the user collation `name` stands for: `Some(None)` when there is
 /// no such collation, `None` when the catalog is not loaded yet (the statement is then parsed
 /// again with it).
@@ -474,6 +611,9 @@ pub(crate) fn resolve_type(
         if let Some(range) = crate::ranges::builtin_named(name) {
             return Ok(DefinedType::range(range.oid));
         }
+        if name == "cstring" {
+            return Ok(SqlType::Text);
+        }
         if name == "record" {
             return Ok(SqlType::Defined(DefinedType::RECORD));
         }
@@ -509,6 +649,18 @@ pub(crate) fn type_name(defined: DefinedType) -> String {
         },
         None => defined.oid.to_string(),
     }
+}
+
+/// A type's name for a definition that is read again under any `search_path`: a user's type
+/// outside `public` is named with its schema.
+pub(crate) fn lasting_name(sql_type: SqlType) -> String {
+    let outside_public = sql_type.defined().and_then(|defined| {
+        let registry = current()?;
+        let name = &registry.of_oid(defined.oid)?.name;
+        (crate::schemas::schema_of(name) != crate::schemas::DEFAULT_SCHEMA)
+            .then(|| crate::schemas::sql_name(name))
+    });
+    outside_public.unwrap_or_else(|| sql_type.name())
 }
 
 pub(crate) fn formatted_type(oid: u32) -> Option<String> {
@@ -666,6 +818,9 @@ pub(crate) fn parse_input(text: &str, defined: DefinedType) -> SqlResult<Value> 
 }
 
 fn parse_base(text: &str, defined: DefinedType) -> SqlResult<Value> {
+    if is_extension_type(defined) {
+        return extension_value(text, defined);
+    }
     if let Some(value) = crate::text_types::parse(text, defined) {
         return value;
     }
@@ -1186,6 +1341,92 @@ fn save(writer: &mut dyn KeyValueWrite, user_type: &UserType) -> SqlResult<()> {
     )
 }
 
+fn type_function(
+    reader: &dyn KeyValueRead,
+    name: &Name,
+    takes: SqlType,
+    gives: SqlType,
+) -> SqlResult<TypeFunction> {
+    let missing = || {
+        SqlError::new(
+            SqlState::UNDEFINED_FUNCTION,
+            format!(
+                "function {}({}) does not exist",
+                crate::schemas::display(&name.text),
+                takes.name()
+            ),
+        )
+        .at(name.position)
+    };
+    let mut tables = TableCache::default();
+    let found = crate::routines::resolve(reader, &mut tables, &name.text)?.ok_or_else(missing)?;
+    let routine = found
+        .routines
+        .iter()
+        .find(|routine| routine.input_types().as_slice() == [takes])
+        .ok_or_else(missing)?;
+    if routine.language != crate::routines::RoutineLanguage::Wasm {
+        return Err(SqlError::not_supported(
+            "the input and output functions of a type are written in LANGUAGE wasm",
+        )
+        .at(name.position));
+    }
+    let returns = crate::routines::RoutineReturns::One(crate::routines::ReturnType::Type(gives));
+    if routine.returns != returns {
+        return Err(SqlError::new(
+            SqlState::INVALID_OBJECT_DEFINITION,
+            format!(
+                "type function {} must return type {}",
+                crate::schemas::display(&name.text),
+                gives.name()
+            ),
+        )
+        .at(name.position));
+    }
+    let (module, export) = crate::wasm_routines::parts(routine);
+    Ok(TypeFunction {
+        name: found.name.clone(),
+        module: module.to_owned(),
+        export: export.to_owned(),
+    })
+}
+
+fn base_definition(
+    reader: &dyn KeyValueRead,
+    options: &crate::ast::BaseTypeOptions,
+    oid: u32,
+) -> SqlResult<BaseDefinition> {
+    let own = SqlType::Defined(DefinedType {
+        kind: DefinedKind::Base,
+        oid,
+    });
+    let required = |name: &Option<Name>, what: &str| {
+        name.clone().ok_or_else(|| {
+            SqlError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                format!("type {what} function must be specified"),
+            )
+        })
+    };
+    Ok(BaseDefinition {
+        input: Some(type_function(
+            reader,
+            &required(&options.input, "input")?,
+            SqlType::Text,
+            own,
+        )?),
+        output: Some(type_function(
+            reader,
+            &required(&options.output, "output")?,
+            own,
+            SqlType::Text,
+        )?),
+        category: options.category.unwrap_or(USER_CATEGORY),
+        preferred: options.preferred,
+        default: options.default.clone(),
+    })
+}
+
 pub(crate) fn create_type(
     writer: &mut dyn KeyValueWrite,
     create: &CreateType,
@@ -1196,8 +1437,33 @@ pub(crate) fn create_type(
     })?;
     let internal = crate::schemas::creation_name(writer, &create.name)?;
     let registry = Registry::load(writer)?;
-    check_new_name(writer, &registry, &internal).map_err(|error| error.at(create.name.position))?;
+    let shell = registry
+        .named(&internal)
+        .filter(|known| known.is_shell())
+        .map(|known| known.oid);
+    if !(shell.is_some() && matches!(create.body, TypeSpec::Base(_))) {
+        check_new_name(writer, &registry, &internal)
+            .map_err(|error| error.at(create.name.position))?;
+    }
     let body = match &create.body {
+        TypeSpec::Shell => TypeBody::Base(BaseDefinition {
+            input: None,
+            output: None,
+            category: USER_CATEGORY,
+            preferred: false,
+            default: None,
+        }),
+        TypeSpec::Base(options) => {
+            let Some(oid) = shell else {
+                return Err(SqlError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("type \"{}\" does not exist", crate::schemas::display(&internal)),
+                )
+                .with_hint("Create the type as a shell type, then create its I/O functions, then do a full CREATE TYPE.")
+                .at(create.name.position));
+            };
+            TypeBody::Base(base_definition(writer, options, oid)?)
+        }
         TypeSpec::Enum(labels) => {
             if labels.len() > MAX_ENUM_LABELS {
                 return Err(SqlError::new(
@@ -1258,7 +1524,7 @@ pub(crate) fn create_type(
         }
     };
     let user_type = UserType {
-        oid: registry.unused_oid(&internal),
+        oid: shell.unwrap_or_else(|| registry.unused_oid(&internal)),
         name: internal,
         body,
     };

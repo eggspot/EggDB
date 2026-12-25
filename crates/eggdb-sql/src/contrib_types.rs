@@ -74,6 +74,14 @@ impl ContribKind {
         Self::Seg,
     ];
 
+    pub(crate) fn code(self) -> u8 {
+        Self::ALL.iter().position(|kind| *kind == self).unwrap_or(0) as u8
+    }
+
+    pub(crate) fn of_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code)).copied()
+    }
+
     /// Its SQL name.
     pub fn name(self) -> &'static str {
         match self {
@@ -112,7 +120,10 @@ impl ContribKind {
 
     /// Whether PostgreSQL has the type without any extension.
     pub(crate) fn is_built_in(self) -> bool {
-        matches!(self, Self::Xid8 | Self::PgLsn | Self::PgSnapshot | Self::TxidSnapshot)
+        matches!(
+            self,
+            Self::Xid8 | Self::PgLsn | Self::PgSnapshot | Self::TxidSnapshot
+        )
     }
 
     /// Its [`DefinedType`].
@@ -126,7 +137,14 @@ impl ContribKind {
     pub(crate) fn is_isn(self) -> bool {
         matches!(
             self,
-            Self::Ean13 | Self::Isbn13 | Self::Ismn13 | Self::Issn13 | Self::Isbn | Self::Ismn | Self::Issn | Self::Upc
+            Self::Ean13
+                | Self::Isbn13
+                | Self::Ismn13
+                | Self::Issn13
+                | Self::Isbn
+                | Self::Ismn
+                | Self::Issn
+                | Self::Upc
         )
     }
 }
@@ -141,7 +159,9 @@ pub struct ContribValue {
 }
 
 pub(crate) fn kind_named(name: &str) -> Option<ContribKind> {
-    ContribKind::ALL.into_iter().find(|kind| kind.name() == name)
+    ContribKind::ALL
+        .into_iter()
+        .find(|kind| kind.name() == name)
 }
 
 pub(crate) fn kind_of_oid(oid: u32) -> Option<ContribKind> {
@@ -149,7 +169,9 @@ pub(crate) fn kind_of_oid(oid: u32) -> Option<ContribKind> {
 }
 
 pub(crate) fn kind_of(defined: DefinedType) -> Option<ContribKind> {
-    (defined.kind == DefinedKind::Base).then(|| kind_of_oid(defined.oid)).flatten()
+    (defined.kind == DefinedKind::Base)
+        .then(|| kind_of_oid(defined.oid))
+        .flatten()
 }
 
 pub(crate) fn kind_of_type(sql_type: Option<SqlType>) -> Option<ContribKind> {
@@ -174,7 +196,9 @@ pub(crate) fn contrib_of(value: &Value) -> Option<&ContribValue> {
 }
 
 pub(crate) fn of_kind(value: &Value, kind: ContribKind) -> Option<&str> {
-    contrib_of(value).filter(|contrib| contrib.kind == kind).map(|contrib| contrib.text.as_str())
+    contrib_of(value)
+        .filter(|contrib| contrib.kind == kind)
+        .map(|contrib| contrib.text.as_str())
 }
 
 pub(crate) fn syntax_error(kind: ContribKind, text: &str) -> SqlError {
@@ -187,7 +211,10 @@ pub(crate) fn syntax_error(kind: ContribKind, text: &str) -> SqlError {
 /// A 64-bit transaction id in decimal, hexadecimal (`0x`) or octal (a leading zero).
 fn parse_xid8(text: &str) -> SqlResult<u64> {
     let trimmed = text.trim();
-    let (digits, radix) = match trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+    let (digits, radix) = match trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
         Some(rest) => (rest, 16),
         None if trimmed.len() > 1 && trimmed.starts_with('0') => (&trimmed[1..], 8),
         None => (trimmed, 10),
@@ -217,7 +244,9 @@ pub(crate) fn canonical(text: &str, kind: ContribKind) -> SqlResult<String> {
     match kind {
         ContribKind::Ltree => crate::ltree::parse_path(text).map(|labels| labels.join(".")),
         ContribKind::Lquery => crate::ltree::parse_lquery(text).map(|_| text.trim().to_owned()),
-        ContribKind::Ltxtquery => crate::ltree::parse_ltxtquery(text).map(|_| text.trim().to_owned()),
+        ContribKind::Ltxtquery => {
+            crate::ltree::parse_ltxtquery(text).map(|_| text.trim().to_owned())
+        }
         ContribKind::QueryInt => crate::intarray::parse_query(text).map(|_| text.trim().to_owned()),
         ContribKind::Cube => crate::cube::parse(text).map(|cube| crate::cube::format(&cube)),
         ContribKind::Seg => crate::seg::parse(text).map(|seg| crate::seg::format(&seg)),
@@ -226,7 +255,11 @@ pub(crate) fn canonical(text: &str, kind: ContribKind) -> SqlResult<String> {
             .map(crate::log_positions::text_of)
             .ok_or_else(|| syntax_error(kind, text)),
         ContribKind::PgSnapshot | ContribKind::TxidSnapshot => {
-            let largest = if kind == ContribKind::PgSnapshot { u64::MAX } else { i64::MAX as u64 };
+            let largest = if kind == ContribKind::PgSnapshot {
+                u64::MAX
+            } else {
+                i64::MAX as u64
+            };
             crate::transaction_ids::Snapshot::parse(text, largest)
                 .map(|snapshot| snapshot.text())
                 .ok_or_else(|| syntax_error(kind, text))
@@ -247,7 +280,10 @@ pub(crate) fn convert(value: &Value, kind: ContribKind) -> Option<SqlResult<Valu
         other => match contrib_of(other) {
             Some(contrib) if contrib.kind == kind => return Some(Ok(other.clone())),
             Some(contrib) if contrib.kind.is_isn() && kind.is_isn() => {
-                return Some(crate::isn::convert(&contrib.text, contrib.kind, kind).map(|text| crate::contrib_types::value(kind, text)));
+                return Some(
+                    crate::isn::convert(&contrib.text, contrib.kind, kind)
+                        .map(|text| crate::contrib_types::value(kind, text)),
+                );
             }
             Some(contrib) => contrib.text.clone(),
             None => crate::citext::text_of(other).map(str::to_owned)?,
@@ -258,8 +294,12 @@ pub(crate) fn convert(value: &Value, kind: ContribKind) -> Option<SqlResult<Valu
 
 pub(crate) fn compare(left: &ContribValue, right: &ContribValue) -> Ordering {
     match (left.kind, right.kind) {
-        (ContribKind::Ltree, ContribKind::Ltree) => crate::ltree::compare_paths(&left.text, &right.text),
-        (ContribKind::Cube, ContribKind::Cube) => crate::cube::compare_text(&left.text, &right.text),
+        (ContribKind::Ltree, ContribKind::Ltree) => {
+            crate::ltree::compare_paths(&left.text, &right.text)
+        }
+        (ContribKind::Cube, ContribKind::Cube) => {
+            crate::cube::compare_text(&left.text, &right.text)
+        }
         (ContribKind::Seg, ContribKind::Seg) => crate::seg::compare_text(&left.text, &right.text),
         (a, b) if a.is_isn() && b.is_isn() => crate::isn::compare(left, right),
         (ContribKind::Xid8, ContribKind::Xid8) | (ContribKind::PgLsn, ContribKind::PgLsn) => {
@@ -308,11 +348,18 @@ pub(crate) fn is_operator_function(name: &str) -> bool {
 
 /// The symbol of the contrib operator parsed into the internal function `name`.
 pub(crate) fn operator_symbol(name: &str) -> Option<&'static str> {
-    OPERATORS.iter().find(|(_, internal)| *internal == name).map(|(symbol, _)| *symbol)
+    OPERATORS
+        .iter()
+        .find(|(_, internal)| *internal == name)
+        .map(|(symbol, _)| *symbol)
 }
 
 /// The type a contrib function or operator returns, when `name` is one.
-pub(crate) fn result_type(name: &str, first: Option<SqlType>, second: Option<SqlType>) -> Option<SqlType> {
+pub(crate) fn result_type(
+    name: &str,
+    first: Option<SqlType>,
+    second: Option<SqlType>,
+) -> Option<SqlType> {
     if let Some(sql_type) = crate::fuzzy_functions::trigram_operator_type(name) {
         return Some(sql_type);
     }

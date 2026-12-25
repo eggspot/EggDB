@@ -14,77 +14,77 @@ use std::path::PathBuf;
 
 mod archive;
 mod audit;
+mod avro_io;
 mod backup;
 mod collection;
 mod compact;
 mod copy_io;
 mod csv_import;
+mod dbf_io;
 mod document;
 mod expiry;
 mod explain;
 mod follow;
 mod follow_mongo;
-mod iceberg_io;
-mod memory;
 mod follow_mysql;
 mod follow_sql_server;
 mod follow_state;
 mod foreign;
 mod graph;
-mod model_endpoints;
-mod mcp;
-mod ndjson_io;
-mod rdf;
-mod sealed;
-mod search;
-mod xlsx_io;
-mod dbf_io;
+mod iceberg_io;
 mod mainframe_io;
-mod avro_io;
+mod mcp;
+mod memory;
+mod model_endpoints;
+mod ndjson_io;
 mod parquet_io;
 mod question;
+mod rdf;
+mod report_delivery;
+mod resp;
 mod restore;
 mod restore_aof;
 mod restore_mongodump;
 mod restore_sqlite;
-mod resp;
 mod row;
+mod sealed;
+mod search;
 #[cfg(feature = "server")]
 mod serve;
+#[cfg(feature = "server")]
+mod serve_cluster;
 #[cfg(feature = "server")]
 mod serve_database_moves;
 #[cfg(feature = "server")]
 mod serve_databases;
 mod serve_endpoints;
-#[cfg(feature = "server")]
-mod serve_cluster;
-#[cfg(feature = "server")]
-mod serve_quorum;
-#[cfg(feature = "server")]
-mod serve_multi_primary;
-#[cfg(feature = "server")]
-mod serve_numa;
-#[cfg(feature = "server")]
-mod serve_tenant_keys;
-#[cfg(feature = "server")]
-mod serve_tenants;
+mod serve_extensions;
 #[cfg(feature = "server")]
 mod serve_failover;
-mod report_delivery;
 #[cfg(feature = "server")]
 mod serve_jobs;
 #[cfg(feature = "server")]
 mod serve_mcp;
 #[cfg(feature = "server")]
 mod serve_metrics;
+mod serve_mongo;
+#[cfg(feature = "server")]
+mod serve_multi_primary;
+#[cfg(feature = "server")]
+mod serve_numa;
 #[cfg(feature = "server")]
 mod serve_otlp;
-mod serve_mongo;
+#[cfg(feature = "server")]
+mod serve_quorum;
 #[cfg(feature = "server")]
 mod serve_replication;
 mod serve_resp;
 #[cfg(feature = "server")]
 mod serve_standby;
+#[cfg(feature = "server")]
+mod serve_tenant_keys;
+#[cfg(feature = "server")]
+mod serve_tenants;
 #[cfg(feature = "server")]
 mod serve_tls;
 #[cfg(feature = "server")]
@@ -93,14 +93,15 @@ mod serve_tls_relay;
 mod serve_transforms;
 mod shell;
 mod shell_block;
-mod shell_copy;
 mod shell_columns;
+mod shell_copy;
 mod shell_sqlplus;
-pub(super) mod sql;
 mod sparql;
+pub(super) mod sql;
 mod table;
 mod transfer;
 mod whole_dump;
+mod xlsx_io;
 
 const DEFAULT_CACHE_BYTES: usize = 16 << 20;
 const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
@@ -733,7 +734,11 @@ impl<'a> Session<'a> {
     }
 
     fn gui(&mut self) -> Result<Exit, Failure> {
-        let name = if cfg!(windows) { "eggdb-gui.exe" } else { "eggdb-gui" };
+        let name = if cfg!(windows) {
+            "eggdb-gui.exe"
+        } else {
+            "eggdb-gui"
+        };
         let program = std::env::current_exe()
             .ok()
             .and_then(|current| current.parent().map(|directory| directory.join(name)))
@@ -745,7 +750,10 @@ impl<'a> Session<'a> {
                 )
             })?;
         let mut client = std::process::Command::new(&program);
-        client.arg("--open").arg(&self.request.file).arg("--no-create");
+        client
+            .arg("--open")
+            .arg(&self.request.file)
+            .arg("--no-create");
         if self.request.read_only {
             client.arg("--read-only");
         }
@@ -848,8 +856,12 @@ impl<'a> Session<'a> {
         let options = self.database_options(access, cache_for_command);
         let options = match (access, self.archive_changes_bucket()) {
             (Access::Write { .. }, Some(url)) => {
-                let objects = archive::page_store_objects(url)
-                    .map_err(|message| Error::new(eggdb::ErrorKind::InvalidOption, format!("--archive-changes {url}: {message}")))?;
+                let objects = archive::page_store_objects(url).map_err(|message| {
+                    Error::new(
+                        eggdb::ErrorKind::InvalidOption,
+                        format!("--archive-changes {url}: {message}"),
+                    )
+                })?;
                 let shown = url.to_owned();
                 options.ship_changes_to(std::sync::Arc::new(objects)).report_change_shipping(move |shipping| {
                     let reached = shipping.shipped.map_or_else(
@@ -868,13 +880,23 @@ impl<'a> Session<'a> {
             _ => options,
         };
         if let Some(url) = &self.request.serve.edge_of {
-            let copy = archive::edge_copy_for(url, self.request.serve.region.as_deref())
-                .map_err(|message| Error::new(eggdb::ErrorKind::InvalidOption, format!("--edge-of {url}: {message}")))?;
+            let copy = archive::edge_copy_for(url, self.request.serve.region.as_deref()).map_err(
+                |message| {
+                    Error::new(
+                        eggdb::ErrorKind::InvalidOption,
+                        format!("--edge-of {url}: {message}"),
+                    )
+                },
+            )?;
             return Database::open_with(copy, options.read_only(true).create_if_missing(false));
         }
         if let Some(url) = &self.request.serve.page_store {
-            let objects = archive::page_store_objects(url)
-                .map_err(|message| Error::new(eggdb::ErrorKind::InvalidOption, format!("--page-store {url}: {message}")))?;
+            let objects = archive::page_store_objects(url).map_err(|message| {
+                Error::new(
+                    eggdb::ErrorKind::InvalidOption,
+                    format!("--page-store {url}: {message}"),
+                )
+            })?;
             let options = match self.request.serve.page_store_disk {
                 Some(bytes) => options.page_store_disk_bytes(bytes),
                 None => options,
@@ -894,7 +916,11 @@ impl<'a> Session<'a> {
             && super::sqlite_import::is_sqlite_file(&self.request.file)
     }
 
-    fn open_owned<'o>(&self, access: Access, cache_for_command: Option<usize>) -> Result<Opened<'o>, Error> {
+    fn open_owned<'o>(
+        &self,
+        access: Access,
+        cache_for_command: Option<usize>,
+    ) -> Result<Opened<'o>, Error> {
         if self.opens_an_sqlite_file() {
             let options = self.database_options(access, cache_for_command);
             let writable = matches!(access, Access::Write { .. });
@@ -969,9 +995,9 @@ impl<'a> Session<'a> {
         match db {
             Opened::Owned(db) => self.close_database(*db),
             Opened::Shared(_) => Ok(()),
-            sqlite @ Opened::SqliteCopy(_) => sqlite
-                .finish()
-                .map_err(|error| operation_failure(&error, &format!("cannot write back {}", self.file))),
+            sqlite @ Opened::SqliteCopy(_) => sqlite.finish().map_err(|error| {
+                operation_failure(&error, &format!("cannot write back {}", self.file))
+            }),
         }
     }
 

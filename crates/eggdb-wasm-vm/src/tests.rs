@@ -89,7 +89,11 @@ fn module(functions: &[Function], memory: Option<u32>, data: &[(u32, &[u8])]) ->
 const I32: u8 = 0x7f;
 const I64: u8 = 0x7e;
 
-fn instance(functions: &[Function], memory: Option<u32>, data: &[(u32, &[u8])]) -> Instance {
+fn instance(
+    functions: &[Function],
+    memory: Option<u32>,
+    data: &[(u32, &[u8])],
+) -> Instance<'static> {
     Instance::new(
         Module::parse(&module(functions, memory, data)).unwrap(),
         &Limits::default(),
@@ -332,8 +336,10 @@ fn f64_const(value: f64) -> Vec<u8> {
     code
 }
 
-fn float_module() -> Instance {
-    let hypotenuse = vec![0x20, 0, 0x20, 0, 0xa2, 0x20, 1, 0x20, 1, 0xa2, 0xa0, 0x9f, 0x0b];
+fn float_module() -> Instance<'static> {
+    let hypotenuse = vec![
+        0x20, 0, 0x20, 0, 0xa2, 0x20, 1, 0x20, 1, 0xa2, 0xa0, 0x9f, 0x0b,
+    ];
     let mut halve = vec![0x20, 0, 0x43];
     halve.extend_from_slice(&2.0f32.to_le_bytes());
     halve.extend_from_slice(&[0x95, 0x0b]);
@@ -396,8 +402,11 @@ fn float_module() -> Instance {
         None,
         &[],
     );
-    Instance::new(Module::parse(&bytes).expect("a float module"), &Limits::default())
-        .expect("an instance")
+    Instance::new(
+        Module::parse(&bytes).expect("a float module"),
+        &Limits::default(),
+    )
+    .expect("an instance")
 }
 
 #[test]
@@ -492,15 +501,22 @@ fn functions_and_blocks_carry_several_values() {
     );
     let limits = Limits::default();
     assert_eq!(
-        vm.call_values("swap", &[Value::I32(1), Value::I32(2)], &limits).unwrap(),
+        vm.call_values("swap", &[Value::I32(1), Value::I32(2)], &limits)
+            .unwrap(),
         vec![Value::I32(2), Value::I32(1)]
     );
     assert_eq!(
-        vm.call("swapped_difference", &[Value::I32(10), Value::I32(3)], &limits).unwrap(),
+        vm.call(
+            "swapped_difference",
+            &[Value::I32(10), Value::I32(3)],
+            &limits
+        )
+        .unwrap(),
         Some(Value::I32(-7))
     );
     assert_eq!(
-        vm.call_values("swap_in_a_block", &[Value::I32(5), Value::I32(6)], &limits).unwrap(),
+        vm.call_values("swap_in_a_block", &[Value::I32(5), Value::I32(6)], &limits)
+            .unwrap(),
         vec![Value::I32(6), Value::I32(5)]
     );
     assert_eq!(
@@ -531,25 +547,96 @@ fn importing_module() -> Vec<u8> {
     section(2, b"\x01\x03env\x06double\x00\x00", &mut bytes);
     section(3, &[0x01, 0x00], &mut bytes);
     section(7, b"\x01\x03run\x00\x01", &mut bytes);
-    section(10, &[0x01, 0x09, 0x00, 0x20, 0x00, 0x10, 0x00, 0x41, 0x01, 0x6a, 0x0b], &mut bytes);
+    section(
+        10,
+        &[
+            0x01, 0x09, 0x00, 0x20, 0x00, 0x10, 0x00, 0x41, 0x01, 0x6a, 0x0b,
+        ],
+        &mut bytes,
+    );
     bytes
 }
 
 #[test]
 fn imported_functions_are_answered_by_the_host() {
     let module = Module::parse(&importing_module()).expect("a module importing a function");
-    assert_eq!(module.imports().collect::<Vec<_>>(), vec![("env", "double")]);
-    assert_eq!(module.import_types("env", "double").map(|(params, _)| params.len()), Some(1));
+    assert_eq!(
+        module.imports().collect::<Vec<_>>(),
+        vec![("env", "double")]
+    );
+    assert_eq!(
+        module
+            .import_types("env", "double")
+            .map(|(params, _)| params.len()),
+        Some(1)
+    );
     let limits = Limits::default();
     let host = |from: &str, name: &str, arguments: &[Value]| match (from, name, arguments) {
         ("env", "double", [Value::I32(number)]) => Ok(vec![Value::I32(number * 2)]),
         _ => Err(Trap::Unreachable),
     };
-    let mut answered = Instance::with_host(module.clone(), &limits, Box::new(host)).expect("an instance");
-    assert_eq!(answered.call("run", &[Value::I32(5)], &limits), Ok(Some(Value::I32(11))));
+    let mut answered =
+        Instance::with_host(module.clone(), &limits, Box::new(host)).expect("an instance");
+    assert_eq!(
+        answered.call("run", &[Value::I32(5)], &limits),
+        Ok(Some(Value::I32(11)))
+    );
     let mut unanswered = Instance::new(module.clone(), &limits).expect("an instance");
-    assert!(matches!(unanswered.call("run", &[Value::I32(5)], &limits), Err(Trap::Invalid(_))));
+    assert!(matches!(
+        unanswered.call("run", &[Value::I32(5)], &limits),
+        Err(Trap::Invalid(_))
+    ));
     let wrong = |_: &str, _: &str, _: &[Value]| Ok::<_, Trap>(vec![Value::F64(1.0)]);
     let mut mistyped = Instance::with_host(module, &limits, Box::new(wrong)).expect("an instance");
-    assert!(matches!(mistyped.call("run", &[Value::I32(5)], &limits), Err(Trap::Invalid(_))));
+    assert!(matches!(
+        mistyped.call("run", &[Value::I32(5)], &limits),
+        Err(Trap::Invalid(_))
+    ));
+}
+
+#[test]
+fn a_watch_stops_a_call_that_does_not_end() {
+    let bytes = module(
+        &[Function {
+            params: vec![],
+            results: vec![],
+            locals: vec![],
+            code: vec![0x03, 0x40, 0x0c, 0, 0x0b, 0x0b],
+            export: "spin",
+        }],
+        None,
+        &[],
+    );
+    let limits = Limits {
+        fuel: u64::MAX,
+        ..Limits::default()
+    };
+    let mut asked = 0;
+    let watch = || {
+        asked += 1;
+        (asked == 3).then(|| Trap::Stopped("long enough".to_owned()))
+    };
+    let mut vm = Instance::with_memory_host(
+        Module::parse(&bytes).unwrap(),
+        &limits,
+        Box::new(|_, _, _, _| Err(Trap::Unreachable)),
+        Some(Box::new(watch)),
+    )
+    .unwrap();
+    assert_eq!(
+        vm.call("spin", &[], &limits),
+        Err(Trap::Stopped("long enough".to_owned()))
+    );
+}
+
+#[test]
+fn custom_sections_of_eggdb_are_kept_and_others_are_not() {
+    let mut bytes = module(&[], None, &[]);
+    section(0, b"\x0aeggdb.testkept", &mut bytes);
+    section(0, b"\x04nameskipped", &mut bytes);
+    let parsed = Module::parse(&bytes).unwrap();
+    assert_eq!(parsed.custom_section("eggdb.test"), Some(&b"kept"[..]));
+    assert_eq!(parsed.custom_section("name"), None);
+    section(0, b"\x7fshort", &mut bytes);
+    assert!(Module::parse(&bytes).is_err());
 }

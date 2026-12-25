@@ -15,7 +15,10 @@ enum Json {
 impl Json {
     fn get(&self, key: &str) -> Option<&Json> {
         match self {
-            Json::Object(fields) => fields.iter().find(|(name, _)| name == key).map(|(_, value)| value),
+            Json::Object(fields) => fields
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value),
             _ => None,
         }
     }
@@ -105,10 +108,18 @@ impl JsonReader<'_> {
                                 b'n' => text.push(b'\n'),
                                 b't' => text.push(b'\t'),
                                 b'u' => {
-                                    let digits = std::str::from_utf8(self.bytes.get(self.at + 1..self.at + 5)?).ok()?;
+                                    let digits = std::str::from_utf8(
+                                        self.bytes.get(self.at + 1..self.at + 5)?,
+                                    )
+                                    .ok()?;
                                     let code = u32::from_str_radix(digits, 16).ok()?;
                                     let mut buffer = [0u8; 4];
-                                    text.extend_from_slice(char::from_u32(code).unwrap_or('\u{FFFD}').encode_utf8(&mut buffer).as_bytes());
+                                    text.extend_from_slice(
+                                        char::from_u32(code)
+                                            .unwrap_or('\u{FFFD}')
+                                            .encode_utf8(&mut buffer)
+                                            .as_bytes(),
+                                    );
                                     self.at += 4;
                                 }
                                 other => text.push(other),
@@ -136,17 +147,25 @@ impl JsonReader<'_> {
             }
             _ => {
                 let start = self.at;
-                while self.bytes.get(self.at).is_some_and(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E')) {
+                while self.bytes.get(self.at).is_some_and(|byte| {
+                    byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.' | b'e' | b'E')
+                }) {
                     self.at += 1;
                 }
-                (self.at > start).then(|| Json::Number(String::from_utf8_lossy(&self.bytes[start..self.at]).into_owned()))
+                (self.at > start).then(|| {
+                    Json::Number(String::from_utf8_lossy(&self.bytes[start..self.at]).into_owned())
+                })
             }
         }
     }
 }
 
 fn parse_json(text: &str) -> Option<Json> {
-    JsonReader { bytes: text.as_bytes(), at: 0 }.value()
+    JsonReader {
+        bytes: text.as_bytes(),
+        at: 0,
+    }
+    .value()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -183,12 +202,22 @@ fn expected_of(json: &Json) -> Option<Expected> {
 
 fn matches(found: &Value, expected: &Expected) -> bool {
     match (found, expected) {
-        (Value::F32(found), Expected::Exact(Value::F32(wanted))) => found.to_bits() == wanted.to_bits(),
-        (Value::F64(found), Expected::Exact(Value::F64(wanted))) => found.to_bits() == wanted.to_bits(),
+        (Value::F32(found), Expected::Exact(Value::F32(wanted))) => {
+            found.to_bits() == wanted.to_bits()
+        }
+        (Value::F64(found), Expected::Exact(Value::F64(wanted))) => {
+            found.to_bits() == wanted.to_bits()
+        }
         (found, Expected::Exact(wanted)) => found == wanted,
-        (Value::F32(found), Expected::CanonicalNan32) => found.to_bits() & 0x7FFF_FFFF == 0x7FC0_0000,
-        (Value::F32(found), Expected::ArithmeticNan32) => found.to_bits() & 0x7FC0_0000 == 0x7FC0_0000,
-        (Value::F64(found), Expected::CanonicalNan64) => found.to_bits() & 0x7FFF_FFFF_FFFF_FFFF == 0x7FF8_0000_0000_0000,
+        (Value::F32(found), Expected::CanonicalNan32) => {
+            found.to_bits() & 0x7FFF_FFFF == 0x7FC0_0000
+        }
+        (Value::F32(found), Expected::ArithmeticNan32) => {
+            found.to_bits() & 0x7FC0_0000 == 0x7FC0_0000
+        }
+        (Value::F64(found), Expected::CanonicalNan64) => {
+            found.to_bits() & 0x7FFF_FFFF_FFFF_FFFF == 0x7FF8_0000_0000_0000
+        }
         (Value::F64(found), Expected::ArithmeticNan64) => {
             found.to_bits() & 0x7FF8_0000_0000_0000 == 0x7FF8_0000_0000_0000
         }
@@ -211,27 +240,30 @@ impl Tally {
         } else {
             self.failed += 1;
             if self.failures.len() < 500 {
-                self.failures.push(format!("{}:{line}: {what}", file.display()));
+                self.failures
+                    .push(format!("{}:{line}: {what}", file.display()));
             }
         }
     }
 }
 
-fn spectest_host() -> Box<eggdb_wasm_vm::HostCall> {
-    Box::new(|module: &str, name: &str, _: &[Value]| match (module, name.starts_with("print")) {
-        ("spectest", true) => Ok(Vec::new()),
-        _ => Err(Trap::Unreachable),
-    })
+fn spectest_host() -> Box<eggdb_wasm_vm::HostCall<'static>> {
+    Box::new(
+        |module: &str, name: &str, _: &[Value]| match (module, name.starts_with("print")) {
+            ("spectest", true) => Ok(Vec::new()),
+            _ => Err(Trap::Unreachable),
+        },
+    )
 }
 
-fn instantiate(bytes: &[u8], limits: &Limits) -> Result<Instance, String> {
+fn instantiate(bytes: &[u8], limits: &Limits) -> Result<Instance<'static>, String> {
     let module = Module::parse(bytes).map_err(|error| error.to_string())?;
     Instance::with_host(module, limits, spectest_host()).map_err(|trap| trap.to_string())
 }
 
 fn invoke(
-    instances: &mut HashMap<String, Instance>,
-    current: &mut Option<Instance>,
+    instances: &mut HashMap<String, Instance<'static>>,
+    current: &mut Option<Instance<'static>>,
     action: &Json,
     limits: &Limits,
 ) -> Option<Result<Vec<Value>, Trap>> {
@@ -239,7 +271,9 @@ fn invoke(
         return None;
     }
     let field = action.get("field")?.text()?;
-    let arguments: Option<Vec<Value>> = action.get("args").map_or(Some(Vec::new()), |args| args.list().iter().map(value_of).collect());
+    let arguments: Option<Vec<Value>> = action.get("args").map_or(Some(Vec::new()), |args| {
+        args.list().iter().map(value_of).collect()
+    });
     let arguments = arguments?;
     let instance = match action.get("module").and_then(Json::text) {
         Some(name) => instances.get_mut(name)?,
@@ -259,13 +293,15 @@ fn run_file(path: &Path, tally: &mut Tally) {
     };
     let directory = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
     let limits = Limits::default();
-    let mut current: Option<Instance> = None;
-    let mut named: HashMap<String, Instance> = HashMap::new();
+    let mut current: Option<Instance<'static>> = None;
+    let mut named: HashMap<String, Instance<'static>> = HashMap::new();
     for command in script.get("commands").map(Json::list).unwrap_or_default() {
-        let line = command.get("line").map_or_else(String::new, |line| match line {
-            Json::Number(number) => number.clone(),
-            _ => String::new(),
-        });
+        let line = command
+            .get("line")
+            .map_or_else(String::new, |line| match line {
+                Json::Number(number) => number.clone(),
+                _ => String::new(),
+            });
         let kind = command.get("type").and_then(Json::text).unwrap_or_default();
         let module_bytes = || {
             command
@@ -291,7 +327,12 @@ fn run_file(path: &Path, tally: &mut Tally) {
                         tally.passed += 1;
                     }
                     Err(error) => {
-                        tally.record(false, path, &line, &format!("the module does not load: {error}"));
+                        tally.record(
+                            false,
+                            path,
+                            &line,
+                            &format!("the module does not load: {error}"),
+                        );
                         current = None;
                     }
                 }
@@ -303,16 +344,32 @@ fn run_file(path: &Path, tally: &mut Tally) {
                 };
                 let expected: Option<Vec<Expected>> = command
                     .get("expected")
-                    .map_or(Some(Vec::new()), |expected| expected.list().iter().map(expected_of).collect());
-                let (Some(expected), Some(outcome)) = (expected, invoke(&mut named, &mut current, action, &limits)) else {
+                    .map_or(Some(Vec::new()), |expected| {
+                        expected.list().iter().map(expected_of).collect()
+                    });
+                let (Some(expected), Some(outcome)) =
+                    (expected, invoke(&mut named, &mut current, action, &limits))
+                else {
                     tally.skipped += 1;
                     continue;
                 };
                 let passed = match &outcome {
-                    Ok(found) => kind == "action" || (found.len() == expected.len() && found.iter().zip(&expected).all(|(found, expected)| matches(found, expected))),
+                    Ok(found) => {
+                        kind == "action"
+                            || (found.len() == expected.len()
+                                && found
+                                    .iter()
+                                    .zip(&expected)
+                                    .all(|(found, expected)| matches(found, expected)))
+                    }
                     Err(_) => false,
                 };
-                tally.record(passed, path, &line, &format!("{kind} answered {outcome:?}, expected {expected:?}"));
+                tally.record(
+                    passed,
+                    path,
+                    &line,
+                    &format!("{kind} answered {outcome:?}, expected {expected:?}"),
+                );
             }
             "assert_trap" | "assert_exhaustion" => {
                 let Some(action) = command.get("action") else {
@@ -330,7 +387,10 @@ fn run_file(path: &Path, tally: &mut Tally) {
                     tally.skipped += 1;
                 }
             }
-            "assert_invalid" | "assert_malformed" | "assert_unlinkable" | "assert_uninstantiable" => {
+            "assert_invalid"
+            | "assert_malformed"
+            | "assert_unlinkable"
+            | "assert_uninstantiable" => {
                 if command.get("module_type").and_then(Json::text) == Some("text") {
                     tally.skipped += 1;
                     continue;
@@ -343,8 +403,10 @@ fn run_file(path: &Path, tally: &mut Tally) {
                 tally.record(refused, path, &line, &format!("{kind}: the module loaded"));
             }
             "register" => {
-                if let (Some(from), Some(name)) = (command.get("name").and_then(Json::text), command.get("as").and_then(Json::text))
-                    && let Some(instance) = named.remove(from)
+                if let (Some(from), Some(name)) = (
+                    command.get("name").and_then(Json::text),
+                    command.get("as").and_then(Json::text),
+                ) && let Some(instance) = named.remove(from)
                 {
                     named.insert(name.to_owned(), instance);
                 }
@@ -361,7 +423,10 @@ fn command_files(directory: &Path) -> Vec<PathBuf> {
             entries
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|extension| extension == "json")
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -372,7 +437,9 @@ fn command_files(directory: &Path) -> Vec<PathBuf> {
 #[test]
 fn the_webassembly_spec_suite_passes_at_least_the_recorded_minimum() {
     let Ok(directory) = std::env::var("EGGDB_WASM_SPEC_DIR") else {
-        eprintln!("EGGDB_WASM_SPEC_DIR is not set: scripts/wasm-spec/check.sh converts the suite and runs this test");
+        eprintln!(
+            "EGGDB_WASM_SPEC_DIR is not set: scripts/wasm-spec/check.sh converts the suite and runs this test"
+        );
         return;
     };
     let mut tally = Tally::default();
@@ -406,7 +473,13 @@ fn the_runner_reads_wast2json_values_and_nans() {
     let script = parse_json(r#"{"commands": [{"type": "assert_return", "line": 3, "expected": [{"type": "f32", "value": "nan:canonical"}, {"type": "i32", "value": "4294967295"}]}]}"#)
         .expect("the sample parses");
     let command = &script.get("commands").expect("commands").list()[0];
-    let expected: Vec<Expected> = command.get("expected").expect("expected").list().iter().filter_map(expected_of).collect();
+    let expected: Vec<Expected> = command
+        .get("expected")
+        .expect("expected")
+        .list()
+        .iter()
+        .filter_map(expected_of)
+        .collect();
     assert_eq!(expected.len(), 2);
     assert!(matches(&Value::F32(f32::NAN), &expected[0]));
     assert!(matches(&Value::I32(-1), &expected[1]));

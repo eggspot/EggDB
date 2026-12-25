@@ -11,8 +11,8 @@
 use crate::ast::{Expr, ExprKind, IndexSpec, Literal, Select, SelectItem};
 use crate::dialect::Dialect;
 use crate::encoding::{
-    Column, IndexDefinition, IndexMethod, NULL_IN_KEY, PRESENT, TableDefinition, decode_row, encode_column_key,
-    encode_row, index_prefix, prefix_end, table_key,
+    Column, IndexDefinition, IndexMethod, NULL_IN_KEY, PRESENT, TableDefinition, decode_row,
+    encode_column_key, encode_row, index_prefix, prefix_end, table_key,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{Evaluator, Scope, check_columns, children};
@@ -20,7 +20,9 @@ use crate::execute::TableCache;
 use crate::memory::WorkMemory;
 use crate::ordered_labels::{LabelledInMemory, LabelledValues, Place, between, place};
 use crate::pg_catalog::type_oid;
-use crate::pg_objects::{StoredOperatorClass, every_operator, every_operator_class, type_named, type_oid_named};
+use crate::pg_objects::{
+    StoredOperatorClass, every_operator, every_operator_class, type_named, type_oid_named,
+};
 use crate::plan::{Access, KeyChoice, Path, Use};
 use crate::routines::{ReturnType, RoutineKind, RoutineReturns};
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
@@ -60,6 +62,9 @@ const BUILT_IN_COMPARISONS: [&str; 9] = ["<", "<=", "=", ">=", ">", "~<~", "~<=~
 pub(crate) struct OwnOrder {
     pub(crate) class: String,
     pub(crate) function: String,
+    /// For an inverted index, the function that gives the parts a condition asks for; `function`
+    /// then gives the parts of a value.
+    pub(crate) wanted: Option<String>,
 }
 
 /// The id the labels of index `index_id` are kept under.
@@ -76,7 +81,7 @@ pub(crate) fn is_index_id(id: u32) -> bool {
     id < LABELS_OF_INDEX
 }
 
-fn base_name(class: &str) -> &str {
+pub(crate) fn base_name(class: &str) -> &str {
     class.rsplit('.').next().unwrap_or(class)
 }
 
@@ -88,7 +93,14 @@ fn compared(
     right: &Value,
 ) -> SqlResult<Ordering> {
     let values = vec![left.clone(), right.clone()];
-    let answer = crate::routines::call_in_row(reader, tables, function, &[None, None], values, &[false, false])?;
+    let answer = crate::routines::call_in_row(
+        reader,
+        tables,
+        function,
+        &[None, None],
+        values,
+        &[false, false],
+    )?;
     answer.as_integer().map(|sign| sign.cmp(&0)).ok_or_else(|| {
         SqlError::new(
             SqlState::NULL_VALUE_NOT_ALLOWED,
@@ -114,7 +126,12 @@ struct StoredLabels<'r> {
 }
 
 impl LabelledValues for StoredLabels<'_> {
-    fn at_end(&self, from: &[u8], to: Option<&[u8]>, last: bool) -> SqlResult<Option<(Vec<u8>, Value)>> {
+    fn at_end(
+        &self,
+        from: &[u8],
+        to: Option<&[u8]>,
+        last: bool,
+    ) -> SqlResult<Option<(Vec<u8>, Value)>> {
         let start = [self.prefix.as_slice(), from].concat();
         let end = match to {
             Some(to) => [self.prefix.as_slice(), to].concat(),
@@ -123,21 +140,30 @@ impl LabelledValues for StoredLabels<'_> {
         if start >= end {
             return Ok(None);
         }
-        let direction = if last { ScanDirection::Backward } else { ScanDirection::Forward };
+        let direction = if last {
+            ScanDirection::Backward
+        } else {
+            ScanDirection::Forward
+        };
         let mut found = None;
-        self.reader.scan(&start, &end, direction, &mut |key, bytes| {
-            let value = decode_row(bytes, std::slice::from_ref(self.column))?.pop();
-            let label = key.get(self.prefix.len()..).unwrap_or_default().to_vec();
-            found = Some((label, value.unwrap_or(Value::Null)));
-            Ok(false)
-        })?;
+        self.reader
+            .scan(&start, &end, direction, &mut |key, bytes| {
+                let value = decode_row(bytes, std::slice::from_ref(self.column))?.pop();
+                let label = key.get(self.prefix.len()..).unwrap_or_default().to_vec();
+                found = Some((label, value.unwrap_or(Value::Null)));
+                Ok(false)
+            })?;
         Ok(found)
     }
 }
 
 impl<'t> OrderedColumn<'t> {
     /// The column of `index` at `position`, when a user's function orders it.
-    pub(crate) fn of(table: &'t TableDefinition, index: &'t IndexDefinition, position: usize) -> Option<Self> {
+    pub(crate) fn of(
+        table: &'t TableDefinition,
+        index: &'t IndexDefinition,
+        position: usize,
+    ) -> Option<Self> {
         let order = index.own_orders.get(position)?.as_ref()?;
         let column = index.key_column(table, position)?;
         let mut prefix = index_prefix(table.id, labels_id(index.id));
@@ -170,11 +196,20 @@ impl<'t> OrderedColumn<'t> {
     }
 
     /// The label `value` has in the index, found without calling the function.
-    pub(crate) fn known(&self, reader: &dyn KeyValueRead, value: &Value) -> SqlResult<Option<Vec<u8>>> {
+    pub(crate) fn known(
+        &self,
+        reader: &dyn KeyValueRead,
+        value: &Value,
+    ) -> SqlResult<Option<Vec<u8>>> {
         reader.get(&self.value_key(value))
     }
 
-    fn place(&self, reader: &dyn KeyValueRead, tables: &mut TableCache, value: &Value) -> SqlResult<Place> {
+    fn place(
+        &self,
+        reader: &dyn KeyValueRead,
+        tables: &mut TableCache,
+        value: &Value,
+    ) -> SqlResult<Place> {
         if let Some(label) = self.known(reader, value)? {
             return Ok(Place::At(label));
         }
@@ -183,18 +218,31 @@ impl<'t> OrderedColumn<'t> {
             prefix: self.labels_prefix(),
             column: self.column,
         };
-        place(&labels, &mut |other| compared(reader, tables, self.function, value, other))
-    }
-
-    /// The label of the values the function finds equal to `value`, when the index has one.
-    pub(crate) fn equal(&self, reader: &dyn KeyValueRead, value: &Value) -> SqlResult<Option<Vec<u8>>> {
-        Ok(match self.place(reader, &mut TableCache::default(), value)? {
-            Place::At(label) => Some(label),
-            Place::Between { .. } => None,
+        place(&labels, &mut |other| {
+            compared(reader, tables, self.function, value, other)
         })
     }
 
-    fn record(&self, writer: &mut dyn KeyValueWrite, tables: &mut TableCache, value: &Value) -> SqlResult<()> {
+    /// The label of the values the function finds equal to `value`, when the index has one.
+    pub(crate) fn equal(
+        &self,
+        reader: &dyn KeyValueRead,
+        value: &Value,
+    ) -> SqlResult<Option<Vec<u8>>> {
+        Ok(
+            match self.place(reader, &mut TableCache::default(), value)? {
+                Place::At(label) => Some(label),
+                Place::Between { .. } => None,
+            },
+        )
+    }
+
+    fn record(
+        &self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+        value: &Value,
+    ) -> SqlResult<()> {
         if self.known(&*writer, value)?.is_some() {
             return Ok(());
         }
@@ -237,7 +285,7 @@ pub(crate) fn push_label(key: &mut Vec<u8>, label: Vec<u8>) {
     encode_column_key(key, &Value::Bytea(label), SqlType::Bytea);
 }
 
-fn same_type(left: SqlType, right: SqlType) -> bool {
+pub(crate) fn same_type(left: SqlType, right: SqlType) -> bool {
     type_oid(left) == type_oid(right) || (left.is_string() && right.is_string())
 }
 
@@ -249,7 +297,13 @@ pub(crate) fn orders_for(
     spec: &IndexSpec,
     dialect: Dialect,
 ) -> SqlResult<Vec<Option<OwnOrder>>> {
-    if dialect != Dialect::PostgreSql || spec.method != IndexMethod::BTree || !spec.computed.operators.is_empty() {
+    if dialect != Dialect::PostgreSql || !spec.computed.operators.is_empty() {
+        return Ok(Vec::new());
+    }
+    if matches!(spec.method, IndexMethod::Gin | IndexMethod::Gist) {
+        return crate::extension_indexes::classes_for(reader, table, spec);
+    }
+    if spec.method != IndexMethod::BTree {
         return Ok(Vec::new());
     }
     let classes: Vec<StoredOperatorClass> = every_operator_class(reader)?
@@ -258,7 +312,10 @@ pub(crate) fn orders_for(
         .collect();
     let mut orders = Vec::with_capacity(spec.columns.len());
     for (position, name) in spec.columns.iter().enumerate() {
-        let sql_type = match (spec.computed.expression_at(position), table.column_index(&name.text)) {
+        let sql_type = match (
+            spec.computed.expression_at(position),
+            table.column_index(&name.text),
+        ) {
             (Some(expression), _) => crate::index_expressions::expression_type(table, expression)?,
             (None, Some(column)) => table.columns[column].sql_type,
             (None, None) => {
@@ -266,13 +323,25 @@ pub(crate) fn orders_for(
                 continue;
             }
         };
-        let accepts = |class: &StoredOperatorClass| type_named(&class.type_name).is_some_and(|known| same_type(known, sql_type));
-        let class = match spec.operator_classes.get(position).and_then(Option::as_deref) {
-            Some(wanted) => match classes.iter().find(|class| base_name(&class.name) == wanted) {
+        let accepts = |class: &StoredOperatorClass| {
+            type_named(&class.type_name).is_some_and(|known| same_type(known, sql_type))
+        };
+        let class = match spec
+            .operator_classes
+            .get(position)
+            .and_then(Option::as_deref)
+        {
+            Some(wanted) => match classes
+                .iter()
+                .find(|class| base_name(&class.name) == wanted)
+            {
                 Some(class) if !accepts(class) => {
                     return Err(SqlError::new(
                         SqlState::DATATYPE_MISMATCH,
-                        format!("operator class \"{wanted}\" does not accept data type {}", sql_type.name()),
+                        format!(
+                            "operator class \"{wanted}\" does not accept data type {}",
+                            sql_type.name()
+                        ),
                     )
                     .at(name.position));
                 }
@@ -292,6 +361,7 @@ pub(crate) fn orders_for(
             Some(OwnOrder {
                 class: base_name(&class.name).to_owned(),
                 function: class.comparison.clone()?,
+                wanted: None,
             })
         }));
     }
@@ -310,17 +380,25 @@ pub(crate) fn refuse_type_change(
     position: usize,
 ) -> SqlResult<()> {
     let ordered = table.indexes.iter().find_map(|index| {
-        let (at, _) = index.plain_columns().find(|&(_, indexed)| indexed == column)?;
+        let (at, _) = index
+            .plain_columns()
+            .find(|&(_, indexed)| indexed == column)?;
         let order = index.own_orders.get(at)?.as_ref()?;
         Some((index, order))
     });
     match ordered {
-        Some((index, order)) if !same_type(table.columns[column].sql_type, sql_type) => Err(SqlError::new(
-            SqlState::DATATYPE_MISMATCH,
-            format!("operator class \"{}\" does not accept data type {}", order.class, sql_type.name()),
-        )
-        .with_hint(format!("Drop the index \"{}\" first.", index.name))
-        .at(position)),
+        Some((index, order)) if !same_type(table.columns[column].sql_type, sql_type) => {
+            Err(SqlError::new(
+                SqlState::DATATYPE_MISMATCH,
+                format!(
+                    "operator class \"{}\" does not accept data type {}",
+                    order.class,
+                    sql_type.name()
+                ),
+            )
+            .with_hint(format!("Drop the index \"{}\" first.", index.name))
+            .at(position))
+        }
         _ => Ok(()),
     }
 }
@@ -352,10 +430,13 @@ fn check_default(reader: &dyn KeyValueRead, class: &NewClass<'_>) -> SqlResult<(
     let oid = type_oid_named(class.type_name);
     let known = every_operator_class(reader)?
         .into_iter()
-        .find(|known| known.default && known.method == class.method && type_oid_named(&known.type_name) == oid)
+        .find(|known| {
+            known.default && known.method == class.method && type_oid_named(&known.type_name) == oid
+        })
         .map(|known| known.name);
     let built_in = matches!(class.method, BTREE | "hash")
-        && type_named(class.type_name).is_some_and(|sql_type| crate::indexes::check_orderable(sql_type, 0).is_ok());
+        && type_named(class.type_name)
+            .is_some_and(|sql_type| crate::indexes::check_orderable(sql_type, 0).is_ok());
     if known.is_none() && !built_in {
         return Ok(());
     }
@@ -367,7 +448,9 @@ fn check_default(reader: &dyn KeyValueRead, class: &NewClass<'_>) -> SqlResult<(
         ),
     );
     Err(match known {
-        Some(known) => error.with_detail(format!("Operator class \"{known}\" already is the default.")),
+        Some(known) => error.with_detail(format!(
+            "Operator class \"{known}\" already is the default."
+        )),
         None => error.with_detail("The type's built-in operator class already is the default."),
     })
 }
@@ -389,7 +472,10 @@ fn check_operators(reader: &dyn KeyValueRead, class: &NewClass<'_>) -> SqlResult
         if !defined && !BUILT_IN_COMPARISONS.contains(&symbol.as_str()) {
             return Err(SqlError::new(
                 SqlState::UNDEFINED_FUNCTION,
-                format!("operator does not exist: {} {symbol} {}", class.type_name, class.type_name),
+                format!(
+                    "operator does not exist: {} {symbol} {}",
+                    class.type_name, class.type_name
+                ),
             ));
         }
     }
@@ -398,7 +484,10 @@ fn check_operators(reader: &dyn KeyValueRead, class: &NewClass<'_>) -> SqlResult
 
 /// Checks a new class and gives the user's comparison function it orders values with; `None` when
 /// it keeps the type's own order.
-pub(crate) fn comparison_of(reader: &dyn KeyValueRead, class: &NewClass<'_>) -> SqlResult<Option<String>> {
+pub(crate) fn comparison_of(
+    reader: &dyn KeyValueRead,
+    class: &NewClass<'_>,
+) -> SqlResult<Option<String>> {
     check_default(reader, class)?;
     if class.method != BTREE {
         return Ok(None);
@@ -407,10 +496,15 @@ pub(crate) fn comparison_of(reader: &dyn KeyValueRead, class: &NewClass<'_>) -> 
     let Some((_, function)) = class.functions.iter().find(|(number, _)| *number == 1) else {
         return Ok(None);
     };
-    let Some(found) = crate::routines::resolve(reader, &mut TableCache::default(), function)? else {
+    let Some(found) = crate::routines::resolve(reader, &mut TableCache::default(), function)?
+    else {
         let base = crate::schemas::base_name(function);
         let built_in = (base.starts_with("bt") && base.ends_with("cmp")) || base.ends_with("_cmp");
-        return if built_in { Ok(None) } else { Err(missing_function(function, class.type_name)) };
+        return if built_in {
+            Ok(None)
+        } else {
+            Err(missing_function(function, class.type_name))
+        };
     };
     let routine = found
         .routines
@@ -426,7 +520,7 @@ pub(crate) fn comparison_of(reader: &dyn KeyValueRead, class: &NewClass<'_>) -> 
     Ok(Some(pinned(&found.name)))
 }
 
-fn pinned(function: &str) -> String {
+pub(crate) fn pinned(function: &str) -> String {
     if crate::schemas::is_qualified(function) {
         function.to_owned()
     } else {
@@ -447,8 +541,15 @@ pub(crate) fn classes_ordered_by(
 ) -> SqlResult<Vec<StoredOperatorClass>> {
     let mut classes = every_operator_class(reader)?;
     classes.retain(|class| {
-        class.comparison.as_deref().is_some_and(|function| is_function(function, name))
-            && (overloads == 1 || identity == format!("{0}, {0}", class.type_name))
+        let orders = class
+            .comparison
+            .as_deref()
+            .is_some_and(|function| is_function(function, name))
+            && (overloads == 1 || identity == format!("{0}, {0}", class.type_name));
+        let gives_parts = class.parts.as_ref().is_some_and(|(of_value, of_query)| {
+            is_function(of_value, name) || is_function(of_query, name)
+        });
+        orders || gives_parts
     });
     Ok(classes)
 }
@@ -469,9 +570,21 @@ pub(crate) fn class_with_operator(
 
 /// Drops the indexes kept in the order of the class `name`, or refuses when there are any and
 /// `cascade` is off. Gives what was dropped.
-pub(crate) fn release_class(writer: &mut dyn KeyValueWrite, name: &str, cascade: bool) -> SqlResult<Vec<String>> {
+pub(crate) fn release_class(
+    writer: &mut dyn KeyValueWrite,
+    method: &str,
+    name: &str,
+    cascade: bool,
+) -> SqlResult<Vec<String>> {
     let class = base_name(name);
-    let uses = |index: &IndexDefinition| index.own_orders.iter().flatten().any(|order| order.class == class);
+    let uses = |index: &IndexDefinition| {
+        index.method.name() == method
+            && index
+                .own_orders
+                .iter()
+                .flatten()
+                .any(|order| order.class == class)
+    };
     let mut dropped = Vec::new();
     for mut table in crate::indexes::every_table(&*writer)? {
         while let Some(position) = table.indexes.iter().position(uses) {
@@ -479,10 +592,10 @@ pub(crate) fn release_class(writer: &mut dyn KeyValueWrite, name: &str, cascade:
             if !cascade || (table.referenced && index.unique) {
                 return Err(SqlError::new(
                     SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                    format!("cannot drop operator class {class} for access method {BTREE} because other objects depend on it"),
+                    format!("cannot drop operator class {class} for access method {method} because other objects depend on it"),
                 )
                 .with_detail(format!(
-                    "index {} depends on operator class {class} for access method {BTREE}",
+                    "index {} depends on operator class {class} for access method {method}",
                     index.name
                 ))
                 .with_hint("Use DROP ... CASCADE to drop the dependent objects too."));
@@ -506,13 +619,34 @@ pub(crate) fn rename_function(
     }
     let renamed = pinned(to);
     for class in classes {
-        crate::pg_objects::set_class_comparison(writer, class, &renamed)?;
+        crate::pg_objects::rename_class_function(
+            writer,
+            class,
+            &|function| is_function(function, from),
+            &renamed,
+        )?;
     }
     for mut table in crate::indexes::every_table(&*writer)? {
         let mut changed = false;
-        for order in table.indexes.iter_mut().flat_map(|index| index.own_orders.iter_mut().flatten()) {
-            if is_function(&order.function, from) && classes.iter().any(|class| base_name(&class.name) == order.class) {
+        for order in table
+            .indexes
+            .iter_mut()
+            .flat_map(|index| index.own_orders.iter_mut().flatten())
+        {
+            if is_function(&order.function, from)
+                && classes
+                    .iter()
+                    .any(|class| base_name(&class.name) == order.class)
+            {
                 order.function.clone_from(&renamed);
+                changed = true;
+            }
+            if order
+                .wanted
+                .as_deref()
+                .is_some_and(|function| is_function(function, from))
+            {
+                order.wanted = Some(renamed.clone());
                 changed = true;
             }
         }
@@ -523,16 +657,22 @@ pub(crate) fn rename_function(
     Ok(())
 }
 
-struct ClassOperators {
+/// The operators of a class, and how a condition names them.
+pub(crate) struct ClassOperators {
     by_symbol: Vec<(u16, String)>,
     by_function: Vec<(u16, String)>,
 }
 
 impl ClassOperators {
-    fn of(reader: &dyn KeyValueRead, tables: &mut TableCache, class: &str) -> SqlResult<Option<Self>> {
+    pub(crate) fn of(
+        reader: &dyn KeyValueRead,
+        tables: &mut TableCache,
+        method: &str,
+        class: &str,
+    ) -> SqlResult<Option<Self>> {
         let Some(found) = every_operator_class(reader)?
             .into_iter()
-            .find(|found| found.method == BTREE && base_name(&found.name) == class)
+            .find(|found| found.method == method && base_name(&found.name) == class)
         else {
             return Ok(None);
         };
@@ -541,8 +681,13 @@ impl ClassOperators {
             by_function: Vec::new(),
         };
         for operator in every_operator(reader)? {
-            let on_type = operator.left.as_deref() == Some(found.type_name.as_str()) && operator.right == operator.left;
-            let Some((strategy, _)) = found.operators.iter().find(|(_, symbol)| on_type && *symbol == operator.symbol) else {
+            let on_type = operator.left.as_deref() == Some(found.type_name.as_str())
+                && operator.right == operator.left;
+            let Some((strategy, _)) = found
+                .operators
+                .iter()
+                .find(|(_, symbol)| on_type && *symbol == operator.symbol)
+            else {
                 continue;
             };
             if let Some(routine) = crate::routines::resolve(reader, tables, &operator.function)? {
@@ -553,7 +698,16 @@ impl ClassOperators {
         Ok(Some(known))
     }
 
-    fn applied<'e>(
+    /// The symbol of the operator with the number `strategy`.
+    pub(crate) fn symbol_of(&self, strategy: u16) -> &str {
+        self.by_symbol
+            .iter()
+            .find(|(known, _)| *known == strategy)
+            .map_or("", |(_, symbol)| symbol)
+    }
+
+    /// The strategy number of the class's operator that `condition` applies, and its operands.
+    pub(crate) fn applied<'e>(
         &self,
         reader: &dyn KeyValueRead,
         tables: &mut TableCache,
@@ -563,7 +717,10 @@ impl ClassOperators {
             return Ok(None);
         };
         let strategy_of = |known: &[(u16, String)], wanted: &str| {
-            known.iter().find(|(_, name)| name == wanted).map(|(strategy, _)| *strategy)
+            known
+                .iter()
+                .find(|(_, name)| name == wanted)
+                .map(|(strategy, _)| *strategy)
         };
         if name == crate::user_expressions::OPERATOR_CHOICE {
             let [symbol, _, _, left, right] = arguments.as_slice() else {
@@ -588,7 +745,7 @@ impl ClassOperators {
     }
 }
 
-fn literal(expr: &Expr) -> Option<&str> {
+pub(crate) fn literal(expr: &Expr) -> Option<&str> {
     match &expr.kind {
         ExprKind::Literal(Literal::String(text)) => Some(text),
         _ => None,
@@ -596,10 +753,11 @@ fn literal(expr: &Expr) -> Option<&str> {
 }
 
 fn mentions_call(expr: &Expr) -> bool {
-    matches!(expr.kind, ExprKind::Function { .. } | ExprKind::Subquery(_)) || children(expr).into_iter().any(mentions_call)
+    matches!(expr.kind, ExprKind::Function { .. } | ExprKind::Subquery(_))
+        || children(expr).into_iter().any(mentions_call)
 }
 
-fn constant(expr: &Expr, column: &Column) -> Option<Value> {
+pub(crate) fn constant(expr: &Expr, column: &Column) -> Option<Value> {
     if mentions_call(expr) || check_columns(expr, Scope::empty()).is_err() {
         return None;
     }
@@ -609,7 +767,10 @@ fn constant(expr: &Expr, column: &Column) -> Option<Value> {
         correlation: None,
     };
     let value = evaluator.eval(expr, Some(column.sql_type)).ok()?;
-    let fits = literal(expr).is_some() || value.sql_type().is_some_and(|sql_type| same_type(sql_type, column.sql_type));
+    let fits = literal(expr).is_some()
+        || value
+            .sql_type()
+            .is_some_and(|sql_type| same_type(sql_type, column.sql_type));
     if value.is_null() || !fits {
         return None;
     }
@@ -630,7 +791,11 @@ fn symbol_of(strategy: u16) -> &'static str {
     }
 }
 
-fn entries_between(prefix: &[u8], strategy: u16, place: &Place) -> SqlResult<Option<(Vec<u8>, Vec<u8>)>> {
+fn entries_between(
+    prefix: &[u8],
+    strategy: u16,
+    place: &Place,
+) -> SqlResult<Option<(Vec<u8>, Vec<u8>)>> {
     let first = [prefix, &[PRESENT]].concat();
     let past_last = [prefix, &[NULL_IN_KEY]].concat();
     let (label, found) = match place {
@@ -639,7 +804,11 @@ fn entries_between(prefix: &[u8], strategy: u16, place: &Place) -> SqlResult<Opt
     };
     let mut start = prefix.to_vec();
     push_label(&mut start, label);
-    let after = if found { prefix_end(&start) } else { start.clone() };
+    let after = if found {
+        prefix_end(&start)
+    } else {
+        start.clone()
+    };
     Ok(match strategy {
         LESS => Some((first, start)),
         LESS_OR_EQUAL => Some((first, after)),
@@ -650,7 +819,7 @@ fn entries_between(prefix: &[u8], strategy: u16, place: &Place) -> SqlResult<Opt
     })
 }
 
-fn conjuncts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
+pub(crate) fn conjuncts<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
     match &expr.kind {
         ExprKind::And(operands) => operands.iter().for_each(|operand| conjuncts(operand, out)),
         _ => out.push(expr),
@@ -665,11 +834,13 @@ fn index_access(
     position: usize,
 ) -> SqlResult<Option<Access>> {
     let index = &table.indexes[position];
-    let (Some(ordered), Some(Some(order))) = (OrderedColumn::of(table, index, 0), index.own_orders.first()) else {
+    let (Some(ordered), Some(Some(order))) =
+        (OrderedColumn::of(table, index, 0), index.own_orders.first())
+    else {
         return Ok(None);
     };
     let mut tables = TableCache::default();
-    let Some(operators) = ClassOperators::of(reader, &mut tables, &order.class)? else {
+    let Some(operators) = ClassOperators::of(reader, &mut tables, BTREE, &order.class)? else {
         return Ok(None);
     };
     let column = index.columns[0];
@@ -679,7 +850,8 @@ fn index_access(
     let mut answered = Vec::new();
     let mut nothing = false;
     for condition in conditions {
-        let Some((strategy, left, right)) = operators.applied(reader, &mut tables, condition)? else {
+        let Some((strategy, left, right)) = operators.applied(reader, &mut tables, condition)?
+        else {
             continue;
         };
         let (strategy, other) = if crate::plan::column_of(left, scope) == Some(column) {
@@ -705,11 +877,19 @@ fn index_access(
     if answered.is_empty() {
         return Ok(None);
     }
-    let used = if answered.iter().any(|(_, symbol)| *symbol == "=") { Use::Equal } else { Use::Range };
+    let used = if answered.iter().any(|(_, symbol)| *symbol == "=") {
+        Use::Equal
+    } else {
+        Use::Range
+    };
     Ok(Some(Access {
         path: Path::Ranges {
             key: KeyChoice::Index(position),
-            ranges: if nothing || start >= end { Vec::new() } else { vec![(start, end)] },
+            ranges: if nothing || start >= end {
+                Vec::new()
+            } else {
+                vec![(start, end)]
+            },
             backward: false,
         },
         ordered: false,
@@ -728,11 +908,18 @@ pub(crate) fn refined(
     filter: Option<&Expr>,
     access: Access,
 ) -> SqlResult<Access> {
+    let access = crate::extension_indexes::refined(reader, table, scope, filter, access)?;
     if access.path != Path::Scan || !table.indexes.iter().any(IndexDefinition::has_own_order) {
         return Ok(access);
     }
     if let Some(projection) = crate::index_projection::Projection::of(table, scope, filter) {
-        return refined_over(reader, &projection.table, projection.scope(), projection.filter(), access);
+        return refined_over(
+            reader,
+            &projection.table,
+            projection.scope(),
+            projection.filter(),
+            access,
+        );
     }
     refined_over(reader, table, scope, filter, access)
 }
@@ -786,7 +973,9 @@ pub(crate) fn order_by_operator(expr: Expr, symbol: String, nulls: &str) -> Expr
 /// Puts the select list's expression in place of an output name or position that `ORDER BY ...
 /// USING` sorts by.
 pub(crate) fn resolve_order_targets(select: &mut Select) -> SqlResult<()> {
-    let Select { items, order_by, .. } = select;
+    let Select {
+        items, order_by, ..
+    } = select;
     for item in order_by {
         let ExprKind::Function { name, arguments } = &mut item.expr.kind else {
             continue;
@@ -795,18 +984,32 @@ pub(crate) fn resolve_order_targets(select: &mut Select) -> SqlResult<()> {
             continue;
         };
         let output = match &target.kind {
-            ExprKind::Column { qualifier: None, name } => items.iter().find_map(|item| match item {
-                SelectItem::Expr { expr, alias: Some(alias) } if alias == name => Some(expr.clone()),
+            ExprKind::Column {
+                qualifier: None,
+                name,
+            } => items.iter().find_map(|item| match item {
+                SelectItem::Expr {
+                    expr,
+                    alias: Some(alias),
+                } if alias == name => Some(expr.clone()),
                 _ => None,
             }),
             ExprKind::Literal(Literal::Integer(number)) => {
-                let at = usize::try_from(*number).ok().and_then(|number| number.checked_sub(1));
+                let at = usize::try_from(*number)
+                    .ok()
+                    .and_then(|number| number.checked_sub(1));
                 let before = at.and_then(|at| items.get(..=at));
                 match before {
-                    Some(before) if before.iter().any(|item| matches!(item, SelectItem::Wildcard { .. })) => {
-                        return Err(SqlError::not_supported("ORDER BY a position after * with USING")
-                            .with_hint("Name the column to sort by.")
-                            .at(target.position));
+                    Some(before)
+                        if before
+                            .iter()
+                            .any(|item| matches!(item, SelectItem::Wildcard { .. })) =>
+                    {
+                        return Err(SqlError::not_supported(
+                            "ORDER BY a position after * with USING",
+                        )
+                        .with_hint("Name the column to sort by.")
+                        .at(target.position));
                     }
                     Some([.., SelectItem::Expr { expr, .. }]) => Some(expr.clone()),
                     _ => {
@@ -837,7 +1040,11 @@ pub(crate) fn sort_call(reader: &dyn KeyValueRead, arguments: &[Expr]) -> SqlRes
     let symbol = literal(symbol).ok_or_else(lost_operator)?;
     let mut candidates = Vec::new();
     for class in every_operator_class(reader)? {
-        let Some(function) = class.comparison.as_deref().filter(|_| class.method == BTREE) else {
+        let Some(function) = class
+            .comparison
+            .as_deref()
+            .filter(|_| class.method == BTREE)
+        else {
             continue;
         };
         let strategy = class
@@ -845,16 +1052,30 @@ pub(crate) fn sort_call(reader: &dyn KeyValueRead, arguments: &[Expr]) -> SqlRes
             .iter()
             .find(|(strategy, used)| used == symbol && matches!(*strategy, LESS | GREATER));
         if let Some((strategy, _)) = strategy {
-            candidates.push(format!("{}{FIELD}{strategy}{FIELD}{function}", type_oid_named(&class.type_name)));
+            candidates.push(format!(
+                "{}{FIELD}{strategy}{FIELD}{function}",
+                type_oid_named(&class.type_name)
+            ));
         }
     }
     if candidates.is_empty() {
-        let exists = BUILT_IN_COMPARISONS.contains(&symbol) || every_operator(reader)?.iter().any(|operator| operator.symbol == symbol);
+        let exists = BUILT_IN_COMPARISONS.contains(&symbol)
+            || every_operator(reader)?
+                .iter()
+                .any(|operator| operator.symbol == symbol);
         return Err(if exists {
-            SqlError::new(SqlState::WRONG_OBJECT_TYPE, format!("operator {symbol} is not a valid ordering operator"))
-                .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families.")
+            SqlError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("operator {symbol} is not a valid ordering operator"),
+            )
+            .with_hint(
+                "Ordering operators must be \"<\" or \">\" members of btree operator families.",
+            )
         } else {
-            SqlError::new(SqlState::UNDEFINED_FUNCTION, format!("operator does not exist: {symbol}"))
+            SqlError::new(
+                SqlState::UNDEFINED_FUNCTION,
+                format!("operator does not exist: {symbol}"),
+            )
         }
         .at(position));
     }
@@ -872,12 +1093,17 @@ pub(crate) fn sort_call(reader: &dyn KeyValueRead, arguments: &[Expr]) -> SqlRes
 }
 
 fn lost_operator() -> SqlError {
-    SqlError::new(SqlState::INTERNAL_ERROR, "ORDER BY ... USING lost its operator")
+    SqlError::new(
+        SqlState::INTERNAL_ERROR,
+        "ORDER BY ... USING lost its operator",
+    )
 }
 
 pub(crate) fn unresolved_order() -> SqlError {
-    SqlError::not_supported("ORDER BY ... USING an operator of your own in this part of a statement")
-        .with_hint("Sort in a query around it: SELECT * FROM (...) AS rows ORDER BY x USING operator.")
+    SqlError::not_supported(
+        "ORDER BY ... USING an operator of your own in this part of a statement",
+    )
+    .with_hint("Sort in a query around it: SELECT * FROM (...) AS rows ORDER BY x USING operator.")
 }
 
 struct Candidate<'c> {
@@ -911,9 +1137,15 @@ pub(crate) fn order_label(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlR
         let first = match literal(nulls) {
             Some("first") => true,
             Some("last") => false,
-            _ => candidates.first().is_some_and(|candidate| candidate.descending),
+            _ => candidates
+                .first()
+                .is_some_and(|candidate| candidate.descending),
         };
-        return Ok(Value::Bytea(vec![if first { NULLS_BEFORE } else { NULLS_AFTER }]));
+        return Ok(Value::Bytea(vec![if first {
+            NULLS_BEFORE
+        } else {
+            NULLS_AFTER
+        }]));
     }
     let oid = value.sql_type().map(type_oid);
     let chosen = match candidates.as_slice() {
@@ -925,7 +1157,9 @@ pub(crate) fn order_label(evaluator: &Evaluator<'_>, arguments: &[Expr]) -> SqlR
             SqlState::UNDEFINED_FUNCTION,
             format!(
                 "could not identify an ordering operator for type {}",
-                value.sql_type().map_or_else(|| "unknown".to_owned(), SqlType::name)
+                value
+                    .sql_type()
+                    .map_or_else(|| "unknown".to_owned(), SqlType::name)
             ),
         )
     })?;
@@ -964,14 +1198,16 @@ impl SortLabels {
         if let Some(label) = labels.known(&encoded) {
             return Ok(label.clone());
         }
-        let placed = place(labels, &mut |other| compared(reader, tables, function, &value, other))?;
+        let placed = place(labels, &mut |other| {
+            compared(reader, tables, function, &value, other)
+        })?;
         let label = match placed {
             Place::At(label) => label,
             Place::Between { below, above } => between(below.as_deref(), above.as_deref())?,
         };
-        self.memory
-            .get_or_insert_with(WorkMemory::new)
-            .charge(encoded.len() + 2 * label.len() + WorkMemory::row_bytes(std::slice::from_ref(&value)))?;
+        self.memory.get_or_insert_with(WorkMemory::new).charge(
+            encoded.len() + 2 * label.len() + WorkMemory::row_bytes(std::slice::from_ref(&value)),
+        )?;
         labels.remember(encoded, label.clone(), value);
         Ok(label)
     }

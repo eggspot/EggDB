@@ -730,6 +730,30 @@ impl<'t> Parser<'t> {
         self.expect_word("extension")?;
         let if_not_exists = self.if_not_exists()?;
         let name = self.name()?;
+        if self.is_word("from") && self.is_word_at(1, "module") {
+            self.at += 2;
+            let module = self.extension_text()?;
+            let mut schema = None;
+            let mut objects = None;
+            loop {
+                if self.take_word("schema") {
+                    schema = Some(self.name()?.text);
+                } else if self.take_word("objects") {
+                    objects = Some(self.extension_text()?);
+                } else {
+                    break;
+                }
+            }
+            return Ok(Statement::ModuleExtension(
+                crate::wasm_extensions::ModuleExtensionCommand::Create {
+                    name,
+                    module,
+                    schema,
+                    if_not_exists,
+                    objects,
+                },
+            ));
+        }
         if let Some(script) = crate::extensions::script_named(&name.text) {
             self.skip_statement();
             return Ok(Statement::InstallExtension {
@@ -749,6 +773,15 @@ impl<'t> Parser<'t> {
         ))
     }
 
+    fn extension_text(&mut self) -> SqlResult<String> {
+        let TokenKind::String(text) = self.peek_kind() else {
+            return Err(self.unexpected());
+        };
+        let text = text.to_string();
+        self.at += 1;
+        Ok(text)
+    }
+
     /// `DROP EXTENSION [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
     pub(super) fn drop_extension(&mut self) -> SqlResult<Statement> {
         self.at += 2;
@@ -757,9 +790,16 @@ impl<'t> Parser<'t> {
         while self.take(&TokenKind::Comma) {
             names.push(self.name()?);
         }
-        let _ = self.take_word("cascade") || self.take_word("restrict");
+        let cascade = self.take_word("cascade");
+        if !cascade {
+            self.take_word("restrict");
+        }
         Ok(Statement::PgObject(
-            crate::pg_objects::ObjectCommand::DropExtension { names, if_exists },
+            crate::pg_objects::ObjectCommand::DropExtension {
+                names,
+                if_exists,
+                cascade,
+            },
         ))
     }
 
@@ -770,6 +810,13 @@ impl<'t> Parser<'t> {
         let name = self.name()?;
         if !self.take_word("update") {
             return Err(self.not_supported("ALTER EXTENSION other than UPDATE"));
+        }
+        if self.take_word("from") {
+            self.expect_word("module")?;
+            let module = self.extension_text()?;
+            return Ok(Statement::ModuleExtension(
+                crate::wasm_extensions::ModuleExtensionCommand::Update { name, module },
+            ));
         }
         let version = if self.take_word("to") {
             Some(self.label()?)

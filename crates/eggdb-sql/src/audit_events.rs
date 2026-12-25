@@ -151,6 +151,7 @@ pub(crate) fn statement_kind(statement: &crate::ast::Statement) -> Option<AuditK
         | Statement::DropView { .. }
         | Statement::AlterView(_)
         | Statement::InstallExtension { .. }
+        | Statement::ModuleExtension(_)
         | Statement::MaterializedView(_)
         | Statement::CreateTableAs(_)
         | Statement::CreateTableLike(_)

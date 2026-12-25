@@ -661,7 +661,11 @@ fn check_returns(
     }
 }
 
-fn check_body(definition: &RoutineDefinition, body_position: Option<usize>) -> SqlResult<()> {
+fn check_body(
+    reader: &dyn KeyValueRead,
+    definition: &RoutineDefinition,
+    body_position: Option<usize>,
+) -> SqlResult<()> {
     if !matches!(
         definition.language,
         RoutineLanguage::Wasm | RoutineLanguage::Script(_)
@@ -674,7 +678,7 @@ fn check_body(definition: &RoutineDefinition, body_position: Option<usize>) -> S
         ));
     }
     match definition.language {
-        RoutineLanguage::Wasm => crate::wasm_routines::check(definition),
+        RoutineLanguage::Wasm => crate::wasm_routines::check(reader, definition),
         RoutineLanguage::Script(language) => crate::script_routines::check(definition, language),
         RoutineLanguage::Sql => tokenize_in(&definition.body, definition.dialect).map(drop),
         RoutineLanguage::PlPgSql => crate::plpgsql::check(definition, body_position),
@@ -730,7 +734,7 @@ pub(crate) fn create_routine(
         crate::settings::check_parameter_name(name)?;
     }
     if body_check == BodyCheck::Checked {
-        check_body(&definition, create.body_position)?;
+        check_body(&*writer, &definition, create.body_position)?;
     }
     let mut routines = stored(&*writer, &definition.name)?;
     let identity = definition.identity();

@@ -635,6 +635,19 @@ fn extension_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 .set("extversion", Value::Text(extension.version.to_owned()))
                 .done()
         })
+        .chain(snapshot.module_extensions.iter().map(|extension| {
+            let namespace = snapshot
+                .schema_named(&extension.schema)
+                .map_or(oids::PUBLIC, |schema| schema.oid);
+            CatalogRow::new(&EXTENSION)
+                .set("oid", Value::Oid(extension.oid()))
+                .set("extname", Value::Text(extension.name.clone()))
+                .set("extowner", Value::Oid(oids::SESSION_USER))
+                .set("extnamespace", Value::Oid(namespace))
+                .set("extrelocatable", Value::Boolean(false))
+                .set("extversion", Value::Text(extension.version.clone()))
+                .done()
+        }))
         .collect()
 }
 

@@ -3797,7 +3797,12 @@ a WebAssembly module's exported function on EggDB's own interpreter, sandboxed: 
 (arguments go through its `eggdb_alloc(i32) -> i32` export). `RETURNS SETOF` and `RETURNS
 TABLE` functions take the row's index and return a row flag first. Each call runs within the
 fuel, memory and call-depth limits `eggdb.wasm_fuel`, `eggdb.wasm_memory_pages` and
-`eggdb.wasm_call_depth` set, which `ALTER ROLE ... SET` caps per role; a trap answers `38000`.
+`eggdb.wasm_call_depth` set, for at most `eggdb.wasm_time_limit` milliseconds (30,000 by default),
+and gives at most `eggdb.wasm_output_bytes` (256 MiB by default) in its results and messages. `ALTER
+ROLE ... SET` caps each of them per role; a trap answers `38000`, and a call over the last two
+limits `54000`. Every other type travels as its text, at a pointer and length as `text` does, and
+such a result may also be one `i64` with the pointer in its upper half and the length in its lower,
+which most compilers write more easily than two results; -1 is `NULL`.
 
 A module may import `eggdb.now_micros() -> i64` (the statement's time) and `env.abort`, and,
 when its function declares the capability with `SET eggdb.wasm_capabilities = '...'` and the
@@ -3808,6 +3813,47 @@ message (`log`), `eggdb.random_bytes(i32, i32) -> i32` fills memory with random 
 answers how many (`random`), and `eggdb.clock_micros() -> i64` reads the wall clock
 (`clock`). A function that imports one without declaring it is refused when created, and a
 call by a role without the grant answers `42501`.
+
+## Extensions in WebAssembly
+
+An extension can add types, functions, operators, index methods and a wire protocol, all of them
+code of one WebAssembly module that runs in the same sandbox and never touches EggDB's storage:
+
+```sql
+CREATE EXTENSION words FROM MODULE '\x0061736d...';                -- a superuser installs it
+ALTER EXTENSION words UPDATE FROM MODULE '\x0061736d...';
+DROP EXTENSION words;
+```
+
+The module's custom section `eggdb.extension` describes it as text: lines `name = words`,
+`version = 1.0`, and if wanted `comment`, `schema` (by default the extension's name) and `requires`
+(other extensions, separated by commas), then a line `---` and the SQL script that makes its objects,
+where `MODULE_PATHNAME` stands for the module. A line `--- update 1.0` starts the script that brings
+version 1.0 up to this one. `DROP EXTENSION` drops what the script made, and with `RESTRICT`, the
+default, refuses when that would take a column or an object of yours along (`2BP01`).
+
+- **Types.** `CREATE TYPE word;` names a type, its functions are made, and `CREATE TYPE word (INPUT =
+  word_in, OUTPUT = word_out [, CATEGORY = 'S'] [, PREFERRED = true] [, DEFAULT = '...'])` completes
+  it. `INPUT` takes a `cstring` and checks and normalizes it, `OUTPUT` gives the text shown; a value
+  is kept as that text, which is also what the module's other functions get and return. What
+  PostgreSQL's `INTERNALLENGTH`, `ALIGNMENT`, `SEND` and the like say is read and not needed. The
+  type sorts by its text until a B-tree operator class orders it.
+- **Index methods.** An operator class for `gin`, or for a method of your own made with `CREATE ACCESS
+  METHOD letters TYPE INDEX HANDLER ginhandler`, takes two functions: `FUNCTION 2` returns the parts
+  of a value (`SETOF bytea`), and `FUNCTION 3` takes the value a condition compares with and the
+  operator's number and returns the parts a row must have, all of them for `SETOF bytea`, or all of
+  one alternative for `TABLE (alternative integer, part bytea)`. EggDB keeps the parts in its own
+  inverted index, finds the rows that have them, and checks the condition on each.
+- **Protocols.** `eggdb serve --extension-listen words=127.0.0.1:7400` gives the module every byte a
+  client sends. It exports `eggdb_receive(i32, i32) -> i32` (the pointer and length of the bytes; 0
+  goes on, anything else closes the connection) and may export `eggdb_connect()`. It imports
+  `eggdb.send(i32, i32)`, `eggdb.sign_in(i32, i32, i32, i32) -> i32` (user and password; 1 when they
+  are right), `eggdb.query(i32, i32) -> i64`, which runs SQL as the signed-in user and gives a status
+  (0 for success) in its upper half and the length of the answer in its lower, and
+  `eggdb.result(i32)`, which copies the answer there: JSON with `columns`, `rows` and `tag`, or `code`
+  and `message`.
+
+A dump holds the module and the extension's objects, so a restore needs nothing else.
 
 ## User aggregates
 

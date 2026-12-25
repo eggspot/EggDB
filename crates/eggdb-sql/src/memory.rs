@@ -76,10 +76,15 @@ pub(crate) fn held_bytes(value: &Value) -> usize {
             crate::types::DefinedValue::Geometric(geometric) => geometric.numbers.len() * 8,
             crate::types::DefinedValue::Collated(collated) => collated.text.len(),
             crate::types::DefinedValue::Contrib(contrib) => contrib.text.len(),
+            crate::types::DefinedValue::Extension(value) => value.text.len(),
             crate::types::DefinedValue::Multirange(multirange) => multirange
                 .ranges
                 .iter()
-                .map(|range| held_bytes(&Value::Defined(Box::new(crate::types::DefinedValue::Range(range.clone())))))
+                .map(|range| {
+                    held_bytes(&Value::Defined(Box::new(
+                        crate::types::DefinedValue::Range(range.clone()),
+                    )))
+                })
                 .sum(),
         },
         _ => 0,

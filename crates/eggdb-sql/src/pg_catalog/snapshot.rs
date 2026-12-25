@@ -633,6 +633,8 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) foreign_servers: Vec<Vec<(String, Value)>>,
     pub(crate) foreign_tables: Vec<Vec<(String, Value)>>,
     foreign_options: Vec<(String, String, crate::foreign_tables::Options)>,
+    /// The extensions that came as a WebAssembly module.
+    pub(crate) module_extensions: Vec<crate::wasm_extensions::StoredExtension>,
     /// The newest capture sequence, which log positions count from.
     pub(crate) log_sequence: u64,
 }
@@ -1065,6 +1067,7 @@ impl CatalogSnapshot {
             replication_slots: crate::replication_slots::every(reader)?,
             replication_origins: crate::replication_origins::every(reader)?,
             extensions: crate::pg_objects::every_extension(reader)?,
+            module_extensions: crate::wasm_extensions::every(reader)?,
             transforms: crate::pg_objects::every_transform(reader)?,
             foreign_servers,
             foreign_tables,

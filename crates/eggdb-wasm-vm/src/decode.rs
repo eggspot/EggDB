@@ -1,3 +1,6 @@
+use crate::run::BlockTargets;
+use std::sync::{Arc, OnceLock};
+
 /// Why a module was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasmError {
@@ -67,7 +70,11 @@ pub struct Module {
     pub(crate) table: Option<(u32, Option<u32>)>,
     pub(crate) elements: Vec<(u32, Vec<u32>)>,
     pub(crate) start: Option<u32>,
+    pub(crate) custom: Vec<(String, Vec<u8>)>,
+    pub(crate) targets: OnceLock<Arc<BlockTargets>>,
 }
+
+const KEPT_CUSTOM_PREFIX: &str = "eggdb.";
 
 const MOST_TABLE_ELEMENTS: u32 = 1_000_000;
 
@@ -211,6 +218,8 @@ impl Module {
             table: None,
             elements: Vec::new(),
             start: None,
+            custom: Vec::new(),
+            targets: OnceLock::new(),
         };
         let mut type_indices = Vec::new();
         while reader.at < bytes.len() {
@@ -221,7 +230,13 @@ impl Module {
                 at: 0,
             };
             match id {
-                0 => {}
+                0 => {
+                    let name = section.name()?;
+                    if name.starts_with(KEPT_CUSTOM_PREFIX) {
+                        let body = section.bytes.get(section.at..).unwrap_or_default();
+                        module.custom.push((name, body.to_vec()));
+                    }
+                }
                 1 => {
                     for _ in 0..section.count()? {
                         if section.byte()? != 0x60 {
@@ -280,7 +295,9 @@ impl Module {
                             _ => return Err(WasmError::Malformed("a table's limits")),
                         };
                         if minimum > MOST_TABLE_ELEMENTS {
-                            return Err(WasmError::Unsupported("a table of more than 1,000,000 elements"));
+                            return Err(WasmError::Unsupported(
+                                "a table of more than 1,000,000 elements",
+                            ));
                         }
                         module.table = Some((minimum, maximum));
                     }
@@ -288,7 +305,9 @@ impl Module {
                 9 => {
                     for _ in 0..section.count()? {
                         if section.u32()? != 0 {
-                            return Err(WasmError::Unsupported("passive or declared element segments"));
+                            return Err(WasmError::Unsupported(
+                                "passive or declared element segments",
+                            ));
                         }
                         let offset = section.constant(I32)? as u32;
                         let functions = (0..section.count()?)
@@ -395,7 +414,9 @@ impl Module {
             return Err(WasmError::Malformed("functions have no code"));
         }
         let import_types = module.imports.iter().map(|import| import.type_index);
-        for type_index in import_types.chain(module.functions.iter().map(|function| function.type_index)) {
+        for type_index in
+            import_types.chain(module.functions.iter().map(|function| function.type_index))
+        {
             if type_index as usize >= module.types.len() {
                 return Err(WasmError::Malformed(
                     "a function names a type that does not exist",
@@ -413,9 +434,9 @@ impl Module {
             }
         }
         if let Some(start) = module.start {
-            let starts_empty = module
-                .signature_of(start)
-                .is_some_and(|signature| signature.params.is_empty() && signature.results.is_empty());
+            let starts_empty = module.signature_of(start).is_some_and(|signature| {
+                signature.params.is_empty() && signature.results.is_empty()
+            });
             if !starts_empty {
                 return Err(WasmError::Malformed(
                     "the start function is missing or takes or returns values",
@@ -435,6 +456,14 @@ impl Module {
         Ok(module)
     }
 
+    /// The bytes of the custom section `name`, which begins with `eggdb.`; the others are not kept.
+    pub fn custom_section(&self, name: &str) -> Option<&[u8]> {
+        self.custom
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, bytes)| bytes.as_slice())
+    }
+
     pub(crate) fn function_count(&self) -> usize {
         self.imports.len() + self.functions.len()
     }
@@ -443,22 +472,40 @@ impl Module {
         let index = index as usize;
         let type_index = match self.imports.get(index) {
             Some(import) => import.type_index,
-            None => self.functions.get(index.checked_sub(self.imports.len())?)?.type_index,
+            None => {
+                self.functions
+                    .get(index.checked_sub(self.imports.len())?)?
+                    .type_index
+            }
         };
         self.types.get(type_index as usize)
     }
 
     /// The functions the module imports, as (module, name) pairs, in their index order.
     pub fn imports(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.imports.iter().map(|import| (import.module.as_str(), import.name.as_str()))
+        self.imports
+            .iter()
+            .map(|import| (import.module.as_str(), import.name.as_str()))
     }
 
     /// The parameter and result types of the imported function `module`.`name`; `None` when it
     /// is not imported or uses a type outside the four number types.
-    pub fn import_types(&self, module: &str, name: &str) -> Option<(Vec<ValueType>, Vec<ValueType>)> {
-        let import = self.imports.iter().find(|import| import.module == module && import.name == name)?;
+    pub fn import_types(
+        &self,
+        module: &str,
+        name: &str,
+    ) -> Option<(Vec<ValueType>, Vec<ValueType>)> {
+        let import = self
+            .imports
+            .iter()
+            .find(|import| import.module == module && import.name == name)?;
         let signature = self.types.get(import.type_index as usize)?;
-        let types = |codes: &[u8]| codes.iter().map(|code| ValueType::of(*code)).collect::<Option<Vec<_>>>();
+        let types = |codes: &[u8]| {
+            codes
+                .iter()
+                .map(|code| ValueType::of(*code))
+                .collect::<Option<Vec<_>>>()
+        };
         Some((types(&signature.params)?, types(&signature.results)?))
     }
 
@@ -476,7 +523,12 @@ impl Module {
             .find(|(export, _)| export == name)
             .map(|(_, index)| *index)?;
         let signature = self.signature_of(index)?;
-        let types = |codes: &[u8]| codes.iter().map(|code| ValueType::of(*code)).collect::<Option<Vec<_>>>();
+        let types = |codes: &[u8]| {
+            codes
+                .iter()
+                .map(|code| ValueType::of(*code))
+                .collect::<Option<Vec<_>>>()
+        };
         Some((types(&signature.params)?, types(&signature.results)?))
     }
 
@@ -488,7 +540,8 @@ impl Module {
             .iter()
             .find(|(export, _)| export == name)
             .map(|(_, index)| *index)?;
-        self.signature_of(index).map(|signature| signature.results.len())
+        self.signature_of(index)
+            .map(|signature| signature.results.len())
     }
 
     /// The parameter types and the first result type (`None` for none) of the function

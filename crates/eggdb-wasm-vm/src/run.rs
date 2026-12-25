@@ -1,10 +1,11 @@
 use crate::decode::{F32, F64, FuncType, I32, I64, Module, Reader, WasmError};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const PAGE: usize = 65_536;
 const HOST_CALL_FUEL: u64 = 100;
 const NATIVE_STACK_BUDGET: usize = 1 << 20;
+const WATCH_EVERY: u64 = 1 << 16;
 
 fn native_stack_position() -> usize {
     let marker = 0u8;
@@ -77,6 +78,8 @@ pub enum Trap {
     Invalid(&'static str),
     /// The code uses an instruction this interpreter does not run yet.
     Unsupported(u8),
+    /// The host stopped the call, for this reason.
+    Stopped(String),
 }
 
 impl std::fmt::Display for Trap {
@@ -105,6 +108,7 @@ impl std::fmt::Display for Trap {
                 f,
                 "the function uses instruction 0x{opcode:02x}, which is not supported yet"
             ),
+            Trap::Stopped(reason) => f.write_str(reason),
         }
     }
 }
@@ -119,11 +123,14 @@ impl From<WasmError> for Trap {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Targets {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Targets {
     otherwise: Option<usize>,
     end: usize,
 }
+
+/// Where each block of each function of a module ends, by where it starts.
+pub(crate) type BlockTargets = Vec<BTreeMap<usize, Targets>>;
 
 #[derive(Debug, Clone, Copy)]
 struct Label {
@@ -135,21 +142,19 @@ struct Label {
 
 /// The host's side of a module's imported functions: called with the import's module and
 /// name and its arguments, it returns the function's results or a trap.
-pub type HostCall = dyn FnMut(&str, &str, &[Value]) -> Result<Vec<Value>, Trap>;
+pub type HostCall<'h> = dyn FnMut(&str, &str, &[Value]) -> Result<Vec<Value>, Trap> + 'h;
 
 /// A host that also reads and writes the instance's linear memory, for imported functions that
 /// take a pointer and a length.
-pub type MemoryHostCall = dyn FnMut(&str, &str, &[Value], &mut [u8]) -> Result<Vec<Value>, Trap>;
+pub type MemoryHostCall<'h> =
+    dyn FnMut(&str, &str, &[Value], &mut [u8]) -> Result<Vec<Value>, Trap> + 'h;
 
-enum Host {
-    Plain(Box<HostCall>),
-    WithMemory(Box<MemoryHostCall>),
-}
+/// Asked every 65,536 instructions whether the call may go on; the trap it gives stops it.
+pub type Watch<'h> = dyn FnMut() -> Option<Trap> + 'h;
 
-impl std::fmt::Debug for Host {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Host")
-    }
+enum Host<'h> {
+    Plain(Box<HostCall<'h>>),
+    WithMemory(Box<MemoryHostCall<'h>>),
 }
 
 fn value_of(bits: u64, value_type: u8) -> Value {
@@ -172,16 +177,26 @@ fn bits_of(value: &Value, value_type: u8) -> Option<u64> {
 }
 
 /// A module ready to run: its memory and globals, kept between calls.
-#[derive(Debug)]
-pub struct Instance {
-    module: Rc<Module>,
-    host: Option<Host>,
+pub struct Instance<'h> {
+    module: Arc<Module>,
+    host: Option<Host<'h>>,
+    watch: Option<Box<Watch<'h>>>,
+    watched_at: u64,
     memory: Vec<u8>,
     max_pages: u32,
     globals: Vec<u64>,
     table: Vec<Option<u32>>,
-    targets: Rc<Vec<BTreeMap<usize, Targets>>>,
+    targets: Arc<BlockTargets>,
     entry_stack_position: usize,
+}
+
+impl std::fmt::Debug for Instance<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Instance")
+            .field("memory_bytes", &self.memory.len())
+            .field("globals", &self.globals)
+            .finish_non_exhaustive()
+    }
 }
 
 const EMPTY_BLOCK_TYPE: i64 = -64;
@@ -199,7 +214,9 @@ fn block_type(reader: &mut Reader<'_>, types: &[FuncType]) -> Result<(usize, usi
                 .ok_or(Trap::Invalid("a block names a type that does not exist"))?;
             Ok((signature.params.len(), signature.results.len()))
         }
-        _ => Err(Trap::Invalid("a block type that is not a value type or a type index")),
+        _ => Err(Trap::Invalid(
+            "a block type that is not a value type or a type index",
+        )),
     }
 }
 
@@ -310,25 +327,40 @@ struct Frame<'c> {
     locals: Vec<u64>,
 }
 
-impl Instance {
+impl<'h> Instance<'h> {
     /// Prepares `module` to run, with memory no larger than `limits` allows; calling one of its
     /// imported functions traps, as nothing provides them.
-    pub fn new(module: Module, limits: &Limits) -> Result<Self, Trap> {
-        Self::prepare(module, limits, None)
+    pub fn new(module: impl Into<Arc<Module>>, limits: &Limits) -> Result<Self, Trap> {
+        Self::prepare(module.into(), limits, None, None)
     }
 
     /// Prepares `module` to run with `host` answering its imported functions.
-    pub fn with_host(module: Module, limits: &Limits, host: Box<HostCall>) -> Result<Self, Trap> {
-        Self::prepare(module, limits, Some(Host::Plain(host)))
+    pub fn with_host(
+        module: impl Into<Arc<Module>>,
+        limits: &Limits,
+        host: Box<HostCall<'h>>,
+    ) -> Result<Self, Trap> {
+        Self::prepare(module.into(), limits, Some(Host::Plain(host)), None)
     }
 
     /// Prepares `module` to run with `host` answering its imported functions, given the
-    /// instance's linear memory on every call.
-    pub fn with_memory_host(module: Module, limits: &Limits, host: Box<MemoryHostCall>) -> Result<Self, Trap> {
-        Self::prepare(module, limits, Some(Host::WithMemory(host)))
+    /// instance's linear memory on every call, and `watch` asked now and then whether a call
+    /// may go on.
+    pub fn with_memory_host(
+        module: impl Into<Arc<Module>>,
+        limits: &Limits,
+        host: Box<MemoryHostCall<'h>>,
+        watch: Option<Box<Watch<'h>>>,
+    ) -> Result<Self, Trap> {
+        Self::prepare(module.into(), limits, Some(Host::WithMemory(host)), watch)
     }
 
-    fn prepare(module: Module, limits: &Limits, host: Option<Host>) -> Result<Self, Trap> {
+    fn prepare(
+        module: Arc<Module>,
+        limits: &Limits,
+        host: Option<Host<'h>>,
+        watch: Option<Box<Watch<'h>>>,
+    ) -> Result<Self, Trap> {
         let pages = module.memory.map_or(0, |(minimum, _)| minimum);
         let max_pages = module
             .memory
@@ -347,11 +379,17 @@ impl Instance {
                 .ok_or(Trap::MemoryOutOfBounds)?;
             memory[start..end].copy_from_slice(bytes);
         }
-        let targets = module
-            .functions
-            .iter()
-            .map(|function| find_targets(&function.code))
-            .collect::<Result<Vec<_>, _>>()?;
+        let targets = match module.targets.get() {
+            Some(targets) => Arc::clone(targets),
+            None => {
+                let found = module
+                    .functions
+                    .iter()
+                    .map(|function| find_targets(&function.code))
+                    .collect::<Result<BlockTargets, _>>()?;
+                Arc::clone(module.targets.get_or_init(|| Arc::new(found)))
+            }
+        };
         let globals = module.globals.iter().map(|global| global.init).collect();
         let mut table = vec![None; module.table.map_or(0, |(minimum, _)| minimum as usize)];
         for (offset, functions) in &module.elements {
@@ -366,13 +404,15 @@ impl Instance {
         }
         let start = module.start;
         let mut instance = Self {
-            module: Rc::new(module),
+            module,
             host,
+            watch,
+            watched_at: limits.fuel.saturating_sub(WATCH_EVERY),
             memory,
             max_pages,
             globals,
             table,
-            targets: Rc::new(targets),
+            targets,
             entry_stack_position: 0,
         };
         if let Some(start) = start {
@@ -419,10 +459,10 @@ impl Instance {
             .find(|(export, _)| export == name)
             .map(|(_, index)| *index)
             .ok_or_else(|| Trap::NoSuchExport(name.to_owned()))?;
-        let module = Rc::clone(&self.module);
-        let signature = module
-            .signature_of(index)
-            .ok_or(Trap::Invalid("an export names a function that does not exist"))?;
+        let module = Arc::clone(&self.module);
+        let signature = module.signature_of(index).ok_or(Trap::Invalid(
+            "an export names a function that does not exist",
+        ))?;
         if signature.params.len() != arguments.len() {
             return Err(Trap::WrongArguments);
         }
@@ -432,6 +472,7 @@ impl Instance {
         }
         let result_types = signature.results.clone();
         let mut fuel = limits.fuel;
+        self.watched_at = fuel.saturating_sub(WATCH_EVERY);
         self.entry_stack_position = native_stack_position();
         self.invoke(index, &mut stack, &mut fuel, 0, limits)?;
         let first = stack
@@ -454,7 +495,10 @@ impl Instance {
         arguments: &[Value],
         limits: &Limits,
     ) -> Result<Option<Value>, Trap> {
-        Ok(self.call_values(name, arguments, limits)?.into_iter().next())
+        Ok(self
+            .call_values(name, arguments, limits)?
+            .into_iter()
+            .next())
     }
 
     fn invoke(
@@ -469,7 +513,7 @@ impl Instance {
         if depth >= limits.max_call_depth || native_stack_used > NATIVE_STACK_BUDGET {
             return Err(Trap::CallDepth);
         }
-        let module = Rc::clone(&self.module);
+        let module = Arc::clone(&self.module);
         let imported = module.imports.len();
         if (index as usize) < imported {
             return self.call_host(index as usize, stack, fuel);
@@ -486,7 +530,7 @@ impl Instance {
         }
         let mut locals = stack.split_off(stack.len() - parameters);
         locals.extend(std::iter::repeat_n(0, function.locals.len()));
-        let all_targets = Rc::clone(&self.targets);
+        let all_targets = Arc::clone(&self.targets);
         let frame = Frame {
             code: &function.code,
             targets: &all_targets[defined],
@@ -500,8 +544,24 @@ impl Instance {
         Ok(())
     }
 
-    fn call_host(&mut self, index: usize, stack: &mut Vec<u64>, fuel: &mut u64) -> Result<(), Trap> {
-        let module = Rc::clone(&self.module);
+    fn asked_to_go_on(&mut self, fuel: u64) -> Result<(), Trap> {
+        if fuel == 0 {
+            return Err(Trap::OutOfFuel);
+        }
+        self.watched_at = fuel.saturating_sub(WATCH_EVERY);
+        match self.watch.as_mut().and_then(|watch| watch()) {
+            Some(trap) => Err(trap),
+            None => Ok(()),
+        }
+    }
+
+    fn call_host(
+        &mut self,
+        index: usize,
+        stack: &mut Vec<u64>,
+        fuel: &mut u64,
+    ) -> Result<(), Trap> {
+        let module = Arc::clone(&self.module);
         let import = &module.imports[index];
         let signature = module
             .types
@@ -518,19 +578,22 @@ impl Instance {
             .map(|(bits, value_type)| value_of(bits, *value_type))
             .collect();
         let memory = &mut self.memory;
-        let host = self
-            .host
-            .as_mut()
-            .ok_or(Trap::Invalid("an imported function has no host to answer it"))?;
+        let host = self.host.as_mut().ok_or(Trap::Invalid(
+            "an imported function has no host to answer it",
+        ))?;
         let results = match host {
             Host::Plain(call) => call(&import.module, &import.name, &arguments)?,
             Host::WithMemory(call) => call(&import.module, &import.name, &arguments, memory)?,
         };
         if results.len() != signature.results.len() {
-            return Err(Trap::Invalid("a host function returned the wrong number of values"));
+            return Err(Trap::Invalid(
+                "a host function returned the wrong number of values",
+            ));
         }
         for (value, value_type) in results.iter().zip(&signature.results) {
-            stack.push(bits_of(value, *value_type).ok_or(Trap::Invalid("a host function returned a value of the wrong type"))?);
+            stack.push(bits_of(value, *value_type).ok_or(Trap::Invalid(
+                "a host function returned a value of the wrong type",
+            ))?);
         }
         Ok(())
     }
@@ -567,7 +630,7 @@ impl Instance {
         results: usize,
     ) -> Result<(), Trap> {
         let base = stack.len();
-        let module = Rc::clone(&self.module);
+        let module = Arc::clone(&self.module);
         let mut labels: Vec<Label> = Vec::new();
         let mut reader = Reader {
             bytes: frame.code,
@@ -575,8 +638,8 @@ impl Instance {
         };
         let pop = |stack: &mut Vec<u64>| stack.pop().ok_or(Trap::Invalid("an empty stack"));
         loop {
-            if *fuel == 0 {
-                return Err(Trap::OutOfFuel);
+            if *fuel <= self.watched_at {
+                self.asked_to_go_on(*fuel)?;
             }
             *fuel -= 1;
             let position = reader.at;
@@ -707,11 +770,10 @@ impl Instance {
                         .get(element)
                         .ok_or(Trap::UndefinedElement)?
                         .ok_or(Trap::UninitializedElement)?;
-                    let module = Rc::clone(&self.module);
-                    let wanted = module
-                        .types
-                        .get(expected)
-                        .ok_or(Trap::Invalid("call_indirect names a type that does not exist"))?;
+                    let module = Arc::clone(&self.module);
+                    let wanted = module.types.get(expected).ok_or(Trap::Invalid(
+                        "call_indirect names a type that does not exist",
+                    ))?;
                     let found = module
                         .signature_of(callee)
                         .ok_or(Trap::Invalid("a table element names no function"))?;

@@ -101,6 +101,7 @@ pub(crate) enum Statement {
         name: &'static str,
         if_not_exists: bool,
     },
+    ModuleExtension(crate::wasm_extensions::ModuleExtensionCommand),
     MaterializedView(MaterializedViewCommand),
     SqlServer(SqlServerStatement),
     Merge(Box<MergeStatement>),
@@ -359,7 +360,24 @@ pub(crate) struct CreateType {
 pub(crate) enum TypeSpec {
     Enum(Vec<String>),
     Composite(Vec<(Name, SqlType)>),
-    Range { subtype: SqlType, position: usize },
+    Range {
+        subtype: SqlType,
+        position: usize,
+    },
+    /// `CREATE TYPE name`: a base type whose functions come later.
+    Shell,
+    Base(BaseTypeOptions),
+}
+
+/// What `CREATE TYPE name (...)` says about a base type; what only concerns PostgreSQL's own
+/// storage is read and left out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct BaseTypeOptions {
+    pub(crate) input: Option<Name>,
+    pub(crate) output: Option<Name>,
+    pub(crate) category: Option<u8>,
+    pub(crate) preferred: bool,
+    pub(crate) default: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

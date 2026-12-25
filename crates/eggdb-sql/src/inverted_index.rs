@@ -6,13 +6,16 @@
 //! have them hold every match and maybe others, so the condition is checked again on each.
 
 use crate::ast::{BinaryOperator, Expr, ExprKind};
-use crate::encoding::{IndexDefinition, IndexMethod, TableDefinition, corrupt, decode_row, encode_column_key, index_prefix, prefix_end, push_index_prefix};
+use crate::encoding::{
+    IndexDefinition, IndexMethod, TableDefinition, corrupt, decode_row, encode_column_key,
+    index_prefix, prefix_end, push_index_prefix,
+};
 use crate::error::SqlResult;
 use crate::eval::{Evaluator, Scope, check_columns};
+use crate::index_expressions::KeyValues;
 use crate::indexes::{ROW_KEY_PREFIX_LENGTH, row_key_of_entry};
 use crate::json::{Json, Node};
 use crate::numeric::Numeric;
-use crate::index_expressions::KeyValues;
 use crate::plan::{KeyedRowVisitor, column_of};
 use crate::regex::{CaseSensitivity, Outline};
 use crate::store::{KeyValueRead, ScanDirection};
@@ -49,6 +52,8 @@ pub(crate) enum InvertedKind {
     Jsonb,
     /// The scalars of a `jsonb` document with the paths that lead to them.
     JsonbPath,
+    /// The parts the functions of a user's operator class give.
+    Own,
 }
 
 fn is_text_search_vector(sql_type: SqlType) -> bool {
@@ -56,7 +61,14 @@ fn is_text_search_vector(sql_type: SqlType) -> bool {
 }
 
 impl InvertedKind {
-    const ALL: [Self; 5] = [Self::Trigram, Self::Array, Self::TextSearch, Self::Jsonb, Self::JsonbPath];
+    const ALL: [Self; 6] = [
+        Self::Trigram,
+        Self::Array,
+        Self::TextSearch,
+        Self::Jsonb,
+        Self::JsonbPath,
+        Self::Own,
+    ];
 
     pub(crate) fn code(self) -> u8 {
         match self {
@@ -65,6 +77,7 @@ impl InvertedKind {
             Self::TextSearch => 3,
             Self::Jsonb => 4,
             Self::JsonbPath => 5,
+            Self::Own => 6,
         }
     }
 
@@ -74,12 +87,19 @@ impl InvertedKind {
 
     /// The kind of entries an index by `method` with `operator_class` keeps for a column of
     /// `sql_type`, or `None` when such an index is not searched.
-    pub(crate) fn of(method: IndexMethod, operator_class: Option<&str>, sql_type: SqlType) -> Option<Self> {
+    pub(crate) fn of(
+        method: IndexMethod,
+        operator_class: Option<&str>,
+        sql_type: SqlType,
+    ) -> Option<Self> {
         let class = operator_class.map(str::to_ascii_lowercase);
         let kind = match (method, class.as_deref()) {
-            (IndexMethod::Gin, Some("gin_trgm_ops")) | (IndexMethod::Gist, Some("gist_trgm_ops")) => Self::Trigram,
+            (IndexMethod::Gin, Some("gin_trgm_ops"))
+            | (IndexMethod::Gist, Some("gist_trgm_ops")) => Self::Trigram,
             (IndexMethod::Gin, Some("jsonb_path_ops")) => Self::JsonbPath,
-            (IndexMethod::Gin, None | Some("jsonb_ops")) if sql_type == SqlType::Jsonb => Self::Jsonb,
+            (IndexMethod::Gin, None | Some("jsonb_ops")) if sql_type == SqlType::Jsonb => {
+                Self::Jsonb
+            }
             (IndexMethod::Gin, None | Some("array_ops" | "gin__int_ops")) => Self::Array,
             (IndexMethod::Gin | IndexMethod::Gist, None | Some("tsvector_ops")) => Self::TextSearch,
             _ => return None,
@@ -87,7 +107,8 @@ impl InvertedKind {
         if kind.fits(sql_type) {
             return Some(kind);
         }
-        (kind == Self::Array && class.is_none() && is_text_search_vector(sql_type)).then_some(Self::TextSearch)
+        (kind == Self::Array && class.is_none() && is_text_search_vector(sql_type))
+            .then_some(Self::TextSearch)
     }
 
     /// Whether a column of `sql_type` has parts of this kind.
@@ -97,6 +118,7 @@ impl InvertedKind {
             Self::Array => matches!(sql_type, SqlType::Array(_)),
             Self::TextSearch => is_text_search_vector(sql_type),
             Self::Jsonb | Self::JsonbPath => sql_type == SqlType::Jsonb,
+            Self::Own => true,
         }
     }
 
@@ -107,7 +129,7 @@ impl InvertedKind {
             Self::Trigram if method == IndexMethod::Gist => Some("gist_trgm_ops"),
             Self::Trigram => Some("gin_trgm_ops"),
             Self::JsonbPath => Some("jsonb_path_ops"),
-            Self::Array | Self::TextSearch | Self::Jsonb => None,
+            Self::Array | Self::TextSearch | Self::Jsonb | Self::Own => None,
         }
     }
 
@@ -116,14 +138,15 @@ impl InvertedKind {
             Self::Trigram => "~~",
             Self::Array | Self::Jsonb | Self::JsonbPath => "@>",
             Self::TextSearch => "@@",
+            Self::Own => "operator",
         }
     }
 }
 
 fn hash_of(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0xCBF2_9CE4_8422_2325, |hash, &byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3))
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
 }
 
 fn part_key(position: usize, tag: u8, part: &[u8]) -> Vec<u8> {
@@ -138,6 +161,11 @@ fn part_key(position: usize, tag: u8, part: &[u8]) -> Vec<u8> {
         key.extend_from_slice(&hash_of(part).to_be_bytes());
     }
     key
+}
+
+/// The key of a part a user's operator class gives for the column at `position`.
+pub(crate) fn own_part_key(position: usize, part: &[u8]) -> Vec<u8> {
+    part_key(position, PART, part)
 }
 
 fn scalar_part(value: &Json) -> Option<Vec<u8>> {
@@ -169,7 +197,9 @@ fn document_keys(position: usize, value: &Json, out: &mut BTreeSet<Vec<u8>>) {
                 document_keys(position, member, out);
             }
         }
-        Json::Array(items) => items.iter().for_each(|item| document_keys(position, &item.value, out)),
+        Json::Array(items) => items
+            .iter()
+            .for_each(|item| document_keys(position, &item.value, out)),
         scalar => {
             if let Some(part) = scalar_part(scalar) {
                 out.insert(part_key(position, JSON_VALUE, &part));
@@ -218,7 +248,12 @@ fn element_key(position: usize, element: &Value) -> Vec<u8> {
     part_key(position, PART, &part)
 }
 
-fn value_keys(kind: InvertedKind, position: usize, value: &Value, out: &mut BTreeSet<Vec<u8>>) -> SqlResult<()> {
+fn value_keys(
+    kind: InvertedKind,
+    position: usize,
+    value: &Value,
+    out: &mut BTreeSet<Vec<u8>>,
+) -> SqlResult<()> {
     match (kind, value) {
         (InvertedKind::Trigram, Value::Text(text)) => out.extend(
             crate::fuzzy_functions::trigrams(text)
@@ -250,6 +285,7 @@ fn push_part(key: &mut Vec<u8>, part: &[u8]) {
 
 /// The entries of the inverted `index` for a row with `values`: one for each distinct part of them.
 pub(crate) fn entry_keys(
+    reader: &dyn KeyValueRead,
     table: &TableDefinition,
     index: &IndexDefinition,
     values: &KeyValues<'_>,
@@ -257,7 +293,17 @@ pub(crate) fn entry_keys(
 ) -> SqlResult<Vec<Vec<u8>>> {
     let mut parts = BTreeSet::new();
     for (position, &kind) in index.inverted.iter().enumerate() {
-        value_keys(kind, position, values.at(position), &mut parts)?;
+        if kind == InvertedKind::Own {
+            let found = crate::extension_indexes::parts_of_value(
+                reader,
+                index,
+                position,
+                values.at(position),
+            )?;
+            parts.extend(found.iter().map(|part| own_part_key(position, part)));
+        } else {
+            value_keys(kind, position, values.at(position), &mut parts)?;
+        }
     }
     let suffix = row_key.get(ROW_KEY_PREFIX_LENGTH..).unwrap_or(&[]);
     Ok(parts
@@ -293,12 +339,15 @@ pub(crate) enum InvertedQuery {
 }
 
 impl InvertedQuery {
-    fn every(parts: BTreeSet<Vec<u8>>) -> Self {
+    pub(crate) fn every(parts: BTreeSet<Vec<u8>>) -> Self {
         let parts: Vec<Vec<u8>> = parts.into_iter().take(MOST_REQUIRED_PARTS).collect();
         if parts.is_empty() {
             return Self::Anything;
         }
-        Self::AtLeast { least: parts.len(), parts }
+        Self::AtLeast {
+            least: parts.len(),
+            parts,
+        }
     }
 
     fn some_of(parts: BTreeSet<Vec<u8>>, least: usize) -> Self {
@@ -315,8 +364,11 @@ impl InvertedQuery {
         }
     }
 
-    fn all(queries: impl IntoIterator<Item = Self>) -> Self {
-        let mut wanted: Vec<Self> = queries.into_iter().filter(|query| *query != Self::Anything).collect();
+    pub(crate) fn all(queries: impl IntoIterator<Item = Self>) -> Self {
+        let mut wanted: Vec<Self> = queries
+            .into_iter()
+            .filter(|query| *query != Self::Anything)
+            .collect();
         match wanted.len() {
             0 => Self::Anything,
             1 => wanted.remove(0),
@@ -324,12 +376,16 @@ impl InvertedQuery {
         }
     }
 
-    fn either(queries: impl IntoIterator<Item = Self>) -> Self {
+    pub(crate) fn either(queries: impl IntoIterator<Item = Self>) -> Self {
         let mut wanted: Vec<Self> = queries.into_iter().collect();
         if wanted.is_empty() || wanted.contains(&Self::Anything) {
             return Self::Anything;
         }
-        if wanted.len() == 1 { wanted.remove(0) } else { Self::Either(wanted) }
+        if wanted.len() == 1 {
+            wanted.remove(0)
+        } else {
+            Self::Either(wanted)
+        }
     }
 }
 
@@ -343,15 +399,23 @@ struct TrigramRun {
 impl TrigramRun {
     fn end(&mut self, ends_the_word: bool) {
         if !self.characters.is_empty() {
-            let mut padded = if self.starts_a_word { vec![' ', ' '] } else { Vec::new() };
+            let mut padded = if self.starts_a_word {
+                vec![' ', ' ']
+            } else {
+                Vec::new()
+            };
             padded.append(&mut self.characters);
             if ends_the_word {
                 padded.push(' ');
             }
             for window in padded.windows(3) {
-                if !window.iter().any(|character| matches!(character, 'σ' | 'ς')) {
+                if !window
+                    .iter()
+                    .any(|character| matches!(character, 'σ' | 'ς'))
+                {
                     let trigram: String = window.iter().collect();
-                    self.found.insert(part_key(self.position, PART, trigram.as_bytes()));
+                    self.found
+                        .insert(part_key(self.position, PART, trigram.as_bytes()));
                 }
             }
         }
@@ -391,7 +455,9 @@ fn trigrams_of_outline(position: usize, outline: &[Outline]) -> InvertedQuery {
             Outline::OneOf(branches) => {
                 run.end(false);
                 choices.push(InvertedQuery::either(
-                    branches.iter().map(|branch| trigrams_of_outline(position, branch)),
+                    branches
+                        .iter()
+                        .map(|branch| trigrams_of_outline(position, branch)),
                 ));
             }
         }
@@ -428,25 +494,39 @@ fn text_search_query(position: usize, query: &TsQuery) -> InvertedQuery {
     match query {
         TsQuery::Term { lexeme, prefix } if !lexeme.is_empty() => {
             if !*prefix {
-                return InvertedQuery::every(BTreeSet::from([part_key(position, PART, lexeme.as_bytes())]));
+                return InvertedQuery::every(BTreeSet::from([part_key(
+                    position,
+                    PART,
+                    lexeme.as_bytes(),
+                )]));
             }
-            let kept = lexeme.as_bytes().get(..KEPT_OF_LONG_PART).unwrap_or(lexeme.as_bytes());
+            let kept = lexeme
+                .as_bytes()
+                .get(..KEPT_OF_LONG_PART)
+                .unwrap_or(lexeme.as_bytes());
             let mut start = vec![position as u8, PART];
             start.extend_from_slice(kept);
             InvertedQuery::StartsWith(start)
         }
-        TsQuery::And(left, right) | TsQuery::Phrase(left, right, _) => {
-            InvertedQuery::all([text_search_query(position, left), text_search_query(position, right)])
-        }
-        TsQuery::Or(left, right) => {
-            InvertedQuery::either([text_search_query(position, left), text_search_query(position, right)])
-        }
+        TsQuery::And(left, right) | TsQuery::Phrase(left, right, _) => InvertedQuery::all([
+            text_search_query(position, left),
+            text_search_query(position, right),
+        ]),
+        TsQuery::Or(left, right) => InvertedQuery::either([
+            text_search_query(position, left),
+            text_search_query(position, right),
+        ]),
         TsQuery::Term { .. } | TsQuery::Not(_) | TsQuery::Empty => InvertedQuery::Anything,
     }
 }
 
 fn same_elements(left: &SqlType, right: &SqlType) -> bool {
-    let whole = |sql_type: &SqlType| matches!(sql_type, SqlType::SmallInt | SqlType::Integer | SqlType::BigInt);
+    let whole = |sql_type: &SqlType| {
+        matches!(
+            sql_type,
+            SqlType::SmallInt | SqlType::Integer | SqlType::BigInt
+        )
+    };
     left == right || (left.is_string() && right.is_string()) || (whole(left) && whole(right))
 }
 
@@ -460,9 +540,14 @@ struct Conditions<'c> {
 impl Conditions<'_> {
     fn column(&self, expr: &Expr) -> Option<(usize, InvertedKind)> {
         let column = column_of(expr, self.scope)?;
-        let position = self.index.columns.iter().position(|&indexed| indexed == column)?;
+        let position = self
+            .index
+            .columns
+            .iter()
+            .position(|&indexed| indexed == column)?;
         let kind = *self.index.inverted.get(position)?;
-        kind.fits(self.table.columns.get(column)?.sql_type).then_some((position, kind))
+        kind.fits(self.table.columns.get(column)?.sql_type)
+            .then_some((position, kind))
     }
 
     fn column_type(&self, position: usize) -> Option<SqlType> {
@@ -477,15 +562,28 @@ impl Conditions<'_> {
             row: &[],
             correlation: None,
         };
-        evaluator.eval(expr, hint).ok().filter(|value| !value.is_null())
+        evaluator
+            .eval(expr, hint)
+            .ok()
+            .filter(|value| !value.is_null())
     }
 
     fn query(&mut self, expr: &Expr) -> InvertedQuery {
         match &expr.kind {
-            ExprKind::And(operands) => InvertedQuery::all(operands.iter().map(|operand| self.query(operand)).collect::<Vec<_>>()),
+            ExprKind::And(operands) => InvertedQuery::all(
+                operands
+                    .iter()
+                    .map(|operand| self.query(operand))
+                    .collect::<Vec<_>>(),
+            ),
             ExprKind::Or(operands) => {
                 let known = self.used.len();
-                let query = InvertedQuery::either(operands.iter().map(|operand| self.query(operand)).collect::<Vec<_>>());
+                let query = InvertedQuery::either(
+                    operands
+                        .iter()
+                        .map(|operand| self.query(operand))
+                        .collect::<Vec<_>>(),
+                );
                 if query == InvertedQuery::Anything {
                     self.used.truncate(known);
                 }
@@ -526,7 +624,11 @@ impl Conditions<'_> {
             }
             ExprKind::Binary(operator, left, right) => {
                 let (position, kind, query) = match self.column(left) {
-                    Some((position, kind)) => (position, kind, self.with_operator(position, kind, *operator, right)?),
+                    Some((position, kind)) => (
+                        position,
+                        kind,
+                        self.with_operator(position, kind, *operator, right)?,
+                    ),
                     None => {
                         let (position, kind) = self.column(right)?;
                         let mirrored = match operator {
@@ -534,7 +636,11 @@ impl Conditions<'_> {
                             BinaryOperator::Equal | BinaryOperator::Modulo => *operator,
                             _ => return None,
                         };
-                        (position, kind, self.with_operator(position, kind, mirrored, left)?)
+                        (
+                            position,
+                            kind,
+                            self.with_operator(position, kind, mirrored, left)?,
+                        )
                     }
                 };
                 (position, kind, query)
@@ -549,9 +655,14 @@ impl Conditions<'_> {
                         None => (self.column(right)?, left),
                     };
                     let (position, kind) = found;
-                    return Some((position, kind, self.shares_an_element(position, kind, other)?));
+                    return Some((
+                        position,
+                        kind,
+                        self.shares_an_element(position, kind, other)?,
+                    ));
                 }
-                let (haystack, needle, strict) = match crate::contrib_types::operator_symbol(name)? {
+                let (haystack, needle, strict) = match crate::contrib_types::operator_symbol(name)?
+                {
                     "<%" => (right, left, false),
                     "%>" => (left, right, false),
                     "<<%" => (right, left, true),
@@ -574,7 +685,8 @@ impl Conditions<'_> {
     }
 
     fn array_keys(&self, position: usize, value: &Value) -> Option<(BTreeSet<Vec<u8>>, bool)> {
-        let (Value::Array(array), SqlType::Array(element)) = (value, self.column_type(position)?) else {
+        let (Value::Array(array), SqlType::Array(element)) = (value, self.column_type(position)?)
+        else {
             return None;
         };
         if !same_elements(&array.element.sql_type(), &element.sql_type()) {
@@ -590,7 +702,12 @@ impl Conditions<'_> {
         Some((keys, holds_null))
     }
 
-    fn shares_an_element(&self, position: usize, kind: InvertedKind, other: &Expr) -> Option<InvertedQuery> {
+    fn shares_an_element(
+        &self,
+        position: usize,
+        kind: InvertedKind,
+        other: &Expr,
+    ) -> Option<InvertedQuery> {
         if kind != InvertedKind::Array {
             return None;
         }
@@ -599,10 +716,19 @@ impl Conditions<'_> {
         Some(InvertedQuery::some_of(keys, 1))
     }
 
-    fn with_operator(&self, position: usize, kind: InvertedKind, operator: BinaryOperator, other: &Expr) -> Option<InvertedQuery> {
+    fn with_operator(
+        &self,
+        position: usize,
+        kind: InvertedKind,
+        operator: BinaryOperator,
+        other: &Expr,
+    ) -> Option<InvertedQuery> {
         let hint = self.column_type(position);
         match (kind, operator) {
-            (InvertedKind::Trigram, BinaryOperator::RegexMatch | BinaryOperator::RegexMatchFolded) => {
+            (
+                InvertedKind::Trigram,
+                BinaryOperator::RegexMatch | BinaryOperator::RegexMatchFolded,
+            ) => {
                 let Value::Text(pattern) = self.constant(other, Some(SqlType::Text))? else {
                     return None;
                 };
@@ -624,7 +750,11 @@ impl Conditions<'_> {
                 let Value::Text(text) = self.constant(other, hint)? else {
                     return None;
                 };
-                Some(similar_to(position, &text, crate::fuzzy_functions::similarity_threshold()))
+                Some(similar_to(
+                    position,
+                    &text,
+                    crate::fuzzy_functions::similarity_threshold(),
+                ))
             }
             (InvertedKind::Array, BinaryOperator::JsonContains | BinaryOperator::Equal) => {
                 let (keys, holds_null) = self.array_keys(position, &self.constant(other, hint)?)?;
@@ -640,15 +770,25 @@ impl Conditions<'_> {
                     return None;
                 };
                 let mut keys = BTreeSet::new();
-                json_keys(kind, position, &crate::json::parse(&document, true).ok()?, &mut keys);
+                json_keys(
+                    kind,
+                    position,
+                    &crate::json::parse(&document, true).ok()?,
+                    &mut keys,
+                );
                 Some(InvertedQuery::every(keys))
             }
             (InvertedKind::Jsonb, BinaryOperator::JsonHasKey) => {
                 let key = self.constant(other, Some(SqlType::Text))?;
                 Some(has_name(position, key.character_text()?))
             }
-            (InvertedKind::Jsonb, BinaryOperator::JsonHasAnyKey | BinaryOperator::JsonHasAllKeys) => {
-                let names = crate::json_functions::keys_of(&self.constant(other, Some(SqlType::Text))?).ok()?;
+            (
+                InvertedKind::Jsonb,
+                BinaryOperator::JsonHasAnyKey | BinaryOperator::JsonHasAllKeys,
+            ) => {
+                let names =
+                    crate::json_functions::keys_of(&self.constant(other, Some(SqlType::Text))?)
+                        .ok()?;
                 let named = names.iter().map(|name| has_name(position, name));
                 Some(if operator == BinaryOperator::JsonHasAnyKey {
                     InvertedQuery::either(named)
@@ -688,7 +828,10 @@ pub(crate) fn planned(
     scope: Scope<'_>,
     filter: &Expr,
 ) -> Option<(InvertedQuery, Vec<(usize, &'static str)>)> {
-    if index.building || index.inverted.is_empty() || crate::constraints::current_dialect() != crate::Dialect::PostgreSql {
+    if index.building
+        || index.inverted.is_empty()
+        || crate::constraints::current_dialect() != crate::Dialect::PostgreSql
+    {
         return None;
     }
     let mut conditions = Conditions {
@@ -717,15 +860,20 @@ impl Lookup<'_> {
     fn listed(&self, start: &[u8], most: usize) -> SqlResult<Option<Vec<Vec<u8>>>> {
         let mut rows = Vec::new();
         let mut complete = true;
-        self.reader.scan(start, &prefix_end(start), ScanDirection::Forward, &mut |entry, _| {
-            crate::cancel::check()?;
-            if rows.len() >= most {
-                complete = false;
-                return Ok(false);
-            }
-            rows.push(row_key_of_entry(self.table, self.index, entry)?);
-            Ok(true)
-        })?;
+        self.reader.scan(
+            start,
+            &prefix_end(start),
+            ScanDirection::Forward,
+            &mut |entry, _| {
+                crate::cancel::check()?;
+                if rows.len() >= most {
+                    complete = false;
+                    return Ok(false);
+                }
+                rows.push(row_key_of_entry(self.table, self.index, entry)?);
+                Ok(true)
+            },
+        )?;
         Ok(complete.then_some(rows))
     }
 
@@ -740,11 +888,18 @@ impl Lookup<'_> {
             if limit >= MOST_LISTED_ROWS {
                 return Ok(None);
             }
-            limit = limit.saturating_mul(LIST_LIMIT_GROWTH).min(MOST_LISTED_ROWS);
+            limit = limit
+                .saturating_mul(LIST_LIMIT_GROWTH)
+                .min(MOST_LISTED_ROWS);
         }
     }
 
-    fn having_the_others(&self, mut rows: Vec<Vec<u8>>, parts: &[Vec<u8>], listed: usize) -> SqlResult<Vec<Vec<u8>>> {
+    fn having_the_others(
+        &self,
+        mut rows: Vec<Vec<u8>>,
+        parts: &[Vec<u8>],
+        listed: usize,
+    ) -> SqlResult<Vec<Vec<u8>>> {
         for (at, part) in parts.iter().enumerate() {
             if at == listed {
                 continue;
@@ -798,7 +953,9 @@ impl Lookup<'_> {
     fn rows(&self, query: &InvertedQuery) -> SqlResult<Option<Vec<Vec<u8>>>> {
         match query {
             InvertedQuery::Anything => Ok(None),
-            InvertedQuery::AtLeast { parts, least } if *least >= parts.len() => self.with_every_part(parts),
+            InvertedQuery::AtLeast { parts, least } if *least >= parts.len() => {
+                self.with_every_part(parts)
+            }
             InvertedQuery::AtLeast { parts, least } => self.with_some_parts(parts, *least),
             InvertedQuery::StartsWith(start) => {
                 let mut key = self.entries_of(start);
@@ -862,8 +1019,17 @@ pub(crate) fn read(
     query: &InvertedQuery,
     visit: &mut KeyedRowVisitor<'_>,
 ) -> SqlResult<bool> {
-    let index = table.indexes.get(index).ok_or_else(|| corrupt("table definition"))?;
-    let Some(rows) = (Lookup { reader, table, index }).rows(query)? else {
+    let index = table
+        .indexes
+        .get(index)
+        .ok_or_else(|| corrupt("table definition"))?;
+    let Some(rows) = (Lookup {
+        reader,
+        table,
+        index,
+    })
+    .rows(query)?
+    else {
         return Ok(false);
     };
     for row_key in rows {
@@ -905,18 +1071,34 @@ mod tests {
         assert_eq!(trigrams_required("%cat"), ["at ", "cat"]);
         assert_eq!(trigrams_required("%a cat_%"), ["  c", " ca", "cat"]);
         assert_eq!(trigrams_required(r"%100\%%"), ["00 ", "100"]);
-        assert_eq!(trigrams_of_outline(0, &like_outline("%ab%").unwrap()), InvertedQuery::Anything);
-        assert_eq!(trigrams_of_outline(0, &like_outline("%\u{0130}s%").unwrap()), InvertedQuery::Anything);
+        assert_eq!(
+            trigrams_of_outline(0, &like_outline("%ab%").unwrap()),
+            InvertedQuery::Anything
+        );
+        assert_eq!(
+            trigrams_of_outline(0, &like_outline("%\u{0130}s%").unwrap()),
+            InvertedQuery::Anything
+        );
         assert!(like_outline("cat\\").is_none());
     }
 
     #[test]
     fn regular_expressions_require_one_branch_of_each_choice() {
-        let outline = |pattern: &str| trigrams_of_outline(0, &crate::regex::outline_of(pattern, CaseSensitivity::Sensitive).unwrap());
-        assert_eq!(parts_of(outline("^foo.*bar$")), ["  f", " fo", "ar ", "bar", "foo"]);
+        let outline = |pattern: &str| {
+            trigrams_of_outline(
+                0,
+                &crate::regex::outline_of(pattern, CaseSensitivity::Sensitive).unwrap(),
+            )
+        };
+        assert_eq!(
+            parts_of(outline("^foo.*bar$")),
+            ["  f", " fo", "ar ", "bar", "foo"]
+        );
         assert_eq!(parts_of(outline("(abc){2}")), ["abc", "bca", "cab"]);
         assert_eq!(outline("abc|d"), InvertedQuery::Anything);
-        assert!(matches!(outline("abc|def"), InvertedQuery::Either(branches) if branches.len() == 2));
+        assert!(
+            matches!(outline("abc|def"), InvertedQuery::Either(branches) if branches.len() == 2)
+        );
         assert_eq!(parts_of(outline("abcd?e")), ["abc"]);
         assert_eq!(parts_of(outline("(?!xyz)abc")), ["abc"]);
     }
@@ -933,8 +1115,14 @@ mod tests {
     fn long_parts_keep_their_start_and_stay_apart() {
         let long = "x".repeat(200);
         let longer = "x".repeat(201);
-        let (one, other) = (part_key(0, PART, long.as_bytes()), part_key(0, PART, longer.as_bytes()));
+        let (one, other) = (
+            part_key(0, PART, long.as_bytes()),
+            part_key(0, PART, longer.as_bytes()),
+        );
         assert_ne!(one, other);
-        assert!(one.len() < 64 && one.starts_with(&part_key(0, PART, &long.as_bytes()[..KEPT_OF_LONG_PART])));
+        assert!(
+            one.len() < 64
+                && one.starts_with(&part_key(0, PART, &long.as_bytes()[..KEPT_OF_LONG_PART]))
+        );
     }
 }

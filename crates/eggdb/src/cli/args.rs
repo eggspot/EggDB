@@ -15,6 +15,7 @@ const MOST_BUSY_TIMEOUT_MS: u64 = 3_600_000;
 const SMALLEST_CONNECTION_MEMORY: usize = 1 << 20;
 const SMALLEST_MEMORY_LIMIT: usize = 16 << 20;
 const MOST_LOCK_DAYS: u64 = 36_500;
+const DEFAULT_EXTENSION_PORT: u16 = 7400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommandName {
@@ -270,14 +271,20 @@ impl CommandName {
             }
             OptionName::Mono | OptionName::Ascii => self == Self::Ui,
             OptionName::ReadOnly => {
-                matches!(self, Self::Ui | Self::Gui | Self::Serve | Self::Shell | Self::Sql)
+                matches!(
+                    self,
+                    Self::Ui | Self::Gui | Self::Serve | Self::Shell | Self::Sql
+                )
             }
             OptionName::Verify => self == Self::Audit,
             OptionName::Kql | OptionName::Sparql => self == Self::Sql,
             OptionName::PageSize => matches!(self, Self::Create | Self::Import),
             OptionName::LockDays => self == Self::Backup,
             OptionName::ForRelease => self == Self::Backup,
-            OptionName::Differential | OptionName::Keep | OptionName::KeepDays | OptionName::Clone => self == Self::Backup,
+            OptionName::Differential
+            | OptionName::Keep
+            | OptionName::KeepDays
+            | OptionName::Clone => self == Self::Backup,
             OptionName::BackupKeyFile => matches!(self, Self::Backup | Self::Restore),
             OptionName::NewKeyFile => self == Self::Compact,
             OptionName::ArchiveChanges => matches!(
@@ -403,6 +410,7 @@ impl CommandName {
             | OptionName::MemcachedMaxMemory
             | OptionName::NatsNkey
             | OptionName::NatsRemote
+            | OptionName::ExtensionListen
             | OptionName::OpcuaSubscribe
             | OptionName::SparkplugSubscribe
             | OptionName::ModbusPoll
@@ -442,7 +450,12 @@ impl CommandName {
             OptionName::Command => matches!(self, Self::Sql | Self::Shell | Self::Explain),
             OptionName::Dialect => matches!(
                 self,
-                Self::Sql | Self::Shell | Self::Restore | Self::Import | Self::Explain | Self::Question
+                Self::Sql
+                    | Self::Shell
+                    | Self::Restore
+                    | Self::Import
+                    | Self::Explain
+                    | Self::Question
             ),
             OptionName::Define => matches!(self, Self::Restore | Self::Sql),
             OptionName::KeepGoing => matches!(self, Self::Shell | Self::Restore),
@@ -462,7 +475,9 @@ impl CommandName {
             OptionName::ParquetCompression => self == Self::Export,
             OptionName::Dbf | OptionName::Copybook | OptionName::Ebcdic => self == Self::Import,
             OptionName::Iceberg => matches!(self, Self::Import | Self::Export),
-            OptionName::SqlDump | OptionName::WholeDump | OptionName::WithStatistics => self == Self::Export,
+            OptionName::SqlDump | OptionName::WholeDump | OptionName::WithStatistics => {
+                self == Self::Export
+            }
             OptionName::OnConflict
             | OptionName::Csv
             | OptionName::Header
@@ -473,7 +488,10 @@ impl CommandName {
             | OptionName::Unicode
             | OptionName::Native
             | OptionName::FormatFile => self == Self::Import,
-            OptionName::Limit => matches!(self, Self::Scan | Self::Audit | Self::Table | Self::Row | Self::Memory),
+            OptionName::Limit => matches!(
+                self,
+                Self::Scan | Self::Audit | Self::Table | Self::Row | Self::Memory
+            ),
             OptionName::After => matches!(self, Self::Table | Self::Row),
             OptionName::Schema => matches!(self, Self::Table | Self::Follow),
             OptionName::Collection => matches!(
@@ -672,6 +690,7 @@ enum OptionName {
     MemcachedMaxMemory,
     NatsNkey,
     NatsRemote,
+    ExtensionListen,
     OpcuaSubscribe,
     SparkplugSubscribe,
     ModbusPoll,
@@ -886,6 +905,7 @@ impl OptionName {
             b"memcached-max-memory" => Self::MemcachedMaxMemory,
             b"nats-nkey" => Self::NatsNkey,
             b"nats-remote" => Self::NatsRemote,
+            b"extension-listen" => Self::ExtensionListen,
             b"opcua-subscribe" => Self::OpcuaSubscribe,
             b"sparkplug-subscribe" => Self::SparkplugSubscribe,
             b"modbus-poll" => Self::ModbusPoll,
@@ -1312,6 +1332,7 @@ pub(crate) struct ServeOptions {
     pub(crate) memcached_max_memory: Option<u64>,
     pub(crate) nats_nkeys: Vec<String>,
     pub(crate) nats_remotes: Vec<(String, String)>,
+    pub(crate) extension_listens: Vec<(String, SocketAddr)>,
     pub(crate) opcua_subscriptions: Vec<eggdb_opcua::Subscription>,
     pub(crate) sparkplug_sources: Vec<eggdb_iot::SparkplugSource>,
     pub(crate) modbus_devices: Vec<eggdb_iot::Device>,
@@ -1710,7 +1731,9 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 request.encryption_key = Some(read_key_file(value).map_err(usage)?);
             }
             OptionName::KeySource => {
-                let spec = value.to_str().ok_or_else(|| usage("--key-source must be UTF-8 text".to_owned()))?;
+                let spec = value
+                    .to_str()
+                    .ok_or_else(|| usage("--key-source must be UTF-8 text".to_owned()))?;
                 let key = super::key_sources::read_key(spec).map_err(usage)?;
                 request.encryption_key = Some(EncryptionKey(key));
             }
@@ -1722,7 +1745,12 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                     parse_whole_number(value.as_encoded_bytes())
                         .filter(|count| (1..=100_000).contains(count))
                         .and_then(|count| u32::try_from(count).ok())
-                        .ok_or_else(|| usage(format!("{} takes how many full copies to keep, 1 to 100000", option.spelled)))?,
+                        .ok_or_else(|| {
+                            usage(format!(
+                                "{} takes how many full copies to keep, 1 to 100000",
+                                option.spelled
+                            ))
+                        })?,
                 );
             }
             OptionName::KeepDays => {
@@ -1730,23 +1758,34 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                     parse_whole_number(value.as_encoded_bytes())
                         .filter(|days| (1..=MOST_LOCK_DAYS).contains(days))
                         .and_then(|days| u32::try_from(days).ok())
-                        .ok_or_else(|| usage(format!("{} takes how many days of copies to keep, 1 to {MOST_LOCK_DAYS}", option.spelled)))?,
+                        .ok_or_else(|| {
+                            usage(format!(
+                                "{} takes how many days of copies to keep, 1 to {MOST_LOCK_DAYS}",
+                                option.spelled
+                            ))
+                        })?,
                 );
             }
             OptionName::NewKeyFile => {
-                request.new_key = Some(read_key_file(value).map_err(|message| usage(message.replace("--key-file", "--new-key-file")))?);
+                request.new_key =
+                    Some(read_key_file(value).map_err(|message| {
+                        usage(message.replace("--key-file", "--new-key-file"))
+                    })?);
             }
             OptionName::BackupKeyFile => {
-                request.backup_key = Some(read_key_file(value).map_err(|message| usage(message.replace("--key-file", "--backup-key-file")))?);
+                request.backup_key = Some(read_key_file(value).map_err(|message| {
+                    usage(message.replace("--key-file", "--backup-key-file"))
+                })?);
             }
             OptionName::ForRelease => {
-                request.for_release = Some(parse_release(value.as_encoded_bytes()).ok_or_else(|| {
-                    usage(format!(
-                        "{} takes a release as MAJOR.MINOR, such as 0.5, not '{}'",
-                        option.spelled,
-                        shown(value)
-                    ))
-                })?);
+                request.for_release =
+                    Some(parse_release(value.as_encoded_bytes()).ok_or_else(|| {
+                        usage(format!(
+                            "{} takes a release as MAJOR.MINOR, such as 0.5, not '{}'",
+                            option.spelled,
+                            shown(value)
+                        ))
+                    })?);
             }
             OptionName::LockDays => {
                 request.lock_days = Some(
@@ -1907,6 +1946,28 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                     .map_err(|error| usage(format!("{} {error}", option.spelled)))?;
                 request.serve.modbus_devices.push(device);
             }
+            OptionName::ExtensionListen => {
+                let text = value.to_str().unwrap_or_default();
+                let Some((extension, address)) = text
+                    .split_once('=')
+                    .filter(|(extension, _)| !extension.is_empty())
+                else {
+                    return Err(usage(format!(
+                        "{} {text}: expected <extension>=<address>",
+                        option.spelled
+                    )));
+                };
+                let address = parse_listen(
+                    &option.spelled,
+                    std::ffi::OsStr::new(address),
+                    DEFAULT_EXTENSION_PORT,
+                )
+                .map_err(usage)?;
+                request
+                    .serve
+                    .extension_listens
+                    .push((extension.to_owned(), address));
+            }
             OptionName::NatsRemote => {
                 let text = value.to_str().unwrap_or_default();
                 let Some((prefix, address)) = text.split_once('=').filter(|(prefix, address)| {
@@ -1917,7 +1978,10 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                         option.spelled
                     )));
                 };
-                request.serve.nats_remotes.push((prefix.to_owned(), address.to_owned()));
+                request
+                    .serve
+                    .nats_remotes
+                    .push((prefix.to_owned(), address.to_owned()));
             }
             OptionName::RespEviction => {
                 let name = value.to_str().unwrap_or_default();
@@ -2052,16 +2116,24 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             }
             OptionName::SmtpRelay => {
                 let text = value.to_str().unwrap_or_default();
-                let valid = text.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0));
+                let valid = text.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
+                });
                 if !valid {
-                    return Err(usage(format!("{} {text}: give the relay as host:port, such as smtp.example.org:25", option.spelled)));
+                    return Err(usage(format!(
+                        "{} {text}: give the relay as host:port, such as smtp.example.org:25",
+                        option.spelled
+                    )));
                 }
                 request.serve.smtp_relay = Some(text.to_owned());
             }
             OptionName::MailDomain => {
                 let text = value.to_str().unwrap_or_default();
                 if text.is_empty() || text.contains(['@', ' ', '/']) {
-                    return Err(usage(format!("{} {text}: give a domain, such as example.org", option.spelled)));
+                    return Err(usage(format!(
+                        "{} {text}: give a domain, such as example.org",
+                        option.spelled
+                    )));
                 }
                 request.serve.mail_domain = Some(text.to_ascii_lowercase());
             }
@@ -2098,20 +2170,42 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 request.serve.tenant_databases = Some(open as usize);
             }
             OptionName::TenantApiListen => {
-                request.serve.tenant_api_listen = Some(parse_listen(&option.spelled, value, 7800).map_err(usage)?);
+                request.serve.tenant_api_listen =
+                    Some(parse_listen(&option.spelled, value, 7800).map_err(usage)?);
             }
             OptionName::FleetListen => {
-                request.serve.fleet_listen = Some(parse_listen(&option.spelled, value, 7700).map_err(usage)?);
+                request.serve.fleet_listen =
+                    Some(parse_listen(&option.spelled, value, 7700).map_err(usage)?);
             }
             OptionName::FleetReport => {
-                let text = value.to_str().filter(|text| text.starts_with("http://") || text.starts_with("https://")).ok_or_else(|| usage(format!("{} takes the control plane's http:// or https:// URL", option.spelled)))?;
+                let text = value
+                    .to_str()
+                    .filter(|text| text.starts_with("http://") || text.starts_with("https://"))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} takes the control plane's http:// or https:// URL",
+                            option.spelled
+                        ))
+                    })?;
                 request.serve.fleet_report = Some(text.to_owned());
             }
             OptionName::FleetCluster | OptionName::FleetClass => {
                 let text = value
                     .to_str()
-                    .filter(|text| !text.is_empty() && text.len() <= 128 && text.chars().all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')))
-                    .ok_or_else(|| usage(format!("{} takes a name of letters, digits, -, _ and .", option.spelled)))?
+                    .filter(|text| {
+                        !text.is_empty()
+                            && text.len() <= 128
+                            && text.chars().all(|character| {
+                                character.is_ascii_alphanumeric()
+                                    || matches!(character, '-' | '_' | '.')
+                            })
+                    })
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} takes a name of letters, digits, -, _ and .",
+                            option.spelled
+                        ))
+                    })?
                     .to_owned();
                 if option.name == OptionName::FleetCluster {
                     request.serve.fleet_cluster = Some(text);
@@ -2120,10 +2214,12 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 }
             }
             OptionName::CouchListen => {
-                request.serve.couch_listen = Some(parse_listen(&option.spelled, value, 5984).map_err(usage)?);
+                request.serve.couch_listen =
+                    Some(parse_listen(&option.spelled, value, 5984).map_err(usage)?);
             }
             OptionName::SyncListen => {
-                request.serve.sync_listen = Some(parse_listen(&option.spelled, value, 7600).map_err(usage)?);
+                request.serve.sync_listen =
+                    Some(parse_listen(&option.spelled, value, 7600).map_err(usage)?);
             }
             OptionName::ObservabilityListen => {
                 request.serve.observability_listen =
@@ -2154,18 +2250,38 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                     Some(parse_listen(&option.spelled, value, 5444).map_err(usage)?);
             }
             OptionName::ReplicaOf => {
-                let address = value.to_str().filter(|text| !text.is_empty()).ok_or_else(|| usage(format!("{} takes the primary's host:port", option.spelled)))?;
-                let address = if address.contains(':') { address.to_owned() } else { format!("{address}:5444") };
+                let address = value
+                    .to_str()
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| {
+                        usage(format!("{} takes the primary's host:port", option.spelled))
+                    })?;
+                let address = if address.contains(':') {
+                    address.to_owned()
+                } else {
+                    format!("{address}:5444")
+                };
                 request.serve.replica_of = Some(address);
             }
             OptionName::ReplicaOfCa => request.serve.replica_of_ca = Some(PathBuf::from(value)),
             OptionName::ReplicationPeers => {
-                let text = value.to_str().ok_or_else(|| usage(format!("{} takes host:port addresses separated by commas", option.spelled)))?;
+                let text = value.to_str().ok_or_else(|| {
+                    usage(format!(
+                        "{} takes host:port addresses separated by commas",
+                        option.spelled
+                    ))
+                })?;
                 request.serve.replication_peers = text
                     .split(',')
                     .map(str::trim)
                     .filter(|address| !address.is_empty())
-                    .map(|address| if address.contains(':') { address.to_owned() } else { format!("{address}:5444") })
+                    .map(|address| {
+                        if address.contains(':') {
+                            address.to_owned()
+                        } else {
+                            format!("{address}:5444")
+                        }
+                    })
                     .collect();
             }
             OptionName::ReplicationAdvertise => {
@@ -2175,7 +2291,15 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             OptionName::StandbyOf => request.serve.standby_of = Some(PathBuf::from(value)),
             OptionName::PgReplication => request.serve.pg_replication = true,
             OptionName::Cluster => {
-                let text = value.to_str().filter(|text| text.contains('=')).ok_or_else(|| usage(format!("{} takes id=host:port for every voter, separated by commas", option.spelled)))?;
+                let text = value
+                    .to_str()
+                    .filter(|text| text.contains('='))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} takes id=host:port for every voter, separated by commas",
+                            option.spelled
+                        ))
+                    })?;
                 request.serve.cluster = Some(text.to_owned());
             }
             OptionName::ClusterNode => {
@@ -2184,17 +2308,36 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                         .to_str()
                         .and_then(|text| text.parse::<u64>().ok())
                         .filter(|id| *id != u64::MAX)
-                        .ok_or_else(|| usage(format!("{} takes this server's id in --cluster", option.spelled)))?,
+                        .ok_or_else(|| {
+                            usage(format!(
+                                "{} takes this server's id in --cluster",
+                                option.spelled
+                            ))
+                        })?,
                 );
             }
             OptionName::Quorum => {
-                let text = value.to_str().filter(|text| text.contains('=')).ok_or_else(|| usage(format!("{} takes id=host:port for every node, separated by commas", option.spelled)))?;
+                let text = value
+                    .to_str()
+                    .filter(|text| text.contains('='))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} takes id=host:port for every node, separated by commas",
+                            option.spelled
+                        ))
+                    })?;
                 request.serve.quorum = Some(text.to_owned());
             }
             OptionName::IdleExit => {
                 let seconds = parse_whole_number(value.as_encoded_bytes())
                     .filter(|seconds| *seconds > 0)
-                    .ok_or_else(|| usage(format!("{} needs a whole number of seconds above 0, not '{}'", option.spelled, shown(value))))?;
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} needs a whole number of seconds above 0, not '{}'",
+                            option.spelled,
+                            shown(value)
+                        ))
+                    })?;
                 request.serve.idle_exit_seconds = Some(seconds);
             }
             OptionName::Region => {
@@ -2205,7 +2348,15 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 request.serve.region = Some(text.to_owned());
             }
             OptionName::EdgeOf => {
-                let text = value.to_str().filter(|text| text.starts_with("s3://")).ok_or_else(|| usage(format!("{} takes s3://bucket/prefix, where eggdb backup archives the copies", option.spelled)))?;
+                let text = value
+                    .to_str()
+                    .filter(|text| text.starts_with("s3://"))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} takes s3://bucket/prefix, where eggdb backup archives the copies",
+                            option.spelled
+                        ))
+                    })?;
                 request.serve.edge_of = Some(text.to_owned());
             }
             OptionName::EdgeCache => {
@@ -2217,7 +2368,15 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 request.serve.page_store_disk = Some(bytes as u64);
             }
             OptionName::PageStore => {
-                let text = value.to_str().filter(|text| text.starts_with("s3://")).ok_or_else(|| usage(format!("{} takes s3://bucket/prefix, where the database's pages are kept", option.spelled)))?;
+                let text = value
+                    .to_str()
+                    .filter(|text| text.starts_with("s3://"))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} takes s3://bucket/prefix, where the database's pages are kept",
+                            option.spelled
+                        ))
+                    })?;
                 request.serve.page_store = Some(text.to_owned());
             }
             OptionName::MultiPrimary => {
@@ -2227,8 +2386,20 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             OptionName::MultiPrimaryNode => {
                 let text = value
                     .to_str()
-                    .filter(|text| !text.is_empty() && text.chars().all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_'))
-                    .ok_or_else(|| usage(format!("{} takes this server's name in its group: letters, digits, - and _", option.spelled)))?;
+                    .filter(|text| {
+                        !text.is_empty()
+                            && text.chars().all(|character| {
+                                character.is_ascii_alphanumeric()
+                                    || character == '-'
+                                    || character == '_'
+                            })
+                    })
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} takes this server's name in its group: letters, digits, - and _",
+                            option.spelled
+                        ))
+                    })?;
                 request.serve.multi_primary_node = Some(text.to_owned());
             }
             OptionName::QuorumNode => {
@@ -2236,23 +2407,42 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                     value
                         .to_str()
                         .and_then(|text| text.parse::<u64>().ok())
-                        .ok_or_else(|| usage(format!("{} takes this server's id in --quorum", option.spelled)))?,
+                        .ok_or_else(|| {
+                            usage(format!(
+                                "{} takes this server's id in --quorum",
+                                option.spelled
+                            ))
+                        })?,
                 );
             }
             OptionName::QuorumReplicas => {
                 let numbers: Vec<usize> = value
                     .to_str()
-                    .map(|text| text.split(',').filter_map(|part| part.trim().parse().ok()).collect())
+                    .map(|text| {
+                        text.split(',')
+                            .filter_map(|part| part.trim().parse().ok())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let [n, r, w] = numbers[..] else {
-                    return Err(usage(format!("{} takes n,r,w: the replicas of each key, the answers a read needs and the acknowledgements a write needs, such as 3,2,2", option.spelled)));
+                    return Err(usage(format!(
+                        "{} takes n,r,w: the replicas of each key, the answers a read needs and the acknowledgements a write needs, such as 3,2,2",
+                        option.spelled
+                    )));
                 };
                 request.serve.quorum_replicas = Some((n, r, w));
             }
             OptionName::QuorumResolution => {
-                let text = value.to_str().filter(|text| matches!(*text, "lww" | "siblings" | "counter" | "set")).ok_or_else(|| {
-                    usage(format!("{} must be lww, siblings, counter or set, not '{}'", option.spelled, shown(value)))
-                })?;
+                let text = value
+                    .to_str()
+                    .filter(|text| matches!(*text, "lww" | "siblings" | "counter" | "set"))
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "{} must be lww, siblings, counter or set, not '{}'",
+                            option.spelled,
+                            shown(value)
+                        ))
+                    })?;
                 request.serve.quorum_resolution = Some(text.to_owned());
             }
             OptionName::ClusterSeed => request.serve.cluster_seed = true,
@@ -2261,7 +2451,12 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 request.serve.cdc_capture_engine = match value.to_str() {
                     Some("engine") => true,
                     Some("triggers") => false,
-                    _ => return Err(usage(format!("{} takes triggers (the eggdb_cdc extension's, the default) or engine (every table, no triggers)", option.spelled))),
+                    _ => {
+                        return Err(usage(format!(
+                            "{} takes triggers (the eggdb_cdc extension's, the default) or engine (every table, no triggers)",
+                            option.spelled
+                        )));
+                    }
                 };
             }
             OptionName::ApplyDelay => {
@@ -2283,7 +2478,12 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                     parse_whole_number(value.as_encoded_bytes())
                         .filter(|count| (1..=64).contains(count))
                         .and_then(|count| usize::try_from(count).ok())
-                        .ok_or_else(|| usage(format!("{} takes how many replicas acknowledge each commit, 1 to 64", option.spelled)))?,
+                        .ok_or_else(|| {
+                            usage(format!(
+                                "{} takes how many replicas acknowledge each commit, 1 to 64",
+                                option.spelled
+                            ))
+                        })?,
                 );
             }
             OptionName::MongoListen => {
@@ -2293,9 +2493,9 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             OptionName::MongoReplicaSet => {
                 let name = value.to_str().unwrap_or_default();
                 if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+                    || !name.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+                    })
                 {
                     return Err(usage(format!(
                         "{} takes a replica set name of letters, digits, '-', '_' and '.'",
@@ -2494,18 +2694,19 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             OptionName::Csv => request.csv.source = Some(export_file(value)),
             OptionName::Parquet => request.csv.parquet = Some(PathBuf::from(value)),
             OptionName::ParquetCompression => {
-                request.csv.parquet_compression = match value.as_encoded_bytes().to_ascii_lowercase().as_slice() {
-                    b"none" | b"uncompressed" => eggdb_parquet::Compression::Uncompressed,
-                    b"gzip" => eggdb_parquet::Compression::Gzip,
-                    b"zstd" => eggdb_parquet::Compression::Zstd,
-                    _ => {
-                        return Err(format!(
-                            "{} takes none, gzip or zstd, not '{}'",
-                            option.spelled,
-                            shown(value)
-                        ));
-                    }
-                };
+                request.csv.parquet_compression =
+                    match value.as_encoded_bytes().to_ascii_lowercase().as_slice() {
+                        b"none" | b"uncompressed" => eggdb_parquet::Compression::Uncompressed,
+                        b"gzip" => eggdb_parquet::Compression::Gzip,
+                        b"zstd" => eggdb_parquet::Compression::Zstd,
+                        _ => {
+                            return Err(format!(
+                                "{} takes none, gzip or zstd, not '{}'",
+                                option.spelled,
+                                shown(value)
+                            ));
+                        }
+                    };
             }
             OptionName::Ndjson => request.csv.ndjson = Some(PathBuf::from(value)),
             OptionName::Xlsx => request.csv.xlsx = Some(PathBuf::from(value)),
@@ -2570,7 +2771,8 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 add_table_names(&mut request.tables, &option.spelled, value).map_err(usage)?;
             }
             OptionName::Keys => {
-                add_key_prefixes(&mut request.key_prefixes, &option.spelled, value).map_err(usage)?;
+                add_key_prefixes(&mut request.key_prefixes, &option.spelled, value)
+                    .map_err(usage)?;
             }
             OptionName::CallGap => {
                 request.call_gap_ms = Some(
@@ -3099,7 +3301,9 @@ fn question_request(mut request: Request, arguments: &[&OsStr]) -> Result<Reques
         return Err(usage(QUESTION_NEEDS_A_VERB.to_owned()));
     }
     if arguments.len() < 5 {
-        return Err(usage("eggdb question get needs a file, an endpoint, a model and a question".to_owned()));
+        return Err(usage(
+            "eggdb question get needs a file, an endpoint, a model and a question".to_owned(),
+        ));
     }
     if arguments.len() > 5 {
         return Err(too_many_arguments(&arguments[5..], Some(command)));
@@ -3122,7 +3326,9 @@ fn resp_request(mut request: Request, arguments: &[&OsStr]) -> Result<Request, F
         return Err(usage(RESP_NEEDS_A_VERB.to_owned()));
     }
     if arguments.len() < 3 {
-        return Err(usage("eggdb resp get needs a file and a command, such as \"GET key\"".to_owned()));
+        return Err(usage(
+            "eggdb resp get needs a file and a command, such as \"GET key\"".to_owned(),
+        ));
     }
     if arguments.len() > 3 {
         return Err(too_many_arguments(&arguments[3..], Some(command)));
@@ -3143,7 +3349,9 @@ fn search_request(mut request: Request, arguments: &[&OsStr]) -> Result<Request,
         return Err(usage(SEARCH_NEEDS_A_VERB.to_owned()));
     }
     if arguments.len() < 3 {
-        return Err(usage("eggdb search get needs a file and an index".to_owned()));
+        return Err(usage(
+            "eggdb search get needs a file and an index".to_owned(),
+        ));
     }
     if arguments.len() > 4 {
         return Err(too_many_arguments(&arguments[4..], Some(command)));
@@ -3168,7 +3376,9 @@ fn document_request(mut request: Request, arguments: &[&OsStr]) -> Result<Reques
         return Err(usage(DOCUMENT_NEEDS_A_VERB.to_owned()));
     }
     if arguments.len() < 3 {
-        return Err(usage("eggdb document get needs a file and a namespace, database.collection".to_owned()));
+        return Err(usage(
+            "eggdb document get needs a file and a namespace, database.collection".to_owned(),
+        ));
     }
     if arguments.len() > 4 {
         return Err(too_many_arguments(&arguments[4..], Some(command)));
@@ -3195,7 +3405,9 @@ fn graph_request(mut request: Request, arguments: &[&OsStr]) -> Result<Request, 
         _ => return Err(usage(GRAPH_NEEDS_A_VERB.to_owned())),
     };
     if arguments.len() < 3 {
-        return Err(usage("eggdb graph needs a file and a Cypher query".to_owned()));
+        return Err(usage(
+            "eggdb graph needs a file and a Cypher query".to_owned(),
+        ));
     }
     if arguments.len() > 3 {
         return Err(too_many_arguments(&arguments[3..], Some(command)));
@@ -3218,12 +3430,17 @@ fn rdf_request(mut request: Request, arguments: &[&OsStr]) -> Result<Request, Fa
         _ => return Err(usage(RDF_NEEDS_A_VERB.to_owned())),
     };
     if arguments.len() < 3 {
-        return Err(usage("eggdb rdf needs a file and a SPARQL query or update".to_owned()));
+        return Err(usage(
+            "eggdb rdf needs a file and a SPARQL query or update".to_owned(),
+        ));
     }
     if arguments.len() > 3 {
         return Err(too_many_arguments(&arguments[3..], Some(command)));
     }
-    let sparql = arguments[2].to_str().map(str::to_owned).ok_or_else(|| usage("the SPARQL text is UTF-8".to_owned()))?;
+    let sparql = arguments[2]
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| usage("the SPARQL text is UTF-8".to_owned()))?;
     request.file = PathBuf::from(arguments[1]);
     request.rdf = Some((verb, sparql));
     Ok(request)
@@ -3243,7 +3460,9 @@ fn memory_request(
         _ => return Err(usage(MEMORY_NEEDS_A_VERB.to_owned())),
     };
     if arguments.len() < 4 {
-        return Err(usage("eggdb memory needs a file, an agent and a text".to_owned()));
+        return Err(usage(
+            "eggdb memory needs a file, an agent and a text".to_owned(),
+        ));
     }
     if arguments.len() > 4 {
         return Err(too_many_arguments(&arguments[4..], Some(command)));
@@ -3295,7 +3514,10 @@ fn parse_collection_name(option: Option<&str>, value: &OsStr) -> Result<String, 
 
 fn check_csv_options(request: &Request) -> Result<(), String> {
     let csv = &request.csv;
-    if csv.with_statistics && !csv.whole_dump && csv.sql_dump != Some(eggdb_sql::Dialect::PostgreSql) {
+    if csv.with_statistics
+        && !csv.whole_dump
+        && csv.sql_dump != Some(eggdb_sql::Dialect::PostgreSql)
+    {
         return Err("--with-statistics goes with --sql postgresql or --dump".to_owned());
     }
     if csv.whole_dump {
@@ -3334,7 +3556,9 @@ fn check_csv_options(request: &Request) -> Result<(), String> {
             || csv.source.is_some()
             || request.export_file.is_some()
         {
-            return Err("--avro <file> goes without the other file options or a second argument".to_owned());
+            return Err(
+                "--avro <file> goes without the other file options or a second argument".to_owned(),
+            );
         }
         if csv.table.is_none() {
             return Err("--avro needs --table <name>, the table to load or write".to_owned());
@@ -3366,7 +3590,10 @@ fn check_csv_options(request: &Request) -> Result<(), String> {
             || csv.source.is_some()
             || request.export_file.is_some()
         {
-            return Err("--dbf <file> goes without --xlsx, --ndjson, --parquet, --csv or a second argument".to_owned());
+            return Err(
+                "--dbf <file> goes without --xlsx, --ndjson, --parquet, --csv or a second argument"
+                    .to_owned(),
+            );
         }
         if csv.table.is_none() {
             return Err("--dbf needs --table <name>, the table to load".to_owned());
@@ -3393,7 +3620,10 @@ fn check_csv_options(request: &Request) -> Result<(), String> {
             || csv.source.is_some()
             || request.export_file.is_some()
         {
-            return Err("--ndjson <file> goes without --parquet, --arrow, --csv or a second argument".to_owned());
+            return Err(
+                "--ndjson <file> goes without --parquet, --arrow, --csv or a second argument"
+                    .to_owned(),
+            );
         }
         if csv.table.is_none() {
             return Err("--ndjson needs --table <name>, the table to load or write".to_owned());
@@ -3782,9 +4012,9 @@ fn parse_limit(option: &str, value: &OsStr) -> Result<u64, String> {
 const MOST_KEY_PREFIXES: usize = 256;
 
 fn add_key_prefixes(listed: &mut Vec<Vec<u8>>, spelled: &str, value: &OsStr) -> Result<(), String> {
-    let text = value
-        .to_str()
-        .ok_or_else(|| format!("{spelled} takes UTF-8 text: key prefixes as text, or 0x.. for hex"))?;
+    let text = value.to_str().ok_or_else(|| {
+        format!("{spelled} takes UTF-8 text: key prefixes as text, or 0x.. for hex")
+    })?;
     for part in text.split(',') {
         let prefix = match part.strip_prefix("0x") {
             Some(hex) => hex_bytes(hex).ok_or_else(|| {
@@ -3802,7 +4032,9 @@ fn add_key_prefixes(listed: &mut Vec<Vec<u8>>, spelled: &str, value: &OsStr) -> 
         }
     }
     if listed.len() > MOST_KEY_PREFIXES {
-        return Err(format!("{spelled} takes at most {MOST_KEY_PREFIXES} key prefixes"));
+        return Err(format!(
+            "{spelled} takes at most {MOST_KEY_PREFIXES} key prefixes"
+        ));
     }
     Ok(())
 }
@@ -3813,7 +4045,10 @@ fn hex_bytes(hex: &str) -> Option<Vec<u8>> {
     }
     (0..hex.len())
         .step_by(2)
-        .map(|at| hex.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()))
+        .map(|at| {
+            hex.get(at..at + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
         .collect()
 }
 
@@ -3941,7 +4176,6 @@ fn parse_whole_number(digits: &[u8]) -> Option<u64> {
     })
 }
 
-
 fn parse_release(text: &[u8]) -> Option<(u32, u32)> {
     let text = std::str::from_utf8(text).ok()?;
     let text = text.strip_prefix('v').unwrap_or(text);
@@ -3950,7 +4184,9 @@ fn parse_release(text: &[u8]) -> Option<(u32, u32)> {
     let minor = parts.next()?.parse().ok()?;
     match parts.next() {
         None => Some((major, minor)),
-        Some(patch) if patch.parse::<u32>().is_ok() && parts.next().is_none() => Some((major, minor)),
+        Some(patch) if patch.parse::<u32>().is_ok() && parts.next().is_none() => {
+            Some((major, minor))
+        }
         Some(_) => None,
     }
 }
@@ -4213,7 +4449,9 @@ mod tests {
     #[test]
     fn a_memory_limit_is_a_size_of_at_least_sixteen_megabytes() {
         assert_eq!(
-            request("serve app.db --memory-limit 256m").serve.memory_limit,
+            request("serve app.db --memory-limit 256m")
+                .serve
+                .memory_limit,
             Some(256 << 20)
         );
         assert_eq!(request("serve app.db").serve.memory_limit, None);

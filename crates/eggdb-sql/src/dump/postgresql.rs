@@ -607,6 +607,17 @@ impl Catalog<'_> {
             ));
             script.report.objects += 1;
         }
+        for extension in crate::wasm_extensions::every(self.reader)? {
+            let module = crate::wasm_extensions::module_bytes(self.reader, &extension.name)?;
+            script.line(&format!(
+                "CREATE EXTENSION {} FROM MODULE {} SCHEMA {} OBJECTS {};",
+                quote_ident(&extension.name),
+                sql_string(&crate::bytea::format_hex(&module)),
+                quote_ident(&extension.schema),
+                sql_string(&extension.objects.join("\n"))
+            ));
+            script.report.objects += 1;
+        }
         for tablespace in pg_objects::every_tablespace(self.reader)? {
             let name = quote_ident(&tablespace.name);
             script.line(&format!(
@@ -634,6 +645,7 @@ impl Catalog<'_> {
                     .collect(),
                 TypeBody::Range { subtype } => vec![*subtype],
                 TypeBody::Domain(domain) => vec![domain.base],
+                TypeBody::Base(_) => Vec::new(),
             };
             used.into_iter()
                 .filter_map(user_type_oid)
@@ -688,9 +700,41 @@ impl Catalog<'_> {
                         domain.base.name()
                     )
                 }
+                TypeBody::Base(_) => format!("CREATE TYPE {name};"),
             };
             script.line(&text);
             script.report.types += 1;
+        }
+    }
+
+    /// The input and output functions of an extension's types, which come after the functions.
+    fn write_base_types(&self, script: &mut Script, registry: &Registry) {
+        for user_type in registry.types() {
+            let TypeBody::Base(base) = &user_type.body else {
+                continue;
+            };
+            let (Some(input), Some(output)) = (&base.input, &base.output) else {
+                continue;
+            };
+            let mut options = vec![
+                format!("INPUT = {}", function_name(&input.name)),
+                format!("OUTPUT = {}", function_name(&output.name)),
+                format!(
+                    "CATEGORY = {}",
+                    sql_string(&char::from(base.category).to_string())
+                ),
+            ];
+            if base.preferred {
+                options.push("PREFERRED = true".to_owned());
+            }
+            if let Some(default) = &base.default {
+                options.push(format!("DEFAULT = {}", sql_string(default)));
+            }
+            script.line(&format!(
+                "CREATE TYPE {} ({});",
+                sql_name(&user_type.name),
+                options.join(", ")
+            ));
         }
     }
 
@@ -2239,6 +2283,7 @@ fn plan(
     catalog.write_collations(&mut before)?;
     catalog.write_types(&mut before, &registry);
     catalog.write_routines(&mut before, &routines, RoutineStage::BeforeTables);
+    catalog.write_base_types(&mut before, &registry);
     catalog.write_domain_checks(&mut before, &registry);
     catalog.write_operators(&mut before)?;
     for text in crate::text_search_catalog::Catalog::load(reader)?.creation_statements() {

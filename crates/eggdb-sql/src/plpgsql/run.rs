@@ -198,12 +198,19 @@ fn invoke_in(
         ));
     }
     let _timed = settings
-        .tracks_calls_of(matches!(definition.language, RoutineLanguage::PlPgSql | RoutineLanguage::Script(_)))
+        .tracks_calls_of(matches!(
+            definition.language,
+            RoutineLanguage::PlPgSql | RoutineLanguage::Script(_)
+        ))
         .then(|| crate::usage_counters::function_called(usage_name(&definition)));
     let label = match definition.language {
         RoutineLanguage::PlPgSql => format!("PL/pgSQL function {}", definition.signature()),
         RoutineLanguage::Script(language) => {
-            format!("{} function \"{}\"", language.label(), base_name(&definition.name))
+            format!(
+                "{} function \"{}\"",
+                language.label(),
+                base_name(&definition.name)
+            )
         }
         RoutineLanguage::Sql => format!("SQL function \"{}\"", base_name(&definition.name)),
         RoutineLanguage::PlSql => format!("\"{}\"", crate::plsql::shown_object(&definition.name)),
@@ -214,6 +221,7 @@ fn invoke_in(
         ),
         RoutineLanguage::Wasm => {
             return crate::wasm_routines::invoke(
+                writer.read(),
                 &definition,
                 call.arguments,
                 &crate::wasm_routines::limits_for(settings),
@@ -244,7 +252,8 @@ fn invoke_in(
     let _maintaining = crate::materialized_views::maintaining(every_right);
     let type_path = match &clause_settings {
         Some(applied) if sets_search_path(&definition) => {
-            crate::schemas::path_under(writer.read(), applied).map(|path| Some(crate::user_types::enter_path(path)))
+            crate::schemas::path_under(writer.read(), applied)
+                .map(|path| Some(crate::user_types::enter_path(path)))
         }
         _ => Ok(None),
     };
@@ -275,7 +284,10 @@ fn run_definition(
         RoutineLanguage::PlPgSql | RoutineLanguage::PlSql | RoutineLanguage::MySql => {
             Some(crate::routines::compiled_program(run.tables, definition)?)
         }
-        RoutineLanguage::Sql | RoutineLanguage::Tsql | RoutineLanguage::Wasm | RoutineLanguage::Script(_) => None,
+        RoutineLanguage::Sql
+        | RoutineLanguage::Tsql
+        | RoutineLanguage::Wasm
+        | RoutineLanguage::Script(_) => None,
     };
     if run.oracle {
         run.attach_local(definition);
@@ -508,7 +520,10 @@ fn parsed(
 }
 
 /// Runs the one query `text` for a function that a statement calls, which may only read.
-pub(crate) fn read_query(reader: &dyn KeyValueRead, text: &str) -> SqlResult<crate::xml_mapping::MappedRows> {
+pub(crate) fn read_query(
+    reader: &dyn KeyValueRead,
+    text: &str,
+) -> SqlResult<crate::xml_mapping::MappedRows> {
     let settings = crate::pg_catalog::statement_settings();
     let dialect = crate::constraints::current_dialect();
     let mut writer = super::writes::ReadOnlyWrite { inner: reader };
@@ -518,8 +533,13 @@ pub(crate) fn read_query(reader: &dyn KeyValueRead, text: &str) -> SqlResult<cra
     let xml = columns_of_xml(&statement);
     let result = run_sql(&mut writer, &mut tables, &settings, statement, dialect)?;
     match result.columns {
-        Some(columns) => Ok(crate::xml_mapping::MappedRows::new(columns, &xml, result.rows)),
-        None => Err(SqlError::new(SqlState::DATA_EXCEPTION, "invalid query").with_detail(format!("Query was: {text}"))),
+        Some(columns) => Ok(crate::xml_mapping::MappedRows::new(
+            columns,
+            &xml,
+            result.rows,
+        )),
+        None => Err(SqlError::new(SqlState::DATA_EXCEPTION, "invalid query")
+            .with_detail(format!("Query was: {text}"))),
     }
 }
 
@@ -1330,27 +1350,45 @@ impl<'r> Run<'r> {
         if named.is_empty() {
             return None;
         }
-        let rows = named
-            .into_iter()
-            .filter_map(|written| self.current_row(written).map(|row| (written.to_owned(), row)));
+        let rows = named.into_iter().filter_map(|written| {
+            self.current_row(written)
+                .map(|row| (written.to_owned(), row))
+        });
         Some(current_row::lend(rows.collect()))
     }
 
     fn current_row(&self, written: &str) -> Option<current_row::CurrentRow> {
-        let variable = self.frame.index_of(written).map(|at| &self.frame.variables[at].value);
+        let variable = self
+            .frame
+            .index_of(written)
+            .map(|at| &self.frame.variables[at].value);
         let name = match variable {
             Some(Value::Text(portal)) => portal.as_str(),
             _ => written,
         };
-        let looped = self.looped_cursors.iter().rev().find(|cursor| cursor.name == name);
+        let looped = self
+            .looped_cursors
+            .iter()
+            .rev()
+            .find(|cursor| cursor.name == name);
         if let Some(cursor) = looped {
             let identities = cursor.identities.as_ref();
-            return Some(current_row::CurrentRow::of(name, false, identities, cursor.position));
+            return Some(current_row::CurrentRow::of(
+                name,
+                false,
+                identities,
+                cursor.position,
+            ));
         }
         match self.cursors.iter().find(|cursor| cursor.name == name) {
             Some(cursor) => {
                 let identities = cursor.identities.as_ref();
-                Some(current_row::CurrentRow::of(name, cursor.held, identities, cursor.position))
+                Some(current_row::CurrentRow::of(
+                    name,
+                    cursor.held,
+                    identities,
+                    cursor.position,
+                ))
             }
             None => crate::portals::current_row(name),
         }
@@ -2520,7 +2558,11 @@ impl<'r> Run<'r> {
         Ok((column_names(&result), result.rows))
     }
 
-    fn source_result(&mut self, source: &QuerySource, rows: Option<NamedRows>) -> SqlResult<QueryResult> {
+    fn source_result(
+        &mut self,
+        source: &QuerySource,
+        rows: Option<NamedRows>,
+    ) -> SqlResult<QueryResult> {
         match source {
             QuerySource::Static(query) => self.query_text_naming(&query.text, rows),
             QuerySource::Dynamic { command, using } => self.dynamic(command, using, rows),
