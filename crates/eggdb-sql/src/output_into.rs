@@ -191,6 +191,7 @@ fn insert_into_table(
 ) -> SqlResult<()> {
     let filled = !rows.is_empty();
     let mut insert = Insert {
+        row_security: None,
         table: table.clone(),
         columns: columns.map(<[Name]>::to_vec),
         source: InsertSource::Values(

@@ -1043,6 +1043,21 @@ fn change_routine_settings(
     save(writer, &located.name, &routines)
 }
 
+fn call_signature(routine: &RoutineDefinition) -> crate::renamed_objects::Signature {
+    let inputs = || {
+        routine
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.mode.is_input())
+    };
+    crate::renamed_objects::Signature {
+        types: inputs().map(|parameter| parameter.sql_type).collect(),
+        required: inputs()
+            .filter(|parameter| parameter.default.is_none())
+            .count(),
+    }
+}
+
 pub(crate) fn alter_routine(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
@@ -1126,15 +1141,22 @@ pub(crate) fn alter_routine(
     if located.identity.is_empty() {
         crate::triggers::rename_function(writer, &located.name, &new_name)?;
     }
-    let used = crate::renamed_objects::rewrite_uses(
+    let choice = to.last().filter(|_| !from.is_empty()).map(|renamed| {
+        crate::renamed_objects::OverloadChoice::new(
+            call_signature(renamed),
+            from.iter().map(call_signature).collect(),
+        )
+    });
+    crate::renamed_objects::rewrite_uses(
         writer,
         &crate::renamed_objects::RenamedObject {
             kind: crate::renamed_objects::RenamedKind::Routine,
             from: &located.name,
             to: &new_name,
+            overload: choice.as_ref(),
         },
     )?;
-    if used && !from.is_empty() {
+    if choice.is_some_and(|choice| choice.is_undecided()) {
         return Err(SqlError::not_supported(format!(
             "renaming one of the functions named \"{}\" while a view, default, check or policy calls one of them",
             display(&located.name)

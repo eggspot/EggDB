@@ -2061,7 +2061,7 @@ than `DBMS_OUTPUT` (`DBMS_SQL`, `UTL_FILE`, `DBMS_LOB`, ...).
   `SET`, `WHERE` and `RETURNING` read the other tables' columns, `RETURNING *` returns the
   target's columns and then theirs, and naming the target again in the list without an alias is
   `42712`, as in PostgreSQL. Under row-level security the statement sees and changes only the rows the
-  policies let through, and the rows it writes must pass them. A view as its target is `0A000`.
+  policies let through, and the rows it writes must pass them. A view as its target is the table under it.
 - `BEGIN [WORK | TRANSACTION] [READ ONLY | READ WRITE] [ISOLATION LEVEL ...] [[NOT] DEFERRABLE]`,
   `START TRANSACTION`, `COMMIT`/`END`, `ROLLBACK`/`ABORT`. `SET SESSION CHARACTERISTICS AS
   TRANSACTION ...` and `SET TRANSACTION ...` take every isolation level and `[NOT] DEFERRABLE`
@@ -2873,7 +2873,9 @@ writes must pass the role's `WITH CHECK` conditions (a policy's `USING` when it 
 policy for table "notes"` and writes nothing (D285); with `RETURNING`, the new rows must also be
 ones the role may see. Under row
 security, `COPY ... FROM` is refused as in PostgreSQL ("use INSERT statements instead"), and so
-are `INSERT ... ON CONFLICT DO UPDATE` and `REPLACE`, which would reach rows the policies hide. `COPY ... FROM` fires
+is `REPLACE`, which would delete rows the policies hide. `INSERT ... ON CONFLICT DO UPDATE` checks every
+proposed row against the `INSERT` policies, the row in its way against the `UPDATE` and `SELECT` policies'
+`USING`, and the row it leaves against their `WITH CHECK` (`42501`). `COPY ... FROM` fires
 the table's `INSERT` triggers, as PostgreSQL's does: a `BEFORE` row trigger may change a row or leave it out.
 
 `ALTER TABLE [ONLY] t FORCE ROW LEVEL SECURITY` and `NO FORCE ROW LEVEL SECURITY` (D326) make the
@@ -5335,8 +5337,8 @@ is the session's temporary schema), Oracle's `USER.t` for the session's user's o
 required, and the view is stored as `WITH RECURSIVE name (columns) AS (query) SELECT columns FROM
 name`, as the manual defines it), `DROP VIEW
 [IF EXISTS] name [, ...] [CASCADE | RESTRICT]`, and in PostgreSQL `ALTER VIEW [IF EXISTS] name
-RENAME TO new | RENAME [COLUMN] a TO b | SET (option [= value], ...) | RESET (option, ...) | SET SCHEMA
-s | OWNER TO role`. Its options, also given as `CREATE VIEW name WITH (option [= value], ...) AS query`,
+RENAME TO new | RENAME [COLUMN] a TO b | SET (option [= value], ...) | RESET (option, ...) | ALTER [COLUMN]
+c {SET DEFAULT expression | DROP DEFAULT} | SET SCHEMA s | OWNER TO role`. Its options, also given as `CREATE VIEW name WITH (option [= value], ...) AS query`,
 are `security_barrier` (only comparisons that cannot fail are tested on rows the view hides),
 `security_invoker` (its tables are read and changed with the privileges and row policies of the role
 using the view, not only the view's own) and `check_option` (`local` or `cascaded`). A view may use joins, groups, subqueries, `WITH`,
@@ -5349,7 +5351,8 @@ automatically updatable, as PostgreSQL's rules say (D151): `INSERT`, `UPDATE`, `
 and Oracle, `MERGE` on it change its table, with `RETURNING` in the view's columns. Its columns that are plain columns of
 the table can be given values (others are `0A000` "cannot update column "c" of view "v""); an
 `UPDATE` or `DELETE` reaches only the rows the view shows; an `INSERT` gives the table's other
-columns their defaults. Any other view is `55000` ("cannot update view "v"", with the reason in
+columns their defaults, the view's own first (`ALTER VIEW ... ALTER COLUMN c SET DEFAULT`, or `DROP
+DEFAULT`). A joined `UPDATE ... FROM` or `DELETE ... USING` of it works the same way. Any other view is `55000` ("cannot update view "v"", with the reason in
 the detail). `CREATE VIEW ... WITH [CASCADED | LOCAL] CHECK OPTION` (and `WITH CHECK OPTION` in
 MySQL, Oracle and Transact-SQL, cascaded) refuses an inserted or updated row the view would not
 show with `44000` ("new row violates check option for view "v""); `CASCADED` also checks the
@@ -5425,7 +5428,7 @@ The older forms that `pg_dump` and psql write work too (`WITH CSV HEADER`, `DELI
 | `ON_ERROR stop \| ignore` | `COPY FROM` only: `stop` (the default) fails the copy at the first bad value; `ignore` skips each row with a value its column's type does not accept and reports how many (text and CSV only) |
 | `REJECT_LIMIT n` | with `ON_ERROR ignore` only (`22023` otherwise): the copy fails with `22P02` once more than `n` rows were skipped; `n` must be greater than zero (`22023`) |
 | `LOG_VERBOSITY default \| verbose \| silent` | with `ON_ERROR ignore`: `verbose` adds a notice per skipped row, `silent` drops the count |
-| `FREEZE` | accepted and changes nothing |
+| `FREEZE` | the table must have been created or truncated in the open block (`55000` otherwise); the rows are stored as any others |
 
 The text format is the manual's: one row per line ending in `\n` (`\r\n` and `\r` are read
 too, but one file uses one), columns separated by the delimiter, `\N` for NULL (matched before
@@ -6170,11 +6173,8 @@ since a statement works in memory, up to 1 GiB, and writes no temporary files.
 such encoding); a script's inline data ignores `ENCODING`; `ON_ERROR ignore` skips rows with
 values their type refuses, but a domain's `CHECK` is tested with the row's constraints and fails
 the copy (PostgreSQL skips the row), and the per-row notices of `LOG_VERBOSITY verbose` are not
-sent when `REJECT_LIMIT` fails the copy (PostgreSQL sends them before the error); the binary format
-refuses composite and range columns and multidimensional arrays, and an incomplete row count at
-the end of the data is an error where PostgreSQL ends quietly; `FREEZE` is accepted and changes
-nothing (PostgreSQL refuses it unless the table was created or truncated in the same
-transaction); files and programs on the server are always `42501`; a `\.` inside a text-format field reads as `.` where
+sent when `REJECT_LIMIT` fails the copy (PostgreSQL sends them before the error); an incomplete row count at
+the end of the data is an error where PostgreSQL ends quietly; files and programs on the server are always `42501`; a `\.` inside a text-format field reads as `.` where
 PostgreSQL may refuse it; `COPY TO` of a table writes rows in primary-key order (PostgreSQL in
 storage order); and some option errors carry other SQLSTATEs or wording than PostgreSQL's.
 
@@ -6188,8 +6188,6 @@ print its own form.
 The correctness suite (`crates/eggdb-sql/correctness/postgresql.test`, [correctness.md](correctness.md))
 checks the PostgreSQL manual's documented behaviour and marks these as differing until they
 are fixed:
-- An identity column must be a column of the primary key (at any position, D364), where
-  PostgreSQL allows one outside it.
 
 The other differences:
 
@@ -6266,23 +6264,19 @@ The other differences:
   `numeric` and `double precision`) are grouped and made distinct by their value where a `numeric` is exactly a
   `double precision` (`2.5`); a `numeric` such as `0.1` and the double nearest it compare equal
   but group apart. PostgreSQL gives such an expression one type before it runs.
-- `jsonb` sorts by its normalized text, not by PostgreSQL's jsonb ordering, and a `jsonb` value
+- `jsonb` sorts and compares in PostgreSQL's order; an index on a `jsonb` column finds equal documents,
+  and a range or an `ORDER BY` reads the table. A `jsonb` value
   more than 16 times larger than its text once its numbers are written out (`1e999`) fails with
   `54000`.
-- `serial` and identity columns follow the table's auto-increment column: a NULL or `0` given
-  to it also takes the next number, the number of a deleted last row is given again, and the
-  column must be the first of the primary key; a sequence with `DEFAULT nextval(...)` (as
-  `pg_dump` writes `serial` and identity columns) has none of these limits. `OVERRIDING USER
-  VALUE` also ignores a value given for a `serial` column, which EggDB keeps as an identity
-  column.
-- Constraints are checked when each statement ends, except deferred ones (checked at
-  `COMMIT`); `RESTRICT` behaves as `NO ACTION`, so a statement that changes a referenced key and puts it
-  back, such as the key swap `UPDATE p SET id = 3 - id` over ids 1 and 2, passes where
-  PostgreSQL's immediate `RESTRICT` refuses it.
+- `serial` and identity columns made by `CREATE TABLE` have their own sequence, as in PostgreSQL. A
+  table an earlier release made with one in its primary key still numbers it from the highest stored
+  number: a NULL or `0` given to it takes the next number, and the number of a deleted last row is given again.
+- Constraints are checked when each statement ends, except deferred ones (checked at `COMMIT`).
+  `RESTRICT` refuses with `23001`, as PostgreSQL 18 does, even a statement that puts the key back, such as
+  the key swap `UPDATE p SET id = 3 - id` over ids 1 and 2, which `NO ACTION` lets through.
 - A sequence's `CACHE` is remembered, not used: every value is saved. A value handed out by a
   transaction that rolled back can be handed out once more if another connection's writer starts
   between the rollback and the re-saving of the sequence (D114); a committed value never is.
-  `serial` and identity columns have no visible sequence (`pg_get_serial_sequence` names one); `nextval` takes a name, not an OID.
 - `\d`, `sqlite_schema` (for a table changed after `CREATE TABLE` or made in another dialect)
   and `.schema` outside SQLite's dialect do not show `CHECK` and `FOREIGN KEY` constraints yet;
   MySQL's `SHOW CREATE TABLE` shows them.
@@ -6301,15 +6295,13 @@ The other differences:
   distinct outer value, which costs more than one that names it in `WHERE`; and `INSERT ... VALUES` cannot have a subquery that names the
   inserted row. Subqueries nest at most 32 levels and a statement holds at most 1,024 `SELECT`s
   (`54001`). Every `WITH` query runs, even one nothing names, and `MATERIALIZED` and `NOT
-  MATERIALIZED` change nothing; a data-modifying `WITH` query may resolve conflicts (`ON CONFLICT`, whose clauses may name earlier `WITH` queries, D1141), while `EXPLAIN` of a
-  subquery that names the outer row and has derived tables, `WITH`, set operations, `ORDER BY` or `LIMIT` answers
-  `0A000`. A derived table, a `WITH` query, a `LATERAL` item and the operands of
+  MATERIALIZED` change nothing; a data-modifying `WITH` query may resolve conflicts (`ON CONFLICT`, whose clauses may name earlier `WITH` queries, D1141). A derived table, a `WITH` query, a `LATERAL` item and the operands of
   a set operation are held in memory, counted with the statement's other rows against the 1 GiB
   limit, and a correlated subquery keeps up to 32 MiB of results by outer value. A `LATERAL` item
   runs once per distinct set of the values it names, like a correlated subquery, and its join
   back to them compares with `IS NOT DISTINCT FROM` (no hash join) when one of those values is
-  NULL. In a joined `UPDATE` or `DELETE`, a `LATERAL` item after a comma and a `RIGHT` or `FULL`
-  join answers `0A000`; `FULL JOIN ... USING` columns cannot be named unqualified from a subquery (`42702`). An `IN` list of constants is compared item by item (a list of
+  NULL. In a joined `UPDATE` or `DELETE`, a `LEFT JOIN LATERAL` item that reads an item before a comma, after
+  a `RIGHT` or `FULL` join, answers `0A000`. An `IN` list of constants is compared item by item (a list of
   more than 256 items is not used to choose a key range either), so a very long list against
   many rows is slow; `IN (SELECT ...)` looks values up in a hash set.
 - `percentile_cont` and `percentile_disc` take one fraction or an array of them; Oracle's two-variable statistics return

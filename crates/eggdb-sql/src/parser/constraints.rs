@@ -1,8 +1,8 @@
 use super::Parser;
 use crate::ast::{
-    AlterAction, AlterSequence, AlterTable, ColumnDefinition, ColumnPlacement, ConstraintChange, ConstraintKind,
-    ConstraintSpec, CreateSequence, EngineColumnOption, ForeignKeySpec, Name, ReferentialAction, SequenceOptions,
-    Statement,
+    AlterAction, AlterSequence, AlterTable, ColumnDefinition, ColumnPlacement, ConstraintChange,
+    ConstraintKind, ConstraintSpec, CreateSequence, EngineColumnOption, ForeignKeySpec, Name,
+    ReferentialAction, SequenceOptions, Statement,
 };
 use crate::encoding::{IdentityGeneration, IdentitySeed, IndexMethod, integer_type_range};
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -45,8 +45,16 @@ impl ConstraintTail {
 }
 
 /// Refuses `[NOT] ENFORCED` on a constraint that is always enforced.
-pub(super) fn never_unenforced(constraint: &str, enforced: Option<bool>, position: usize) -> SqlError {
-    let words = if enforced == Some(true) { "ENFORCED" } else { "NOT ENFORCED" };
+pub(super) fn never_unenforced(
+    constraint: &str,
+    enforced: Option<bool>,
+    position: usize,
+) -> SqlError {
+    let words = if enforced == Some(true) {
+        "ENFORCED"
+    } else {
+        "NOT ENFORCED"
+    };
     SqlError::new(
         SqlState::FEATURE_NOT_SUPPORTED,
         format!("{constraint} constraints cannot be marked {words}"),
@@ -62,7 +70,11 @@ pub(super) enum PostgresqlIdentity {
 fn auto_increment_option(value: &str) -> Option<EngineColumnOption> {
     let mut words = value.splitn(3, ' ');
     let seed = words.next()?.parse().ok()?;
-    let increment = words.next()?.parse().ok().filter(|increment| *increment != 0)?;
+    let increment = words
+        .next()?
+        .parse()
+        .ok()
+        .filter(|increment| *increment != 0)?;
     let generation = match words.next() {
         None => None,
         Some("always") => Some(IdentityGeneration::Always),
@@ -167,7 +179,8 @@ impl Parser<'_> {
             .iter()
             .position(|token| token.kind == TokenKind::RightParen)
             .unwrap_or_default();
-        if end < 3 || !self.is_word_at(end - 2, "without") || !self.is_word_at(end - 1, "overlaps") {
+        if end < 3 || !self.is_word_at(end - 2, "without") || !self.is_word_at(end - 1, "overlaps")
+        {
             return Ok(None);
         }
         let position = self.position();
@@ -196,7 +209,10 @@ impl Parser<'_> {
         while !period && self.take(&TokenKind::Comma) {
             period = self.postgresql()
                 && self.is_word("period")
-                && !matches!(self.peek_kind_at(1), TokenKind::Comma | TokenKind::RightParen);
+                && !matches!(
+                    self.peek_kind_at(1),
+                    TokenKind::Comma | TokenKind::RightParen
+                );
             if period {
                 self.at += 1;
             }
@@ -304,9 +320,14 @@ impl Parser<'_> {
                 .at(tail_position));
             }
             ConstraintKind::ForeignKey(_) if self.mysql() && tail.enforced.is_some() => {
-                return Err(SqlError::syntax("syntax error at or near \"ENFORCED\"", tail_position));
+                return Err(SqlError::syntax(
+                    "syntax error at or near \"ENFORCED\"",
+                    tail_position,
+                ));
             }
-            ConstraintKind::PrimaryKey(_) | ConstraintKind::Exclude(_) => self.settle_key_tail(&mut tail)?,
+            ConstraintKind::PrimaryKey(_) | ConstraintKind::Exclude(_) => {
+                self.settle_key_tail(&mut tail)?
+            }
             _ => {}
         }
         Ok(ConstraintSpec {
@@ -332,7 +353,10 @@ impl Parser<'_> {
         }
         let position = self.position();
         let tail = self.constraint_tail()?;
-        for (written, words) in [(tail.not_valid, "NOT VALID"), (tail.no_inherit, "NO INHERIT")] {
+        for (written, words) in [
+            (tail.not_valid, "NOT VALID"),
+            (tail.no_inherit, "NO INHERIT"),
+        ] {
             if written {
                 return Err(SqlError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
@@ -357,7 +381,11 @@ impl Parser<'_> {
     }
 
     /// `{UNIQUE | PRIMARY KEY} USING INDEX name`, which makes an index the table has its key.
-    fn constraint_using_index(&mut self, name: Option<Name>, position: usize) -> SqlResult<ConstraintSpec> {
+    fn constraint_using_index(
+        &mut self,
+        name: Option<Name>,
+        position: usize,
+    ) -> SqlResult<ConstraintSpec> {
         let (kind, shown) = if self.take_word("unique") {
             (ConstraintKind::Unique(Vec::new()), "UNIQUE")
         } else {
@@ -408,7 +436,8 @@ impl Parser<'_> {
                 self.at += 2;
                 tail.no_inherit = true;
             } else if (self.postgresql() || self.mysql())
-                && (self.is_word("enforced") || (self.is_word("not") && self.is_word_at(1, "enforced")))
+                && (self.is_word("enforced")
+                    || (self.is_word("not") && self.is_word_at(1, "enforced")))
             {
                 if tail.enforced.is_some() {
                     return Err(SqlError::syntax(
@@ -520,7 +549,10 @@ impl Parser<'_> {
                 let action = self.referential_action()?;
                 if delete {
                     if self.postgresql()
-                        && matches!(action, ReferentialAction::SetNull | ReferentialAction::SetDefault)
+                        && matches!(
+                            action,
+                            ReferentialAction::SetNull | ReferentialAction::SetDefault
+                        )
                         && self.peek_kind() == &TokenKind::LeftParen
                     {
                         spec.delete_columns = self.name_list()?;
@@ -909,7 +941,8 @@ impl Parser<'_> {
         let mut actions = Vec::new();
         loop {
             check_action_count(&actions)?;
-            let depends = self.is_word("depends") || (self.is_word("no") && self.is_word_at(1, "depends"));
+            let depends =
+                self.is_word("depends") || (self.is_word("no") && self.is_word_at(1, "depends"));
             if depends {
                 self.take_word("no");
                 self.expect_word("depends")?;
@@ -975,7 +1008,10 @@ impl Parser<'_> {
             }
             for action in actions.iter_mut().skip(first) {
                 if let AlterAction::AddConstraint(spec) = action
-                    && matches!(spec.kind, ConstraintKind::Check { .. } | ConstraintKind::ForeignKey(_))
+                    && matches!(
+                        spec.kind,
+                        ConstraintKind::Check { .. } | ConstraintKind::ForeignKey(_)
+                    )
                 {
                     spec.not_valid = checking && !checks_rows;
                 }
@@ -1279,7 +1315,8 @@ impl Parser<'_> {
     fn at_constraint_change(&self) -> bool {
         self.is_word("alter")
             && ((self.postgresql() && self.is_word_at(1, "constraint"))
-                || (self.mysql() && (self.is_word_at(1, "constraint") || self.is_word_at(1, "check"))))
+                || (self.mysql()
+                    && (self.is_word_at(1, "constraint") || self.is_word_at(1, "check"))))
     }
 
     /// `ALTER CONSTRAINT name ...`, or MySQL's `ALTER {CONSTRAINT | CHECK} name [NOT] ENFORCED`.
@@ -1323,7 +1360,9 @@ impl Parser<'_> {
     /// with the same words after it. `None` when the statement changes something else.
     fn oracle_constraint_change(&mut self) -> SqlResult<Option<AlterAction>> {
         let modifies = self.is_word("modify");
-        let state = usize::from(!modifies && (self.is_word_at(1, "validate") || self.is_word_at(1, "novalidate")));
+        let state = usize::from(
+            !modifies && (self.is_word_at(1, "validate") || self.is_word_at(1, "novalidate")),
+        );
         if !self.is_word_at(1 + state, "constraint") {
             return Ok(None);
         }
@@ -1382,18 +1421,20 @@ impl Parser<'_> {
                 self.expect_word("null")?;
                 let states = self.oracle_constraint_state_list()?;
                 let named = given.take();
-                actions.push(if states.enabled && (named.is_some() || !states.validated) {
-                    AlterAction::AddConstraint(ConstraintSpec {
-                        name: named,
-                        not_valid: !states.validated,
-                        ..crate::not_null_constraints::named("", column.clone(), false)
-                    })
-                } else {
-                    AlterAction::SetNotNull {
-                        column: column.clone(),
-                        not_null: states.enabled,
-                    }
-                });
+                actions.push(
+                    if states.enabled && (named.is_some() || !states.validated) {
+                        AlterAction::AddConstraint(ConstraintSpec {
+                            name: named,
+                            not_valid: !states.validated,
+                            ..crate::not_null_constraints::named("", column.clone(), false)
+                        })
+                    } else {
+                        AlterAction::SetNotNull {
+                            column: column.clone(),
+                            not_null: states.enabled,
+                        }
+                    },
+                );
             } else if self.take_word("null") {
                 self.oracle_constraint_states()?;
                 actions.push(AlterAction::SetNotNull {
@@ -1648,7 +1689,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn alter_column_action(&mut self, column: Name) -> SqlResult<AlterAction> {
+    pub(super) fn alter_column_action(&mut self, column: Name) -> SqlResult<AlterAction> {
         if self.take_word("set") {
             if self.take_word("default") {
                 let start = self.position();
@@ -1680,7 +1721,10 @@ impl Parser<'_> {
             if self.postgresql() && self.at_identity_option() {
                 return self.alter_identity_action(column, true);
             }
-            if self.postgresql() && self.peek_kind() == &TokenKind::LeftParen && self.is_word_at(1, "eggdb") {
+            if self.postgresql()
+                && self.peek_kind() == &TokenKind::LeftParen
+                && self.is_word_at(1, "eggdb")
+            {
                 return self.engine_column_option(column);
             }
             if self.postgresql() && self.take_word("expression") {
@@ -1773,8 +1817,12 @@ impl Parser<'_> {
         self.expect(&TokenKind::RightParen)?;
         let option = match (name.as_str(), value.to_ascii_lowercase().as_str()) {
             ("auto_increment", value) => auto_increment_option(value),
-            ("on_update_current_timestamp", "true" | "on") => Some(EngineColumnOption::StampOnUpdate(true)),
-            ("on_update_current_timestamp", "false" | "off") => Some(EngineColumnOption::StampOnUpdate(false)),
+            ("on_update_current_timestamp", "true" | "on") => {
+                Some(EngineColumnOption::StampOnUpdate(true))
+            }
+            ("on_update_current_timestamp", "false" | "off") => {
+                Some(EngineColumnOption::StampOnUpdate(false))
+            }
             _ => None,
         };
         let option = option.ok_or_else(|| {

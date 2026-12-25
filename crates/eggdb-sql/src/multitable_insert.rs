@@ -113,6 +113,7 @@ pub(crate) fn run(
         };
         let count = rows.len();
         let mut statement = Insert {
+            row_security: None,
             table: target.table.clone(),
             columns: target.columns.clone(),
             source: InsertSource::Values(rows),

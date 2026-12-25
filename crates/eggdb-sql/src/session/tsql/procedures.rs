@@ -206,7 +206,10 @@ impl<'s> Session<'s> {
                 .ok_or_else(|| too_many_arguments(base_name(&definition.name), position))?;
             if argument.output_variable.is_some() {
                 return Err(not_declared_output(
-                    definition.parameters[index].name.as_deref().unwrap_or_default(),
+                    definition.parameters[index]
+                        .name
+                        .as_deref()
+                        .unwrap_or_default(),
                     position,
                 ));
             }
@@ -246,7 +249,9 @@ impl<'s> Session<'s> {
         &mut self,
         insert: &crate::ast::InsertExecute,
     ) -> SqlResult<crate::ast::Statement> {
-        use crate::ast::{Insert, InsertSource, InsertValue, OnDuplicate, Statement, TableReference};
+        use crate::ast::{
+            Insert, InsertSource, InsertValue, OnDuplicate, Statement, TableReference,
+        };
         let mut rows = Vec::new();
         for result in self.procedure_results(&insert.call)? {
             if result.columns.is_none() {
@@ -279,6 +284,7 @@ impl<'s> Session<'s> {
             })
             .collect();
         Ok(Statement::Insert(Insert {
+            row_security: None,
             table: TableReference::named(insert.table.clone(), None),
             columns: insert.columns.clone(),
             source: InsertSource::Values(values),

@@ -1,6 +1,6 @@
 use crate::ast::{
-    ConflictTarget, Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, JoinedTables, Name, OnDuplicate,
-    Overriding, SelectItem, TableReference, Update,
+    ConflictTarget, Delete, Expr, ExprKind, Insert, InsertSource, InsertValue, JoinedTables, Name,
+    OnDuplicate, Overriding, SelectItem, TableReference, Update,
 };
 use crate::constraints::{PreparedChecks, RowChange};
 use crate::dialect::Dialect;
@@ -37,7 +37,10 @@ pub(crate) fn has_members(
     name: &str,
     only: bool,
 ) -> SqlResult<bool> {
-    if crate::partitions::catalog(reader, tables)?.key_of(name).is_some() {
+    if crate::partitions::catalog(reader, tables)?
+        .key_of(name)
+        .is_some()
+    {
         return Ok(true);
     }
     Ok(!only && crate::inheritance::catalog(reader, tables)?.has_children(name))
@@ -152,14 +155,16 @@ fn own_columns(
         if qualifier.is_none()
             && let Some(joined) = joined
         {
-            items.extend(joined.references().map(|reference| SelectItem::Wildcard {
-                qualifier: Some(
-                    reference
-                        .alias
-                        .clone()
-                        .unwrap_or_else(|| reference.name.text.clone()),
-                ),
-                position: *position,
+            items.extend(joined.references().map(|reference| {
+                SelectItem::Wildcard {
+                    qualifier: Some(
+                        reference
+                            .alias
+                            .clone()
+                            .unwrap_or_else(|| reference.name.text.clone()),
+                    ),
+                    position: *position,
+                }
             }));
         }
     }
@@ -575,7 +580,10 @@ pub(crate) fn numbered_for_partition(
         return Ok(None);
     }
     let catalog = crate::partitions::catalog(writer, tables)?;
-    let Some(mut root) = catalog.parent_of(&table.name).map(|(parent, _)| parent.to_owned()) else {
+    let Some(mut root) = catalog
+        .parent_of(&table.name)
+        .map(|(parent, _)| parent.to_owned())
+    else {
         return Ok(None);
     };
     while let Some((parent, _)) = catalog.parent_of(&root) {
@@ -816,7 +824,10 @@ fn insert_routed(
         }
         for &column in own_defaults.get(child).into_iter().flatten() {
             let slot = columns.iter().position(|&target| target == column);
-            if matches!(slot.and_then(|at| values.get(at)), Some(InsertValue::Expr(_))) {
+            if matches!(
+                slot.and_then(|at| values.get(at)),
+                Some(InsertValue::Expr(_))
+            ) {
                 continue;
             }
             let value = InsertValue::Expr(constant(execute::default_of(table, column)?));
@@ -841,7 +852,9 @@ fn insert_routed(
         None => None,
     };
     let conflict_target = match &insert.conflict_target {
-        Some(target) if exclusion.is_none() => Some(execute::routed_conflict_target(table, target)?),
+        Some(target) if exclusion.is_none() => {
+            Some(execute::routed_conflict_target(table, target)?)
+        }
         _ => None,
     };
     let returning = own_columns(&insert.returning, table, &insert.table, None);
@@ -861,13 +874,20 @@ fn insert_routed(
                 .map(Box::new);
         }
         let routed = Insert {
+            row_security: insert.row_security.clone(),
             table: routed_table,
             columns: Some(names),
             source: InsertSource::Values(rows),
             returning: returning.clone(),
             on_duplicate: insert.on_duplicate.clone(),
             conflict_target: match exclusion {
-                Some(index) => Some(own_exclusion(&*writer, tables, &child, index, &insert.table.name)?),
+                Some(index) => Some(own_exclusion(
+                    &*writer,
+                    tables,
+                    &child,
+                    index,
+                    &insert.table.name,
+                )?),
                 None => conflict_target.clone(),
             },
             rollback_on_conflict: insert.rollback_on_conflict,
@@ -955,10 +975,20 @@ pub(crate) fn update(
     moved: Option<&mut Vec<MovedRow>>,
     rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
-    if rows_read == RowsRead::AsStored && (update.from.is_some() || execute::update_mentions_subquery(update)) {
+    if rows_read == RowsRead::AsStored
+        && (update.from.is_some() || execute::update_mentions_subquery(update))
+    {
         let mut remembering = RememberingWrite::new(writer);
         let rows_read = RowsRead::BeforeStatement;
-        return self::update(&mut remembering, tables, update, table, members, moved, rows_read);
+        return self::update(
+            &mut remembering,
+            tables,
+            update,
+            table,
+            members,
+            moved,
+            rows_read,
+        );
     }
     let updated = execute::updated_columns(table, &update.assignments)?;
     let routed = RoutedStatement::open(
@@ -994,7 +1024,9 @@ pub(crate) fn update(
         } else {
             None
         };
-        merged.add(execute::update_rows(writer, tables, &part, moving, rows_read)?);
+        merged.add(execute::update_rows(
+            writer, tables, &part, moving, rows_read,
+        )?);
     }
     if routes_moves {
         store_moved_rows(writer, tables, members, &update.table, own_moves)?;
@@ -1193,7 +1225,8 @@ fn insert_moved_rows(
     if moved.is_empty() {
         return Ok(());
     }
-    let mut receiving = crate::partitions::catalog(writer, tables)?.descendants_of(&target.name.text);
+    let mut receiving =
+        crate::partitions::catalog(writer, tables)?.descendants_of(&target.name.text);
     receiving.push(target.name.text.clone());
     let _moving = crate::triggers::moving_rows_into(receiving);
     let mut groups: Vec<(Arc<TableDefinition>, Vec<Vec<InsertValue>>)> = Vec::new();
@@ -1237,6 +1270,7 @@ fn insert_moved_rows(
             })
             .collect();
         let insert = Insert {
+            row_security: None,
             table: target.clone(),
             columns: Some(columns),
             source: InsertSource::Values(rows),
@@ -1261,10 +1295,20 @@ pub(crate) fn delete(
     fires_triggers: bool,
     rows_read: RowsRead,
 ) -> SqlResult<QueryResult> {
-    if rows_read == RowsRead::AsStored && (delete.using.is_some() || execute::delete_mentions_subquery(delete)) {
+    if rows_read == RowsRead::AsStored
+        && (delete.using.is_some() || execute::delete_mentions_subquery(delete))
+    {
         let mut remembering = RememberingWrite::new(writer);
         let rows_read = RowsRead::BeforeStatement;
-        return self::delete(&mut remembering, tables, delete, table, members, fires_triggers, rows_read);
+        return self::delete(
+            &mut remembering,
+            tables,
+            delete,
+            table,
+            members,
+            fires_triggers,
+            rows_read,
+        );
     }
     let routed = if fires_triggers {
         Some(RoutedStatement::open(
@@ -1296,7 +1340,9 @@ pub(crate) fn delete(
         }
         merged.add(match &part.using {
             Some(joined) => crate::joined_dml::delete(writer, tables, &part, joined, rows_read)?,
-            None => execute::delete_matching(writer, tables, &part, fires_triggers, None, rows_read)?,
+            None => {
+                execute::delete_matching(writer, tables, &part, fires_triggers, None, rows_read)?
+            }
         });
     }
     if let Some(routed) = routed {

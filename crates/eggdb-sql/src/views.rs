@@ -278,6 +278,10 @@ pub(crate) fn create_view(
         columns_narrowed: false,
         security_barrier: create.options.security_barrier.unwrap_or(false),
         security_invoker: create.options.security_invoker.unwrap_or(false),
+        column_defaults: existing
+            .as_ref()
+            .map(|existing| existing.column_defaults.clone())
+            .unwrap_or_default(),
     };
     let bytes = view.encode();
     if ViewDefinition::decode(&internal, &bytes).is_err() {
@@ -506,11 +510,16 @@ pub(crate) fn first_dependent_except(
     if let Some(name) = view {
         return Ok(Some(Dependent { kind: "view", name }));
     }
-    Ok(crate::materialized_views::dependents(reader, tables, referenced)?
-        .into_iter()
-        .map(|view| view.internal)
-        .find(|view| !dropped.contains(view))
-        .map(|name| Dependent { kind: "materialized view", name }))
+    Ok(
+        crate::materialized_views::dependents(reader, tables, referenced)?
+            .into_iter()
+            .map(|view| view.internal)
+            .find(|view| !dropped.contains(view))
+            .map(|name| Dependent {
+                kind: "materialized view",
+                name,
+            }),
+    )
 }
 
 fn refuse_with_materialized_reader(
@@ -519,11 +528,17 @@ fn refuse_with_materialized_reader(
     referenced: &str,
     kind: &str,
 ) -> SqlResult<()> {
-    match crate::materialized_views::dependents(reader, tables, referenced)?.into_iter().next() {
+    match crate::materialized_views::dependents(reader, tables, referenced)?
+        .into_iter()
+        .next()
+    {
         Some(view) => Err(dependent_objects_error(
             kind,
             referenced,
-            &Dependent { kind: "materialized view", name: view.internal },
+            &Dependent {
+                kind: "materialized view",
+                name: view.internal,
+            },
         )),
         None => Ok(()),
     }
@@ -537,10 +552,7 @@ pub(crate) fn dependent_objects_error(kind: &str, name: &str, dependent: &Depend
             display(name)
         ),
     )
-    .with_detail(format!(
-        "{dependent} depends on {kind} {}",
-        display(name)
-    ))
+    .with_detail(format!("{dependent} depends on {kind} {}", display(name)))
     .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
 }
 
@@ -554,7 +566,10 @@ pub(crate) fn drop_dependent_views(
 ) -> SqlResult<()> {
     let mut queue = dependents(writer, referenced, CASCADE_BATCH)?;
     if !cascade && let Some(view) = queue.first() {
-        let dependent = Dependent { kind: "view", name: view.clone() };
+        let dependent = Dependent {
+            kind: "view",
+            name: view.clone(),
+        };
         return Err(dependent_objects_error(kind, referenced, &dependent));
     }
     refuse_with_materialized_reader(writer, tables, referenced, kind)?;
@@ -696,6 +711,9 @@ pub(crate) fn alter_view(
             writer.put(&table_key(&view.name), &changed.encode())?;
             return Ok(result);
         }
+        AlterViewAction::SetDefault { column, default } => {
+            return set_default(writer, &view, column, default.as_ref()).map(|()| result);
+        }
         AlterViewAction::RenameTo(to) => {
             crate::constraints::check_identifier(to)?;
             Name {
@@ -726,6 +744,40 @@ pub(crate) fn alter_view(
     }
     move_view(writer, &view.name, &target.text)?;
     Ok(result)
+}
+
+fn set_default(
+    writer: &mut dyn KeyValueWrite,
+    view: &ViewDefinition,
+    column: &Name,
+    default: Option<&(crate::ast::Expr, String)>,
+) -> SqlResult<()> {
+    let at = view
+        .columns
+        .iter()
+        .position(|known| known.name == column.text)
+        .ok_or_else(|| {
+            SqlError::new(
+                SqlState::UNDEFINED_COLUMN,
+                format!(
+                    "column \"{}\" of relation \"{}\" does not exist",
+                    column.text,
+                    display(&view.name)
+                ),
+            )
+            .at(column.position)
+        })?;
+    let mut changed = view.clone();
+    changed.column_defaults.retain(|(known, _)| *known != at);
+    if let Some((expr, text)) = default {
+        crate::execute::check_default_expr(expr)?;
+        crate::sequences::check_default_sequences(writer, text)?;
+        changed.column_defaults.push((at, text.clone()));
+        changed
+            .column_defaults
+            .sort_unstable_by_key(|(known, _)| *known);
+    }
+    writer.put(&table_key(&view.name), &changed.encode())
 }
 
 fn rename_column(
@@ -763,7 +815,11 @@ fn rename_column(
     }
     column.name.clone_from(&to.text);
     renamed.has_column_list = true;
-    let change = format!("rename column {} of view {}", from.text, display(&view.name));
+    let change = format!(
+        "rename column {} of view {}",
+        from.text,
+        display(&view.name)
+    );
     let readers = crate::materialized_views::readers_of(&*writer, tables, &view.name)?;
     writer.put(&table_key(&view.name), &renamed.encode())?;
     check_dependents(writer, tables, &view.name, &change, settings)?;
@@ -790,7 +846,10 @@ pub(crate) fn check_dependents(
             continue;
         };
         if let Err(reason) = still_valid(writer, tables, &view, settings) {
-            let dependent = Dependent { kind: "view", name: view.name.clone() };
+            let dependent = Dependent {
+                kind: "view",
+                name: view.name.clone(),
+            };
             return Err(change_refused(change, &dependent, reason));
         }
     }
@@ -816,7 +875,10 @@ pub(crate) fn check_materialized_readers(
 ) -> SqlResult<()> {
     for view in readers {
         if let Err(reason) = still_valid(reader, tables, view, None) {
-            let dependent = Dependent { kind: "materialized view", name: view.name.clone() };
+            let dependent = Dependent {
+                kind: "materialized view",
+                name: view.name.clone(),
+            };
             return Err(change_refused(change, &dependent, reason));
         }
     }

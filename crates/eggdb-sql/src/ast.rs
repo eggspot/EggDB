@@ -980,8 +980,16 @@ pub(crate) struct AlterView {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum AlterViewAction {
     RenameTo(Name),
-    RenameColumn { from: Name, to: Name },
+    RenameColumn {
+        from: Name,
+        to: Name,
+    },
     ChangeOptions(ViewOptions),
+    /// `ALTER COLUMN ... SET DEFAULT`, with the expression's own text, or `DROP DEFAULT`.
+    SetDefault {
+        column: Name,
+        default: Option<(Expr, String)>,
+    },
     SetSchema(Name),
     Accepted,
 }
@@ -2292,6 +2300,9 @@ pub(crate) struct Insert {
     pub(crate) rollback_on_conflict: bool,
     pub(crate) keeps_changes_on_conflict: bool,
     pub(crate) overriding: Option<Overriding>,
+    /// What the role's policies ask of the table under a view the statement goes through, or of
+    /// the rows an `ON CONFLICT DO UPDATE` meets.
+    pub(crate) row_security: Option<Box<RowSecurityConditions>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2379,6 +2390,9 @@ pub(crate) struct Update {
     pub(crate) returning: Option<Vec<SelectItem>>,
     pub(crate) from: Option<JoinedTables>,
     pub(crate) conflict_resolution: ConflictResolution,
+    /// What the role's policies ask of the table under a view the statement goes through, or of
+    /// the rows an `ON CONFLICT DO UPDATE` meets.
+    pub(crate) row_security: Option<Box<RowSecurityConditions>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2387,6 +2401,9 @@ pub(crate) struct Delete {
     pub(crate) filter: Option<Expr>,
     pub(crate) returning: Option<Vec<SelectItem>>,
     pub(crate) using: Option<JoinedTables>,
+    /// What the role's policies ask of the table under a view the statement goes through, or of
+    /// the rows an `ON CONFLICT DO UPDATE` meets.
+    pub(crate) row_security: Option<Box<RowSecurityConditions>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

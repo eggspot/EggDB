@@ -59,6 +59,7 @@ pub(crate) fn run(
     let count = selected.rows.len();
     if count > 0 {
         let mut insert = Insert {
+            row_security: None,
             table: TableReference::named(definition.name.clone(), None),
             columns: inserted_columns,
             source: InsertSource::Values(selected.rows.into_iter().map(constant_row).collect()),
@@ -167,7 +168,9 @@ struct SourceTable<'t> {
 
 impl SourceTable<'_> {
     fn answers_to(&self, qualifier: &str) -> bool {
-        self.names.iter().any(|name| name.eq_ignore_ascii_case(qualifier))
+        self.names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(qualifier))
     }
 }
 
@@ -195,15 +198,19 @@ fn expression_not_null(sources: &[SourceTable<'_>], expr: &crate::ast::Expr) -> 
     use crate::ast::Literal;
     match &expr.kind {
         ExprKind::Literal(literal) => !matches!(literal, Literal::Null),
-        ExprKind::Column { qualifier, name } => column_not_null(sources, qualifier.as_deref(), name),
+        ExprKind::Column { qualifier, name } => {
+            column_not_null(sources, qualifier.as_deref(), name)
+        }
         ExprKind::Cast { expr, .. } => expression_not_null(sources, expr),
         ExprKind::SqlServerFunction {
             function: crate::sqlserver_functions::Function::IsNull,
             arguments,
-        } => arguments.get(1).is_some_and(|fallback| expression_not_null(sources, fallback)),
-        ExprKind::Function { name, arguments } if name == "coalesce" => {
-            arguments.iter().any(|argument| expression_not_null(sources, argument))
-        }
+        } => arguments
+            .get(1)
+            .is_some_and(|fallback| expression_not_null(sources, fallback)),
+        ExprKind::Function { name, arguments } if name == "coalesce" => arguments
+            .iter()
+            .any(|argument| expression_not_null(sources, argument)),
         _ => false,
     }
 }
@@ -222,12 +229,18 @@ fn kept_not_null(
         return kept;
     };
     let inner = from.joins.iter().all(|join| {
-        matches!(join.kind, crate::ast::JoinKind::Inner | crate::ast::JoinKind::Cross | crate::ast::JoinKind::Comma)
+        matches!(
+            join.kind,
+            crate::ast::JoinKind::Inner | crate::ast::JoinKind::Cross | crate::ast::JoinKind::Comma
+        )
     });
-    let references: Vec<&crate::ast::TableReference> =
-        std::iter::once(&from.first).chain(from.joins.iter().map(|join| &join.table)).collect();
+    let references: Vec<&crate::ast::TableReference> = std::iter::once(&from.first)
+        .chain(from.joins.iter().map(|join| &join.table))
+        .collect();
     if !inner
-        || references.iter().any(|reference| reference.derived.is_some() || reference.generated.is_some())
+        || references
+            .iter()
+            .any(|reference| reference.derived.is_some() || reference.generated.is_some())
         || select.grouping_sets.is_some()
     {
         return kept;
@@ -255,10 +268,11 @@ fn kept_not_null(
     for item in &select.items {
         match item {
             SelectItem::Wildcard { qualifier, .. } => {
-                for source in sources
-                    .iter()
-                    .filter(|source| qualifier.as_deref().is_none_or(|qualifier| source.answers_to(qualifier)))
-                {
+                for source in sources.iter().filter(|source| {
+                    qualifier
+                        .as_deref()
+                        .is_none_or(|qualifier| source.answers_to(qualifier))
+                }) {
                     for column in &source.columns {
                         if let Some(slot) = kept.get_mut(index) {
                             *slot = column.not_null;
@@ -523,9 +537,12 @@ fn sqlite_declared_type(expr: Option<&Expr>, sql_type: Option<SqlType>) -> (&'st
         Some(_) => None,
     };
     match affinity_of {
-        Some(SqlType::SmallInt | SqlType::Integer | SqlType::BigInt | SqlType::Dynamic(TypeAffinity::Integer)) => {
-            ("INT", SqlType::Dynamic(TypeAffinity::Integer))
-        }
+        Some(
+            SqlType::SmallInt
+            | SqlType::Integer
+            | SqlType::BigInt
+            | SqlType::Dynamic(TypeAffinity::Integer),
+        ) => ("INT", SqlType::Dynamic(TypeAffinity::Integer)),
         Some(
             SqlType::Text
             | SqlType::Varchar(_)

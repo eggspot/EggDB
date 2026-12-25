@@ -162,6 +162,8 @@ impl SqlState {
     /// `22P05` untranslatable_character: a character with no equivalent in the other
     /// encoding of a conversion.
     pub const UNTRANSLATABLE_CHARACTER: Self = Self(*b"22P05");
+    /// `23001` restrict_violation.
+    pub const RESTRICT_VIOLATION: Self = Self(*b"23001");
     /// `23502` not_null_violation.
     pub const NOT_NULL_VIOLATION: Self = Self(*b"23502");
     /// `23505` unique_violation.

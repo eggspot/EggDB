@@ -49,9 +49,7 @@ fn expr_mentions(expr: &Expr, found: &dyn Fn(&Expr) -> bool) -> bool {
 
 /// Whether a `RETURNING` list reads the row before or after the change by name.
 pub(crate) fn mentions_versions(items: Option<&[SelectItem]>) -> bool {
-    let names_version = |expr: &Expr| {
-        matches!(&expr.kind, ExprKind::Column { qualifier: Some(qualifier), .. } if is_version(qualifier))
-    };
+    let names_version = |expr: &Expr| matches!(&expr.kind, ExprKind::Column { qualifier: Some(qualifier), .. } if is_version(qualifier));
     items.into_iter().flatten().any(|item| match item {
         SelectItem::Wildcard { qualifier, .. } => qualifier.as_deref().is_some_and(is_version),
         SelectItem::Expr { expr, .. } => expr_mentions(expr, &names_version),
@@ -60,8 +58,12 @@ pub(crate) fn mentions_versions(items: Option<&[SelectItem]>) -> bool {
 
 /// Whether one of `exprs` reads the address of a row of `table`, which stands right after the
 /// row's columns.
-pub(crate) fn mentions_address<'e>(table: &TableDefinition, exprs: impl IntoIterator<Item = &'e Expr>) -> bool {
-    let reads_address = |expr: &Expr| crate::system_columns::is_address_slot(expr, table.columns.len());
+pub(crate) fn mentions_address<'e>(
+    table: &TableDefinition,
+    exprs: impl IntoIterator<Item = &'e Expr>,
+) -> bool {
+    let reads_address =
+        |expr: &Expr| crate::system_columns::is_address_slot(expr, table.columns.len());
     exprs
         .into_iter()
         .any(|expr| expr_mentions(expr, &reads_address))
@@ -78,10 +80,13 @@ pub(crate) struct RowLayout {
 
 impl RowLayout {
     pub(crate) fn of(table: &TableDefinition, returning: Option<&[SelectItem]>) -> Self {
-        let exprs = returning.into_iter().flatten().filter_map(|item| match item {
-            SelectItem::Expr { expr, .. } => Some(expr),
-            SelectItem::Wildcard { .. } => None,
-        });
+        let exprs = returning
+            .into_iter()
+            .flatten()
+            .filter_map(|item| match item {
+                SelectItem::Expr { expr, .. } => Some(expr),
+                SelectItem::Wildcard { .. } => None,
+            });
         Self {
             width: table.columns.len(),
             address: mentions_address(table, exprs),
@@ -118,6 +123,7 @@ impl RowLayout {
             merged: Vec::new(),
             out_of_reach: Vec::new(),
             merged_names: Vec::new(),
+            full_merged: Vec::new(),
         }
     }
 
@@ -164,6 +170,7 @@ pub(crate) fn conflict_sources<'a>(table: &'a TableDefinition, label: &'a str) -
         merged: Vec::new(),
         out_of_reach: Vec::new(),
         merged_names: Vec::new(),
+        full_merged: Vec::new(),
     }
 }
 

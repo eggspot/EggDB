@@ -31,6 +31,16 @@ const TEXT_FUNCTIONS: [&str; 9] = [
 ];
 
 pub(crate) fn default_text(snapshot: &CatalogSnapshot, table_at: usize, column: usize) -> String {
+    if let Some(super::snapshot::RelationSource::View(view)) =
+        snapshot.relations.get(table_at).map(|entry| &entry.source)
+    {
+        return view
+            .column_defaults
+            .iter()
+            .find(|(known, _)| *known == column)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default();
+    }
     let Some(table) = snapshot
         .relations
         .get(table_at)
@@ -119,7 +129,11 @@ pub(crate) fn index_part_text(
     part: &crate::index_expressions::IndexExpression,
 ) -> String {
     let shown = index_expression_text(snapshot, table_at, part);
-    if matches!(part.parsed().map(|expr| &expr.kind), Ok(ExprKind::Function { .. })) && is_one_call(&shown) {
+    if matches!(
+        part.parsed().map(|expr| &expr.kind),
+        Ok(ExprKind::Function { .. })
+    ) && is_one_call(&shown)
+    {
         shown
     } else {
         format!("({shown})")
@@ -139,7 +153,9 @@ pub(crate) fn index_expression_text(
         .filter(|_| part.dialect == Dialect::PostgreSql);
     let node = table.and_then(|table| Deparser { table, snapshot }.check_node(&part.text));
     match node {
-        Some(node @ (Node::Atom(_) | Node::Enclosed(_) | Node::Cast { .. } | Node::Array { .. })) => node.print(),
+        Some(
+            node @ (Node::Atom(_) | Node::Enclosed(_) | Node::Cast { .. } | Node::Array { .. }),
+        ) => node.print(),
         Some(node) => enclosed(&node),
         None => part.text.clone(),
     }
@@ -149,7 +165,9 @@ fn is_one_call(text: &str) -> bool {
     let Some(open) = text.find('(') else {
         return false;
     };
-    let named = text[..open].chars().all(|letter| letter.is_alphanumeric() || matches!(letter, '_' | '.' | '"'));
+    let named = text[..open]
+        .chars()
+        .all(|letter| letter.is_alphanumeric() || matches!(letter, '_' | '.' | '"'));
     let mut depth = 0_i32;
     let mut quoted = false;
     for (at, letter) in text.char_indices().skip_while(|(at, _)| *at < open) {

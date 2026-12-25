@@ -280,6 +280,7 @@ impl Parser<'_> {
         };
         let filter = self.filter()?;
         Ok(Some(Statement::Delete(Delete {
+            row_security: None,
             table,
             filter,
             returning: None,

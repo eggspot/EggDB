@@ -1,8 +1,8 @@
 use crate::ast::{BinaryOperator, Expr, ExprKind, Literal};
 use crate::collations::Collation;
 use crate::encoding::{
-    Column, ESCAPED_END, NULL_IN_KEY, TableDefinition, decode_row, decode_row_into, encode_column_key,
-    index_prefix, prefix_end, rows_prefix,
+    Column, ESCAPED_END, NULL_IN_KEY, TableDefinition, decode_row, decode_row_into,
+    encode_column_key, index_prefix, prefix_end, rows_prefix,
 };
 use crate::error::SqlResult;
 use crate::eval::{Evaluator, Scope, check_columns};
@@ -165,7 +165,8 @@ fn agreed(left: Option<Collation>, right: Option<Collation>) -> Option<Option<Co
 /// The value of `expr` when a key of `column` kept by `collation` can be searched for it.
 fn collated_constant(expr: &Expr, column: &Column, collation: Option<Collation>) -> Option<Value> {
     let value = constant(expr, column)?;
-    (collation.is_none() || (column.sql_type.is_string() && matches!(value, Value::Text(_)))).then_some(value)
+    (collation.is_none() || (column.sql_type.is_string() && matches!(value, Value::Text(_))))
+        .then_some(value)
 }
 
 fn same_family(value: &Value, sql_type: SqlType) -> bool {
@@ -215,7 +216,11 @@ pub(crate) fn enter_explaining() -> Explaining {
 fn placeholder_of(sql_type: SqlType) -> Option<Value> {
     [Value::Integer(0), Value::Text(String::new())]
         .into_iter()
-        .find_map(|value| convert(value, sql_type, Conversion::Assignment).ok().filter(|found| !found.is_null()))
+        .find_map(|value| {
+            convert(value, sql_type, Conversion::Assignment)
+                .ok()
+                .filter(|found| !found.is_null())
+        })
 }
 
 fn constant(expr: &Expr, column: &Column) -> Option<Value> {
@@ -283,6 +288,34 @@ fn like_prefix(pattern: &str) -> Option<String> {
 }
 
 fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut Vec<Predicate>) {
+    let known = out.len();
+    bounds_of_comparison(expr, table, scope, out);
+    let mut at = known;
+    while let Some(predicate) = out.get(at) {
+        let is_ordered = table
+            .columns
+            .get(predicate.column)
+            .is_some_and(|column| keys_follow_value_order(column.sql_type));
+        if is_ordered || matches!(predicate.bound, Bound::Equal(_)) {
+            at += 1;
+        } else {
+            out.remove(at);
+        }
+    }
+}
+
+/// Whether the keys of values of `sql_type` stand in the order the values compare in. A `jsonb`
+/// key is the document's text, which finds an equal document but orders none.
+fn keys_follow_value_order(sql_type: SqlType) -> bool {
+    sql_type != SqlType::Jsonb
+}
+
+fn bounds_of_comparison(
+    expr: &Expr,
+    table: &TableDefinition,
+    scope: Scope<'_>,
+    out: &mut Vec<Predicate>,
+) {
     let found = |column: usize, bound: Bound| Predicate {
         column,
         collation: None,
@@ -290,7 +323,8 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
     };
     match &expr.kind {
         ExprKind::Binary(operator, left, right) => {
-            let ((left, left_collation), (right, right_collation)) = (without_collate(left), without_collate(right));
+            let ((left, left_collation), (right, right_collation)) =
+                (without_collate(left), without_collate(right));
             let (column, value, operator) = match (column_of(left, scope), column_of(right, scope))
             {
                 (Some(column), None) => (column, right, *operator),
@@ -304,7 +338,11 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
                 return;
             };
             if let Some(bound) = comparison(operator, value) {
-                out.push(Predicate { column, collation, bound });
+                out.push(Predicate {
+                    column,
+                    collation,
+                    bound,
+                });
             }
         }
         ExprKind::Between {
@@ -323,8 +361,16 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
                 if let Some(collation) = agreed(own, named)
                     && let Some(value) = collated_constant(limit, definition, collation)
                 {
-                    let bound = if lower { Bound::Lower(value, true) } else { Bound::Upper(value, true) };
-                    out.push(Predicate { column, collation, bound });
+                    let bound = if lower {
+                        Bound::Lower(value, true)
+                    } else {
+                        Bound::Upper(value, true)
+                    };
+                    out.push(Predicate {
+                        column,
+                        collation,
+                        bound,
+                    });
                 }
             }
         }
@@ -392,10 +438,17 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
 
 /// Whether every row that meets `given` meets `wanted` too, as far as the planner can tell: the
 /// test a query must pass to read a partial index whose predicate is `wanted`.
-pub(crate) fn implies(given: &Expr, wanted: &Expr, table: &TableDefinition, scope: Scope<'_>) -> bool {
+pub(crate) fn implies(
+    given: &Expr,
+    wanted: &Expr,
+    table: &TableDefinition,
+    scope: Scope<'_>,
+) -> bool {
     let mut parts = Vec::new();
     conjuncts(wanted, &mut parts);
-    parts.into_iter().all(|part| implies_part(given, part, table, scope))
+    parts
+        .into_iter()
+        .all(|part| implies_part(given, part, table, scope))
 }
 
 fn implies_part(given: &Expr, wanted: &Expr, table: &TableDefinition, scope: Scope<'_>) -> bool {
@@ -405,19 +458,28 @@ fn implies_part(given: &Expr, wanted: &Expr, table: &TableDefinition, scope: Sco
         return true;
     }
     if let ExprKind::Or(branches) = &wanted.kind
-        && branches.iter().any(|branch| implies(given, branch, table, scope))
+        && branches
+            .iter()
+            .any(|branch| implies(given, branch, table, scope))
     {
         return true;
     }
     let every_branch = |part: &&Expr| match &part.kind {
-        ExprKind::Or(branches) => branches.iter().all(|branch| implies(branch, wanted, table, scope)),
+        ExprKind::Or(branches) => branches
+            .iter()
+            .all(|branch| implies(branch, wanted, table, scope)),
         _ => false,
     };
     if parts.iter().any(every_branch) {
         return true;
     }
-    if let ExprKind::IsNull { expr, negated: true } = &wanted.kind {
-        return column_of(expr, scope).is_some_and(|column| rejects_null(Some(given), scope, column));
+    if let ExprKind::IsNull {
+        expr,
+        negated: true,
+    } = &wanted.kind
+    {
+        return column_of(expr, scope)
+            .is_some_and(|column| rejects_null(Some(given), scope, column));
     }
     let mut demands = Vec::new();
     for part in parts {
@@ -431,9 +493,11 @@ fn implies_part(given: &Expr, wanted: &Expr, table: &TableDefinition, scope: Sco
         };
         return sides.is_some_and(|(column, value)| {
             constant(value, &table.columns[column]).is_some_and(|value| {
-                demands
-                    .iter()
-                    .any(|demand| demand.column == column && demand.collation.is_none() && excludes_value(&demand.bound, &value))
+                demands.iter().any(|demand| {
+                    demand.column == column
+                        && demand.collation.is_none()
+                        && excludes_value(&demand.bound, &value)
+                })
             })
         });
     }
@@ -448,12 +512,19 @@ fn implies_part(given: &Expr, wanted: &Expr, table: &TableDefinition, scope: Sco
         && wanted_bounds.iter().all(|wanted| {
             wanted.collation.is_none()
                 && demands.iter().any(|demand| {
-                    demand.column == wanted.column && demand.collation.is_none() && lies_within(&demand.bound, &wanted.bound)
+                    demand.column == wanted.column
+                        && demand.collation.is_none()
+                        && lies_within(&demand.bound, &wanted.bound)
                 })
         })
 }
 
-fn bounds_of_condition(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut Vec<Predicate>) {
+fn bounds_of_condition(
+    expr: &Expr,
+    table: &TableDefinition,
+    scope: Scope<'_>,
+    out: &mut Vec<Predicate>,
+) {
     match truth_of(expr, table, scope) {
         Some((column, truth)) => out.push(Predicate {
             column,
@@ -521,17 +592,21 @@ fn lies_within(given: &Bound, wanted: &Bound) -> bool {
         _ => false,
     };
     match (given, wanted) {
-        (Bound::Equal(given), Bound::Equal(wanted)) => {
-            given.iter().all(|value| wanted.iter().any(|allowed| same(value, allowed)))
+        (Bound::Equal(given), Bound::Equal(wanted)) => given
+            .iter()
+            .all(|value| wanted.iter().any(|allowed| same(value, allowed))),
+        (Bound::Equal(given), Bound::Lower(low, inclusive)) => given
+            .iter()
+            .all(|value| !value.is_null() && above(value, low, *inclusive)),
+        (Bound::Equal(given), Bound::Upper(high, inclusive)) => given
+            .iter()
+            .all(|value| !value.is_null() && below(value, high, *inclusive)),
+        (Bound::Lower(given, own), Bound::Lower(low, inclusive)) => {
+            above(given, low, *inclusive || !own)
         }
-        (Bound::Equal(given), Bound::Lower(low, inclusive)) => {
-            given.iter().all(|value| !value.is_null() && above(value, low, *inclusive))
+        (Bound::Upper(given, own), Bound::Upper(high, inclusive)) => {
+            below(given, high, *inclusive || !own)
         }
-        (Bound::Equal(given), Bound::Upper(high, inclusive)) => {
-            given.iter().all(|value| !value.is_null() && below(value, high, *inclusive))
-        }
-        (Bound::Lower(given, own), Bound::Lower(low, inclusive)) => above(given, low, *inclusive || !own),
-        (Bound::Upper(given, own), Bound::Upper(high, inclusive)) => below(given, high, *inclusive || !own),
         _ => false,
     }
 }
@@ -630,9 +705,15 @@ type KeyColumn = (usize, Option<Collation>);
 fn collated_key(value: &Value, whole: bool, collation: Collation) -> Vec<u8> {
     let text = value.character_text().unwrap_or_default();
     if whole {
-        return encoded(&Value::Bytea(crate::collations::index_key(text, collation)), SqlType::Bytea);
+        return encoded(
+            &Value::Bytea(crate::collations::index_key(text, collation)),
+            SqlType::Bytea,
+        );
     }
-    let mut key = encoded(&Value::Bytea(crate::collations::sort_key(text, collation)), SqlType::Bytea);
+    let mut key = encoded(
+        &Value::Bytea(crate::collations::sort_key(text, collation)),
+        SqlType::Bytea,
+    );
     key.truncate(key.len().saturating_sub(ESCAPED_END.len()));
     key
 }
@@ -642,7 +723,10 @@ fn collated_key(value: &Value, whole: bool, collation: Collation) -> Vec<u8> {
 fn add_collated_bound(column: &mut ColumnBounds, bound: Bound, collation: Collation) {
     match bound {
         Bound::Equal(values) if column.equal.is_none() => {
-            let mut keys: Vec<Vec<u8>> = values.iter().map(|value| collated_key(value, true, collation)).collect();
+            let mut keys: Vec<Vec<u8>> = values
+                .iter()
+                .map(|value| collated_key(value, true, collation))
+                .collect();
             keys.sort();
             keys.dedup();
             column.equal = Some((keys, false));
@@ -664,7 +748,9 @@ fn bounds_by_column(
     let mut bounds: HashMap<KeyColumn, ColumnBounds> = HashMap::new();
     for predicate in found {
         if let Some(collation) = predicate.collation {
-            let column = bounds.entry((predicate.column, Some(collation))).or_default();
+            let column = bounds
+                .entry((predicate.column, Some(collation)))
+                .or_default();
             add_collated_bound(column, predicate.bound, collation);
             continue;
         }
@@ -864,7 +950,11 @@ fn delivered_order(
     order: &OrderRequest,
 ) -> Option<(bool, bool, usize)> {
     let whole = order.columns.len();
-    let partial: Vec<usize> = if order.limited { (1..whole).rev().collect() } else { Vec::new() };
+    let partial: Vec<usize> = if order.limited {
+        (1..whole).rev().collect()
+    } else {
+        Vec::new()
+    };
     for length in std::iter::once(whole).chain(partial) {
         let leading = order.columns.get(..length).unwrap_or_default();
         let part = OrderRequest {
@@ -906,8 +996,15 @@ const IN_ANOTHER_ORDER: usize = usize::MAX;
 /// The columns a key's entries are in order of. A column kept by its collation's sort key or in
 /// a user's order is in no order a query's plain column asks for, so it stands as one no query names.
 fn key_columns(table: &TableDefinition, key: KeyChoice) -> Vec<usize> {
+    let ordered = |column: usize| {
+        let follows = table
+            .columns
+            .get(column)
+            .is_none_or(|definition| keys_follow_value_order(definition.sql_type));
+        if follows { column } else { IN_ANOTHER_ORDER }
+    };
     match key {
-        KeyChoice::Primary => table.primary_key.clone(),
+        KeyChoice::Primary => table.primary_key.iter().copied().map(ordered).collect(),
         KeyChoice::Index(position) => {
             let index = &table.indexes[position];
             let mut columns: Vec<usize> = index
@@ -916,10 +1013,14 @@ fn key_columns(table: &TableDefinition, key: KeyChoice) -> Vec<usize> {
                 .enumerate()
                 .map(|(at, &column)| {
                     let labelled = index.own_orders.get(at).is_some_and(Option::is_some);
-                    if labelled || index.collation_at(at).is_some() { IN_ANOTHER_ORDER } else { column }
+                    if labelled || index.collation_at(at).is_some() {
+                        IN_ANOTHER_ORDER
+                    } else {
+                        ordered(column)
+                    }
                 })
                 .collect();
-            columns.extend(table.primary_key.iter().copied());
+            columns.extend(table.primary_key.iter().copied().map(ordered));
             columns
         }
     }
@@ -937,8 +1038,11 @@ fn key_prefix(table: &TableDefinition, key: KeyChoice) -> Vec<u8> {
 fn inverted_access(table: &TableDefinition, scope: Scope<'_>, filter: &Expr) -> Option<Access> {
     let mut best: Option<(usize, InvertedQuery, Vec<(usize, &'static str)>)> = None;
     for (position, index) in table.indexes.iter().enumerate() {
-        if let Some((query, conditions)) = crate::inverted_index::planned(table, index, scope, filter)
-            && best.as_ref().is_none_or(|(_, _, known)| conditions.len() > known.len())
+        if let Some((query, conditions)) =
+            crate::inverted_index::planned(table, index, scope, filter)
+            && best
+                .as_ref()
+                .is_none_or(|(_, _, known)| conditions.len() > known.len())
         {
             best = Some((position, query, conditions));
         }
@@ -962,7 +1066,12 @@ pub(crate) fn plan(
     order: Option<&OrderRequest>,
 ) -> Access {
     match crate::index_projection::Projection::of(table, scope, filter) {
-        Some(projection) => plan_over(&projection.table, projection.scope(), projection.filter(), order),
+        Some(projection) => plan_over(
+            &projection.table,
+            projection.scope(),
+            projection.filter(),
+            order,
+        ),
         None => plan_over(table, scope, filter, order),
     }
 }
@@ -988,7 +1097,11 @@ fn plan_over(
     if !table.primary_key.is_empty() {
         keys.push((
             KeyChoice::Primary,
-            table.primary_key.iter().map(|&column| (column, None)).collect(),
+            table
+                .primary_key
+                .iter()
+                .map(|&column| (column, None))
+                .collect(),
             true,
         ));
     }
@@ -1004,7 +1117,11 @@ fn plan_over(
             .map(|(at, &column)| (column, index.collation_at(at)))
             .collect();
         if !columns.is_empty() {
-            keys.push((KeyChoice::Index(position), columns, index.unique && index.is_immediate() && !index.has_own_order()));
+            keys.push((
+                KeyChoice::Index(position),
+                columns,
+                index.unique && index.is_immediate() && !index.has_own_order(),
+            ));
         }
     }
     let bounds = bounds_by_column(found, table);
@@ -1020,7 +1137,14 @@ fn plan_over(
     let whole = order.map_or(0, |order| order.columns.len());
     if let Some(best) = best {
         let direction = order.and_then(|order| {
-            delivered_order(table, &best.order_columns, best.equal, best.single, best.ranged, order)
+            delivered_order(
+                table,
+                &best.order_columns,
+                best.equal,
+                best.single,
+                best.ranged,
+                order,
+            )
         });
         let used = if best.point {
             Use::Point
@@ -1055,7 +1179,9 @@ fn plan_over(
     };
     for (key, _, _) in &keys {
         let columns = key_columns(table, *key);
-        let Some((backward, apart, delivered)) = delivered_order(table, &columns, 0, true, false, order) else {
+        let Some((backward, apart, delivered)) =
+            delivered_order(table, &columns, 0, true, false, order)
+        else {
             continue;
         };
         if *key != KeyChoice::Primary

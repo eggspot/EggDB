@@ -202,7 +202,10 @@ impl Registry {
     /// The registry with an empty `search_path`, under which every user type is shown with its
     /// schema.
     pub(crate) fn always_qualified(self) -> Self {
-        Self { path: Vec::new(), ..self }
+        Self {
+            path: Vec::new(),
+            ..self
+        }
     }
 
     pub(crate) fn types(&self) -> &[UserType] {
@@ -676,13 +679,15 @@ fn parse_base(text: &str, defined: DefinedType) -> SqlResult<Value> {
         return crate::money::parse(text).map(crate::money::value);
     }
     if defined == DefinedType::BIT || defined == DefinedType::VARBIT {
-        return crate::bit_strings::parse(text, defined == DefinedType::VARBIT).map(crate::bit_strings::value);
+        return crate::bit_strings::parse(text, defined == DefinedType::VARBIT)
+            .map(crate::bit_strings::value);
     }
     if let Some(kind) = crate::geometric_types::kind_of(SqlType::Defined(defined)) {
         return crate::geometric_types::parse(text, kind).map(crate::geometric_types::value);
     }
     if crate::ranges::multiranges::builtin(defined.oid).is_some() {
-        return crate::ranges::multiranges::parse(text, defined.oid).map(crate::ranges::multiranges::value);
+        return crate::ranges::multiranges::parse(text, defined.oid)
+            .map(crate::ranges::multiranges::value);
     }
     if defined == DefinedType::CITEXT {
         Ok(crate::citext::value(text.to_owned()))
@@ -704,15 +709,18 @@ fn convert_to_base(value: Value, target: DefinedType, conversion: Conversion) ->
         other => crate::citext::text_of(other),
     };
     if crate::ranges::multiranges::builtin(target.oid).is_some() {
-        if let Some(converted) = crate::ranges::multiranges::function("multirange", std::slice::from_ref(&value))
-            && crate::types::Value::sql_type(&value).and_then(crate::ranges::multiranges::type_of_range)
+        if let Some(converted) =
+            crate::ranges::multiranges::function("multirange", std::slice::from_ref(&value))
+            && crate::types::Value::sql_type(&value)
+                .and_then(crate::ranges::multiranges::type_of_range)
                 == Some(SqlType::Defined(target))
         {
             return converted;
         }
         return match (text, conversion) {
             (Some(text), Conversion::Explicit | Conversion::Assignment) => {
-                crate::ranges::multiranges::parse(text, target.oid).map(crate::ranges::multiranges::value)
+                crate::ranges::multiranges::parse(text, target.oid)
+                    .map(crate::ranges::multiranges::value)
             }
             _ => Err(cannot_cast(&value, target)),
         };
@@ -720,7 +728,9 @@ fn convert_to_base(value: Value, target: DefinedType, conversion: Conversion) ->
     if let Some(kind) = crate::geometric_types::kind_of(SqlType::Defined(target)) {
         if let Some(found) = crate::geometric_types::geometric_of(&value) {
             return match crate::geometric_types::convert(found, kind) {
-                Some(converted) if conversion == Conversion::Explicit || found.kind == kind => converted,
+                Some(converted) if conversion == Conversion::Explicit || found.kind == kind => {
+                    converted
+                }
                 _ => Err(cannot_cast(&value, target)),
             };
         }
@@ -766,14 +776,17 @@ fn convert_to_base(value: Value, target: DefinedType, conversion: Conversion) ->
         };
     }
     if let Some(kind) = crate::contrib_types::kind_of(target) {
-        let from_same_family = crate::contrib_types::contrib_of(&value)
-            .is_some_and(|contrib| contrib.kind == kind || (contrib.kind.is_isn() && kind.is_isn()));
+        let from_same_family = crate::contrib_types::contrib_of(&value).is_some_and(|contrib| {
+            contrib.kind == kind || (contrib.kind.is_isn() && kind.is_isn())
+        });
         return match (text, conversion) {
-            _ if from_same_family => crate::contrib_types::convert(&value, kind).unwrap_or_else(|| Err(cannot_cast(&value, target))),
-            (Some(text), Conversion::Explicit | Conversion::Assignment) => crate::contrib_types::parse(text, kind),
-            (None, Conversion::Explicit) => {
-                crate::contrib_types::convert(&value, kind).unwrap_or_else(|| Err(cannot_cast(&value, target)))
+            _ if from_same_family => crate::contrib_types::convert(&value, kind)
+                .unwrap_or_else(|| Err(cannot_cast(&value, target))),
+            (Some(text), Conversion::Explicit | Conversion::Assignment) => {
+                crate::contrib_types::parse(text, kind)
             }
+            (None, Conversion::Explicit) => crate::contrib_types::convert(&value, kind)
+                .unwrap_or_else(|| Err(cannot_cast(&value, target))),
             (None, Conversion::Assignment) => Err(cannot_cast(&value, target)),
         };
     }
@@ -791,8 +804,12 @@ fn convert_to_base(value: Value, target: DefinedType, conversion: Conversion) ->
     }
     if target == DefinedType::GEOMETRY {
         return match (&value, text) {
-            (Value::Bytea(bytes), _) => crate::geometry_type::from_binary(bytes).map(crate::geometry_type::value),
-            (_, Some(text)) => crate::geometry_type::parse_text(text).map(crate::geometry_type::value),
+            (Value::Bytea(bytes), _) => {
+                crate::geometry_type::from_binary(bytes).map(crate::geometry_type::value)
+            }
+            (_, Some(text)) => {
+                crate::geometry_type::parse_text(text).map(crate::geometry_type::value)
+            }
             _ => Err(cannot_cast(&value, target)),
         };
     }
@@ -870,11 +887,13 @@ pub(crate) fn comparable(defined: DefinedType, other: SqlType) -> bool {
     let Some(other) = other.defined() else {
         return false;
     };
-    let address = |oid: u32| oid == crate::network_types::INET_OID || oid == crate::network_types::CIDR_OID;
+    let address =
+        |oid: u32| oid == crate::network_types::INET_OID || oid == crate::network_types::CIDR_OID;
     if address(defined.oid) && address(other.oid) {
         return true;
     }
-    let bits = |oid: u32| oid == crate::bit_strings::BIT_OID || oid == crate::bit_strings::VARBIT_OID;
+    let bits =
+        |oid: u32| oid == crate::bit_strings::BIT_OID || oid == crate::bit_strings::VARBIT_OID;
     if bits(defined.oid) && bits(other.oid) {
         return true;
     }
@@ -949,9 +968,11 @@ impl DomainStep {
         });
         for (name, expr) in &self.checks {
             let answer = match reader {
-                Some(reader) => crate::stored_expressions::evaluate(reader, scope, row, |evaluator| {
-                    evaluator.boolean(expr, "CHECK")
-                }),
+                Some(reader) => {
+                    crate::stored_expressions::evaluate(reader, scope, row, |evaluator| {
+                        evaluator.boolean(expr, "CHECK")
+                    })
+                }
                 None => Evaluator {
                     scope,
                     row,
@@ -995,7 +1016,9 @@ pub(crate) fn check_domain_value(oid: u32, value: &Value) -> SqlResult<()> {
     let registry = registry()?;
     for step in domain_steps(&registry, oid)?.iter().rev() {
         match step.check(None, value) {
-            Err(error) if error.state() == SqlState::UNDEFINED_FUNCTION => return leave_to_check(oid, value),
+            Err(error) if error.state() == SqlState::UNDEFINED_FUNCTION => {
+                return leave_to_check(oid, value);
+            }
             outcome => outcome?,
         }
     }
@@ -1385,10 +1408,9 @@ pub(crate) fn create_domain(
     let frame_registry = Arc::new(registry);
     let previous = current();
     install(Arc::clone(&frame_registry));
-    let added = create
-        .checks
-        .iter()
-        .try_for_each(|spec| add_domain_check(&*writer, &mut domain, &internal, spec, true).map(|_| ()));
+    let added = create.checks.iter().try_for_each(|spec| {
+        add_domain_check(&*writer, &mut domain, &internal, spec, true).map(|_| ())
+    });
     match previous {
         Some(previous) => install(previous),
         None => forget(),
@@ -1607,7 +1629,8 @@ pub(crate) fn drop_types(
                 let before = left.len();
                 let mut waiting = Vec::new();
                 for (table, column) in left {
-                    if crate::alter::family::is_inherited_column(&*writer, tables, &table, &column)? {
+                    if crate::alter::family::is_inherited_column(&*writer, tables, &table, &column)?
+                    {
                         waiting.push((table, column));
                         continue;
                     }
@@ -1883,7 +1906,11 @@ fn refuse_type_in_itself(
     sql_type: SqlType,
     position: usize,
 ) -> SqlResult<()> {
-    let mut pending: Vec<u32> = sql_type.defined().map(|defined| defined.oid).into_iter().collect();
+    let mut pending: Vec<u32> = sql_type
+        .defined()
+        .map(|defined| defined.oid)
+        .into_iter()
+        .collect();
     let mut seen = Vec::new();
     while let Some(oid) = pending.pop() {
         if oid == found.oid {
@@ -1925,9 +1952,11 @@ fn change_stored_fields(
         return Ok(());
     }
     let shown = registry.shown_name(found);
-    if let Some(holder) = registry.types().iter().find(|other| {
-        other.mentions(found.oid) && !matches!(other.body, TypeBody::Domain(_))
-    }) {
+    if let Some(holder) = registry
+        .types()
+        .iter()
+        .find(|other| other.mentions(found.oid) && !matches!(other.body, TypeBody::Domain(_)))
+    {
         return Err(SqlError::not_supported(format!(
             "cannot alter type \"{shown}\" because type \"{}\" uses it",
             registry.shown_name(holder)
@@ -2050,6 +2079,7 @@ fn renamed(
             kind: crate::renamed_objects::RenamedKind::Type,
             from: &found.name,
             to: &moved.name,
+            overload: None,
         },
     )?;
     Ok(())
@@ -2232,7 +2262,11 @@ pub(crate) fn domain_check_calling(
 }
 
 /// Drops the check `name` of the domain `internal`.
-pub(crate) fn drop_domain_check(writer: &mut dyn KeyValueWrite, internal: &str, name: &str) -> SqlResult<()> {
+pub(crate) fn drop_domain_check(
+    writer: &mut dyn KeyValueWrite,
+    internal: &str,
+    name: &str,
+) -> SqlResult<()> {
     let registry = Registry::load(&*writer)?;
     let Some(found) = registry.named(internal) else {
         return Ok(());

@@ -54,7 +54,11 @@ pub(crate) fn returned_columns_of_view(
         return Ok(None);
     };
     let mut has_triggers = false;
-    for event in [TriggerEvent::Insert, TriggerEvent::Update, TriggerEvent::Delete] {
+    for event in [
+        TriggerEvent::Insert,
+        TriggerEvent::Update,
+        TriggerEvent::Delete,
+    ] {
         has_triggers |= super::has_instead_of(reader, &view.name, event)?;
     }
     if !has_triggers {
@@ -90,7 +94,8 @@ impl<'t> TriggeredRows<'t> {
         let mut returning = returning.clone();
         let sources = layout.sources(table, label);
         let scope = Scope::Many(&sources);
-        let subqueries = execute::returning_subqueries(writer, tables, &mut returning, scope, rows_read)?;
+        let subqueries =
+            execute::returning_subqueries(writer, tables, &mut returning, scope, rows_read)?;
         Ok(Self {
             table,
             label,
@@ -117,7 +122,12 @@ impl<'t> TriggeredRows<'t> {
         }
     }
 
-    fn answer(self, writer: &dyn KeyValueRead, command: &str, rows_read: RowsRead) -> SqlResult<QueryResult> {
+    fn answer(
+        self,
+        writer: &dyn KeyValueRead,
+        command: &str,
+        rows_read: RowsRead,
+    ) -> SqlResult<QueryResult> {
         let tag = format!("{command} {}", self.count);
         let sources = self.layout.sources(self.table, self.label);
         let image = BeforeStatement::of(writer);
@@ -176,7 +186,13 @@ pub(crate) fn every_shown_row(
     tables: &mut TableCache,
     target: &TableReference,
 ) -> SqlResult<Vec<Vec<Value>>> {
-    shown_rows(reader, tables, target, vec![wildcard(target.name.position)], None)
+    shown_rows(
+        reader,
+        tables,
+        target,
+        vec![wildcard(target.name.position)],
+        None,
+    )
 }
 
 fn select_over(rows: TableReference, items: Vec<SelectItem>, filter: Option<Expr>) -> Select {
@@ -292,11 +308,50 @@ pub(crate) fn insert_instead_of_view(
     };
     let table = view_table(&view);
     let label = label_of(&view, &insert.table);
-    let mut changed = TriggeredRows::new(&*writer, tables, &table, label, &insert.returning, rows_read)?;
-    for values in given {
+    let mut changed = TriggeredRows::new(
+        &*writer,
+        tables,
+        &table,
+        label,
+        &insert.returning,
+        rows_read,
+    )?;
+    let defaulted: Vec<(usize, Expr)> = view
+        .column_defaults
+        .iter()
+        .map(|(column, text)| Ok((*column, crate::updatable_views::view_default(text)?)))
+        .collect::<SqlResult<_>>()?;
+    let written_defaults = |row: usize| -> Vec<usize> {
+        let InsertSource::Values(rows) = &insert.source else {
+            return Vec::new();
+        };
+        rows.get(row)
+            .into_iter()
+            .flatten()
+            .zip(&targets)
+            .filter(|(value, _)| matches!(value, InsertValue::Default))
+            .map(|(_, &target)| target)
+            .collect()
+    };
+    for (at, values) in given.into_iter().enumerate() {
         let mut row = vec![Value::Null; view.columns.len()];
+        let asks_default = written_defaults(at);
         for (value, &target) in values.into_iter().zip(&targets) {
             if let Some(slot) = row.get_mut(target) {
+                *slot = value;
+            }
+        }
+        for (column, default) in &defaulted {
+            if targets.contains(column) && !asks_default.contains(column) {
+                continue;
+            }
+            let select = constant_select(vec![default.clone()]);
+            let image = BeforeStatement::of(&*writer);
+            let result = execute::select(image.reader(rows_read), tables, &select, false)?;
+            if let (Some(slot), Some(value)) = (
+                row.get_mut(*column),
+                result.rows.into_iter().flatten().next(),
+            ) {
                 *slot = value;
             }
         }
@@ -341,18 +396,34 @@ pub(crate) fn update_instead_of_view(
     );
     let rows = {
         let image = BeforeStatement::of(&*writer);
-        shown_rows(image.reader(rows_read), tables, &update.table, items, update.filter.clone())?
+        shown_rows(
+            image.reader(rows_read),
+            tables,
+            &update.table,
+            items,
+            update.filter.clone(),
+        )?
     };
     let width = view.columns.len();
     let table = view_table(&view);
     let label = label_of(&view, &update.table);
-    let mut changed = TriggeredRows::new(&*writer, tables, &table, label, &update.returning, rows_read)?;
+    let mut changed = TriggeredRows::new(
+        &*writer,
+        tables,
+        &table,
+        label,
+        &update.returning,
+        rows_read,
+    )?;
     for row in rows {
         let old: Vec<Value> = row.iter().take(width).cloned().collect();
         let mut new = old.clone();
         let mut assigned_row = AssignedRow::default();
-        for ((computed, &target), (_, written)) in
-            row.into_iter().skip(width).zip(&targets).zip(&update.assignments)
+        for ((computed, &target), (_, written)) in row
+            .into_iter()
+            .skip(width)
+            .zip(&targets)
+            .zip(&update.assignments)
         {
             let value = match assigned_field(written) {
                 Some(field) => assigned_row.value(&field, |_| Ok(computed))?,
@@ -387,11 +458,24 @@ pub(crate) fn delete_instead_of_view(
     let rows = {
         let image = BeforeStatement::of(&*writer);
         let every_column = vec![wildcard(position)];
-        shown_rows(image.reader(rows_read), tables, &delete.table, every_column, delete.filter.clone())?
+        shown_rows(
+            image.reader(rows_read),
+            tables,
+            &delete.table,
+            every_column,
+            delete.filter.clone(),
+        )?
     };
     let table = view_table(&view);
     let label = label_of(&view, &delete.table);
-    let mut changed = TriggeredRows::new(&*writer, tables, &table, label, &delete.returning, rows_read)?;
+    let mut changed = TriggeredRows::new(
+        &*writer,
+        tables,
+        &table,
+        label,
+        &delete.returning,
+        rows_read,
+    )?;
     for row in rows {
         let outcome = firing.instead_row(writer, tables, Some(row.as_slice()), None)?;
         changed.note(outcome, Some(row.as_slice()), None);

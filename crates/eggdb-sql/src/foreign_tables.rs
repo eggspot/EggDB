@@ -61,11 +61,18 @@ pub(crate) struct ForeignColumn {
     pub(crate) name: String,
     pub(crate) type_text: String,
     pub(crate) options: Options,
+    /// What `INSERT` puts in the column when it gives no value, as SQL text.
+    pub(crate) default: Option<String>,
 }
 
 impl ForeignColumn {
     pub(crate) fn plain(name: &str, type_text: &str) -> Self {
-        Self { name: name.to_owned(), type_text: type_text.to_owned(), options: Vec::new() }
+        Self {
+            name: name.to_owned(),
+            type_text: type_text.to_owned(),
+            options: Vec::new(),
+            default: None,
+        }
     }
 
     /// The column's name on the server.
@@ -83,10 +90,23 @@ impl ForeignColumn {
 pub(crate) enum AlterForeignTableAction {
     Options(Vec<OptionChange>),
     AddColumn(ForeignColumn),
-    DropColumn { name: String, if_exists: bool, cascade: bool },
-    ColumnType { name: String, type_text: String },
-    ColumnOptions { name: String, changes: Vec<OptionChange> },
-    RenameColumn { from: String, to: String },
+    DropColumn {
+        name: String,
+        if_exists: bool,
+        cascade: bool,
+    },
+    ColumnType {
+        name: String,
+        type_text: String,
+    },
+    ColumnOptions {
+        name: String,
+        changes: Vec<OptionChange>,
+    },
+    RenameColumn {
+        from: String,
+        to: String,
+    },
     RenameTo(String),
     SetSchema(String),
     Owner(String),
@@ -104,9 +124,19 @@ pub(crate) enum AlterServerAction {
 /// A foreign data statement.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ForeignDataCommand {
-    CreateWrapper { name: Name, options: Options },
-    AlterWrapper { name: Name, changes: Vec<OptionChange> },
-    DropWrapper { names: Vec<Name>, if_exists: bool, cascade: bool },
+    CreateWrapper {
+        name: Name,
+        options: Options,
+    },
+    AlterWrapper {
+        name: Name,
+        changes: Vec<OptionChange>,
+    },
+    DropWrapper {
+        names: Vec<Name>,
+        if_exists: bool,
+        cascade: bool,
+    },
     CreateServer {
         name: Name,
         wrapper: String,
@@ -192,15 +222,25 @@ pub(crate) fn column_object(table: &str, column: &str) -> String {
 }
 
 pub(crate) fn option<'o>(options: &'o [(String, String)], name: &str) -> Option<&'o str> {
-    options.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    options
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
 }
 
 pub(crate) fn is_true(value: &str) -> bool {
-    matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "t" | "on" | "yes" | "y" | "1")
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "true" | "t" | "on" | "yes" | "y" | "1"
+    )
 }
 
 fn is_boolean(value: &str) -> bool {
-    is_true(value) || matches!(value.trim().to_ascii_lowercase().as_str(), "false" | "f" | "off" | "no" | "n" | "0")
+    is_true(value)
+        || matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "false" | "f" | "off" | "no" | "n" | "0"
+        )
 }
 
 pub(crate) fn options_text(options: &[(String, String)]) -> String {
@@ -234,9 +274,17 @@ pub(crate) fn options_from(text: &str) -> Options {
 }
 
 /// `options` once `changes` are made, as `ALTER ... OPTIONS` makes them.
-pub(crate) fn changed_options(options: &[(String, String)], changes: &[OptionChange]) -> SqlResult<Options> {
+pub(crate) fn changed_options(
+    options: &[(String, String)],
+    changes: &[OptionChange],
+) -> SqlResult<Options> {
     let mut changed = options.to_vec();
-    let missing = |name: &str| SqlError::new(SqlState::UNDEFINED_OBJECT, format!("option \"{name}\" not found"));
+    let missing = |name: &str| {
+        SqlError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("option \"{name}\" not found"),
+        )
+    };
     for change in changes {
         match change {
             OptionChange::Add(name, value) => {
@@ -249,11 +297,17 @@ pub(crate) fn changed_options(options: &[(String, String)], changes: &[OptionCha
                 changed.push((name.clone(), value.clone()));
             }
             OptionChange::Set(name, value) => {
-                let entry = changed.iter_mut().find(|(key, _)| key == name).ok_or_else(|| missing(name))?;
+                let entry = changed
+                    .iter_mut()
+                    .find(|(key, _)| key == name)
+                    .ok_or_else(|| missing(name))?;
                 entry.1.clone_from(value);
             }
             OptionChange::Drop(name) => {
-                let at = changed.iter().position(|(key, _)| key == name).ok_or_else(|| missing(name))?;
+                let at = changed
+                    .iter()
+                    .position(|(key, _)| key == name)
+                    .ok_or_else(|| missing(name))?;
                 changed.remove(at);
             }
         }
@@ -320,7 +374,10 @@ const TABLE_OPTIONS: [(&str, OptionValue); 3] = [
     ("table_name", OptionValue::Text),
     ("query", OptionValue::Text),
 ];
-const COLUMN_OPTIONS: [(&str, OptionValue); 2] = [("column_name", OptionValue::Text), ("key", OptionValue::Boolean)];
+const COLUMN_OPTIONS: [(&str, OptionValue); 2] = [
+    ("column_name", OptionValue::Text),
+    ("key", OptionValue::Boolean),
+];
 const MAPPING_OPTIONS: [(&str, OptionValue); 5] = [
     ("user", OptionValue::Text),
     ("password_required", OptionValue::Boolean),
@@ -331,7 +388,12 @@ const MAPPING_OPTIONS: [(&str, OptionValue); 5] = [
 
 fn known_options(place: OptionPlace) -> Vec<(&'static str, OptionValue)> {
     match place {
-        OptionPlace::Server => [CONNECTION_OPTIONS.as_slice(), &PLANNING_OPTIONS, &SHARED_OPTIONS].concat(),
+        OptionPlace::Server => [
+            CONNECTION_OPTIONS.as_slice(),
+            &PLANNING_OPTIONS,
+            &SHARED_OPTIONS,
+        ]
+        .concat(),
         OptionPlace::Mapping => MAPPING_OPTIONS.to_vec(),
         OptionPlace::Table => [TABLE_OPTIONS.as_slice(), &SHARED_OPTIONS].concat(),
         OptionPlace::Column => COLUMN_OPTIONS.to_vec(),
@@ -340,7 +402,11 @@ fn known_options(place: OptionPlace) -> Vec<(&'static str, OptionValue)> {
 
 /// Checks the options a statement leaves a foreign object with: none holds a password, and
 /// those of a PostgreSQL-compatible server are ones postgres_fdw knows, with values it takes.
-pub(crate) fn check_options(wrapper: &str, place: OptionPlace, options: &[(String, String)]) -> SqlResult<()> {
+pub(crate) fn check_options(
+    wrapper: &str,
+    place: OptionPlace,
+    options: &[(String, String)],
+) -> SqlResult<()> {
     if option(options, "password").is_some() {
         return Err(SqlError::new(
             SqlState::INVALID_PARAMETER_VALUE,
@@ -358,19 +424,24 @@ pub(crate) fn check_options(wrapper: &str, place: OptionPlace, options: &[(Strin
                 SqlState::from_text("HV00D").unwrap_or(SqlState::FDW_ERROR),
                 format!("invalid option \"{name}\""),
             )
-            .with_hint(format!("Valid options in this context are: {}", names.join(", "))));
+            .with_hint(format!(
+                "Valid options in this context are: {}",
+                names.join(", ")
+            )));
         };
         let trouble = match expected {
             OptionValue::Text => None,
             OptionValue::Boolean => (!is_boolean(value)).then_some("requires a Boolean value"),
-            OptionValue::Count => {
-                (!value.trim().parse::<i32>().is_ok_and(|count| count > 0)).then_some("must be an integer value greater than zero")
-            }
+            OptionValue::Count => (!value.trim().parse::<i32>().is_ok_and(|count| count > 0))
+                .then_some("must be an integer value greater than zero"),
             OptionValue::Cost => (!value.trim().parse::<f64>().is_ok_and(|cost| cost >= 0.0))
                 .then_some("must be a floating point value greater than or equal to zero"),
         };
         if let Some(trouble) = trouble {
-            return Err(SqlError::new(SqlState::SYNTAX_ERROR, format!("\"{name}\" {trouble}")));
+            return Err(SqlError::new(
+                SqlState::SYNTAX_ERROR,
+                format!("\"{name}\" {trouble}"),
+            ));
         }
     }
     Ok(())
@@ -398,10 +469,14 @@ pub(crate) fn server_source(wrapper: &str, options: &[(String, String)]) -> SqlR
     let host = option(options, "host").unwrap_or("localhost");
     Ok(match wrapper {
         "postgres_fdw" | "dblink_fdw" | "eggdb" | "eggdb_fdw" => {
-            let user = option(options, "user").map(|user| format!("{}@", percent_encoded(user))).unwrap_or_default();
+            let user = option(options, "user")
+                .map(|user| format!("{}@", percent_encoded(user)))
+                .unwrap_or_default();
             let parameters: Vec<String> = ["sslmode", "sslrootcert"]
                 .into_iter()
-                .filter_map(|name| option(options, name).map(|value| format!("{name}={}", percent_encoded(value))))
+                .filter_map(|name| {
+                    option(options, name).map(|value| format!("{name}={}", percent_encoded(value)))
+                })
                 .collect();
             format!(
                 "postgresql://{user}{}:{}/{}{}{}",
@@ -423,13 +498,17 @@ pub(crate) fn server_source(wrapper: &str, options: &[(String, String)]) -> SqlR
             needs(options, "user", wrapper)?,
             option(options, "servername").unwrap_or(host),
             option(options, "port").unwrap_or("1433"),
-            option(options, "database").or_else(|| option(options, "dbname")).unwrap_or_default()
+            option(options, "database")
+                .or_else(|| option(options, "dbname"))
+                .unwrap_or_default()
         ),
         "file_fdw" => "file:".to_owned(),
         other => {
             return Err(SqlError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
-                format!("the foreign data wrapper {other} is not supported: give the server a source option, or use postgres_fdw, mysql_fdw, tds_fdw or file_fdw"),
+                format!(
+                    "the foreign data wrapper {other} is not supported: give the server a source option, or use postgres_fdw, mysql_fdw, tds_fdw or file_fdw"
+                ),
             ));
         }
     })
@@ -463,7 +542,9 @@ pub(crate) fn with_default_user(source: &str, user: &str) -> String {
 
 /// The role a statement runs as.
 pub(crate) fn current_user() -> String {
-    crate::pg_catalog::statement_settings().get("session_authorization").unwrap_or_default()
+    crate::pg_catalog::statement_settings()
+        .get("session_authorization")
+        .unwrap_or_default()
 }
 
 fn registry_rows(reader: &dyn KeyValueRead, table: &str) -> SqlResult<Vec<Vec<String>>> {
@@ -473,15 +554,29 @@ fn registry_rows(reader: &dyn KeyValueRead, table: &str) -> SqlResult<Vec<Vec<St
     };
     Ok(crate::execute::every_row(reader, &definition)?
         .into_iter()
-        .map(|(_, row)| row.iter().map(|value| value.to_text().unwrap_or_default()).collect())
+        .map(|(_, row)| {
+            row.iter()
+                .map(|value| value.to_text().unwrap_or_default())
+                .collect()
+        })
         .collect())
 }
 
-pub(crate) fn stored_options(reader: &dyn KeyValueRead, kind: &str, object: &str) -> SqlResult<Option<Options>> {
-    Ok(registry_rows(reader, "foreign_options")?.into_iter().find_map(|row| match row.as_slice() {
-        [stored_kind, stored_object, options] if stored_kind == kind && stored_object == object => Some(options_from(options)),
-        _ => None,
-    }))
+pub(crate) fn stored_options(
+    reader: &dyn KeyValueRead,
+    kind: &str,
+    object: &str,
+) -> SqlResult<Option<Options>> {
+    Ok(registry_rows(reader, "foreign_options")?
+        .into_iter()
+        .find_map(|row| match row.as_slice() {
+            [stored_kind, stored_object, options]
+                if stored_kind == kind && stored_object == object =>
+            {
+                Some(options_from(options))
+            }
+            _ => None,
+        }))
 }
 
 /// A server `CREATE SERVER` made.
@@ -496,9 +591,14 @@ pub(crate) struct ForeignServer {
 impl ForeignServer {
     /// The user of the server that the role `role` reads it as: its own mapping's, `PUBLIC`'s,
     /// the server's own, or one of the same name.
-    pub(crate) fn user_for(&self, reader: &dyn KeyValueRead, role: &str) -> SqlResult<Option<String>> {
+    pub(crate) fn user_for(
+        &self,
+        reader: &dyn KeyValueRead,
+        role: &str,
+    ) -> SqlResult<Option<String>> {
         for role in [role, PUBLIC] {
-            if let Some(options) = stored_options(reader, kind::MAPPING, &mapping_object(&self.name, role))?
+            if let Some(options) =
+                stored_options(reader, kind::MAPPING, &mapping_object(&self.name, role))?
                 && let Some(user) = option(&options, "user")
             {
                 return Ok(Some(user.to_owned()));
@@ -520,11 +620,16 @@ impl ForeignServer {
     }
 }
 
-pub(crate) fn server_named(reader: &dyn KeyValueRead, name: &str) -> SqlResult<Option<ForeignServer>> {
-    let found = registry_rows(reader, "foreign_servers")?.into_iter().find_map(|row| match row.as_slice() {
-        [stored, wrapper, source] if stored == name => Some((wrapper.clone(), source.clone())),
-        _ => None,
-    });
+pub(crate) fn server_named(
+    reader: &dyn KeyValueRead,
+    name: &str,
+) -> SqlResult<Option<ForeignServer>> {
+    let found = registry_rows(reader, "foreign_servers")?
+        .into_iter()
+        .find_map(|row| match row.as_slice() {
+            [stored, wrapper, source] if stored == name => Some((wrapper.clone(), source.clone())),
+            _ => None,
+        });
     let Some((wrapper, source)) = found else {
         return Ok(None);
     };
@@ -545,18 +650,29 @@ pub(crate) struct ForeignTable {
 }
 
 /// The foreign table whose view is called `name` inside the database.
-pub(crate) fn table_named(reader: &dyn KeyValueRead, name: &str) -> SqlResult<Option<ForeignTable>> {
-    let server = registry_rows(reader, "foreign_tables")?.into_iter().find_map(|row| match row.as_slice() {
-        [stored, server] if stored == name => Some(server.clone()),
-        _ => None,
-    });
+pub(crate) fn table_named(
+    reader: &dyn KeyValueRead,
+    name: &str,
+) -> SqlResult<Option<ForeignTable>> {
+    let server = registry_rows(reader, "foreign_tables")?
+        .into_iter()
+        .find_map(|row| match row.as_slice() {
+            [stored, server] if stored == name => Some(server.clone()),
+            _ => None,
+        });
     let Some(server) = server else {
         return Ok(None);
     };
     let mut columns = Vec::new();
     for (column, type_text) in stored_options(reader, kind::COLUMNS, name)?.unwrap_or_default() {
-        let options = stored_options(reader, kind::COLUMN, &column_object(name, &column))?.unwrap_or_default();
-        columns.push(ForeignColumn { name: column, type_text, options });
+        let options = stored_options(reader, kind::COLUMN, &column_object(name, &column))?
+            .unwrap_or_default();
+        columns.push(ForeignColumn {
+            name: column,
+            type_text,
+            options,
+            default: None,
+        });
     }
     Ok(Some(ForeignTable {
         server,
@@ -576,7 +692,8 @@ pub(crate) fn resolve_servers(reader: &dyn KeyValueRead, select: &mut Select) ->
     let Some(from) = &mut select.from else {
         return Ok(());
     };
-    let references = std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
+    let references =
+        std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
     for reference in references {
         let Some(GeneratedTable::Function(function)) = reference.generated.as_deref_mut() else {
             continue;
@@ -584,13 +701,22 @@ pub(crate) fn resolve_servers(reader: &dyn KeyValueRead, select: &mut Select) ->
         if function.name != FOREIGN_READ {
             continue;
         }
-        let Some(Expr { kind: ExprKind::Literal(Literal::String(source)), .. }) = function.arguments.first_mut() else {
+        let Some(Expr {
+            kind: ExprKind::Literal(Literal::String(source)),
+            ..
+        }) = function.arguments.first_mut()
+        else {
             continue;
         };
         let Some(identity) = source.strip_prefix(SERVER_SOURCE) else {
             continue;
         };
-        let undefined = || SqlError::new(SqlState::UNDEFINED_OBJECT, format!("server \"{identity}\" does not exist"));
+        let undefined = || {
+            SqlError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("server \"{identity}\" does not exist"),
+            )
+        };
         let name = stored_options(reader, kind::IDENTITY, identity)?
             .and_then(|options| option(&options, "server").map(str::to_owned))
             .ok_or_else(undefined)?;
@@ -612,7 +738,11 @@ pub(crate) fn source_quoted(source: &str, part: &str) -> String {
 
 /// The source and query a foreign table reads: its `query` option, its `table_name` (with
 /// `schema_name`) on the server, or for a `file:` server its `filename`.
-pub(crate) fn table_source(server_source: &str, table: &str, options: &[(String, String)]) -> SqlResult<(String, String)> {
+pub(crate) fn table_source(
+    server_source: &str,
+    table: &str,
+    options: &[(String, String)],
+) -> SqlResult<(String, String)> {
     if server_source == "file:" {
         if option(options, "program").is_some() {
             return Err(SqlError::new(
@@ -622,7 +752,10 @@ pub(crate) fn table_source(server_source: &str, table: &str, options: &[(String,
             .with_hint("Give the option filename."));
         }
         let file = option(options, "filename").ok_or_else(|| {
-            SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "a file_fdw foreign table needs the option filename")
+            SqlError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "a file_fdw foreign table needs the option filename",
+            )
         })?;
         return Ok((format!("file:{file}"), "*".to_owned()));
     }
@@ -631,7 +764,11 @@ pub(crate) fn table_source(server_source: &str, table: &str, options: &[(String,
     }
     let remote = option(options, "table_name").unwrap_or(table);
     let query = match option(options, "schema_name") {
-        Some(schema) => format!("SELECT * FROM {}.{}", source_quoted(server_source, schema), source_quoted(server_source, remote)),
+        Some(schema) => format!(
+            "SELECT * FROM {}.{}",
+            source_quoted(server_source, schema),
+            source_quoted(server_source, remote)
+        ),
         None => format!("SELECT * FROM {}", source_quoted(server_source, remote)),
     };
     Ok((server_source.to_owned(), query))
@@ -642,7 +779,11 @@ pub(crate) fn table_source(server_source: &str, table: &str, options: &[(String,
 pub(crate) fn columns_query(source: &str, schema: &str) -> String {
     format!(
         "SELECT table_name AS table_name, column_name AS column_name, data_type AS data_type FROM information_schema.columns WHERE table_schema = {} ORDER BY table_name, ordinal_position",
-        if source.starts_with("sqlserver://") { format!("N{}", literal(schema)) } else { literal(schema) }
+        if source.starts_with("sqlserver://") {
+            format!("N{}", literal(schema))
+        } else {
+            literal(schema)
+        }
     )
 }
 
@@ -659,11 +800,16 @@ pub(crate) fn local_type(remote: &str) -> &'static str {
         "boolean" | "bool" | "bit" => "boolean",
         "date" => "date",
         "time" | "time without time zone" => "time",
-        "timestamp" | "timestamp without time zone" | "datetime" | "datetime2" | "smalldatetime" => "timestamp",
+        "timestamp"
+        | "timestamp without time zone"
+        | "datetime"
+        | "datetime2"
+        | "smalldatetime" => "timestamp",
         "timestamp with time zone" | "datetimeoffset" => "timestamptz",
         "uuid" | "uniqueidentifier" => "uuid",
         "json" | "jsonb" => "jsonb",
-        "bytea" | "blob" | "longblob" | "mediumblob" | "tinyblob" | "binary" | "varbinary" | "image" => "bytea",
+        "bytea" | "blob" | "longblob" | "mediumblob" | "tinyblob" | "binary" | "varbinary"
+        | "image" => "bytea",
         "interval" => "interval",
         _ => "text",
     }
@@ -673,12 +819,18 @@ pub(crate) fn local_type(remote: &str) -> &'static str {
 /// written; `*` for a file that names its own columns.
 pub(crate) fn file_query(columns: &[ForeignColumn], options: &[(String, String)]) -> String {
     let filename = option(options, "filename").unwrap_or_default();
-    let written: Vec<(String, String)> = options.iter().filter(|(name, _)| name != "filename").cloned().collect();
+    let written: Vec<(String, String)> = options
+        .iter()
+        .filter(|(name, _)| name != "filename")
+        .cloned()
+        .collect();
     if written.is_empty() && (filename.ends_with(".parquet") || filename.ends_with(".csv")) {
         return "*".to_owned();
     }
-    let typed: Vec<(String, String)> =
-        columns.iter().map(|column| (column.remote_name().to_owned(), column.type_text.clone())).collect();
+    let typed: Vec<(String, String)> = columns
+        .iter()
+        .map(|column| (column.remote_name().to_owned(), column.type_text.clone()))
+        .collect();
     let marked = |name: &str| {
         let names: Vec<String> = columns
             .iter()
@@ -691,21 +843,37 @@ pub(crate) fn file_query(columns: &[ForeignColumn], options: &[(String, String)]
     for name in ["force_not_null", "force_null"] {
         let names = marked(name);
         if !names.is_empty() {
-            let quoted: Vec<String> = names.iter().map(|name| crate::schema::quoted(name)).collect();
+            let quoted: Vec<String> = names
+                .iter()
+                .map(|name| crate::schema::quoted(name))
+                .collect();
             written.push((name.to_owned(), quoted.join(", ")));
         }
     }
-    format!("{{\"columns\":{},\"options\":{}}}", options_text(&typed), options_text(&written))
+    format!(
+        "{{\"columns\":{},\"options\":{}}}",
+        options_text(&typed),
+        options_text(&written)
+    )
 }
 
 /// The view a foreign table becomes: each declared column read from the source's JSON rows
 /// and cast to its declared type.
-pub(crate) fn view_sql(table: &str, columns: &[ForeignColumn], source: &str, query: &str) -> String {
+pub(crate) fn view_sql(
+    table: &str,
+    columns: &[ForeignColumn],
+    source: &str,
+    query: &str,
+) -> String {
     let projected: Vec<String> = columns
         .iter()
         .map(|column| {
             let type_text = &column.type_text;
-            let operator = if type_text.trim().to_ascii_lowercase().starts_with("json") { "->" } else { "->>" };
+            let operator = if type_text.trim().to_ascii_lowercase().starts_with("json") {
+                "->"
+            } else {
+                "->>"
+            };
             format!(
                 "({ROW_ALIAS}.o {operator} {})::{type_text} AS {}",
                 literal(column.remote_name()),
@@ -727,7 +895,10 @@ mod tests {
     use super::*;
 
     fn options(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-        pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
     }
 
     #[test]
@@ -737,12 +908,23 @@ mod tests {
         let mut run = |sql: &str| session.execute(sql, &mut |_| {});
         run("CREATE SERVER shop FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'pg.internal', dbname 'shop', user 'reader')").unwrap();
         run("CREATE FOREIGN TABLE orders (id integer NOT NULL, total numeric(10, 2), doc jsonb) SERVER shop OPTIONS (schema_name 'sales', table_name 'orders')").unwrap();
-        assert_eq!(run("CREATE SERVER shop FOREIGN DATA WRAPPER postgres_fdw OPTIONS (user 'x')").unwrap_err().state(), SqlState::DUPLICATE_OBJECT);
+        assert_eq!(
+            run("CREATE SERVER shop FOREIGN DATA WRAPPER postgres_fdw OPTIONS (user 'x')")
+                .unwrap_err()
+                .state(),
+            SqlState::DUPLICATE_OBJECT
+        );
         let read = run("SELECT id FROM orders").unwrap_err();
         assert_eq!(read.state().code(), "HV000");
-        assert_eq!(run("DROP SERVER shop").unwrap_err().state(), SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+        assert_eq!(
+            run("DROP SERVER shop").unwrap_err().state(),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST
+        );
         run("DROP SERVER shop CASCADE").unwrap();
-        assert_eq!(run("SELECT id FROM orders").unwrap_err().state(), SqlState::UNDEFINED_TABLE);
+        assert_eq!(
+            run("SELECT id FROM orders").unwrap_err().state(),
+            SqlState::UNDEFINED_TABLE
+        );
         run("DROP FOREIGN TABLE IF EXISTS orders").unwrap();
         run("CREATE FOREIGN DATA WRAPPER anything HANDLER h").unwrap();
     }
@@ -759,24 +941,65 @@ mod tests {
     #[test]
     fn servers_name_sources_and_tables_name_queries() {
         assert_eq!(
-            server_source("postgres_fdw", &options(&[("host", "pg.internal"), ("dbname", "shop"), ("user", "reader")])).unwrap(),
+            server_source(
+                "postgres_fdw",
+                &options(&[
+                    ("host", "pg.internal"),
+                    ("dbname", "shop"),
+                    ("user", "reader")
+                ])
+            )
+            .unwrap(),
             "postgresql://reader@pg.internal:5432/shop"
         );
         assert_eq!(
-            server_source("mysql_fdw", &options(&[("host", "my.internal"), ("port", "3307"), ("user", "reader")])).unwrap(),
+            server_source(
+                "mysql_fdw",
+                &options(&[
+                    ("host", "my.internal"),
+                    ("port", "3307"),
+                    ("user", "reader")
+                ])
+            )
+            .unwrap(),
             "mysql://reader@my.internal:3307/"
         );
-        assert!(server_source("postgres_fdw", &options(&[("user", "reader"), ("password", "x")])).is_err());
+        assert!(
+            server_source(
+                "postgres_fdw",
+                &options(&[("user", "reader"), ("password", "x")])
+            )
+            .is_err()
+        );
         assert!(server_source("oracle_fdw", &options(&[("user", "reader")])).is_err());
         assert_eq!(
-            table_source("mysql://reader@my.internal:3307/shop", "orders", &options(&[("table_name", "Orders")])).unwrap().1,
+            table_source(
+                "mysql://reader@my.internal:3307/shop",
+                "orders",
+                &options(&[("table_name", "Orders")])
+            )
+            .unwrap()
+            .1,
             "SELECT * FROM `Orders`"
         );
         assert_eq!(
-            table_source("file:", "events", &options(&[("filename", "/data/events.csv")])).unwrap(),
+            table_source(
+                "file:",
+                "events",
+                &options(&[("filename", "/data/events.csv")])
+            )
+            .unwrap(),
             ("file:/data/events.csv".to_owned(), "*".to_owned())
         );
-        let view = view_sql("orders", &[ForeignColumn::plain("id", "integer"), ForeignColumn::plain("doc", "jsonb")], "postgresql://r@h:5432/d", "SELECT 1");
+        let view = view_sql(
+            "orders",
+            &[
+                ForeignColumn::plain("id", "integer"),
+                ForeignColumn::plain("doc", "jsonb"),
+            ],
+            "postgresql://r@h:5432/d",
+            "SELECT 1",
+        );
         assert_eq!(
             view,
             "VIEW \"public\".\"orders\" AS SELECT (eggdb_foreign_row.o ->> 'id')::integer AS id, (eggdb_foreign_row.o -> 'doc')::jsonb AS doc FROM eggdb_foreign('postgresql://r@h:5432/d', 'SELECT 1') AS eggdb_foreign_row(o)"

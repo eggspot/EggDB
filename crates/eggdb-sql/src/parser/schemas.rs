@@ -560,6 +560,22 @@ impl<'t> Parser<'t> {
             let resetting = self.is_word("reset");
             self.at += 1;
             AlterViewAction::ChangeOptions(self.view_options(resetting)?)
+        } else if self.postgresql() && self.take_word("alter") {
+            self.take_word("column");
+            let column = self.name()?;
+            let position = column.position;
+            match self.alter_column_action(column)? {
+                crate::ast::AlterAction::SetDefault { column, default } => {
+                    AlterViewAction::SetDefault { column, default }
+                }
+                _ => {
+                    return Err(crate::error::SqlError::new(
+                        crate::error::SqlState::WRONG_OBJECT_TYPE,
+                        "ALTER VIEW changes a column's default only",
+                    )
+                    .at(position));
+                }
+            }
         } else if self.is_word("set") && self.is_word_at(1, "schema") {
             self.at += 2;
             AlterViewAction::SetSchema(self.schema_name()?)
@@ -725,10 +741,12 @@ impl<'t> Parser<'t> {
             return Err(crate::extensions::unknown(&name.text).at(name.position));
         }
         self.skip_statement();
-        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::CreateExtension {
-            name,
-            if_not_exists,
-        }))
+        Ok(Statement::PgObject(
+            crate::pg_objects::ObjectCommand::CreateExtension {
+                name,
+                if_not_exists,
+            },
+        ))
     }
 
     /// `DROP EXTENSION [IF EXISTS] name, ... [CASCADE | RESTRICT]`.
@@ -740,7 +758,9 @@ impl<'t> Parser<'t> {
             names.push(self.name()?);
         }
         let _ = self.take_word("cascade") || self.take_word("restrict");
-        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::DropExtension { names, if_exists }))
+        Ok(Statement::PgObject(
+            crate::pg_objects::ObjectCommand::DropExtension { names, if_exists },
+        ))
     }
 
     /// `ALTER EXTENSION name UPDATE [TO version]`; its functions belong to the engine, so its
@@ -751,7 +771,13 @@ impl<'t> Parser<'t> {
         if !self.take_word("update") {
             return Err(self.not_supported("ALTER EXTENSION other than UPDATE"));
         }
-        let version = if self.take_word("to") { Some(self.label()?) } else { None };
-        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::AlterExtension { name, version }))
+        let version = if self.take_word("to") {
+            Some(self.label()?)
+        } else {
+            None
+        };
+        Ok(Statement::PgObject(
+            crate::pg_objects::ObjectCommand::AlterExtension { name, version },
+        ))
     }
 }

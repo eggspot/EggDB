@@ -1,19 +1,21 @@
 mod binary;
 mod dialect_encodings;
 mod encodings;
+pub(crate) mod format;
 mod multi_byte;
 mod single_byte;
-pub(crate) mod format;
 
-pub use encodings::ClientEncoding;
 pub use dialect_encodings::MySqlCharacterSet;
+pub use encodings::ClientEncoding;
 pub(crate) use encodings::{CopyEncoding, EncodingName};
 #[cfg(test)]
 pub(crate) use format::FieldKind;
 pub(crate) use format::{Fields, Input, Layout, MAX_RECORD_BYTES, RecordReader, RowWriter};
 
 use crate::ast::{CopySource, CopyStatement, Expr, Name};
-use crate::encoding::{Column, TableDefinition, ViewDefinition, decode_row_into, prefix_end, rows_prefix};
+use crate::encoding::{
+    Column, TableDefinition, ViewDefinition, decode_row_into, prefix_end, rows_prefix,
+};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{Evaluator, Scope, Source, check_columns, reject_aggregates};
 use crate::execute::{
@@ -166,6 +168,7 @@ pub(crate) struct CopyOptions {
     pub(crate) on_error: CopyOnError,
     pub(crate) reject_limit: Option<u64>,
     pub(crate) log_verbosity: CopyLogVerbosity,
+    pub(crate) freeze: bool,
 }
 
 pub(crate) struct CopyIo<'c, 'd> {
@@ -260,7 +263,9 @@ fn view_taking_rows(
         .relation(reader, &name.text)
         .map_err(|error| error.at_if_unplaced(name.position))?;
     Ok(match relation {
-        Some(Relation::View(view)) if crate::triggers::has_instead_of(reader, &view.name, TriggerEvent::Insert)? => {
+        Some(Relation::View(view))
+            if crate::triggers::has_instead_of(reader, &view.name, TriggerEvent::Insert)? =>
+        {
             Some(view)
         }
         _ => None,
@@ -378,7 +383,10 @@ fn transcoding(options: &CopyOptions) -> Option<CopyEncoding> {
 }
 
 /// `channel` with its data in UTF-8, whatever encoding `options` name.
-pub(crate) fn transcoded_channel<'c>(channel: &'c mut dyn CopyChannel, options: &CopyOptions) -> Box<dyn CopyChannel + 'c> {
+pub(crate) fn transcoded_channel<'c>(
+    channel: &'c mut dyn CopyChannel,
+    options: &CopyOptions,
+) -> Box<dyn CopyChannel + 'c> {
     match transcoding(options) {
         Some(encoding) => Box::new(Transcoded::new(channel, encoding)),
         None => Box::new(Untouched(channel)),
@@ -891,7 +899,8 @@ fn load_through_view(
     condition: Option<&Expr>,
 ) -> SqlResult<u64> {
     let table = loader.table;
-    let Some(mut firing) = Firing::for_view(&mut *writer, tables, view, TriggerEvent::Insert, &[])? else {
+    let Some(mut firing) = Firing::for_view(&mut *writer, tables, view, TriggerEvent::Insert, &[])?
+    else {
         return Err(cannot_copy_to_view(&view.name));
     };
     let mut row = Vec::with_capacity(table.columns.len());
@@ -1129,7 +1138,8 @@ impl RoutedRows {
             keeps_changes_on_conflict: false,
             overriding: Some(crate::ast::Overriding::SystemValue),
         };
-        crate::execute::insert(writer, tables, &insert).map(|result| crate::statement_statistics::rows_of(&result))
+        crate::execute::insert(writer, tables, &insert)
+            .map(|result| crate::statement_statistics::rows_of(&result))
     }
 }
 

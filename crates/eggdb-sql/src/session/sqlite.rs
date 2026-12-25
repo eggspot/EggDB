@@ -214,7 +214,10 @@ pub(super) fn listed_views(reader: &dyn KeyValueRead) -> SqlResult<Vec<ListedVie
     Ok(listed)
 }
 
-pub(super) fn kept_create_text(reader: &dyn KeyValueRead, table: &TableSchema) -> SqlResult<String> {
+pub(super) fn kept_create_text(
+    reader: &dyn KeyValueRead,
+    table: &TableSchema,
+) -> SqlResult<String> {
     let generated = create_text(table);
     if table.schema != crate::schemas::DEFAULT_SCHEMA {
         return Ok(generated);
@@ -460,11 +463,16 @@ impl<'s> Session<'s> {
                                 .iter()
                                 .position(|known| &known.name == column)
                                 .map_or(-1, |position| position as i64);
-                            let is_expression = matches!(index.expressions.get(seqno), Some(Some(_)));
+                            let is_expression =
+                                matches!(index.expressions.get(seqno), Some(Some(_)));
                             rows.push(vec![
                                 Value::BigInt(seqno as i64),
                                 Value::BigInt(if is_expression { -2 } else { cid }),
-                                if is_expression { Value::Null } else { Value::Text(column.clone()) },
+                                if is_expression {
+                                    Value::Null
+                                } else {
+                                    Value::Text(column.clone())
+                                },
                             ]);
                         }
                     }
@@ -683,6 +691,7 @@ impl<'s> Session<'s> {
                 }
             }
             let insert = Insert {
+                row_security: None,
                 table: TableReference::named(
                     Name {
                         text: name,

@@ -4,49 +4,49 @@ mod coordinated;
 mod cursors;
 pub(crate) mod database_switch;
 mod event_triggers;
-mod system_versioning;
 mod foreign_tables;
 mod rowversion;
+mod system_versioning;
 pub(crate) use rowversion::{FIRST_ROWVERSION, ROWVERSION_SEQUENCE};
-mod mysql_set_order;
+mod backup;
+pub(crate) mod distributed;
+mod dynamic_policies;
+pub(crate) mod freshness;
+mod full_text_tables;
+mod incremental;
+mod invisible;
+mod logical_slots;
+mod masking;
+mod materialized_views;
 mod mysql;
 pub(crate) mod mysql_events;
 mod mysql_load;
+mod mysql_set_order;
 mod nonatomic;
 mod oracle;
 pub(crate) mod oracle_contexts;
 mod oracle_over_tds;
+mod oracle_system_triggers;
 mod prepared;
+mod property_graphs;
 mod read_only;
 mod restore;
 mod savepoints;
+pub(crate) mod server_actions;
+pub(crate) mod shard_move;
 mod sqlite;
 mod sqlite_copy;
 pub(crate) mod sqlserver;
 pub(crate) mod sqlserver_agent;
-mod sqlserver_security;
 mod sqlserver_ddl_triggers;
 mod sqlserver_partitions;
-mod oracle_system_triggers;
-mod backup;
-mod vacuum;
-mod incremental;
-mod materialized_views;
-mod dynamic_policies;
-mod full_text_tables;
-mod masking;
-mod invisible;
-mod logical_slots;
-pub(crate) mod server_actions;
-pub(crate) mod freshness;
-pub(crate) mod distributed;
-pub(crate) mod shard_move;
+mod sqlserver_security;
 pub(crate) mod switchover;
-pub(crate) mod workload;
-mod property_graphs;
 mod transaction_settings;
 mod triggers;
 mod tsql;
+mod vacuum;
+pub(crate) mod workload;
 
 pub use oracle_over_tds::{PlsqlParameter, PlsqlProcedure};
 pub use sqlserver::{BatchStep, NamedParameter, ParameterDeclaration, StoredProcedure};
@@ -636,6 +636,8 @@ pub struct Session<'s> {
     temporary: crate::temporary::TemporaryObjects,
     portals: crate::portals::Portals,
     deferred: crate::deferred_checks::DeferredState,
+    /// The tables the open block created or truncated, whose rows `COPY FREEZE` may store.
+    emptied_in_block: Vec<String>,
     pending_user_types: Option<Arc<crate::user_types::Registry>>,
     plan_cache: crate::plan_cache::PlanCache,
     trigger_transaction: bool,
@@ -731,6 +733,7 @@ impl<'s> Session<'s> {
             sql_prepared: prepared::SqlPreparedStatements::default(),
             _open: crate::activity::OpenSession::new(),
             deferred: crate::deferred_checks::DeferredState::default(),
+            emptied_in_block: Vec::new(),
             pending_user_types: None,
             plan_cache: crate::plan_cache::PlanCache::default(),
             trigger_transaction: false,
@@ -793,11 +796,19 @@ impl<'s> Session<'s> {
     fn set_role(&mut self, wanted: Option<&str>) -> SqlResult<()> {
         let (login, login_superuser) = match &self.settings.role_before_set_role {
             Some((_, superuser)) => (
-                self.settings.login_role.clone().unwrap_or_else(|| self.settings.get("session_authorization").unwrap_or_default()),
+                self.settings.login_role.clone().unwrap_or_else(|| {
+                    self.settings
+                        .get("session_authorization")
+                        .unwrap_or_default()
+                }),
                 *superuser,
             ),
             None => (
-                self.settings.login_role.clone().unwrap_or_else(|| self.settings.get("session_authorization").unwrap_or_default()),
+                self.settings.login_role.clone().unwrap_or_else(|| {
+                    self.settings
+                        .get("session_authorization")
+                        .unwrap_or_default()
+                }),
                 self.settings.checked_role.is_none() && self.settings.is_superuser(),
             ),
         };
@@ -811,7 +822,8 @@ impl<'s> Session<'s> {
             settings.choose_role(None);
             return Ok(());
         };
-        let chosen = self.read(|reader, _| crate::roles::choose_role(reader, &login, login_superuser, wanted))?;
+        let chosen = self
+            .read(|reader, _| crate::roles::choose_role(reader, &login, login_superuser, wanted))?;
         let settings = Arc::make_mut(&mut self.settings);
         if settings.role_before_set_role.is_none() {
             settings.role_before_set_role = Some((settings.checked_role.clone(), login_superuser));
@@ -831,7 +843,8 @@ impl<'s> Session<'s> {
 
     fn scan_stats_plan(&mut self, statement: &Statement) -> Option<crate::explain::Planned> {
         if !(self.scan_stats && self.sqlite())
-            || crate::explain::PlannedStatement::of(statement) != Some(crate::explain::PlannedStatement::Select)
+            || crate::explain::PlannedStatement::of(statement)
+                != Some(crate::explain::PlannedStatement::Select)
         {
             return None;
         }
@@ -845,7 +858,14 @@ impl<'s> Session<'s> {
         let dialect = self.dialect;
         self.read(|reader, tables| {
             binding.statement(reader, tables, &mut planned)?;
-            crate::explain::plan(reader, tables, &binding, &planned, crate::ast::ExplainStyle::QueryPlan, dialect)
+            crate::explain::plan(
+                reader,
+                tables,
+                &binding,
+                &planned,
+                crate::ast::ExplainStyle::QueryPlan,
+                dialect,
+            )
         })
         .ok()
     }
@@ -1230,7 +1250,8 @@ impl<'s> Session<'s> {
             ));
         };
         let limits = self.read(|reader, _| crate::roles::role_limits(reader, &role.name))?;
-        let login_settings = self.read(|reader, _| crate::roles::login_settings(reader, &role.name, database))?;
+        let login_settings =
+            self.read(|reader, _| crate::roles::login_settings(reader, &role.name, database))?;
         let open_connection = crate::admission::connect(
             database,
             &role.name,
@@ -1246,7 +1267,8 @@ impl<'s> Session<'s> {
         settings.login_role = Some(role.name);
         settings.role_limits = limits;
         settings.wasm_ceiling = crate::wasm_routines::WasmCeiling::of_settings(&login_settings);
-        settings.script_ceiling = crate::script_routines::ScriptCeiling::of_settings(&login_settings);
+        settings.script_ceiling =
+            crate::script_routines::ScriptCeiling::of_settings(&login_settings);
         for (name, value) in login_settings {
             if is_dialect_setting(&name) {
                 continue;
@@ -1398,6 +1420,7 @@ impl<'s> Session<'s> {
         let commit = commit && fired.is_ok();
         let pending = std::mem::take(&mut self.deferred.pending);
         self.deferred.clear();
+        self.emptied_in_block.clear();
         let ended = match std::mem::replace(&mut self.block, Block::None) {
             Block::Writing(writer) if commit => self.commit_writes(writer, &pending),
             Block::Writing(writer) => {
@@ -1756,10 +1779,12 @@ impl<'s> Session<'s> {
                 binding.delete(reader, tables, delete)?;
                 crate::joined_dml::delete_columns(reader, tables, delete)
             }),
-            Statement::Merge(merge) if self.dialect == Dialect::PostgreSql => self.read(|reader, tables| {
-                binding.merge(reader, tables, merge)?;
-                crate::merge::returned_columns(reader, tables, merge)
-            }),
+            Statement::Merge(merge) if self.dialect == Dialect::PostgreSql => {
+                self.read(|reader, tables| {
+                    binding.merge(reader, tables, merge)?;
+                    crate::merge::returned_columns(reader, tables, merge)
+                })
+            }
             Statement::With(with) => self.read(|reader, tables| {
                 crate::with_statement::describe(reader, tables, with, binding)
             }),
@@ -1897,7 +1922,10 @@ impl<'s> Session<'s> {
     ) -> SqlResult<()> {
         let streamed_table = self.streamable_table(text);
         let described = match &streamed_table {
-            Some(_) => self.describe(text, &[]).ok().and_then(|description| description.columns),
+            Some(_) => self
+                .describe(text, &[])
+                .ok()
+                .and_then(|description| description.columns),
             None => None,
         };
         let mut results = Vec::new();
@@ -2211,7 +2239,9 @@ impl<'s> Session<'s> {
             return Ok(());
         }
         let masked_create = self.masked_columns_declared(text)?;
-        let text = masked_create.as_ref().map_or(text, |create| create.text.as_str());
+        let text = masked_create
+            .as_ref()
+            .map_or(text, |create| create.text.as_str());
         let result_masks = self.result_masks(text)?;
         let mut masking_results = |mut result: QueryResult| {
             if let Some(masks) = &result_masks {
@@ -2239,7 +2269,9 @@ impl<'s> Session<'s> {
         self.prepare_invisible_columns(text);
         let _dynamic_predicates = self.prepare_dynamic_policies()?;
         let reader = self.file_reader;
-        let outcome = crate::new_files::with_reader(reader, || self.run_text_with_reader(text, parameters, on_result, client));
+        let outcome = crate::new_files::with_reader(reader, || {
+            self.run_text_with_reader(text, parameters, on_result, client)
+        });
         if outcome.is_ok()
             && let Some((table, columns)) = invisible
         {
@@ -2372,7 +2404,8 @@ impl<'s> Session<'s> {
             let settings = Arc::clone(&self.settings);
             let context = Arc::clone(&self.batch_context);
             let _cancel = crate::cancel::enter(&self.cancel);
-            let _deadline = crate::cancel::enter_deadline(self.statement_timeout(), self.statement_deadline());
+            let _deadline =
+                crate::cancel::enter_deadline(self.statement_timeout(), self.statement_deadline());
             let _advisory = crate::advisory_locks::enter(
                 &self.advisory_locks,
                 !matches!(self.block, Block::None) || self.implicit_transaction,
@@ -2418,11 +2451,12 @@ impl<'s> Session<'s> {
                     self.batch_resume = Some(resume);
                 }
                 crate::mysql_errors::clear_evaluation_warnings();
-            crate::table_sample::reset();
+                crate::table_sample::reset();
                 crate::mysql_errors::set_strict_write(self.mysql());
                 self.enter_sequences(false);
                 crate::deferred_checks::enter(&self.deferred.modes);
-                let started = crate::statement_statistics::wanted().then(eggdb_platform_core::time::Instant::now);
+                let started = crate::statement_statistics::wanted()
+                    .then(eggdb_platform_core::time::Instant::now);
                 let result = self.insert_literal_rows(&mut rows);
                 let routine_changes = crate::routine_settings::take_for_session(result.is_ok());
                 let routine_applied = self.apply_routine_setting_changes(routine_changes);
@@ -2546,7 +2580,9 @@ impl<'s> Session<'s> {
             );
             self.enter_sequences(flags.uses_sequences);
             if matches!(self.block, Block::None) {
-                self.settings.transaction.takes_snapshot(self.store.erased_store_id());
+                self.settings
+                    .transaction
+                    .takes_snapshot(self.store.erased_store_id());
             }
             crate::usage_counters::enter(
                 self.store.erased_store_id(),
@@ -2575,9 +2611,12 @@ impl<'s> Session<'s> {
             .then(|| {
                 let end = tokens.get(resume.0).map_or(text.len(), |token| token.start);
                 text.get(self.statement_start..end)
-                    .map_or_else(String::new, |shown| shown.trim().trim_end_matches(';').trim_end().to_owned())
+                    .map_or_else(String::new, |shown| {
+                        shown.trim().trim_end_matches(';').trim_end().to_owned()
+                    })
             });
-            let started = crate::statement_statistics::wanted().then(eggdb_platform_core::time::Instant::now);
+            let started =
+                crate::statement_statistics::wanted().then(eggdb_platform_core::time::Instant::now);
             let audited = crate::audit_events::wanted()
                 .then(|| {
                     crate::audit_events::statement_kind(&statement).or_else(|| {
@@ -2590,15 +2629,19 @@ impl<'s> Session<'s> {
             let audited_text = audited.map(|_| {
                 let end = tokens.get(resume.0).map_or(text.len(), |token| token.start);
                 text.get(self.statement_start..end)
-                    .map_or_else(String::new, |shown| shown.trim().trim_end_matches(';').trim_end().to_owned())
+                    .map_or_else(String::new, |shown| {
+                        shown.trim().trim_end_matches(';').trim_end().to_owned()
+                    })
             });
             let scan_plan = self.scan_stats_plan(&statement);
             let result = match &scan_plan {
                 Some(plan) => {
-                    let (result, selects, _) =
-                        crate::step_times::record_with_subplans(|| with_raised_notices(self.run(&mut statement, &mut io)));
+                    let (result, selects, _) = crate::step_times::record_with_subplans(|| {
+                        with_raised_notices(self.run(&mut statement, &mut io))
+                    });
                     if result.is_ok() {
-                        self.extra_results.push(crate::explain::render_scan_stats(&plan.query, &selects));
+                        self.extra_results
+                            .push(crate::explain::render_scan_stats(&plan.query, &selects));
                     }
                     result
                 }
@@ -2607,7 +2650,10 @@ impl<'s> Session<'s> {
             let routine_changes = crate::routine_settings::take_for_session(result.is_ok());
             self.record_statement(statement_tokens, text, started, &result);
             if let (Some(kind), Some(shown)) = (audited, &audited_text) {
-                let user = self.settings.get("session_authorization").unwrap_or_default();
+                let user = self
+                    .settings
+                    .get("session_authorization")
+                    .unwrap_or_default();
                 crate::audit_events::record(&crate::audit_events::AuditEvent {
                     kind,
                     user: &user,
@@ -2702,7 +2748,9 @@ impl<'s> Session<'s> {
             }
             let pending = self.deferred.take_for(shown.as_deref());
             if !pending.is_empty() {
-                let checked = if pending.iter().any(crate::deferred_checks::PendingCheck::is_trigger)
+                let checked = if pending
+                    .iter()
+                    .any(crate::deferred_checks::PendingCheck::is_trigger)
                 {
                     self.settle_deferred(
                         pending.clone(),
@@ -2761,7 +2809,10 @@ impl<'s> Session<'s> {
 
     fn alter_session(&mut self, settings: &[(String, String)]) -> SqlResult<QueryResult> {
         if let Some((_, container)) = settings.iter().find(|(name, _)| name == "container") {
-            let wanted = container.trim_matches('\'').trim_matches('"').to_ascii_lowercase();
+            let wanted = container
+                .trim_matches('\'')
+                .trim_matches('"')
+                .to_ascii_lowercase();
             let current = self.settings.database.to_ascii_lowercase();
             if wanted != current && wanted != "cdb$root" {
                 return Err(SqlError::new(
@@ -2936,7 +2987,9 @@ impl<'s> Session<'s> {
                 result.warnings.push(note);
             }
         }
-        result.warnings.extend(mysql_errors::take_evaluation_warnings());
+        result
+            .warnings
+            .extend(mysql_errors::take_evaluation_warnings());
         if let Some(id) = result.last_insert_id {
             Arc::make_mut(&mut self.settings).mysql.last_insert_id = id;
         }
@@ -2983,11 +3036,24 @@ impl<'s> Session<'s> {
     fn run_rule(&mut self, command: &crate::pg_objects::ObjectCommand) -> SqlResult<QueryResult> {
         use crate::pg_objects::ObjectCommand;
         let (table, rule, if_exists) = match command {
-            ObjectCommand::CreateRule { table, name, .. } => (table.text.clone(), name.text.clone(), false),
-            ObjectCommand::DropRule { table, name, if_exists } => (table.text.clone(), name.text.clone(), *if_exists),
-            _ => return Err(SqlError::new(SqlState::INTERNAL_ERROR, "not a rule command")),
+            ObjectCommand::CreateRule { table, name, .. } => {
+                (table.text.clone(), name.text.clone(), false)
+            }
+            ObjectCommand::DropRule {
+                table,
+                name,
+                if_exists,
+            } => (table.text.clone(), name.text.clone(), *if_exists),
+            _ => {
+                return Err(SqlError::new(
+                    SqlState::INTERNAL_ERROR,
+                    "not a rule command",
+                ));
+            }
         };
-        if let ObjectCommand::CreateRule { or_replace: false, .. } = command
+        if let ObjectCommand::CreateRule {
+            or_replace: false, ..
+        } = command
             && self.read(|reader, _| crate::pg_objects::rule_exists(reader, &table, &rule))?
         {
             return Err(SqlError::new(
@@ -3012,7 +3078,9 @@ impl<'s> Session<'s> {
         )?;
         let script = crate::pg_objects::rule_script(command, on_view)?;
         self.execute(&script, &mut |_| {})?;
-        self.write(command.tag(), |writer, _| crate::pg_objects::run(writer, command))
+        self.write(command.tag(), |writer, _| {
+            crate::pg_objects::run(writer, command)
+        })
     }
 
     /// Reads what the store or the session holds for the server views the statement names,
@@ -3028,30 +3096,49 @@ impl<'s> Session<'s> {
                 continue;
             };
             let word = word.as_ref();
-            let starts_with =
-                |start: &str| word.get(..start.len()).is_some_and(|found| found.eq_ignore_ascii_case(start));
+            let starts_with = |start: &str| {
+                word.get(..start.len())
+                    .is_some_and(|found| found.eq_ignore_ascii_case(start))
+            };
             if !starts_with("pg_") {
                 continue;
             }
             wants_pages |= word.eq_ignore_ascii_case("pg_largeobject");
-            wants_cache |= ["pg_buffercache", "pg_stat", "pg_shmem", "pg_get_shmem"].into_iter().any(starts_with);
+            wants_cache |= ["pg_buffercache", "pg_stat", "pg_shmem", "pg_get_shmem"]
+                .into_iter()
+                .any(starts_with);
             lists_statements |= crate::session_views::lists_prepared(word);
             lists_transactions |= starts_with("pg_prepared_xact");
             lists_channels |= word.eq_ignore_ascii_case("pg_listening_channels");
         }
-        crate::session_views::publish_channels(if lists_channels { self.listening_channels() } else { Vec::new() });
+        crate::session_views::publish_channels(if lists_channels {
+            self.listening_channels()
+        } else {
+            Vec::new()
+        });
         crate::large_objects::want_pages(wants_pages);
-        crate::diagnostics::note_cache(wants_cache.then(|| self.store.erased_cache_summary()).flatten());
-        crate::session_views::publish(if lists_statements { self.prepared_listing() } else { Vec::new() });
+        crate::diagnostics::note_cache(
+            wants_cache
+                .then(|| self.store.erased_cache_summary())
+                .flatten(),
+        );
+        crate::session_views::publish(if lists_statements {
+            self.prepared_listing()
+        } else {
+            Vec::new()
+        });
         crate::diagnostics::note_prepared(if lists_transactions {
-            self.store.erased_prepared_transactions().unwrap_or_default()
+            self.store
+                .erased_prepared_transactions()
+                .unwrap_or_default()
         } else {
             Vec::new()
         });
     }
 
     fn install_extension(&mut self, name: &str, if_not_exists: bool) -> SqlResult<QueryResult> {
-        let Some(crate::extensions::ScriptExtension { schema, script, .. }) = crate::extensions::script_named(name)
+        let Some(crate::extensions::ScriptExtension { schema, script, .. }) =
+            crate::extensions::script_named(name)
         else {
             return Err(crate::extensions::unknown(name));
         };
@@ -3101,7 +3188,9 @@ impl<'s> Session<'s> {
             Statement::CreateTableAs(create) => &create.name.text,
             _ => return,
         };
-        if crate::temporary::is_sqlserver_global_temporary(name) && !self.global_temporary_tables.contains(name) {
+        if crate::temporary::is_sqlserver_global_temporary(name)
+            && !self.global_temporary_tables.contains(name)
+        {
             self.global_temporary_tables.push(name.clone());
         }
     }
@@ -3156,42 +3245,50 @@ impl<'s> Session<'s> {
                 CopySource::Query(Box::new(crate::pg_catalog::copy_query(relation, columns)?));
         }
         let refuses_writes = self.transaction_is_read_only();
+        let emptied = copy.options.freeze.then(|| self.emptied_in_block.clone());
         match copy.direction {
-            CopyDirection::FromClient => self.write_firing_triggers("COPY FROM", |writer, tables| {
-                if let CopySource::Table { name, columns } = &mut copy.source {
-                    if let Some(relation) =
-                        crate::pg_catalog::catalog_reference(writer, &name.text)?
-                    {
-                        return Err(crate::pg_catalog::read_only(relation.name()).at(name.position));
+            CopyDirection::FromClient => {
+                self.write_firing_triggers("COPY FROM", |writer, tables| {
+                    if let CopySource::Table { name, columns } = &mut copy.source {
+                        if let Some(relation) =
+                            crate::pg_catalog::catalog_reference(writer, &name.text)?
+                        {
+                            return Err(
+                                crate::pg_catalog::read_only(relation.name()).at(name.position)
+                            );
+                        }
+                        binding.names(writer, tables, std::slice::from_mut(name))?;
+                        read_only::refuse_permanent_name(refuses_writes, "COPY FROM", name)?;
+                        if let Some(emptied) = &emptied {
+                            check_frozen_copy(writer, &name.text, emptied)?;
+                        }
+                        check_copied_columns(
+                            writer,
+                            binding.settings,
+                            &name.text,
+                            columns,
+                            crate::roles::Privilege::Insert,
+                        )?;
+                        if crate::row_security::visible_rows(
+                            writer,
+                            binding.settings,
+                            &name.text,
+                            crate::row_security::PolicyCommand::Insert,
+                        )?
+                        .is_some()
+                        {
+                            return Err(SqlError::not_supported(
+                                "COPY FROM not supported with row-level security",
+                            )
+                            .with_hint("Use INSERT statements instead."));
+                        }
                     }
-                    binding.names(writer, tables, std::slice::from_mut(name))?;
-                    read_only::refuse_permanent_name(refuses_writes, "COPY FROM", name)?;
-                    check_copied_columns(
-                        writer,
-                        binding.settings,
-                        &name.text,
-                        columns,
-                        crate::roles::Privilege::Insert,
-                    )?;
-                    if crate::row_security::visible_rows(
-                        writer,
-                        binding.settings,
-                        &name.text,
-                        crate::row_security::PolicyCommand::Insert,
-                    )?
-                    .is_some()
-                    {
-                        return Err(SqlError::not_supported(
-                            "COPY FROM not supported with row-level security",
-                        )
-                        .with_hint("Use INSERT statements instead."));
+                    if let Some(condition) = &mut copy.condition {
+                        binding.condition(writer, tables, condition)?;
                     }
-                }
-                if let Some(condition) = &mut copy.condition {
-                    binding.condition(writer, tables, condition)?;
-                }
-                crate::copy::copy_from_client(writer, tables, copy, io)
-            }),
+                    crate::copy::copy_from_client(writer, tables, copy, io)
+                })
+            }
             CopyDirection::ToClient => {
                 let channel = &mut *io.channel;
                 if matches!(copy.source, CopySource::Table { .. }) {
@@ -3254,9 +3351,13 @@ impl<'s> Session<'s> {
                 let execute = execute.clone();
                 Some(self.executed_statement(&execute)?)
             }
-            Statement::Cursor(crate::ast::CursorCommand::Declare { query, .. }) => Some((**query).clone()),
+            Statement::Cursor(crate::ast::CursorCommand::Declare { query, .. }) => {
+                Some((**query).clone())
+            }
             Statement::CreateTableAs(create) => {
-                if let Statement::Prepared(crate::ast::PreparedCommand::Execute(execute)) = &create.query {
+                if let Statement::Prepared(crate::ast::PreparedCommand::Execute(execute)) =
+                    &create.query
+                {
                     let execute = execute.clone();
                     create.query = self.prepared_query(&execute)?;
                 }
@@ -3295,7 +3396,8 @@ impl<'s> Session<'s> {
         let costs = explain.costs && dialect == Dialect::PostgreSql;
         let plan = self.read(|reader, tables| {
             binding.statement(reader, tables, &mut planned)?;
-            let mut plan = crate::explain::plan(reader, tables, &binding, &planned, style, dialect)?;
+            let mut plan =
+                crate::explain::plan(reader, tables, &binding, &planned, style, dialect)?;
             if costs {
                 plan.add_costs(reader)?;
             }
@@ -3340,9 +3442,12 @@ impl<'s> Session<'s> {
             crate::ast::ExplainStyle::Tree => crate::explain::render_analyzed_tree(&plan, analyzed),
             style @ (crate::ast::ExplainStyle::PostgresJson
             | crate::ast::ExplainStyle::PostgresYaml
-            | crate::ast::ExplainStyle::PostgresXml) => {
-                crate::explain::render_analyzed_formatted(&plan.query, analyzed, style, plan.cost_rows())
-            }
+            | crate::ast::ExplainStyle::PostgresXml) => crate::explain::render_analyzed_formatted(
+                &plan.query,
+                analyzed,
+                style,
+                plan.cost_rows(),
+            ),
             _ => crate::explain::render_analyzed(&plan.query, analyzed, plan.cost_rows()),
         })
     }
@@ -3385,8 +3490,12 @@ impl<'s> Session<'s> {
                 .map(|millis| std::time::Duration::from_millis(millis.unsigned_abs()))
         };
         if !self.in_block() {
-            return after(self.settings.replaced_value("idle_session_timeout").and_then(milliseconds_setting))
-                .map(IdleLimit::session);
+            return after(
+                self.settings
+                    .replaced_value("idle_session_timeout")
+                    .and_then(milliseconds_setting),
+            )
+            .map(IdleLimit::session);
         }
         let idle = after(
             self.settings
@@ -3403,7 +3512,9 @@ impl<'s> Session<'s> {
             state: SqlState::TRANSACTION_TIMEOUT,
             message: "terminating connection due to transaction timeout",
         });
-        idle.into_iter().chain(whole).min_by_key(|limit| limit.after)
+        idle.into_iter()
+            .chain(whole)
+            .min_by_key(|limit| limit.after)
     }
 
     /// Whether auto_explain logs the plans of slow statements.
@@ -3447,7 +3558,11 @@ impl<'s> Session<'s> {
 
     /// The plan of the one statement in `text`, without running it or touching an open
     /// transaction; `None` when it has none.
-    fn plan_text(&mut self, text: &str, style: crate::ast::ExplainStyle) -> SqlResult<Option<String>> {
+    fn plan_text(
+        &mut self,
+        text: &str,
+        style: crate::ast::ExplainStyle,
+    ) -> SqlResult<Option<String>> {
         if self.dialect != Dialect::PostgreSql || matches!(self.block, Block::Failed) {
             return Ok(None);
         }
@@ -3487,7 +3602,14 @@ impl<'s> Session<'s> {
         let _describing = crate::materialized_views::describing();
         let planned = self.read(|reader, tables| {
             binding.statement(reader, tables, &mut statement)?;
-            let mut planned = crate::explain::plan(reader, tables, &binding, &statement, style, Dialect::PostgreSql)?;
+            let mut planned = crate::explain::plan(
+                reader,
+                tables,
+                &binding,
+                &statement,
+                style,
+                Dialect::PostgreSql,
+            )?;
             planned.add_costs(reader)?;
             Ok(planned)
         })?;
@@ -3514,11 +3636,21 @@ impl<'s> Session<'s> {
                     .to_ascii_lowercase();
                 let defines = matches!(
                     word.as_str(),
-                    "create" | "alter" | "drop" | "grant" | "revoke" | "comment" | "reindex" | "refresh"
+                    "create"
+                        | "alter"
+                        | "drop"
+                        | "grant"
+                        | "revoke"
+                        | "comment"
+                        | "reindex"
+                        | "refresh"
                 );
                 defines
                     || (level == "mod"
-                        && matches!(word.as_str(), "insert" | "update" | "delete" | "merge" | "truncate" | "copy"))
+                        && matches!(
+                            word.as_str(),
+                            "insert" | "update" | "delete" | "merge" | "truncate" | "copy"
+                        ))
             })
     }
 
@@ -3853,7 +3985,8 @@ impl<'s> Session<'s> {
             Statement::Role(crate::roles::RoleStatement::SetRole { role, reset }) => {
                 let role = role.clone();
                 let tag = if *reset { "RESET" } else { "SET" };
-                self.set_role(role.as_deref()).map(|()| QueryResult::command(tag))
+                self.set_role(role.as_deref())
+                    .map(|()| QueryResult::command(tag))
             }
             Statement::Role(role) => {
                 let mut role = role.clone();
@@ -3886,13 +4019,18 @@ impl<'s> Session<'s> {
             Statement::Truncate(truncate) => {
                 let dialect = self.dialect;
                 let waiting = self.deferred.tables_with_pending_triggers();
-                self.write_firing_triggers("TRUNCATE TABLE", |writer, tables| {
+                let truncated = self.write_firing_triggers("TRUNCATE TABLE", |writer, tables| {
                     for table in &mut truncate.tables {
                         binding.target(writer, tables, table)?;
                         refuse_pending_triggers("TRUNCATE", &table.name.text, &waiting)?;
                     }
                     crate::truncate::truncate(writer, tables, truncate, dialect)
-                })
+                });
+                if truncated.is_ok() && self.in_block() {
+                    self.emptied_in_block
+                        .extend(truncate.tables.iter().map(|table| table.name.text.clone()));
+                }
+                truncated
             }
             Statement::Select(select) if self.statement_uses_sequences => {
                 self.write("nextval()", |writer, tables| {
@@ -4015,10 +4153,21 @@ impl<'s> Session<'s> {
                 let outside_block = matches!(self.block, Block::None);
                 let waiting = self.deferred.tables_with_pending_triggers();
                 let altered = self.write("ALTER TABLE", |writer, tables| {
-                    if let Some(mut renamed_view) = view_renamed_by(writer, tables, alter, dialect)? {
-                        binding.names(writer, tables, std::slice::from_mut(&mut renamed_view.name))?;
-                        return crate::views::alter_view(writer, tables, &renamed_view, dialect, Some(&settings))
-                            .map(|_| QueryResult::command("ALTER TABLE"));
+                    if let Some(mut renamed_view) = view_altered_by(writer, tables, alter, dialect)?
+                    {
+                        binding.names(
+                            writer,
+                            tables,
+                            std::slice::from_mut(&mut renamed_view.name),
+                        )?;
+                        return crate::views::alter_view(
+                            writer,
+                            tables,
+                            &renamed_view,
+                            dialect,
+                            Some(&settings),
+                        )
+                        .map(|_| QueryResult::command("ALTER TABLE"));
                     }
                     binding.alter_table(writer, tables, alter)?;
                     refuse_pending_triggers("ALTER TABLE", &alter.name.text, &waiting)?;
@@ -4050,17 +4199,14 @@ impl<'s> Session<'s> {
                 };
                 match altered {
                     Ok(answer)
-                        if alter
-                            .actions
-                            .iter()
-                            .any(|action| {
-                                matches!(
-                                    action,
-                                    crate::ast::AlterAction::SystemVersioning(_)
-                                        | crate::ast::AlterAction::SystemPeriod { .. }
-                                        | crate::ast::AlterAction::SystemVersioningOn { .. }
-                                )
-                            }) =>
+                        if alter.actions.iter().any(|action| {
+                            matches!(
+                                action,
+                                crate::ast::AlterAction::SystemVersioning(_)
+                                    | crate::ast::AlterAction::SystemPeriod { .. }
+                                    | crate::ast::AlterAction::SystemVersioningOn { .. }
+                            )
+                        }) =>
                     {
                         let table = alter.name.text.clone();
                         self.apply_system_versioning_actions(&table, &alter.actions)
@@ -4172,6 +4318,9 @@ impl<'s> Session<'s> {
                     Ok(answer)
                 });
                 let table = create.name.text.clone();
+                if created.is_ok() && self.in_block() {
+                    self.emptied_in_block.push(table.clone());
+                }
                 let created = match (created, create.system_versioning.clone()) {
                     (Ok(answer), Some(versioning)) => self
                         .enable_system_versioning(&table, &versioning)
@@ -4184,21 +4333,29 @@ impl<'s> Session<'s> {
                     }
                     (outcome, _) => outcome,
                 };
-                let constraints = create
-                    .constraints
-                    .iter()
-                    .chain(create.columns.iter().flat_map(|column| column.constraints.iter()));
-                let created = created
-                    .and_then(|answer| self.keep_set_member_order(&table, constraints).map(|()| answer));
+                let constraints = create.constraints.iter().chain(
+                    create
+                        .columns
+                        .iter()
+                        .flat_map(|column| column.constraints.iter()),
+                );
+                let created = created.and_then(|answer| {
+                    self.keep_set_member_order(&table, constraints)
+                        .map(|()| answer)
+                });
                 match (created, scheme_ranges) {
-                    (Ok(answer), Some(ranges)) => {
-                        self.create_scheme_partitions(&table, &ranges).map(|()| answer)
-                    }
+                    (Ok(answer), Some(ranges)) => self
+                        .create_scheme_partitions(&table, &ranges)
+                        .map(|()| answer),
                     (outcome, _) => outcome,
                 }
             }
-            Statement::Reindex(reindex) if reindex.concurrently && matches!(self.block, Block::None) => {
-                let targets = self.read(|reader, tables| crate::indexes::reindex_targets(reader, tables, reindex))?;
+            Statement::Reindex(reindex)
+                if reindex.concurrently && matches!(self.block, Block::None) =>
+            {
+                let targets = self.read(|reader, tables| {
+                    crate::indexes::reindex_targets(reader, tables, reindex)
+                })?;
                 for target in targets {
                     let mut rebuild = None;
                     self.write("REINDEX", |writer, tables| {
@@ -4225,11 +4382,14 @@ impl<'s> Session<'s> {
                 }
                 Ok(QueryResult::command("REINDEX"))
             }),
-            Statement::CreateIndex(create) if create.online && matches!(self.block, Block::None) => {
+            Statement::CreateIndex(create)
+                if create.online && matches!(self.block, Block::None) =>
+            {
                 let mut build = None;
                 let started = self.write("CREATE INDEX", |writer, tables| {
                     binding.names(writer, tables, std::slice::from_mut(&mut create.table))?;
-                    let (result, online) = crate::indexes::begin_online_index(writer, tables, create, dialect)?;
+                    let (result, online) =
+                        crate::indexes::begin_online_index(writer, tables, create, dialect)?;
                     build = online;
                     Ok(result)
                 })?;
@@ -4238,18 +4398,24 @@ impl<'s> Session<'s> {
                     None => Ok(started),
                 }
             }
-            Statement::CreateIndex(create) if create.online && dialect == Dialect::PostgreSql => Err(SqlError::new(
-                SqlState::ACTIVE_SQL_TRANSACTION,
-                "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
-            )),
+            Statement::CreateIndex(create) if create.online && dialect == Dialect::PostgreSql => {
+                Err(SqlError::new(
+                    SqlState::ACTIVE_SQL_TRANSACTION,
+                    "CREATE INDEX CONCURRENTLY cannot run inside a transaction block",
+                ))
+            }
             Statement::CreateIndex(create) => self.write("CREATE INDEX", |writer, tables| {
                 binding.names(writer, tables, std::slice::from_mut(&mut create.table))?;
                 crate::sqlite_schema_text::create_index(writer, tables, create, dialect)
             }),
-            Statement::DropIndex(drop) if drop.concurrently && !matches!(self.block, Block::None) => Err(SqlError::new(
-                SqlState::ACTIVE_SQL_TRANSACTION,
-                "DROP INDEX CONCURRENTLY cannot run inside a transaction block",
-            )),
+            Statement::DropIndex(drop)
+                if drop.concurrently && !matches!(self.block, Block::None) =>
+            {
+                Err(SqlError::new(
+                    SqlState::ACTIVE_SQL_TRANSACTION,
+                    "DROP INDEX CONCURRENTLY cannot run inside a transaction block",
+                ))
+            }
             Statement::DropIndex(drop) => self.write("DROP INDEX", |writer, tables| {
                 if let Some(table) = &mut drop.table {
                     binding.names(writer, tables, std::slice::from_mut(table))?;
@@ -4278,7 +4444,14 @@ impl<'s> Session<'s> {
                 let _describing = crate::materialized_views::describing();
                 self.read(|reader, tables| {
                     binding.statement(reader, tables, &mut explain.statement)?;
-                    let mut planned = crate::explain::plan(reader, tables, binding, &explain.statement, style, dialect)?;
+                    let mut planned = crate::explain::plan(
+                        reader,
+                        tables,
+                        binding,
+                        &explain.statement,
+                        style,
+                        dialect,
+                    )?;
                     if costs {
                         planned.add_costs(reader)?;
                     }
@@ -4456,7 +4629,11 @@ impl<'s> Session<'s> {
                         .map(|(result, _)| result)
                 })
             }
-            Statement::Do(crate::ast::DoBlock { code, dialect: Some(script_dialect), .. }) => {
+            Statement::Do(crate::ast::DoBlock {
+                code,
+                dialect: Some(script_dialect),
+                ..
+            }) => {
                 let own = self.dialect;
                 self.dialect = script_dialect;
                 let outcome = self.run_quietly(&code);
@@ -4485,7 +4662,9 @@ impl<'s> Session<'s> {
                 command @ (crate::pg_objects::ObjectCommand::CreateRule { .. }
                 | crate::pg_objects::ObjectCommand::DropRule { .. }),
             ) => self.run_rule(&command),
-            Statement::PgObject(command) => self.write(command.tag(), |writer, _| crate::pg_objects::run(writer, &command)),
+            Statement::PgObject(command) => self.write(command.tag(), |writer, _| {
+                crate::pg_objects::run(writer, &command)
+            }),
             Statement::Publication(command) => self.write(command.tag(), |writer, tables| {
                 crate::publications::run(writer, tables, &command)
             }),
@@ -4725,7 +4904,8 @@ impl<'s> Session<'s> {
                 let handle = writer_snapshot
                     .as_ref()
                     .and_then(|snapshot| snapshot.snapshot_handle());
-                let scope = handle.map(|handle| crate::exported_snapshots::enter(store_id, Some(handle)));
+                let scope =
+                    handle.map(|handle| crate::exported_snapshots::enter(store_id, Some(handle)));
                 let result = body(
                     &crate::temporary::TemporaryRead {
                         inner: writer,
@@ -4736,7 +4916,9 @@ impl<'s> Session<'s> {
                 if scope.is_some()
                     && let Some(snapshot) = writer_snapshot.as_mut()
                 {
-                    snapshot.ids.extend(crate::exported_snapshots::take_exported());
+                    snapshot
+                        .ids
+                        .extend(crate::exported_snapshots::take_exported());
                 }
                 drop(scope);
                 (result, Vec::new())
@@ -4823,16 +5005,27 @@ impl<'s> Session<'s> {
     pub(super) fn concurrent_isolation(&self) -> Option<crate::store::ConcurrentIsolation> {
         let requested = match self.transaction_mode.isolation.as_deref() {
             Some(level) => level.to_ascii_lowercase(),
-            None => self.settings.get("eggdb.isolation").ok()?.to_ascii_lowercase(),
+            None => self
+                .settings
+                .get("eggdb.isolation")
+                .ok()?
+                .to_ascii_lowercase(),
         };
-        match requested.split_whitespace().collect::<Vec<_>>().join(" ").as_str() {
+        match requested
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_str()
+        {
             "serializable" => Some(crate::store::ConcurrentIsolation::Serializable),
             "repeatable read" | "snapshot" => Some(crate::store::ConcurrentIsolation::Snapshot),
             _ => None,
         }
     }
 
-    pub(super) fn begin_block_writer(&mut self) -> SqlResult<Box<dyn crate::store::BoxedWrite + 's>> {
+    pub(super) fn begin_block_writer(
+        &mut self,
+    ) -> SqlResult<Box<dyn crate::store::BoxedWrite + 's>> {
         let store = self.store;
         self.tables.concurrent_block = None;
         if let Some(isolation) = self.concurrent_isolation()
@@ -4860,7 +5053,10 @@ impl<'s> Session<'s> {
         store.begin_boxed_write()
     }
 
-    fn rebuild_in_steps(&mut self, mut rebuild: crate::online_rebuild::OnlineRebuild) -> SqlResult<()> {
+    fn rebuild_in_steps(
+        &mut self,
+        mut rebuild: crate::online_rebuild::OnlineRebuild,
+    ) -> SqlResult<()> {
         loop {
             let mut done = false;
             let step = self.write("ALTER TABLE", |writer, tables| {
@@ -4893,7 +5089,10 @@ impl<'s> Session<'s> {
         }
     }
 
-    fn erase_in_steps(&mut self, mut leftover: crate::online_rebuild::LeftoverData) -> SqlResult<()> {
+    fn erase_in_steps(
+        &mut self,
+        mut leftover: crate::online_rebuild::LeftoverData,
+    ) -> SqlResult<()> {
         loop {
             let mut done = false;
             self.write("ALTER TABLE", |writer, _| {
@@ -5291,7 +5490,10 @@ impl<'s> Session<'s> {
     ) -> SqlResult<()> {
         let mut writer = writer;
         let mut pending = crate::deferred_checks::take_statement_pending();
-        if pending.iter().any(crate::deferred_checks::PendingCheck::is_trigger) {
+        if pending
+            .iter()
+            .any(crate::deferred_checks::PendingCheck::is_trigger)
+        {
             writer = self.settle_statement(writer, std::mem::take(&mut pending))?;
         }
         if !pending.is_empty() {
@@ -5493,7 +5695,14 @@ impl<'s> Session<'s> {
             let leftover = crate::comments::schema_comment(writer, &name)?
                 .is_some_and(|comment| comment == crate::attached::MARKER);
             if leftover {
-                crate::schemas::drop_schemas(writer, tables, std::slice::from_ref(&schema), true, true, dialect)?;
+                crate::schemas::drop_schemas(
+                    writer,
+                    tables,
+                    std::slice::from_ref(&schema),
+                    true,
+                    true,
+                    dialect,
+                )?;
             }
             crate::schemas::create_schema(writer, &schema, false, dialect)?;
             crate::comments::set_schema_comment(writer, &name, crate::attached::MARKER)?;
@@ -5532,7 +5741,14 @@ impl<'s> Session<'s> {
         };
         let dialect = self.dialect;
         self.write("DETACH", |writer, tables| {
-            crate::schemas::drop_schemas(writer, tables, std::slice::from_ref(&schema), true, true, dialect)?;
+            crate::schemas::drop_schemas(
+                writer,
+                tables,
+                std::slice::from_ref(&schema),
+                true,
+                true,
+                dialect,
+            )?;
             Ok(QueryResult::command("DETACH"))
         })?;
         self.attached.remove(position);
@@ -5565,8 +5781,12 @@ impl<'s> Session<'s> {
         }
         self.advisory_locks.release_transaction_locks();
         self.deferred.clear();
+        self.emptied_in_block.clear();
         let Block::Writing(writer) = std::mem::replace(&mut self.block, Block::None) else {
-            return Err(SqlError::new(SqlState::INTERNAL_ERROR, "no transaction to prepare"));
+            return Err(SqlError::new(
+                SqlState::INTERNAL_ERROR,
+                "no transaction to prepare",
+            ));
         };
         let prepared = writer.prepare_boxed(gid);
         self.settings.transaction.ended(prepared.is_ok());
@@ -5594,6 +5814,7 @@ impl<'s> Session<'s> {
         let failed = matches!(self.block, Block::Failed);
         let pending = std::mem::take(&mut self.deferred.pending);
         self.deferred.clear();
+        self.emptied_in_block.clear();
         let ended = self.end_block_for_commit(implicit, &pending);
         self.settings.transaction.ended(!failed && ended.is_ok());
         self.end_transaction_settings(!failed && ended.is_ok());
@@ -5643,6 +5864,7 @@ impl<'s> Session<'s> {
         crate::activity::rolled_back();
         self.settings.transaction.ended(false);
         self.deferred.clear();
+        self.emptied_in_block.clear();
         self.save_points.clear();
         self.savepoints.clear();
         self.advisory_locks.release_transaction_locks();
@@ -5672,7 +5894,24 @@ impl<'s> Session<'s> {
     }
 }
 
-fn view_renamed_by(
+/// Refuses `COPY ... FREEZE` into a table other transactions may see.
+fn check_frozen_copy(reader: &dyn KeyValueRead, table: &str, emptied: &[String]) -> SqlResult<()> {
+    if crate::partitions::stored(reader, table)?.key.is_some() {
+        return Err(SqlError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "cannot perform COPY FREEZE on a partitioned table",
+        ));
+    }
+    if emptied.iter().any(|emptied| emptied == table) {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction",
+    ))
+}
+
+fn view_altered_by(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     alter: &crate::ast::AlterTable,
@@ -5686,6 +5925,12 @@ fn view_renamed_by(
             crate::ast::AlterViewAction::RenameColumn {
                 from: from.clone(),
                 to: to.clone(),
+            }
+        }
+        [crate::ast::AlterAction::SetDefault { column, default }] => {
+            crate::ast::AlterViewAction::SetDefault {
+                column: column.clone(),
+                default: default.clone(),
             }
         }
         _ => return Ok(None),
@@ -5710,10 +5955,15 @@ fn load_library(written: &str) -> SqlResult<QueryResult> {
     let file = written.rsplit('/').next().unwrap_or(written);
     let name = file.strip_suffix(".so").unwrap_or(file);
     if name == "passwordcheck" {
-        return Err(SqlError::not_supported("passwordcheck cannot be loaded into one session")
-            .with_hint("ALTER SYSTEM SET session_preload_libraries = 'passwordcheck' turns it on."));
+        return Err(
+            SqlError::not_supported("passwordcheck cannot be loaded into one session").with_hint(
+                "ALTER SYSTEM SET session_preload_libraries = 'passwordcheck' turns it on.",
+            ),
+        );
     }
-    if matches!(name, "auto_explain" | "plpgsql" | "auth_delay") || crate::extensions::is_built_in(name) {
+    if matches!(name, "auto_explain" | "plpgsql" | "auth_delay")
+        || crate::extensions::is_built_in(name)
+    {
         return Ok(QueryResult::command("LOAD"));
     }
     Err(SqlError::new(

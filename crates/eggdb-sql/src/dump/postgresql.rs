@@ -6,7 +6,9 @@
 use super::{DumpReport, ROWS_PER_INSERT, io_error, literal, name_in, sql_string};
 use crate::ast::ReferentialAction;
 use crate::dialect::Dialect;
-use crate::encoding::{CheckConstraint, CheckOption, CommentKind, IdentityGeneration, TableDefinition, ViewDefinition};
+use crate::encoding::{
+    CheckConstraint, CheckOption, CommentKind, IdentityGeneration, TableDefinition, ViewDefinition,
+};
 use crate::error::SqlResult;
 use crate::event_triggers::EventTrigger;
 use crate::foreign_expressions::carried;
@@ -43,19 +45,31 @@ const BOOKKEEPING_TABLES: [&str; 7] = [
 /// Whether `table` only records objects the dump writes as statements of their own.
 fn is_bookkeeping(table: &str) -> bool {
     schema_of(table) == INTERNAL_SCHEMA
-        && (BOOKKEEPING_TABLES.contains(&base_name(table)) || base_name(table).starts_with("ivm_rows_"))
+        && (BOOKKEEPING_TABLES.contains(&base_name(table))
+            || base_name(table).starts_with("ivm_rows_"))
 }
 
 fn idents<'n>(names: impl IntoIterator<Item = &'n str>) -> String {
-    names.into_iter().map(quote_ident).collect::<Vec<_>>().join(", ")
+    names
+        .into_iter()
+        .map(quote_ident)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn dotted(name: &str) -> String {
-    name.split('.').map(quote_ident).collect::<Vec<_>>().join(".")
+    name.split('.')
+        .map(quote_ident)
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 fn function_name(name: &str) -> String {
-    if is_qualified(name) { sql_name(name) } else { dotted(name) }
+    if is_qualified(name) {
+        sql_name(name)
+    } else {
+        dotted(name)
+    }
 }
 
 fn statement(text: &str) -> String {
@@ -91,8 +105,11 @@ fn generation_words(generation: IdentityGeneration) -> &'static str {
 /// `items` with each after the ones it depends on, otherwise in their own order. Items that
 /// depend on each other in a circle come last, in their own order.
 fn in_dependency_order<T>(items: Vec<(String, Vec<String>, T)>) -> Vec<T> {
-    let positions: BTreeMap<String, usize> =
-        items.iter().enumerate().map(|(at, (name, _, _))| (name.clone(), at)).collect();
+    let positions: BTreeMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(at, (name, _, _))| (name.clone(), at))
+        .collect();
     let mut waiting: Vec<usize> = vec![0; items.len()];
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
     for (at, (_, needs, _)) in items.iter().enumerate() {
@@ -120,7 +137,10 @@ fn in_dependency_order<T>(items: Vec<(String, Vec<String>, T)>) -> Vec<T> {
     let placed: BTreeSet<usize> = order.iter().copied().collect();
     order.extend((0..items.len()).filter(|at| !placed.contains(at)));
     let mut values: Vec<Option<T>> = items.into_iter().map(|(_, _, value)| Some(value)).collect();
-    order.into_iter().filter_map(|at| values[at].take()).collect()
+    order
+        .into_iter()
+        .filter_map(|at| values[at].take())
+        .collect()
 }
 
 #[derive(Default)]
@@ -158,14 +178,21 @@ impl Script {
     }
 
     fn under_schema_first(&mut self, schema: &str) {
-        let rest = self.base_path.iter().map(String::as_str).filter(|other| *other != schema);
+        let rest = self
+            .base_path
+            .iter()
+            .map(String::as_str)
+            .filter(|other| *other != schema);
         self.under_path(idents(std::iter::once(schema).chain(rest)));
     }
 
     fn foreign(&mut self, dialect: Dialect, schema: &str, text: &str) {
         self.under_schema_first(schema);
         let tag = dollar_quote_tag(text, "eggdb");
-        self.line(&format!("DO LANGUAGE {} ${tag}${text}${tag}$;", dialect.name()));
+        self.line(&format!(
+            "DO LANGUAGE {} ${tag}${text}${tag}$;",
+            dialect.name()
+        ));
     }
 }
 
@@ -204,13 +231,18 @@ fn stamp_on_update(table: &TableDefinition, index: usize) -> String {
 fn stored_schemas(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
     let prefix = crate::encoding::schema_key("");
     let mut names = Vec::new();
-    reader.scan(&prefix, &crate::encoding::prefix_end(&prefix), ScanDirection::Forward, &mut |key, _| {
-        let name = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
-        if name != DEFAULT_SCHEMA && name != crate::temporary::SCHEMA {
-            names.push(name);
-        }
-        Ok(true)
-    })?;
+    reader.scan(
+        &prefix,
+        &crate::encoding::prefix_end(&prefix),
+        ScanDirection::Forward,
+        &mut |key, _| {
+            let name = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
+            if name != DEFAULT_SCHEMA && name != crate::temporary::SCHEMA {
+                names.push(name);
+            }
+            Ok(true)
+        },
+    )?;
     Ok(names)
 }
 
@@ -228,7 +260,8 @@ fn names_a_relation_type(sql_type: SqlType) -> bool {
 
 fn returned_relation(definition: &RoutineDefinition) -> Option<&str> {
     match &definition.returns {
-        RoutineReturns::One(ReturnType::Relation(name)) | RoutineReturns::Set(ReturnType::Relation(name)) => Some(name),
+        RoutineReturns::One(ReturnType::Relation(name))
+        | RoutineReturns::Set(ReturnType::Relation(name)) => Some(name),
         _ => None,
     }
 }
@@ -280,7 +313,12 @@ impl Catalog<'_> {
             .parent_of(table)
             .map(|(parent, _)| parent)
             .into_iter()
-            .chain(self.inheritance.parents_of(table).iter().map(String::as_str))
+            .chain(
+                self.inheritance
+                    .parents_of(table)
+                    .iter()
+                    .map(String::as_str),
+            )
             .filter_map(|parent| self.tables.get(parent))
             .collect()
     }
@@ -290,7 +328,11 @@ impl Catalog<'_> {
         in_dependency_order(
             self.dumped_tables()
                 .map(|table| {
-                    let parents = self.parents(&table.name).iter().map(|parent| parent.name.clone()).collect();
+                    let parents = self
+                        .parents(&table.name)
+                        .iter()
+                        .map(|parent| parent.name.clone())
+                        .collect();
                     (table.name.clone(), parents, table)
                 })
                 .collect(),
@@ -299,17 +341,24 @@ impl Catalog<'_> {
 
     fn draws_from_an_identity(&self, table: &TableDefinition, index: usize) -> bool {
         table.identity_of(index).is_none()
-            && table.columns[index].default.as_ref().is_some_and(|default| self.identity_defaults.contains(default))
+            && table.columns[index]
+                .default
+                .as_ref()
+                .is_some_and(|default| self.identity_defaults.contains(default))
     }
 
     fn early_default(&self, table: &TableDefinition, index: usize) -> Option<String> {
         let default = table.columns[index].default.as_ref()?;
-        let waits = table.identity_of(index).is_some() || table.is_generated(index) || self.draws_from_an_identity(table, index);
+        let waits = table.identity_of(index).is_some()
+            || table.is_generated(index)
+            || self.draws_from_an_identity(table, index);
         (!waits).then(|| carried(table.default_dialect(index), default))
     }
 
     fn generation_text(table: &TableDefinition, index: usize) -> Option<String> {
-        table.generation_of(index).map(|generated| carried(generated.dialect, &generated.expression))
+        table
+            .generation_of(index)
+            .map(|generated| carried(generated.dialect, &generated.expression))
     }
 
     fn passed_on_default(&self, parent: &TableDefinition, index: usize) -> InheritedDefault {
@@ -320,13 +369,18 @@ impl Catalog<'_> {
                 InheritedDefault::SharedCounter
             };
         }
-        self.early_default(parent, index).map_or(InheritedDefault::Nothing, InheritedDefault::Expression)
+        self.early_default(parent, index)
+            .map_or(InheritedDefault::Nothing, InheritedDefault::Expression)
     }
 
     fn inherited_column(&self, table: &TableDefinition, column: &str) -> Option<InheritedColumn> {
         let record = self.inheritance.record(&table.name)?;
         let mut found: Option<InheritedColumn> = None;
-        for parent in record.parents.iter().filter_map(|parent| self.tables.get(parent)) {
+        for parent in record
+            .parents
+            .iter()
+            .filter_map(|parent| self.tables.get(parent))
+        {
             let Some(index) = parent.column_index(column) else {
                 continue;
             };
@@ -355,9 +409,19 @@ impl Catalog<'_> {
 
     /// The statements that give a column of a child what its `CREATE TABLE` did not: the child's
     /// own default, expression or `NOT NULL` where its parents have another.
-    fn inherited_differences(&self, table: &TableDefinition, index: usize, inherited: &InheritedColumn, written: bool) -> Vec<String> {
+    fn inherited_differences(
+        &self,
+        table: &TableDefinition,
+        index: usize,
+        inherited: &InheritedColumn,
+        written: bool,
+    ) -> Vec<String> {
         let column = &table.columns[index];
-        let head = format!("ALTER TABLE ONLY {} ALTER COLUMN {}", sql_name(&table.name), quote_ident(&column.name));
+        let head = format!(
+            "ALTER TABLE ONLY {} ALTER COLUMN {}",
+            sql_name(&table.name),
+            quote_ident(&column.name)
+        );
         let mut statements = Vec::new();
         let default = self.early_default(table, index);
         let numbered = column.auto_increment || table.identity_of(index).is_some();
@@ -377,7 +441,11 @@ impl Catalog<'_> {
         }
         if inherited.not_null && !column.not_null {
             statements.push(format!("{head} DROP NOT NULL;"));
-        } else if column.not_null && !inherited.not_null && !written && !table.primary_key.contains(&index) {
+        } else if column.not_null
+            && !inherited.not_null
+            && !written
+            && !table.primary_key.contains(&index)
+        {
             statements.push(format!("{head} SET NOT NULL;"));
         }
         statements
@@ -385,14 +453,16 @@ impl Catalog<'_> {
 
     /// Whether a parent of `table` gives it `check`, so that the parent's own statement makes it.
     fn comes_with_a_parent(&self, table: &TableDefinition, check: &CheckConstraint) -> bool {
-        let kept = self.inheritance.record(&table.name).is_some_and(|record| record.local_checks.contains(&check.name));
+        let kept = self
+            .inheritance
+            .record(&table.name)
+            .is_some_and(|record| record.local_checks.contains(&check.name));
         !kept
             && self.parents(&table.name).into_iter().any(|parent| {
                 self.inheritance.passes_on_check(&parent.name, &check.name)
-                    && parent
-                        .checks
-                        .iter()
-                        .any(|known| known.name == check.name && crate::inheritance::same_check(known, check))
+                    && parent.checks.iter().any(|known| {
+                        known.name == check.name && crate::inheritance::same_check(known, check)
+                    })
             })
     }
 
@@ -401,14 +471,22 @@ impl Catalog<'_> {
             "CONSTRAINT {} CHECK ({}){}",
             quote_ident(&check.name),
             carried(check.dialect, &check.expression),
-            if self.inheritance.passes_on_check(&table.name, &check.name) { "" } else { " NO INHERIT" }
+            if self.inheritance.passes_on_check(&table.name, &check.name) {
+                ""
+            } else {
+                " NO INHERIT"
+            }
         )
     }
 
     fn write_shared_defaults(&self, script: &mut Script) {
         for table in self.parents_first() {
             for (index, column) in table.columns.iter().enumerate() {
-                if let Some(default) = column.default.as_ref().filter(|_| self.draws_from_an_identity(table, index)) {
+                if let Some(default) = column
+                    .default
+                    .as_ref()
+                    .filter(|_| self.draws_from_an_identity(table, index))
+                {
                     script.line(&format!(
                         "ALTER TABLE ONLY {} ALTER COLUMN {} SET DEFAULT {};",
                         sql_name(&table.name),
@@ -470,7 +548,11 @@ impl Catalog<'_> {
             if let Some(verifier) = &role.scram_verifier {
                 options.push(format!("PASSWORD {}", sql_string(verifier)));
             }
-            script.line(&format!("CREATE ROLE {} {};", quote_ident(&role.name), options.join(" ")));
+            script.line(&format!(
+                "CREATE ROLE {} {};",
+                quote_ident(&role.name),
+                options.join(" ")
+            ));
             script.report.roles += 1;
             let hourly: Vec<String> = [
                 ("MAX_QUERIES_PER_HOUR", limits.queries_per_hour),
@@ -483,34 +565,58 @@ impl Catalog<'_> {
             .collect();
             if !hourly.is_empty() {
                 let user = super::quoted_text(Dialect::MySql, &role.name);
-                script.foreign(Dialect::MySql, DEFAULT_SCHEMA, &format!("ALTER USER {user} WITH {};", hourly.join(" ")));
+                script.foreign(
+                    Dialect::MySql,
+                    DEFAULT_SCHEMA,
+                    &format!("ALTER USER {user} WITH {};", hourly.join(" ")),
+                );
             }
         }
         for role in &self.roles {
             for parent in &role.member_of {
-                script.line(&format!("GRANT {} TO {};", quote_ident(parent), quote_ident(&role.name)));
+                script.line(&format!(
+                    "GRANT {} TO {};",
+                    quote_ident(parent),
+                    quote_ident(&role.name)
+                ));
             }
         }
         for (role, database, settings) in roles::every_role_setting(self.reader)? {
-            let who = if role.is_empty() { "ALL".to_owned() } else { quote_ident(&role) };
+            let who = if role.is_empty() {
+                "ALL".to_owned()
+            } else {
+                quote_ident(&role)
+            };
             let within = if database.is_empty() {
                 String::new()
             } else {
                 format!(" IN DATABASE {}", quote_ident(&database))
             };
             for (name, value) in settings {
-                script.line(&format!("ALTER ROLE {who}{within} SET {name} TO {};", setting_value(&name, &value)));
+                script.line(&format!(
+                    "ALTER ROLE {who}{within} SET {name} TO {};",
+                    setting_value(&name, &value)
+                ));
             }
         }
         for extension in pg_objects::every_extension(self.reader)? {
-            script.line(&format!("CREATE EXTENSION IF NOT EXISTS {};", quote_ident(&extension)));
+            script.line(&format!(
+                "CREATE EXTENSION IF NOT EXISTS {};",
+                quote_ident(&extension)
+            ));
             script.report.objects += 1;
         }
         for tablespace in pg_objects::every_tablespace(self.reader)? {
             let name = quote_ident(&tablespace.name);
-            script.line(&format!("CREATE TABLESPACE {name} LOCATION {};", sql_string(&tablespace.location)));
+            script.line(&format!(
+                "CREATE TABLESPACE {name} LOCATION {};",
+                sql_string(&tablespace.location)
+            ));
             if self.is_role(&tablespace.owner) {
-                script.line(&format!("ALTER TABLESPACE {name} OWNER TO {};", quote_ident(&tablespace.owner)));
+                script.line(&format!(
+                    "ALTER TABLESPACE {name} OWNER TO {};",
+                    quote_ident(&tablespace.owner)
+                ));
             }
             script.report.objects += 1;
         }
@@ -521,11 +627,17 @@ impl Catalog<'_> {
         let needs = |body: &TypeBody| -> Vec<String> {
             let used: Vec<SqlType> = match body {
                 TypeBody::Enum(_) => Vec::new(),
-                TypeBody::Composite(attributes) => attributes.iter().map(|attribute| attribute.sql_type).collect(),
+                TypeBody::Composite(attributes) => attributes
+                    .iter()
+                    .map(|attribute| attribute.sql_type)
+                    .collect(),
                 TypeBody::Range { subtype } => vec![*subtype],
                 TypeBody::Domain(domain) => vec![domain.base],
             };
-            used.into_iter().filter_map(user_type_oid).map(|oid| oid.to_string()).collect()
+            used.into_iter()
+                .filter_map(user_type_oid)
+                .map(|oid| oid.to_string())
+                .collect()
         };
         let types: Vec<(String, Vec<String>, &UserType)> = registry
             .types()
@@ -539,23 +651,41 @@ impl Catalog<'_> {
                 TypeBody::Enum(labels) => {
                     let mut labels: Vec<_> = labels.iter().collect();
                     labels.sort_by(|a, b| a.sort_order.total_cmp(&b.sort_order));
-                    let labels: Vec<String> = labels.iter().map(|label| sql_string(&label.label)).collect();
+                    let labels: Vec<String> = labels
+                        .iter()
+                        .map(|label| sql_string(&label.label))
+                        .collect();
                     format!("CREATE TYPE {name} AS ENUM ({});", labels.join(", "))
                 }
                 TypeBody::Composite(attributes) => {
                     let attributes: Vec<String> = attributes
                         .iter()
-                        .map(|attribute| format!("{} {}", quote_ident(&attribute.name), attribute.sql_type.name()))
+                        .map(|attribute| {
+                            format!(
+                                "{} {}",
+                                quote_ident(&attribute.name),
+                                attribute.sql_type.name()
+                            )
+                        })
                         .collect();
                     format!("CREATE TYPE {name} AS ({});", attributes.join(", "))
                 }
                 TypeBody::Range { subtype } => {
-                    format!("CREATE TYPE {name} AS RANGE (SUBTYPE = {});", subtype.name())
+                    format!(
+                        "CREATE TYPE {name} AS RANGE (SUBTYPE = {});",
+                        subtype.name()
+                    )
                 }
                 TypeBody::Domain(domain) => {
-                    let default = domain.default.as_ref().map_or_else(String::new, |text| format!(" DEFAULT {text}"));
+                    let default = domain
+                        .default
+                        .as_ref()
+                        .map_or_else(String::new, |text| format!(" DEFAULT {text}"));
                     let not_null = if domain.not_null { " NOT NULL" } else { "" };
-                    format!("CREATE DOMAIN {name} AS {}{default}{not_null};", domain.base.name())
+                    format!(
+                        "CREATE DOMAIN {name} AS {}{default}{not_null};",
+                        domain.base.name()
+                    )
                 }
             };
             script.line(&text);
@@ -583,7 +713,9 @@ impl Catalog<'_> {
     fn routines(&self, rule_routines: &BTreeSet<String>) -> SqlResult<Vec<NamedRoutine>> {
         let mut found = Vec::new();
         for named in crate::routines::every_routine(self.reader)? {
-            if rule_routines.contains(base_name(&named.name)) || schema_of(&named.name) == crate::temporary::SCHEMA {
+            if rule_routines.contains(base_name(&named.name))
+                || schema_of(&named.name) == crate::temporary::SCHEMA
+            {
                 continue;
             }
             for definition in named.routines {
@@ -598,13 +730,20 @@ impl Catalog<'_> {
                 } else if definition.dialect != Dialect::PostgreSql
                     || returned_relation(&definition).is_some()
                     || matches!(&definition.returns, RoutineReturns::One(ReturnType::Type(sql_type)) | RoutineReturns::Set(ReturnType::Type(sql_type)) if names_a_relation_type(*sql_type))
-                    || definition.parameters.iter().any(|parameter| names_a_relation_type(parameter.sql_type))
+                    || definition
+                        .parameters
+                        .iter()
+                        .any(|parameter| names_a_relation_type(parameter.sql_type))
                 {
                     RoutineStage::AfterTables
                 } else {
                     RoutineStage::BeforeTables
                 };
-                found.push(NamedRoutine { name: named.name.clone(), definition, stage });
+                found.push(NamedRoutine {
+                    name: named.name.clone(),
+                    definition,
+                    stage,
+                });
             }
         }
         Ok(found)
@@ -615,7 +754,8 @@ impl Catalog<'_> {
             let schema = schema_of(&routine.name);
             if routine.definition.dialect == Dialect::PostgreSql {
                 script.under_schema_first(schema);
-                let text = routine_definition_text(&routine.definition, schema, base_name(&routine.name));
+                let text =
+                    routine_definition_text(&routine.definition, schema, base_name(&routine.name));
                 script.line(&format!("\n{}", statement(&text)));
             } else {
                 script.foreign(routine.definition.dialect, schema, &routine.definition.text);
@@ -650,11 +790,21 @@ impl Catalog<'_> {
                     parts.push(format!("{word} = {value}"));
                 }
             }
-            script.line(&format!("CREATE OPERATOR {} ({});", operator.symbol, parts.join(", ")));
+            script.line(&format!(
+                "CREATE OPERATOR {} ({});",
+                operator.symbol,
+                parts.join(", ")
+            ));
         }
-        let families: BTreeSet<(String, String)> = pg_objects::every_operator_family(self.reader)?.into_iter().collect();
+        let families: BTreeSet<(String, String)> = pg_objects::every_operator_family(self.reader)?
+            .into_iter()
+            .collect();
         for (name, method) in &families {
-            script.line(&format!("CREATE OPERATOR FAMILY {} USING {};", dotted(name), quote_ident(method)));
+            script.line(&format!(
+                "CREATE OPERATOR FAMILY {} USING {};",
+                dotted(name),
+                quote_ident(method)
+            ));
         }
         for class in pg_objects::every_operator_class(self.reader)? {
             let family = if families.contains(&(class.family.clone(), class.method.clone())) {
@@ -672,8 +822,10 @@ impl Catalog<'_> {
             ));
         }
         let shown = |oid: &str| {
-            oid.parse()
-                .map_or_else(|_| oid.to_owned(), |oid| crate::pg_catalog::format_type(oid, None))
+            oid.parse().map_or_else(
+                |_| oid.to_owned(),
+                |oid| crate::pg_catalog::format_type(oid, None),
+            )
         };
         for cast in pg_objects::every_cast(self.reader)? {
             let source = shown(&cast.source);
@@ -687,7 +839,10 @@ impl Catalog<'_> {
                 "i" => " AS IMPLICIT",
                 _ => "",
             };
-            script.line(&format!("CREATE CAST ({source} AS {}) {how}{context};", shown(&cast.target)));
+            script.line(&format!(
+                "CREATE CAST ({source} AS {}) {how}{context};",
+                shown(&cast.target)
+            ));
         }
         for conversion in pg_objects::every_conversion(self.reader)? {
             script.line(&format!(
@@ -702,7 +857,9 @@ impl Catalog<'_> {
         for transform in pg_objects::every_transform(self.reader)? {
             let functions: Vec<String> = [("FROM", &transform.from_sql), ("TO", &transform.to_sql)]
                 .into_iter()
-                .filter_map(|(way, function)| Some(format!("{way} SQL WITH FUNCTION {}", function.as_ref()?)))
+                .filter_map(|(way, function)| {
+                    Some(format!("{way} SQL WITH FUNCTION {}", function.as_ref()?))
+                })
                 .collect();
             script.line(&format!(
                 "CREATE TRANSFORM FOR {} LANGUAGE {} ({});",
@@ -731,7 +888,9 @@ impl Catalog<'_> {
 
     fn write_aggregates(&self, script: &mut Script) -> SqlResult<()> {
         for aggregate in crate::user_aggregates::every(self.reader)? {
-            let direct = aggregate.direct_arguments.min(aggregate.argument_types.len());
+            let direct = aggregate
+                .direct_arguments
+                .min(aggregate.argument_types.len());
             let (direct, aggregated) = aggregate.argument_types.split_at(direct);
             let arguments = if aggregate.argument_types.is_empty() {
                 "*".to_owned()
@@ -767,14 +926,15 @@ impl Catalog<'_> {
         let Some(table) = self.tables.get(table) else {
             return false;
         };
-        table
-            .column_index(column)
-            .is_some_and(|index| table.identity_of(index).is_some() && !table.columns[index].auto_increment)
+        table.column_index(column).is_some_and(|index| {
+            table.identity_of(index).is_some() && !table.columns[index].auto_increment
+        })
     }
 
     fn write_sequences(&self, script: &mut Script) -> SqlResult<()> {
         for (name, sequence) in crate::sequences::every_sequence(self.reader)? {
-            if schema_of(&name) == crate::temporary::SCHEMA || self.is_identity_sequence(&sequence) {
+            if schema_of(&name) == crate::temporary::SCHEMA || self.is_identity_sequence(&sequence)
+            {
                 continue;
             }
             script.line(&format!(
@@ -795,7 +955,10 @@ impl Catalog<'_> {
     }
 
     fn write_position(&self, script: &mut Script, sequence: &str, value: i64, called: bool) {
-        script.line(&format!("SELECT pg_catalog.setval({}, {value}, {called});", sql_string(&sql_name(sequence))));
+        script.line(&format!(
+            "SELECT pg_catalog.setval({}, {value}, {called});",
+            sql_string(&sql_name(sequence))
+        ));
     }
 
     fn write_sequence_owners(&self, script: &mut Script) -> SqlResult<()> {
@@ -807,7 +970,12 @@ impl Catalog<'_> {
                 continue;
             };
             if !self.is_identity_sequence(&sequence) {
-                script.line(&format!("ALTER SEQUENCE {} OWNED BY {}.{};", sql_name(&name), sql_name(table), quote_ident(column)));
+                script.line(&format!(
+                    "ALTER SEQUENCE {} OWNED BY {}.{};",
+                    sql_name(&name),
+                    sql_name(table),
+                    quote_ident(column)
+                ));
                 continue;
             }
             let generation = definition
@@ -843,15 +1011,20 @@ impl Catalog<'_> {
                 .parts
                 .iter()
                 .map(|part| match part {
-                    KeyPart::Expression { text, dialect } if *dialect != Dialect::PostgreSql => KeyPart::Expression {
-                        text: carried(*dialect, text),
-                        dialect: Dialect::PostgreSql,
-                    },
+                    KeyPart::Expression { text, dialect } if *dialect != Dialect::PostgreSql => {
+                        KeyPart::Expression {
+                            text: carried(*dialect, text),
+                            dialect: Dialect::PostgreSql,
+                        }
+                    }
                     other => other.clone(),
                 })
                 .collect(),
         };
-        format!(" PARTITION BY {}", crate::partitions::key_definition(&written))
+        format!(
+            " PARTITION BY {}",
+            crate::partitions::key_definition(&written)
+        )
     }
 
     fn write_table(&self, script: &mut Script, table: &TableDefinition) {
@@ -879,7 +1052,11 @@ impl Catalog<'_> {
                 text.push_str(&format!(
                     " GENERATED ALWAYS AS ({}) {}",
                     carried(generated.dialect, &generated.expression),
-                    if generated.stored { "STORED" } else { "VIRTUAL" }
+                    if generated.stored {
+                        "STORED"
+                    } else {
+                        "VIRTUAL"
+                    }
                 ));
             } else if let Some(default) = self.early_default(table, index) {
                 text.push_str(&format!(" DEFAULT {default}"));
@@ -895,18 +1072,29 @@ impl Catalog<'_> {
             }
             if column.auto_increment {
                 let seed = table.identity_seed();
-                let integer = matches!(column.sql_type, SqlType::SmallInt | SqlType::Integer | SqlType::BigInt);
+                let integer = matches!(
+                    column.sql_type,
+                    SqlType::SmallInt | SqlType::Integer | SqlType::BigInt
+                );
                 match identity {
-                    Some(generation) if integer && generation != IdentityGeneration::ByDefaultOnNull => {
+                    Some(generation)
+                        if integer && generation != IdentityGeneration::ByDefaultOnNull =>
+                    {
                         text.push_str(&format!(
                             " GENERATED {} AS IDENTITY (START WITH {} INCREMENT BY {})",
-                            if generation == IdentityGeneration::Always { "ALWAYS" } else { "BY DEFAULT" },
+                            if generation == IdentityGeneration::Always {
+                                "ALWAYS"
+                            } else {
+                                "BY DEFAULT"
+                            },
                             seed.seed,
                             seed.increment
                         ));
                     }
                     _ => {
-                        let generation = identity.map_or_else(String::new, |generation| format!(" {}", generation_words(generation)));
+                        let generation = identity.map_or_else(String::new, |generation| {
+                            format!(" {}", generation_words(generation))
+                        });
                         options.push(format!(
                             "ALTER TABLE {} ALTER COLUMN {} SET (eggdb.auto_increment = '{} {}{generation}');",
                             sql_name(&table.name),
@@ -931,14 +1119,22 @@ impl Catalog<'_> {
             script.report.constraints += 1;
         }
         let inherits = self.inheritance.parents_of(&table.name);
-        for check in table.checks.iter().filter(|check| table.is_validated(&check.name)) {
+        for check in table
+            .checks
+            .iter()
+            .filter(|check| table.is_validated(&check.name))
+        {
             if !inherits.is_empty() && self.comes_with_a_parent(table, check) {
                 continue;
             }
             parts.push(self.check_text(table, check));
             script.report.constraints += 1;
         }
-        let body = if parts.is_empty() { "()".to_owned() } else { format!("(\n  {}\n)", parts.join(",\n  ")) };
+        let body = if parts.is_empty() {
+            "()".to_owned()
+        } else {
+            format!("(\n  {}\n)", parts.join(",\n  "))
+        };
         let from = if inherits.is_empty() {
             String::new()
         } else {
@@ -951,10 +1147,21 @@ impl Catalog<'_> {
             .and_then(|record| record.of_type)
             .and_then(crate::user_types::formatted_type);
         if let Some(of_type) = of_type {
-            options.push(format!("ALTER TABLE {} OF {of_type};", sql_name(&table.name)));
+            options.push(format!(
+                "ALTER TABLE {} OF {of_type};",
+                sql_name(&table.name)
+            ));
         }
-        let kind = if self.unlogged.contains(&table.name) { "UNLOGGED TABLE" } else { "TABLE" };
-        script.line(&format!("\nCREATE {kind} {} {body}{from}{};", sql_name(&table.name), self.key_clause(&table.name)));
+        let kind = if self.unlogged.contains(&table.name) {
+            "UNLOGGED TABLE"
+        } else {
+            "TABLE"
+        };
+        script.line(&format!(
+            "\nCREATE {kind} {} {body}{from}{};",
+            sql_name(&table.name),
+            self.key_clause(&table.name)
+        ));
         for option in options {
             script.line(&option);
         }
@@ -962,7 +1169,12 @@ impl Catalog<'_> {
     }
 
     fn column_list(&self, table: &TableDefinition, columns: &[usize]) -> String {
-        idents(columns.iter().filter_map(|&at| table.columns.get(at)).map(|column| column.name.as_str()))
+        idents(
+            columns
+                .iter()
+                .filter_map(|&at| table.columns.get(at))
+                .map(|column| column.name.as_str()),
+        )
     }
 
     /// The secondary indexes and unique constraints of `table`; `known` says some may exist
@@ -974,23 +1186,39 @@ impl Catalog<'_> {
                 continue;
             }
             if index.backs_unique_constraint && index.is_immediate() && !index.computed.primary {
-                let nulls = if index.nulls_not_distinct { " NULLS NOT DISTINCT" } else { "" };
+                let nulls = if index.nulls_not_distinct {
+                    " NULLS NOT DISTINCT"
+                } else {
+                    ""
+                };
                 let included = if index.computed.included.is_empty() {
                     String::new()
                 } else {
-                    format!(" INCLUDE ({})", self.column_list(table, &index.computed.included))
+                    format!(
+                        " INCLUDE ({})",
+                        self.column_list(table, &index.computed.included)
+                    )
                 };
                 script.line(&format!(
                     "ALTER TABLE {} ADD CONSTRAINT {} UNIQUE{nulls} ({}{}){included};",
                     sql_name(&table.name),
                     quote_ident(&index.name),
                     self.column_list(table, &index.columns),
-                    if index.computed.without_overlaps { " WITHOUT OVERLAPS" } else { "" }
+                    if index.computed.without_overlaps {
+                        " WITHOUT OVERLAPS"
+                    } else {
+                        ""
+                    }
                 ));
                 script.report.constraints += 1;
                 continue;
             }
-            script.line(&shown.statement(&sql_name(&table.name), Dialect::PostgreSql, &|name| quote_ident(name), known));
+            script.line(&shown.statement(
+                &sql_name(&table.name),
+                Dialect::PostgreSql,
+                &|name| quote_ident(name),
+                known,
+            ));
             if index.is_constraint() {
                 script.report.constraints += 1;
             } else {
@@ -1004,7 +1232,9 @@ impl Catalog<'_> {
     }
 
     fn dumped_tables(&self) -> impl Iterator<Item = &TableDefinition> {
-        self.tables.values().filter(|table| !self.materialized.contains(&table.name))
+        self.tables
+            .values()
+            .filter(|table| !self.materialized.contains(&table.name))
     }
 
     fn write_tables(&self, script: &mut Script) {
@@ -1012,31 +1242,49 @@ impl Catalog<'_> {
         for table in &ordered {
             self.write_table(script, table);
         }
-        for table in ordered.iter().filter(|table| self.in_partition_tree(&table.name)) {
+        for table in ordered
+            .iter()
+            .filter(|table| self.in_partition_tree(&table.name))
+        {
             self.write_indexes(script, table, false);
         }
         for table in &ordered {
             if let Some((parent, bound)) = self.partitions.parent_of(&table.name)
-                && let (Some(definition), Some(key)) = (self.tables.get(parent), self.partitions.key_of(parent))
+                && let (Some(definition), Some(key)) =
+                    (self.tables.get(parent), self.partitions.key_of(parent))
             {
                 script.line(&format!(
                     "ALTER TABLE {} ATTACH PARTITION {} {};",
                     sql_name(parent),
                     sql_name(&table.name),
-                    crate::partitions::bound_definition(bound, &crate::partitions::numeric_key_columns(definition, key))
+                    crate::partitions::bound_definition(
+                        bound,
+                        &crate::partitions::numeric_key_columns(definition, key)
+                    )
                 ));
             }
         }
-        for (name, record) in self.partitions.every().filter(|(name, _)| self.is_dumped_table(name)) {
+        for (name, record) in self
+            .partitions
+            .every()
+            .filter(|(name, _)| self.is_dumped_table(name))
+        {
             if record.row_movement_disabled {
                 script.foreign(
                     Dialect::Oracle,
                     schema_of(name),
-                    &format!("ALTER TABLE {} DISABLE ROW MOVEMENT;", name_in(Dialect::Oracle, base_name(name))),
+                    &format!(
+                        "ALTER TABLE {} DISABLE ROW MOVEMENT;",
+                        name_in(Dialect::Oracle, base_name(name))
+                    ),
                 );
             }
             if let Some(interval) = &record.interval {
-                script.note(&format!("{} makes its partitions by INTERVAL ({})", sql_name(name), interval.text));
+                script.note(&format!(
+                    "{} makes its partitions by INTERVAL ({})",
+                    sql_name(name),
+                    interval.text
+                ));
             }
         }
         script.under_base_path();
@@ -1049,11 +1297,15 @@ impl Catalog<'_> {
             };
             let seed = table.identity_seed();
             if table.identity_of(index).is_some()
-                && let Some(next) = crate::partition_dml::next_identity_value(self.reader, &self.partitions, table)?
+                && let Some(next) =
+                    crate::partition_dml::next_identity_value(self.reader, &self.partitions, table)?
                 && next != seed.seed
                 && let Some(last) = next.checked_sub(seed.increment)
             {
-                let sequence = crate::sequences::implicit_sequence_name(&table.name, &table.columns[index].name);
+                let sequence = crate::sequences::implicit_sequence_name(
+                    &table.name,
+                    &table.columns[index].name,
+                );
                 self.write_position(script, &sequence, last, true);
             }
         }
@@ -1062,8 +1314,15 @@ impl Catalog<'_> {
 
     /// The `NOT NULL ... NOT VALID` constraints of `table` that no parent passes on to it.
     fn write_unchecked_not_nulls(&self, script: &mut Script, table: &TableDefinition) {
-        let inherited = self.inheritance.parents_of(&table.name).iter().map(String::as_str);
-        let partitioned = self.partitions.parent_of(&table.name).map(|(parent, _)| parent);
+        let inherited = self
+            .inheritance
+            .parents_of(&table.name)
+            .iter()
+            .map(String::as_str);
+        let partitioned = self
+            .partitions
+            .parent_of(&table.name)
+            .map(|(parent, _)| parent);
         let parents: Vec<&TableDefinition> = inherited
             .chain(partitioned)
             .filter_map(|parent| self.tables.get(parent))
@@ -1072,9 +1331,11 @@ impl Catalog<'_> {
             let Some(name) = table.not_null_name(at).filter(|_| !table.never_null(at)) else {
                 continue;
             };
-            let comes_with_a_parent = parents
-                .iter()
-                .any(|parent| parent.column_index(&column.name).is_some_and(|at| parent.passes_on_not_null(at)));
+            let comes_with_a_parent = parents.iter().any(|parent| {
+                parent
+                    .column_index(&column.name)
+                    .is_some_and(|at| parent.passes_on_not_null(at))
+            });
             if comes_with_a_parent {
                 continue;
             }
@@ -1083,32 +1344,56 @@ impl Catalog<'_> {
                 sql_name(&table.name),
                 quote_ident(&name),
                 quote_ident(&column.name),
-                if table.passes_on_not_null(at) { "" } else { " NO INHERIT" }
+                if table.passes_on_not_null(at) {
+                    ""
+                } else {
+                    " NO INHERIT"
+                }
             ));
             script.report.constraints += 1;
         }
     }
 
     fn write_constraints(&self, script: &mut Script) {
-        for table in self.dumped_tables().filter(|table| !self.in_partition_tree(&table.name)) {
+        for table in self
+            .dumped_tables()
+            .filter(|table| !self.in_partition_tree(&table.name))
+        {
             self.write_indexes(script, table, false);
         }
         for table in self.parents_first().into_iter().rev() {
-            for check in table.checks.iter().filter(|check| !table.is_validated(&check.name)) {
+            for check in table
+                .checks
+                .iter()
+                .filter(|check| !table.is_validated(&check.name))
+            {
                 if self.comes_with_a_parent(table, check) {
                     continue;
                 }
-                let state = if table.is_enforced(&check.name) { "NOT VALID" } else { "NOT ENFORCED" };
-                script.line(&format!("ALTER TABLE {} ADD {} {state};", sql_name(&table.name), self.check_text(table, check)));
+                let state = if table.is_enforced(&check.name) {
+                    "NOT VALID"
+                } else {
+                    "NOT ENFORCED"
+                };
+                script.line(&format!(
+                    "ALTER TABLE {} ADD {} {state};",
+                    sql_name(&table.name),
+                    self.check_text(table, check)
+                ));
                 script.report.constraints += 1;
             }
             self.write_unchecked_not_nulls(script, table);
         }
         for table in self.dumped_tables() {
-            let partitioned = self.partitions.parent_of(&table.name).and_then(|(parent, _)| self.tables.get(parent));
+            let partitioned = self
+                .partitions
+                .parent_of(&table.name)
+                .and_then(|(parent, _)| self.tables.get(parent));
             for key in &table.foreign_keys {
                 let comes_with_its_parent = partitioned.is_some_and(|parent| {
-                    parent.foreign_keys.iter().any(|known| crate::alter::family::same_foreign_key(parent, known, table, key))
+                    parent.foreign_keys.iter().any(|known| {
+                        crate::alter::family::same_foreign_key(parent, known, table, key)
+                    })
                 });
                 if comes_with_its_parent {
                     continue;
@@ -1126,7 +1411,10 @@ impl Catalog<'_> {
                         period
                     ),
                     sql_name(&key.parent),
-                    crate::pg_catalog::foreign_key_columns(key.parent_columns.iter().map(String::as_str), period)
+                    crate::pg_catalog::foreign_key_columns(
+                        key.parent_columns.iter().map(String::as_str),
+                        period
+                    )
                 );
                 if table.is_match_full(&key.name) {
                     text.push_str(" MATCH FULL");
@@ -1159,7 +1447,10 @@ impl Catalog<'_> {
 
     fn write_view(&self, script: &mut Script, view: &ViewDefinition) {
         let Some(query) = view.shown_query() else {
-            script.note(&format!("the query of the view {}, which this role may not read", sql_name(&view.name)));
+            script.note(&format!(
+                "the query of the view {}, which this role may not read",
+                sql_name(&view.name)
+            ));
             return;
         };
         let query = query.trim().trim_end_matches(';');
@@ -1171,7 +1462,11 @@ impl Catalog<'_> {
         };
         let columns = |write: &dyn Fn(&str) -> String| {
             if view.has_column_list {
-                let names: Vec<String> = view.columns.iter().map(|column| write(&column.name)).collect();
+                let names: Vec<String> = view
+                    .columns
+                    .iter()
+                    .map(|column| write(&column.name))
+                    .collect();
                 format!(" ({})", names.join(", "))
             } else {
                 String::new()
@@ -1184,7 +1479,11 @@ impl Catalog<'_> {
                 .map(String::as_str)
                 .filter(|schema| *schema != crate::temporary::SCHEMA)
                 .collect();
-            script.under_path(if path.is_empty() { schemas::CATALOG_SCHEMA.to_owned() } else { idents(path) });
+            script.under_path(if path.is_empty() {
+                schemas::CATALOG_SCHEMA.to_owned()
+            } else {
+                idents(path)
+            });
             let options: Vec<String> = view
                 .written_options()
                 .into_iter()
@@ -1200,6 +1499,15 @@ impl Catalog<'_> {
                 sql_name(&view.name),
                 columns(&quote_ident)
             ));
+            for (at, default) in &view.column_defaults {
+                if let Some(column) = view.columns.get(*at) {
+                    script.line(&format!(
+                        "ALTER TABLE ONLY {} ALTER COLUMN {} SET DEFAULT {default};",
+                        sql_name(&view.name),
+                        quote_ident(&column.name)
+                    ));
+                }
+            }
         } else {
             let dialect = view.dialect;
             let text = format!(
@@ -1212,7 +1520,11 @@ impl Catalog<'_> {
         script.report.views += 1;
     }
 
-    fn write_materialized_view(&self, script: &mut Script, view: &MaterializedView) -> SqlResult<()> {
+    fn write_materialized_view(
+        &self,
+        script: &mut Script,
+        view: &MaterializedView,
+    ) -> SqlResult<()> {
         let Some(table) = self.tables.get(&view.internal) else {
             return Ok(());
         };
@@ -1223,12 +1535,18 @@ impl Catalog<'_> {
         let name = sql_name(&view.internal);
         let query = view.query.trim().trim_end_matches(';');
         if crate::materialized_views::is_incremental(self.reader, &view.internal)? {
-            script.line(&format!("\nCREATE INCREMENTAL MATERIALIZED VIEW {name} AS\n{query};"));
+            script.line(&format!(
+                "\nCREATE INCREMENTAL MATERIALIZED VIEW {name} AS\n{query};"
+            ));
         } else {
             script.line(&format!(
                 "\nCREATE MATERIALIZED VIEW {name} ({}) AS\n{query}\nWITH {}DATA;",
                 idents(table.columns.iter().map(|column| column.name.as_str())),
-                if crate::materialized_views::is_populated(self.reader, view)? { "" } else { "NO " }
+                if crate::materialized_views::is_populated(self.reader, view)? {
+                    ""
+                } else {
+                    "NO "
+                }
             ));
         }
         self.write_indexes(script, table, true);
@@ -1236,7 +1554,11 @@ impl Catalog<'_> {
         Ok(())
     }
 
-    fn write_views(&self, script: &mut Script, views: Vec<(String, Vec<String>, ViewKind)>) -> SqlResult<()> {
+    fn write_views(
+        &self,
+        script: &mut Script,
+        views: Vec<(String, Vec<String>, ViewKind)>,
+    ) -> SqlResult<()> {
         for view in in_dependency_order(views) {
             match view {
                 ViewKind::Plain(view) => self.write_view(script, &view),
@@ -1279,7 +1601,10 @@ impl Catalog<'_> {
         use crate::extended_statistics::{KIND_DEPENDENCIES, KIND_MCV, KIND_NDISTINCT, every};
         let mut objects: Vec<_> = every(self.reader)?.into_values().flatten().collect();
         objects.sort_by(|a, b| a.name.cmp(&b.name));
-        for object in objects.iter().filter(|object| self.is_dumped(&object.table)) {
+        for object in objects
+            .iter()
+            .filter(|object| self.is_dumped(&object.table))
+        {
             let kinds: Vec<&str> = [
                 (KIND_NDISTINCT, "ndistinct"),
                 (KIND_DEPENDENCIES, "dependencies"),
@@ -1301,7 +1626,11 @@ impl Catalog<'_> {
         Ok(())
     }
 
-    fn write_triggers(&self, script: &mut Script, rule_routines: &BTreeSet<String>) -> SqlResult<()> {
+    fn write_triggers(
+        &self,
+        script: &mut Script,
+        rule_routines: &BTreeSet<String>,
+    ) -> SqlResult<()> {
         for table in crate::triggers::every_trigger(self.reader)? {
             if !self.is_dumped(&table.table) {
                 continue;
@@ -1319,7 +1648,11 @@ impl Catalog<'_> {
                     script.foreign(trigger.dialect, schema_of(&table.table), &trigger.text);
                 }
                 if !trigger.enabled {
-                    script.line(&format!("ALTER TABLE {} DISABLE TRIGGER {};", sql_name(&table.table), quote_ident(&trigger.name)));
+                    script.line(&format!(
+                        "ALTER TABLE {} DISABLE TRIGGER {};",
+                        sql_name(&table.table),
+                        quote_ident(&trigger.name)
+                    ));
                 }
                 script.report.triggers += 1;
             }
@@ -1329,17 +1662,21 @@ impl Catalog<'_> {
     }
 
     fn write_row_security(&self, script: &mut Script) -> SqlResult<()> {
-        use crate::row_security::{ORACLE_DYNAMIC_PREDICATE, ORACLE_PREDICATE, PolicyCommand, policies, switch_state};
+        use crate::row_security::{
+            ORACLE_DYNAMIC_PREDICATE, ORACLE_PREDICATE, PolicyCommand, policies, switch_state,
+        };
         for table in self.dumped_tables() {
             let name = sql_name(&table.name);
             for policy in policies(self.reader, &table.name)? {
                 let conditions = [&policy.using, &policy.check];
-                let made_by_oracle = conditions
-                    .into_iter()
-                    .flatten()
-                    .any(|text| text.contains(ORACLE_PREDICATE) || text.contains(ORACLE_DYNAMIC_PREDICATE));
+                let made_by_oracle = conditions.into_iter().flatten().any(|text| {
+                    text.contains(ORACLE_PREDICATE) || text.contains(ORACLE_DYNAMIC_PREDICATE)
+                });
                 if made_by_oracle {
-                    script.note(&format!("the policy {} on {name}, which DBMS_RLS.ADD_POLICY made", quote_ident(&policy.name)));
+                    script.note(&format!(
+                        "the policy {} on {name}, which DBMS_RLS.ADD_POLICY made",
+                        quote_ident(&policy.name)
+                    ));
                     continue;
                 }
                 let command = match policy.command {
@@ -1349,18 +1686,39 @@ impl Catalog<'_> {
                     PolicyCommand::Update => "UPDATE",
                     PolicyCommand::Delete => "DELETE",
                 };
-                let holders: Vec<String> = policy.roles.iter().filter_map(|role| self.grantee(role)).collect();
+                let holders: Vec<String> = policy
+                    .roles
+                    .iter()
+                    .filter_map(|role| self.grantee(role))
+                    .collect();
                 if holders.is_empty() && !policy.roles.is_empty() {
-                    script.note(&format!("the policy {} on {name}, whose roles are gone", quote_ident(&policy.name)));
+                    script.note(&format!(
+                        "the policy {} on {name}, whose roles are gone",
+                        quote_ident(&policy.name)
+                    ));
                     continue;
                 }
-                let to = if holders.is_empty() { "PUBLIC".to_owned() } else { holders.join(", ") };
-                let using = policy.using.as_ref().map_or_else(String::new, |text| format!(" USING ({text})"));
-                let check = policy.check.as_ref().map_or_else(String::new, |text| format!(" WITH CHECK ({text})"));
+                let to = if holders.is_empty() {
+                    "PUBLIC".to_owned()
+                } else {
+                    holders.join(", ")
+                };
+                let using = policy
+                    .using
+                    .as_ref()
+                    .map_or_else(String::new, |text| format!(" USING ({text})"));
+                let check = policy
+                    .check
+                    .as_ref()
+                    .map_or_else(String::new, |text| format!(" WITH CHECK ({text})"));
                 script.line(&format!(
                     "CREATE POLICY {} ON {name}{} FOR {command} TO {to}{using}{check};",
                     quote_ident(&policy.name),
-                    if policy.permissive { "" } else { " AS RESTRICTIVE" }
+                    if policy.permissive {
+                        ""
+                    } else {
+                        " AS RESTRICTIVE"
+                    }
                 ));
                 script.report.policies += 1;
             }
@@ -1385,7 +1743,9 @@ impl Catalog<'_> {
                         .column_lists
                         .iter()
                         .find(|(name, _)| name == table)
-                        .map_or_else(String::new, |(_, columns)| format!(" ({})", idents(columns.iter().map(String::as_str))));
+                        .map_or_else(String::new, |(_, columns)| {
+                            format!(" ({})", idents(columns.iter().map(String::as_str)))
+                        });
                     let filter = publication
                         .row_filters
                         .iter()
@@ -1394,7 +1754,12 @@ impl Catalog<'_> {
                     format!("TABLE {}{columns}{filter}", sql_name(table))
                 })
                 .collect();
-            listed.extend(publication.schemas.iter().map(|schema| format!("TABLES IN SCHEMA {}", quote_ident(schema))));
+            listed.extend(
+                publication
+                    .schemas
+                    .iter()
+                    .map(|schema| format!("TABLES IN SCHEMA {}", quote_ident(schema))),
+            );
             let from = if publication.all_tables {
                 " FOR ALL TABLES".to_owned()
             } else if listed.is_empty() {
@@ -1427,21 +1792,36 @@ impl Catalog<'_> {
             let owner = sql_name(&comment.owner);
             let target = match comment.kind {
                 CommentKind::Schema => {
-                    let schema = if comment.part.is_empty() { &comment.owner } else { &comment.part };
+                    let schema = if comment.part.is_empty() {
+                        &comment.owner
+                    } else {
+                        &comment.part
+                    };
                     if schema != DEFAULT_SCHEMA && !self.schemas.contains(schema) {
                         continue;
                     }
                     format!("SCHEMA {}", quote_ident(schema))
                 }
                 _ if !self.is_dumped(&comment.owner) => continue,
-                CommentKind::Relation => format!("{} {owner}", self.relation_keyword(&comment.owner)),
+                CommentKind::Relation => {
+                    format!("{} {owner}", self.relation_keyword(&comment.owner))
+                }
                 CommentKind::Column => format!("COLUMN {owner}.{}", quote_ident(&comment.part)),
                 CommentKind::Index => {
-                    format!("INDEX {}.{}", quote_ident(schema_of(&comment.owner)), quote_ident(&comment.part))
+                    format!(
+                        "INDEX {}.{}",
+                        quote_ident(schema_of(&comment.owner)),
+                        quote_ident(&comment.part)
+                    )
                 }
-                CommentKind::Constraint => format!("CONSTRAINT {} ON {owner}", quote_ident(&comment.part)),
+                CommentKind::Constraint => {
+                    format!("CONSTRAINT {} ON {owner}", quote_ident(&comment.part))
+                }
             };
-            script.line(&format!("COMMENT ON {target} IS {};", sql_string(&comment.text)));
+            script.line(&format!(
+                "COMMENT ON {target} IS {};",
+                sql_string(&comment.text)
+            ));
         }
         for label in pg_objects::every_label(self.reader)? {
             script.line(&format!(
@@ -1456,14 +1836,24 @@ impl Catalog<'_> {
     }
 
     fn write_owners(&self, script: &mut Script) -> SqlResult<()> {
-        let sequences: Vec<String> =
-            crate::sequences::every_sequence(self.reader)?.into_iter().map(|(name, _)| name).collect();
-        let relations = self.tables.keys().chain(&self.views).map(|name| (self.relation_keyword(name), name));
+        let sequences: Vec<String> = crate::sequences::every_sequence(self.reader)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let relations = self
+            .tables
+            .keys()
+            .chain(&self.views)
+            .map(|name| (self.relation_keyword(name), name));
         for (keyword, name) in relations.chain(sequences.iter().map(|name| ("SEQUENCE", name))) {
             if let Some(owner) = roles::owner_of(self.reader, name)?
                 && self.is_role(&owner)
             {
-                script.line(&format!("ALTER {keyword} {} OWNER TO {};", sql_name(name), quote_ident(&owner)));
+                script.line(&format!(
+                    "ALTER {keyword} {} OWNER TO {};",
+                    sql_name(name),
+                    quote_ident(&owner)
+                ));
             }
         }
         Ok(())
@@ -1471,7 +1861,10 @@ impl Catalog<'_> {
 
     fn write_table_grants(&self, script: &mut Script) -> SqlResult<()> {
         for grant in roles::every_grant(self.reader)? {
-            let Some(grantee) = self.grantee(&grant.grantee).filter(|_| self.is_dumped(&grant.table)) else {
+            let Some(grantee) = self
+                .grantee(&grant.grantee)
+                .filter(|_| self.is_dumped(&grant.table))
+            else {
                 continue;
             };
             for (grantable, option) in [(false, ""), (true, " WITH GRANT OPTION")] {
@@ -1482,13 +1875,20 @@ impl Catalog<'_> {
                     .map(|privilege| privilege.keyword().to_uppercase())
                     .collect();
                 if !words.is_empty() {
-                    script.line(&format!("GRANT {} ON {} TO {grantee}{option};", words.join(", "), sql_name(&grant.table)));
+                    script.line(&format!(
+                        "GRANT {} ON {} TO {grantee}{option};",
+                        words.join(", "),
+                        sql_name(&grant.table)
+                    ));
                     script.report.grants += words.len() as u64;
                 }
             }
         }
         for grant in roles::every_column_grant(self.reader)? {
-            let Some(grantee) = self.grantee(&grant.grantee).filter(|_| self.is_dumped(&grant.table)) else {
+            let Some(grantee) = self
+                .grantee(&grant.grantee)
+                .filter(|_| self.is_dumped(&grant.table))
+            else {
                 continue;
             };
             let column = quote_ident(&grant.column);
@@ -1498,7 +1898,11 @@ impl Catalog<'_> {
                 .map(|privilege| format!("{} ({column})", privilege.keyword().to_uppercase()))
                 .collect();
             if !words.is_empty() {
-                script.line(&format!("GRANT {} ON {} TO {grantee};", words.join(", "), sql_name(&grant.table)));
+                script.line(&format!(
+                    "GRANT {} ON {} TO {grantee};",
+                    words.join(", "),
+                    sql_name(&grant.table)
+                ));
                 script.report.grants += words.len() as u64;
             }
         }
@@ -1516,7 +1920,9 @@ impl Catalog<'_> {
                 ObjectKind::Parameter => format!("PARAMETER {object}"),
                 ObjectKind::Tablespace => format!("TABLESPACE {}", quote_ident(&object)),
                 ObjectKind::Routine => format!("ROUTINE {}", function_name(&object)),
-                ObjectKind::Sequence if object.contains('.') => format!("SEQUENCE {}", dotted(&object)),
+                ObjectKind::Sequence if object.contains('.') => {
+                    format!("SEQUENCE {}", dotted(&object))
+                }
                 ObjectKind::Sequence => format!("SEQUENCE {}", sql_name(&object)),
             };
             if kind == ObjectKind::Routine && grant.privileges == 0 {
@@ -1532,7 +1938,10 @@ impl Catalog<'_> {
                     .map(|privilege| privilege.name().to_uppercase())
                     .collect();
                 if !words.is_empty() {
-                    script.line(&format!("GRANT {} ON {target} TO {grantee}{option};", words.join(", ")));
+                    script.line(&format!(
+                        "GRANT {} ON {target} TO {grantee}{option};",
+                        words.join(", ")
+                    ));
                     script.report.grants += words.len() as u64;
                 }
             }
@@ -1545,12 +1954,14 @@ impl Catalog<'_> {
             if name == roles::PUBLIC {
                 Some("public".to_owned())
             } else {
-                self.is_role(name).then(|| name_in(Dialect::SqlServer, name))
+                self.is_role(name)
+                    .then(|| name_in(Dialect::SqlServer, name))
             }
         };
         let mut statements = Vec::new();
         for denial in roles::every_denial(self.reader)? {
-            let Some(role) = role_name(&denial.grantee).filter(|_| self.is_dumped(&denial.table)) else {
+            let Some(role) = role_name(&denial.grantee).filter(|_| self.is_dumped(&denial.table))
+            else {
                 continue;
             };
             let words: Vec<String> = Privilege::ALL
@@ -1559,15 +1970,23 @@ impl Catalog<'_> {
                 .map(|privilege| privilege.keyword().to_uppercase())
                 .collect();
             if !words.is_empty() {
-                statements.push(format!("DENY {} ON {} TO {role};", words.join(", "), sqlserver_name(&denial.table)));
+                statements.push(format!(
+                    "DENY {} ON {} TO {role};",
+                    words.join(", "),
+                    sqlserver_name(&denial.table)
+                ));
             }
         }
         for denial in roles::every_column_denial(self.reader)? {
-            let Some(role) = role_name(&denial.grantee).filter(|_| self.is_dumped(&denial.table)) else {
+            let Some(role) = role_name(&denial.grantee).filter(|_| self.is_dumped(&denial.table))
+            else {
                 continue;
             };
             let column = name_in(Dialect::SqlServer, &denial.column);
-            for privilege in roles::COLUMN_PRIVILEGES.into_iter().filter(|privilege| denial.holds(*privilege)) {
+            for privilege in roles::COLUMN_PRIVILEGES
+                .into_iter()
+                .filter(|privilege| denial.holds(*privilege))
+            {
                 statements.push(format!(
                     "DENY {} ({column}) ON {} TO {role};",
                     privilege.keyword().to_uppercase(),
@@ -1596,7 +2015,10 @@ impl Catalog<'_> {
         }
         script.under_base_path();
         for endpoint in pg_objects::every_endpoint(self.reader)? {
-            script.note(&format!("the endpoint {}, which belongs to the server", quote_ident(&endpoint.name)));
+            script.note(&format!(
+                "the endpoint {}, which belongs to the server",
+                quote_ident(&endpoint.name)
+            ));
         }
         Ok(())
     }
@@ -1605,7 +2027,11 @@ impl Catalog<'_> {
         for table in self.dumped_tables() {
             let settings = crate::table_settings::settings_of(self.reader, &table.name)?;
             for (name, value) in settings.into_iter().filter(|(_, value)| !value.is_empty()) {
-                script.line(&format!("ALTER TABLE {} SET ({name} = {});", sql_name(&table.name), sql_string(&value)));
+                script.line(&format!(
+                    "ALTER TABLE {} SET ({name} = {});",
+                    sql_name(&table.name),
+                    sql_string(&value)
+                ));
             }
         }
         Ok(())
@@ -1616,7 +2042,11 @@ fn write_event_triggers(script: &mut Script, triggers: &[EventTrigger]) {
     for trigger in triggers {
         let name = quote_ident(&trigger.name);
         let tags: Vec<String> = trigger.tags.iter().map(|tag| sql_string(tag)).collect();
-        let when = if tags.is_empty() { String::new() } else { format!(" WHEN TAG IN ({})", tags.join(", ")) };
+        let when = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" WHEN TAG IN ({})", tags.join(", "))
+        };
         script.line(&format!(
             "CREATE EVENT TRIGGER {name} ON {}{when} EXECUTE FUNCTION {}();",
             quote_ident(&trigger.event),
@@ -1643,25 +2073,33 @@ fn plan(
     let registry = Arc::new(Registry::load(reader)?.always_qualified());
     let _types = crate::user_types::enter(Some(Arc::clone(&registry)));
     let temporary = |name: &str| schema_of(name) == crate::temporary::SCHEMA;
-    let materialized: Vec<(MaterializedView, Vec<String>)> = crate::materialized_views::every_with_references(reader, cache)?
+    let materialized: Vec<(MaterializedView, Vec<String>)> =
+        crate::materialized_views::every_with_references(reader, cache)?
+            .into_iter()
+            .filter(|(view, _)| !temporary(&view.internal))
+            .collect();
+    let plain: Vec<ViewDefinition> = crate::views::every_view(reader)?
         .into_iter()
-        .filter(|(view, _)| !temporary(&view.internal))
+        .filter(|view| !temporary(&view.name))
         .collect();
-    let plain: Vec<ViewDefinition> =
-        crate::views::every_view(reader)?.into_iter().filter(|view| !temporary(&view.name)).collect();
     let tables: BTreeMap<String, TableDefinition> = crate::schema::every_definition(reader)?
         .into_iter()
         .filter(|table| !temporary(&table.name) && !is_bookkeeping(&table.name))
         .map(|table| (table.name.clone(), table))
         .collect();
     let identity_defaults = tables.values().flat_map(identity_defaults).collect();
-    let keeps_internal_tables = tables.keys().any(|table| schema_of(table) == INTERNAL_SCHEMA);
+    let keeps_internal_tables = tables
+        .keys()
+        .any(|table| schema_of(table) == INTERNAL_SCHEMA);
     let mut schemas = stored_schemas(reader)?;
     schemas.retain(|name| name != INTERNAL_SCHEMA || keeps_internal_tables);
     let catalog = Catalog {
         reader,
         tables,
-        materialized: materialized.iter().map(|(view, _)| view.internal.clone()).collect(),
+        materialized: materialized
+            .iter()
+            .map(|(view, _)| view.internal.clone())
+            .collect(),
         views: plain.iter().map(|view| view.name.clone()).collect(),
         partitions: crate::partitions::load(reader)?,
         inheritance: crate::inheritance::load(reader)?,
@@ -1671,15 +2109,31 @@ fn plan(
         schemas,
     };
     let rules = pg_objects::every_rule(reader)?;
-    let rule_routines: BTreeSet<String> =
-        rules.iter().map(|rule| pg_objects::rule_routine_name(&rule.table, &rule.name)).collect();
+    let rule_routines: BTreeSet<String> = rules
+        .iter()
+        .map(|rule| pg_objects::rule_routine_name(&rule.table, &rule.name))
+        .collect();
     let routines = catalog.routines(&rule_routines)?;
-    let base_path: Vec<String> = std::iter::once(DEFAULT_SCHEMA.to_owned()).chain(catalog.schemas.iter().filter(|name| *name != INTERNAL_SCHEMA).cloned()).collect();
+    let base_path: Vec<String> = std::iter::once(DEFAULT_SCHEMA.to_owned())
+        .chain(
+            catalog
+                .schemas
+                .iter()
+                .filter(|name| *name != INTERNAL_SCHEMA)
+                .cloned(),
+        )
+        .collect();
 
-    let mut before = Script { base_path: base_path.clone(), ..Script::default() };
+    let mut before = Script {
+        base_path: base_path.clone(),
+        ..Script::default()
+    };
     before.line("SET check_function_bodies = false;");
     for schema in &catalog.schemas {
-        before.line(&format!("CREATE SCHEMA IF NOT EXISTS {};", quote_ident(schema)));
+        before.line(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {};",
+            quote_ident(schema)
+        ));
         before.report.schemas += 1;
     }
     before.under_base_path();
@@ -1699,19 +2153,31 @@ fn plan(
     catalog.write_sequence_owners(&mut before)?;
     catalog.write_shared_defaults(&mut before);
 
-    let mut after = Script { base_path, path: before.path.clone(), ..Script::default() };
+    let mut after = Script {
+        base_path,
+        path: before.path.clone(),
+        ..Script::default()
+    };
     catalog.write_identity_positions(&mut after)?;
     catalog.write_constraints(&mut after);
     catalog.write_routines(&mut after, &routines, RoutineStage::AfterTables);
     catalog.write_aggregates(&mut after)?;
     let views = plain
         .into_iter()
-        .map(|view| (view.name.clone(), view.references.clone(), ViewKind::Plain(view)))
-        .chain(
-            materialized
-                .into_iter()
-                .map(|(view, references)| (view.internal.clone(), references, ViewKind::Materialized(view))),
-        )
+        .map(|view| {
+            (
+                view.name.clone(),
+                view.references.clone(),
+                ViewKind::Plain(view),
+            )
+        })
+        .chain(materialized.into_iter().map(|(view, references)| {
+            (
+                view.internal.clone(),
+                references,
+                ViewKind::Materialized(view),
+            )
+        }))
         .collect();
     catalog.write_views(&mut after, views)?;
     catalog.write_routines(&mut after, &routines, RoutineStage::AfterViews);
@@ -1737,7 +2203,11 @@ fn plan(
         .filter(|table| catalog.partitions.key_of(&table.name).is_none())
         .cloned()
         .collect();
-    Ok(Plan { before_rows: before, rows, after_rows: after })
+    Ok(Plan {
+        before_rows: before,
+        rows,
+        after_rows: after,
+    })
 }
 
 /// `value` as a literal PostgreSQL reads back exactly: floats are quoted, so `-0`, `NaN` and
@@ -1749,11 +2219,25 @@ fn row_literal(value: &Value) -> String {
     }
 }
 
-fn write_table_rows(session: &mut Session<'_>, out: &mut dyn Write, relation: &Relation, table: &TableDefinition) -> SqlResult<u64> {
-    let insertable: Vec<usize> = (0..table.columns.len()).filter(|&index| !table.is_generated(index)).collect();
+fn write_table_rows(
+    session: &mut Session<'_>,
+    out: &mut dyn Write,
+    relation: &Relation,
+    table: &TableDefinition,
+) -> SqlResult<u64> {
+    let insertable: Vec<usize> = (0..table.columns.len())
+        .filter(|&index| !table.is_generated(index))
+        .collect();
     let name = sql_name(&table.name);
-    let columns = idents(insertable.iter().map(|&index| table.columns[index].name.as_str()));
-    let overriding = if insertable.iter().any(|&index| table.identity_of(index) == Some(IdentityGeneration::Always)) {
+    let columns = idents(
+        insertable
+            .iter()
+            .map(|&index| table.columns[index].name.as_str()),
+    );
+    let overriding = if insertable
+        .iter()
+        .any(|&index| table.identity_of(index) == Some(IdentityGeneration::Always))
+    {
         " OVERRIDING SYSTEM VALUE"
     } else {
         ""
@@ -1767,9 +2251,19 @@ fn write_table_rows(session: &mut Session<'_>, out: &mut dyn Write, relation: &R
             writeln!(out, "INSERT INTO {name} DEFAULT VALUES;").map_err(io_error)?;
             return Ok(true);
         }
-        let literals: Vec<String> =
-            insertable.iter().map(|&index| values.get(index).map_or_else(|| "NULL".to_owned(), row_literal)).collect();
-        let lead = if in_statement == 0 { format!("{head}\n  ") } else { ",\n  ".to_owned() };
+        let literals: Vec<String> = insertable
+            .iter()
+            .map(|&index| {
+                values
+                    .get(index)
+                    .map_or_else(|| "NULL".to_owned(), row_literal)
+            })
+            .collect();
+        let lead = if in_statement == 0 {
+            format!("{head}\n  ")
+        } else {
+            ",\n  ".to_owned()
+        };
         write!(out, "{lead}({})", literals.join(", ")).map_err(io_error)?;
         in_statement += 1;
         if in_statement == ROWS_PER_INSERT {
@@ -1792,21 +2286,35 @@ fn write_large_objects(session: &mut Session<'_>, out: &mut dyn Write) -> SqlRes
         }
         crate::large_objects::visit_pages(reader, &mut |oid, page, bytes| {
             let offset = u64::from(page) * crate::large_objects::PAGE_BYTES as u64;
-            writeln!(out, "SELECT pg_catalog.lo_put({oid}, {offset}, '\\x{}');", super::hex(bytes)).map_err(io_error)
+            writeln!(
+                out,
+                "SELECT pg_catalog.lo_put({oid}, {offset}, '\\x{}');",
+                super::hex(bytes)
+            )
+            .map_err(io_error)
         })?;
         Ok(objects.len() as u64)
     })
 }
 
-fn write_planner_statistics(session: &mut Session<'_>, out: &mut dyn Write, tables: &[TableDefinition]) -> SqlResult<()> {
+fn write_planner_statistics(
+    session: &mut Session<'_>,
+    out: &mut dyn Write,
+    tables: &[TableDefinition],
+) -> SqlResult<()> {
     session.read(|reader, _| {
         let counts = crate::statistics::every_row_count(reader)?;
         let columns = crate::statistics::every_column_statistics(reader)?;
         for table in tables {
-            let known = columns.get(&table.name).map(Vec::as_slice).unwrap_or_default();
-            for statement in
-                crate::statistics_functions::restoring_statements(&table.name, counts.get(&table.name).copied(), known)
-            {
+            let known = columns
+                .get(&table.name)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for statement in crate::statistics_functions::restoring_statements(
+                &table.name,
+                counts.get(&table.name).copied(),
+                known,
+            ) {
                 writeln!(out, "{statement}").map_err(io_error)?;
             }
         }
@@ -1814,17 +2322,31 @@ fn write_planner_statistics(session: &mut Session<'_>, out: &mut dyn Write, tabl
     })
 }
 
-fn write_script(session: &mut Session<'_>, out: &mut dyn Write, with_statistics: bool) -> SqlResult<DumpReport> {
+fn write_script(
+    session: &mut Session<'_>,
+    out: &mut dyn Write,
+    with_statistics: bool,
+) -> SqlResult<DumpReport> {
     let event_triggers = session.stored_event_triggers()?;
-    let Plan { before_rows, rows, after_rows } = session.read(|reader, cache| plan(reader, cache, &event_triggers))?;
+    let Plan {
+        before_rows,
+        rows,
+        after_rows,
+    } = session.read(|reader, cache| plan(reader, cache, &event_triggers))?;
     let relations: BTreeMap<String, Relation> = session
         .relations()?
         .into_iter()
-        .map(|relation| (schemas::qualified(&relation.schema, &relation.name), relation))
+        .map(|relation| {
+            (
+                schemas::qualified(&relation.schema, &relation.name),
+                relation,
+            )
+        })
         .collect();
     let mut report = before_rows.report.plus(after_rows.report);
     writeln!(out, "-- EggDB postgresql dump of {} tables", report.tables).map_err(io_error)?;
-    out.write_all(before_rows.sql.as_bytes()).map_err(io_error)?;
+    out.write_all(before_rows.sql.as_bytes())
+        .map_err(io_error)?;
     writeln!(out).map_err(io_error)?;
     for table in &rows {
         if let Some(relation) = relations.get(&table.name) {
@@ -1842,13 +2364,27 @@ fn write_script(session: &mut Session<'_>, out: &mut dyn Write, with_statistics:
 }
 
 /// Writes the whole database, read from one snapshot.
-pub(super) fn write(session: &mut Session<'_>, out: &mut dyn Write, with_statistics: bool) -> SqlResult<DumpReport> {
+pub(super) fn write(
+    session: &mut Session<'_>,
+    out: &mut dyn Write,
+    with_statistics: bool,
+) -> SqlResult<DumpReport> {
     if session.dialect() != Dialect::PostgreSql || session.in_block() {
         return write_script(session, out, with_statistics);
     }
-    session.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &mut |_| {})?;
+    session.execute(
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        &mut |_| {},
+    )?;
     let outcome = write_script(session, out, with_statistics);
-    let ended = session.execute(if outcome.is_ok() { "COMMIT" } else { "ROLLBACK" }, &mut |_| {});
+    let ended = session.execute(
+        if outcome.is_ok() {
+            "COMMIT"
+        } else {
+            "ROLLBACK"
+        },
+        &mut |_| {},
+    );
     let report = outcome?;
     ended.map(|()| report)
 }

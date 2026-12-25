@@ -246,8 +246,24 @@ fn still_referenced(
     key: &ForeignKey,
     parent_row: &[Value],
     parent_columns: &[usize],
+    action: ReferentialAction,
 ) -> SqlError {
+    let restricts = action == ReferentialAction::Restrict;
     match context().dialect {
+        Dialect::PostgreSql if restricts => SqlError::new(
+            SqlState::RESTRICT_VIOLATION,
+            format!(
+                "update or delete on table \"{}\" violates RESTRICT setting of foreign key constraint \"{}\" on table \"{}\"",
+                parent.name, key.name, child.name
+            ),
+        )
+        .with_detail(format!(
+            "Key ({})=({}) is referenced from table \"{}\".",
+            key.parent_columns.join(", "),
+            shown_values(parent_row, parent_columns),
+            child.name
+        ))
+        .with_table(&child.name),
         Dialect::MySql => SqlError::new(
             SqlState::MYSQL_INTEGRITY,
             format!(
@@ -445,9 +461,12 @@ impl PreparedChecks {
             domains.check(reader, row)?;
         }
         for (position, expr) in &self.checks {
-            let answer = crate::stored_expressions::evaluate(reader, table_scope(table), row, |evaluator| {
-                evaluator.boolean(expr, "CHECK")
-            })?;
+            let answer = crate::stored_expressions::evaluate(
+                reader,
+                table_scope(table),
+                row,
+                |evaluator| evaluator.boolean(expr, "CHECK"),
+            )?;
             if answer == Some(false) {
                 return Err(check_failed(table, &table.checks[*position], row));
             }
@@ -747,7 +766,9 @@ fn parent_holds(
             continue;
         };
         let columns = columns_named(&partition, &key.parent_columns)?;
-        held.extend(crate::exclusion::meeting_periods(reader, &partition, &columns, values)?);
+        held.extend(crate::exclusion::meeting_periods(
+            reader, &partition, &columns, values,
+        )?);
     }
     crate::ranges::multiranges::covers(&held, period)
 }
@@ -761,8 +782,17 @@ fn for_each_child_of(
     values: &[Value],
     visit: &mut dyn FnMut(Vec<Value>) -> SqlResult<bool>,
 ) -> SqlResult<()> {
-    let mut pairs: Vec<(usize, Value)> = key.columns.iter().copied().zip(values.iter().cloned()).collect();
-    let period = if child.has_period(&key.name) { pairs.pop() } else { None };
+    let mut pairs: Vec<(usize, Value)> = key
+        .columns
+        .iter()
+        .copied()
+        .zip(values.iter().cloned())
+        .collect();
+    let period = if child.has_period(&key.name) {
+        pairs.pop()
+    } else {
+        None
+    };
     execute::for_each_row_with(reader, child, &pairs, &mut |_, row| {
         let meets = period.as_ref().is_none_or(|(column, wanted)| {
             row.get(*column)
@@ -798,13 +828,23 @@ fn leaves_child_behind(
     values: &[Value],
 ) -> SqlResult<bool> {
     if !child.has_period(&key.name) {
-        return Ok(!parent_has_key(reader, tables, parent, parent_columns, values)?
-            && first_child_of(reader, child, key, values)?.is_some());
+        return Ok(
+            !parent_has_key(reader, tables, parent, parent_columns, values)?
+                && first_child_of(reader, child, key, values)?.is_some(),
+        );
     }
     let mut left = false;
     for_each_child_of(reader, child, key, values, &mut |row| {
         if let Some(referring) = key_values(&row, &key.columns) {
-            left = !parent_holds(reader, tables, child, key, parent, parent_columns, &referring)?;
+            left = !parent_holds(
+                reader,
+                tables,
+                child,
+                key,
+                parent,
+                parent_columns,
+                &referring,
+            )?;
         }
         Ok(!left)
     })?;
@@ -821,7 +861,10 @@ fn parent_has_key(
     if table_has_key(reader, parent, parent_columns, values)? {
         return Ok(true);
     }
-    if crate::partitions::stored(reader, &parent.name)?.key.is_none() {
+    if crate::partitions::stored(reader, &parent.name)?
+        .key
+        .is_none()
+    {
         return Ok(false);
     }
     a_partition_has_key(reader, tables, parent, parent_columns, values)
@@ -947,7 +990,15 @@ fn check_parent(
     else {
         return Err(crate::encoding::corrupt("foreign key"));
     };
-    if parent_holds(reader, tables, child, key, &parent, &parent_columns, &values)? {
+    if parent_holds(
+        reader,
+        tables,
+        child,
+        key,
+        &parent,
+        &parent_columns,
+        &values,
+    )? {
         Ok(())
     } else if deferral && deferred_now(child, key) {
         defer(values)
@@ -1141,24 +1192,25 @@ fn apply_action(
     if link.child.has_period(&key.name) {
         return check_children_of_period(writer, tables, change, link, &old_key);
     }
-    let still_held = match &link.through {
-        Some(root) => parent_has_key(
-            writer,
-            tables,
-            root,
-            &columns_named(root, &key.parent_columns)?,
-            &old_key,
-        )?,
-        None => table_has_key(writer, &change.table, &link.parent_columns, &old_key)?,
-    };
-    if still_held {
-        return Ok(());
-    }
     let action = if change.new.is_some() {
         key.on_update
     } else {
         key.on_delete
     };
+    let still_held = action != ReferentialAction::Restrict
+        && match &link.through {
+            Some(root) => parent_has_key(
+                writer,
+                tables,
+                root,
+                &columns_named(root, &key.parent_columns)?,
+                &old_key,
+            )?,
+            None => table_has_key(writer, &change.table, &link.parent_columns, &old_key)?,
+        };
+    if still_held {
+        return Ok(());
+    }
     let child = &link.child;
     if action == ReferentialAction::SetDefault && crate::sequences::mentions_nextval(child) {
         crate::sequences::load_all(writer)?;
@@ -1186,7 +1238,11 @@ fn apply_action(
     } else {
         CHILD_BATCH
     };
-    let set_places = if change.new.is_none() { child.delete_places(&key.name) } else { &[] };
+    let set_places = if change.new.is_none() {
+        child.delete_places(&key.name)
+    } else {
+        &[]
+    };
     let set_columns: Vec<usize> = key
         .columns
         .iter()
@@ -1242,6 +1298,7 @@ fn apply_action(
                         key,
                         &change.old,
                         &link.parent_columns,
+                        action,
                     ));
                 }
                 ReferentialAction::Cascade if change.new.is_none() => {
@@ -1265,6 +1322,7 @@ fn apply_action(
                                         key,
                                         &change.old,
                                         &link.parent_columns,
+                                        action,
                                     ));
                                 }
                                 unchanged_by_before_triggers(
@@ -1334,6 +1392,7 @@ fn apply_action(
                                 key,
                                 &change.old,
                                 &link.parent_columns,
+                                action,
                             ));
                         }
                         unchanged_by_before_triggers(&*writer, child, &row_key, &row, "updated")?;
@@ -1407,18 +1466,35 @@ fn check_children_of_period(
     let key = &child.foreign_keys[link.key];
     let parent = link.through.as_ref().unwrap_or(&change.table);
     let parent_columns = columns_named(parent, &key.parent_columns)?;
-    if !leaves_child_behind(&*writer, tables, child, key, parent, &parent_columns, old_key)? {
+    if !leaves_child_behind(
+        &*writer,
+        tables,
+        child,
+        key,
+        parent,
+        &parent_columns,
+        old_key,
+    )? {
         return Ok(());
     }
     if deferred_now(child, key) {
-        return crate::deferred_checks::defer(crate::deferred_checks::PendingCheck::ChildrenOfParent {
-            parent: key.parent.clone(),
-            child: child.name.clone(),
-            constraint: key.name.clone(),
-            values: old_key.to_vec(),
-        });
+        return crate::deferred_checks::defer(
+            crate::deferred_checks::PendingCheck::ChildrenOfParent {
+                parent: key.parent.clone(),
+                child: child.name.clone(),
+                constraint: key.name.clone(),
+                values: old_key.to_vec(),
+            },
+        );
     }
-    Err(still_referenced(&change.table, child, key, &change.old, &link.parent_columns))
+    Err(still_referenced(
+        &change.table,
+        child,
+        key,
+        &change.old,
+        &link.parent_columns,
+        ReferentialAction::NoAction,
+    ))
 }
 
 fn still_referencing(
@@ -1492,7 +1568,11 @@ pub(crate) fn generated_name(table: &TableDefinition, base: String) -> String {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn duplicate_constraint(table: &TableDefinition, name: &str, dialect: Dialect) -> SqlError {
+pub(crate) fn duplicate_constraint(
+    table: &TableDefinition,
+    name: &str,
+    dialect: Dialect,
+) -> SqlError {
     match dialect {
         Dialect::MySql => SqlError::new(
             SqlState::DUPLICATE_OBJECT,
@@ -1550,7 +1630,9 @@ pub(crate) fn define_check(
     } else {
         None
     };
-    let text = settled.as_ref().map_or(text, |settled| settled.text.as_str());
+    let text = settled
+        .as_ref()
+        .map_or(text, |settled| settled.text.as_str());
     if let Some(name) = &spec.name {
         check_identifier(name)?;
     }
@@ -1739,9 +1821,11 @@ pub(crate) fn define_foreign_key(
         }
         columns.push(index);
     }
-    let virtual_column = columns
-        .iter()
-        .any(|&column| table.generation_of(column).is_some_and(|entry| !entry.stored && entry.dialect == Dialect::PostgreSql));
+    let virtual_column = columns.iter().any(|&column| {
+        table
+            .generation_of(column)
+            .is_some_and(|entry| !entry.stored && entry.dialect == Dialect::PostgreSql)
+    });
     if virtual_column {
         return Err(SqlError::not_supported(
             "foreign key constraints on virtual generated columns are not supported",
@@ -1751,13 +1835,15 @@ pub(crate) fn define_foreign_key(
     let period = key.period;
     if period && key.parent_columns.is_some() && !key.parent_period {
         return Err(invalid_key(
-            "foreign key uses PERIOD on the referencing table but not the referenced table".to_owned(),
+            "foreign key uses PERIOD on the referencing table but not the referenced table"
+                .to_owned(),
         )
         .at(spec.position));
     }
     if key.parent_period && !period {
         return Err(invalid_key(
-            "foreign key uses PERIOD on the referenced table but not the referencing table".to_owned(),
+            "foreign key uses PERIOD on the referenced table but not the referencing table"
+                .to_owned(),
         )
         .at(spec.position));
     }
@@ -1828,23 +1914,19 @@ pub(crate) fn define_foreign_key(
         without_overlaps
     } else {
         (!parent.primary_key.is_empty() && matches_key(&parent.primary_key))
-            || parent
-                .indexes
-                .iter()
-                .any(|index| index.is_unique_key() && !index.building && matches_key(&index.columns))
+            || parent.indexes.iter().any(|index| {
+                index.is_unique_key() && !index.building && matches_key(&index.columns)
+            })
     };
     if without_overlaps && !unique {
         return Err(period_required().at(spec.position));
     }
     let only_deferrable = !unique
-        && parent
-            .indexes
-            .iter()
-            .any(|index| {
-                (index.unique || index.computed.without_overlaps)
-                    && !index.is_immediate()
-                    && matches_key(&index.columns)
-            });
+        && parent.indexes.iter().any(|index| {
+            (index.unique || index.computed.without_overlaps)
+                && !index.is_immediate()
+                && matches_key(&index.columns)
+        });
     if only_deferrable {
         return Err(deferrable_key("unique constraint", &parent.name).at(key.parent.position));
     }
@@ -1884,14 +1966,21 @@ pub(crate) fn define_foreign_key(
     }
     if period {
         let types = |table: &TableDefinition, columns: &[usize]| {
-            let column = columns.last().and_then(|&column| table.columns.get(column))?;
+            let column = columns
+                .last()
+                .and_then(|&column| table.columns.get(column))?;
             Some((column.name.clone(), column.sql_type))
         };
         if let (Some((child_name, child_type)), Some((parent_name, parent_type))) =
             (types(table, &columns), types(&parent, &parent_columns))
             && child_type != parent_type
         {
-            return Err(incompatible_key(&name, (&child_name, child_type), (&parent_name, parent_type), dialect));
+            return Err(incompatible_key(
+                &name,
+                (&child_name, child_type),
+                (&parent_name, parent_type),
+                dialect,
+            ));
         }
         for (action, words) in [(key.on_update, "ON UPDATE"), (key.on_delete, "ON DELETE")] {
             if action != ReferentialAction::NoAction {
@@ -1924,12 +2013,18 @@ pub(crate) fn define_foreign_key(
         let column = table.column_index(&named.text).ok_or_else(|| {
             SqlError::new(
                 SqlState::UNDEFINED_COLUMN,
-                format!("column \"{}\" referenced in foreign key constraint does not exist", named.text),
+                format!(
+                    "column \"{}\" referenced in foreign key constraint does not exist",
+                    named.text
+                ),
             )
             .at(named.position)
         })?;
-        let place = columns.iter().position(|&known| known == column).ok_or_else(|| {
-            SqlError::new(
+        let place = columns
+            .iter()
+            .position(|&known| known == column)
+            .ok_or_else(|| {
+                SqlError::new(
                 SqlState::INVALID_COLUMN_REFERENCE,
                 format!(
                     "column \"{}\" referenced in ON DELETE SET action must be part of foreign key",
@@ -1937,7 +2032,7 @@ pub(crate) fn define_foreign_key(
                 ),
             )
             .at(named.position)
-        })?;
+            })?;
         delete_places.push(place);
     }
     table.foreign_keys.push(ForeignKey {
@@ -1974,7 +2069,10 @@ pub(crate) fn define_foreign_key(
 
 #[cold]
 fn period_required() -> SqlError {
-    invalid_key("foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS".to_owned())
+    invalid_key(
+        "foreign key must use PERIOD when referencing a primary key using WITHOUT OVERLAPS"
+            .to_owned(),
+    )
 }
 
 fn first_row_with(
@@ -2023,8 +2121,12 @@ pub(crate) fn check_pending(
                     continue;
                 };
                 let row = decode_row(&stored, &table.columns)?;
-                if let Some(other) = crate::indexes::unique_conflict(reader, &table, index, &row, row_key)? {
-                    return Err(crate::indexes::conflict_error(reader, &table, index, &row, &other));
+                if let Some(other) =
+                    crate::indexes::unique_conflict(reader, &table, index, &row, row_key)?
+                {
+                    return Err(crate::indexes::conflict_error(
+                        reader, &table, index, &row, &other,
+                    ));
                 }
             }
             PendingCheck::ParentOfChild {
@@ -2078,7 +2180,15 @@ pub(crate) fn check_pending(
                 else {
                     continue;
                 };
-                if leaves_child_behind(reader, tables, &child, key, &parent, &parent_columns, values)? {
+                if leaves_child_behind(
+                    reader,
+                    tables,
+                    &child,
+                    key,
+                    &parent,
+                    &parent_columns,
+                    values,
+                )? {
                     let mut parent_row = vec![Value::Null; parent.columns.len()];
                     for (&column, value) in parent_columns.iter().zip(values) {
                         if let Some(slot) = parent_row.get_mut(column) {
@@ -2091,6 +2201,7 @@ pub(crate) fn check_pending(
                         key,
                         &parent_row,
                         &parent_columns,
+                        ReferentialAction::NoAction,
                     ));
                 }
             }
@@ -2121,7 +2232,11 @@ pub(crate) fn deferrable_constraint(
                 return Ok(Some(true));
             }
             found = Some(false);
-        } else if table.indexes.iter().any(|index| index.name == name && !index.is_immediate()) {
+        } else if table
+            .indexes
+            .iter()
+            .any(|index| index.name == name && !index.is_immediate())
+        {
             return Ok(Some(true));
         } else if table.constraint_name_taken(name) {
             found = found.or(Some(false));
@@ -2181,9 +2296,12 @@ pub(crate) fn validate_existing(
         };
         for row in &batch {
             if let Some((position, expr)) = &checks {
-                let answer = crate::stored_expressions::evaluate(&*writer, table_scope(table), row, |evaluator| {
-                    evaluator.boolean(expr, "CHECK")
-                })?;
+                let answer = crate::stored_expressions::evaluate(
+                    &*writer,
+                    table_scope(table),
+                    row,
+                    |evaluator| evaluator.boolean(expr, "CHECK"),
+                )?;
                 if answer == Some(false) {
                     let check = &table.checks[*position];
                     return Err(match context().dialect {

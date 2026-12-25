@@ -211,12 +211,16 @@ impl DefinedType {
             "money" => Some(Self::MONEY),
             "bit" => Some(Self::BIT),
             "varbit" | "bit varying" => Some(Self::VARBIT),
-            name if crate::ranges::multiranges::builtin_named(name).is_some() => crate::ranges::multiranges::builtin_named(name)
-                .map(|found| crate::ranges::multiranges::defined_type(found.oid)),
-            "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle" => crate::geometric_types::GeometricKind::ALL
-                .into_iter()
-                .find(|kind| kind.name() == name)
-                .map(crate::geometric_types::GeometricKind::defined_type),
+            name if crate::ranges::multiranges::builtin_named(name).is_some() => {
+                crate::ranges::multiranges::builtin_named(name)
+                    .map(|found| crate::ranges::multiranges::defined_type(found.oid))
+            }
+            "point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle" => {
+                crate::geometric_types::GeometricKind::ALL
+                    .into_iter()
+                    .find(|kind| kind.name() == name)
+                    .map(crate::geometric_types::GeometricKind::defined_type)
+            }
             "inet" => Some(Self::INET),
             "cidr" => Some(Self::CIDR),
             "macaddr" => Some(Self::MACADDR),
@@ -253,7 +257,8 @@ impl DefinedType {
                 crate::ranges::multiranges::builtin(oid).map(|found| found.name)
             }
             oid if crate::geometric_types::GeometricKind::of_oid(oid).is_some() => {
-                crate::geometric_types::GeometricKind::of_oid(oid).map(crate::geometric_types::GeometricKind::name)
+                crate::geometric_types::GeometricKind::of_oid(oid)
+                    .map(crate::geometric_types::GeometricKind::name)
             }
             crate::network_types::CIDR_OID => Some("cidr"),
             crate::network_types::MACADDR_OID => Some("macaddr"),
@@ -337,13 +342,19 @@ impl DefinedValue {
             Self::TsQuery(_) => SqlType::Defined(DefinedType::TSQUERY),
             Self::JsonPath(_) => SqlType::Defined(DefinedType::JSONPATH),
             Self::RefCursor(_) => SqlType::Defined(DefinedType::REFCURSOR),
-            Self::Network(network) => SqlType::Defined(crate::network_types::defined_type(network.kind)),
-            Self::Money(_) => SqlType::Defined(DefinedType::MONEY),
-            Self::Bits(bits) => SqlType::Defined(if bits.varying { DefinedType::VARBIT } else { DefinedType::BIT }),
-            Self::Geometric(geometric) => SqlType::Defined(geometric.kind.defined_type()),
-            Self::Multirange(multirange) => {
-                SqlType::Defined(crate::ranges::multiranges::defined_type(multirange.type_oid))
+            Self::Network(network) => {
+                SqlType::Defined(crate::network_types::defined_type(network.kind))
             }
+            Self::Money(_) => SqlType::Defined(DefinedType::MONEY),
+            Self::Bits(bits) => SqlType::Defined(if bits.varying {
+                DefinedType::VARBIT
+            } else {
+                DefinedType::BIT
+            }),
+            Self::Geometric(geometric) => SqlType::Defined(geometric.kind.defined_type()),
+            Self::Multirange(multirange) => SqlType::Defined(
+                crate::ranges::multiranges::defined_type(multirange.type_oid),
+            ),
             Self::Collated(_) => SqlType::Text,
             Self::Contrib(contrib) => SqlType::Defined(contrib.kind.defined_type()),
         }
@@ -359,9 +370,10 @@ impl DefinedValue {
             Self::Hstore(hstore) => crate::hstore::to_text(hstore),
             Self::Vector(values) => crate::vector_type::to_text(values),
             Self::Geometry(ewkb) => crate::geometry_type::to_text(ewkb),
-            Self::TsVector(text) | Self::TsQuery(text) | Self::JsonPath(text) | Self::RefCursor(text) => {
-                text.clone()
-            }
+            Self::TsVector(text)
+            | Self::TsQuery(text)
+            | Self::JsonPath(text)
+            | Self::RefCursor(text) => text.clone(),
             Self::Network(network) => network.text.clone(),
             Self::Money(cents) => crate::money::to_text(*cents),
             Self::Bits(bits) => bits.bits.clone(),
@@ -622,7 +634,10 @@ impl Value {
 
     /// Whether the value is a date or a time stamp.
     pub fn is_date_or_timestamp(&self) -> bool {
-        matches!(self, Self::Date(_) | Self::Timestamp(_) | Self::TimestampTz(_))
+        matches!(
+            self,
+            Self::Date(_) | Self::Timestamp(_) | Self::TimestampTz(_)
+        )
     }
 
     /// The value's type, or `None` for NULL.
@@ -1252,7 +1267,11 @@ pub(crate) fn convert(value: Value, target: SqlType, conversion: Conversion) -> 
     if let Some(cents) = crate::money::cents_of(&value)
         && matches!(target, SqlType::Numeric(_))
     {
-        return convert(Value::Numeric(crate::money::to_numeric(cents)), target, conversion);
+        return convert(
+            Value::Numeric(crate::money::to_numeric(cents)),
+            target,
+            conversion,
+        );
     }
     if let SqlType::Dynamic(affinity) = target {
         return Ok(affinity.stored(storage_class_value(value)));
@@ -1552,9 +1571,7 @@ pub(crate) fn compare_values(left: &Value, right: &Value) -> Ordering {
         (Value::Interval(a), Value::Interval(b)) => a.compare(*b),
         (Value::Array(a), Value::Array(b)) => crate::arrays::compare(a, b),
         (Value::Defined(a), Value::Defined(b)) => compare_defined(a, b),
-        (Value::Jsonb(a), Value::Jsonb(b)) => crate::json::comparable(a)
-            .as_bytes()
-            .cmp(crate::json::comparable(b).as_bytes()),
+        (Value::Jsonb(a), Value::Jsonb(b)) => crate::json::compare(a, b),
         (Value::Date(_) | Value::Timestamp(_) | Value::TimestampTz(_), _)
             if right.sql_type().is_some_and(SqlType::is_datetime) =>
         {
@@ -1602,7 +1619,9 @@ fn compare_defined(left: &DefinedValue, right: &DefinedValue) -> Ordering {
         (DefinedValue::Bits(a), DefinedValue::Bits(b)) => a.bits.as_bytes().cmp(b.bits.as_bytes()),
         (DefinedValue::Bits(_), _) => Ordering::Greater,
         (_, DefinedValue::Bits(_)) => Ordering::Less,
-        (DefinedValue::Geometric(a), DefinedValue::Geometric(b)) => crate::geometric_types::compare(a, b),
+        (DefinedValue::Geometric(a), DefinedValue::Geometric(b)) => {
+            crate::geometric_types::compare(a, b)
+        }
         (DefinedValue::Geometric(_), _) => Ordering::Greater,
         (_, DefinedValue::Geometric(_)) => Ordering::Less,
         (DefinedValue::Multirange(a), DefinedValue::Multirange(b)) => {
@@ -1623,7 +1642,9 @@ fn compare_defined(left: &DefinedValue, right: &DefinedValue) -> Ordering {
         (DefinedValue::Citext(a), DefinedValue::Citext(b)) => crate::citext::compare(a, b),
         (DefinedValue::Hstore(a), DefinedValue::Hstore(b)) => crate::hstore::compare(a, b),
         (DefinedValue::Vector(a), DefinedValue::Vector(b)) => crate::vector_type::compare(a, b),
-        (DefinedValue::Geometry(a), DefinedValue::Geometry(b)) => crate::geometry_type::compare(a, b),
+        (DefinedValue::Geometry(a), DefinedValue::Geometry(b)) => {
+            crate::geometry_type::compare(a, b)
+        }
         (DefinedValue::Enum(_), _) => Ordering::Less,
         (_, DefinedValue::Enum(_)) => Ordering::Greater,
         (DefinedValue::Record(_), _) => Ordering::Less,
@@ -1637,7 +1658,9 @@ fn compare_defined(left: &DefinedValue, right: &DefinedValue) -> Ordering {
         (DefinedValue::TsVector(a), DefinedValue::TsVector(b))
         | (DefinedValue::TsQuery(a), DefinedValue::TsQuery(b))
         | (DefinedValue::JsonPath(a), DefinedValue::JsonPath(b))
-        | (DefinedValue::RefCursor(a), DefinedValue::RefCursor(b)) => a.as_bytes().cmp(b.as_bytes()),
+        | (DefinedValue::RefCursor(a), DefinedValue::RefCursor(b)) => {
+            a.as_bytes().cmp(b.as_bytes())
+        }
         (DefinedValue::Vector(_), _) => Ordering::Less,
         (_, DefinedValue::Vector(_)) => Ordering::Greater,
         (DefinedValue::Geometry(_), _) => Ordering::Less,

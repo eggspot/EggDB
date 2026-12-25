@@ -826,11 +826,16 @@ fn relation_columns<'a>(
         RelationSource::View(view) => view
             .columns
             .iter()
-            .map(|column| ColumnFacts {
+            .enumerate()
+            .map(|(at, column)| ColumnFacts {
                 name: &column.name,
                 sql_type: column.sql_type.unwrap_or(SqlType::Text),
                 not_null: false,
-                default: None,
+                default: view
+                    .column_defaults
+                    .iter()
+                    .find(|(known, _)| *known == at)
+                    .map(|(_, text)| text.clone()),
                 identity: None,
                 domain: None,
                 generation: None,
@@ -975,13 +980,22 @@ fn columns_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         let Some(view) = is_view(entry) else {
             continue;
         };
-        let open: Option<Vec<String>> = view.then(|| crate::pg_catalog::updatable_columns(snapshot, entry));
+        let open: Option<Vec<String>> =
+            view.then(|| crate::pg_catalog::updatable_columns(snapshot, entry));
         for (position, column) in relation_columns(snapshot, at, entry)
             .into_iter()
             .enumerate()
         {
-            let updatable = open.as_ref().is_none_or(|open| open.iter().any(|name| name == column.name));
-            rows.push(column_row(snapshot, entry, updatable, position + 1, &column));
+            let updatable = open
+                .as_ref()
+                .is_none_or(|open| open.iter().any(|name| name == column.name));
+            rows.push(column_row(
+                snapshot,
+                entry,
+                updatable,
+                position + 1,
+                &column,
+            ));
         }
     }
     rows
@@ -1143,8 +1157,10 @@ fn views_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 },
                 _ => "NONE",
             };
-            let (updatable, insertable) = crate::pg_catalog::updatable_and_insertable(snapshot, entry);
-            let [updates, deletes, inserts] = crate::pg_catalog::changed_by_triggers(snapshot, entry);
+            let (updatable, insertable) =
+                crate::pg_catalog::updatable_and_insertable(snapshot, entry);
+            let [updates, deletes, inserts] =
+                crate::pg_catalog::changed_by_triggers(snapshot, entry);
             InformationRow::new(InformationRelation::Views)
                 .set("table_catalog", identifier(&snapshot.database))
                 .set("table_schema", identifier(&entry.schema))
@@ -1321,7 +1337,11 @@ fn table_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             snapshot,
             owner.entry,
             &constraint.name,
-            if is_primary { "PRIMARY KEY" } else { constraint_type(constraint.source) },
+            if is_primary {
+                "PRIMARY KEY"
+            } else {
+                constraint_type(constraint.source)
+            },
             deferral,
             owner.table.is_enforced(&constraint.name),
             nulls_distinct,
@@ -1444,7 +1464,9 @@ fn key_column_usage_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 Some(index) => (index.columns.as_slice(), None),
                 None => continue,
             },
-            ConstraintSource::Check(_) | ConstraintSource::Exclusion(_) | ConstraintSource::NotNull(_) => continue,
+            ConstraintSource::Check(_)
+            | ConstraintSource::Exclusion(_)
+            | ConstraintSource::NotNull(_) => continue,
             ConstraintSource::Foreign(at) => match table.foreign_keys.get(at) {
                 Some(key) => (
                     key.columns.as_slice(),
@@ -1617,12 +1639,17 @@ fn check_constraints_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             continue;
         };
         let clause = match constraint.source {
-            ConstraintSource::Check(at) => format!("({})", check_text(snapshot, constraint.table, at, false)),
+            ConstraintSource::Check(at) => {
+                format!("({})", check_text(snapshot, constraint.table, at, false))
+            }
             ConstraintSource::NotNull(at) => {
                 let Some(column) = owner.table.columns.get(at) else {
                     continue;
                 };
-                format!("{} IS NOT NULL", crate::pg_keywords::quote_ident(&column.name))
+                format!(
+                    "{} IS NOT NULL",
+                    crate::pg_keywords::quote_ident(&column.name)
+                )
             }
             _ => continue,
         };
@@ -1792,9 +1819,7 @@ fn routines_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                         RoutineLanguage::PlPgSql
                         | RoutineLanguage::PlSql
                         | RoutineLanguage::Wasm
-                        | RoutineLanguage::Script(_) => {
-                            "EXTERNAL"
-                        }
+                        | RoutineLanguage::Script(_) => "EXTERNAL",
                     }),
                 )
                 .set("routine_definition", character_data(&definition.body))

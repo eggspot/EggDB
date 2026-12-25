@@ -4027,6 +4027,7 @@ impl<'t> Parser<'t> {
             self.returning(&table, Vec::new())?
         };
         let statement = Statement::Insert(Insert {
+            row_security: None,
             table,
             columns,
             source,
@@ -4122,6 +4123,7 @@ impl<'t> Parser<'t> {
             }
         };
         let statement = Statement::Update(Update {
+            row_security: None,
             table,
             assignments,
             filter,
@@ -4187,6 +4189,7 @@ impl<'t> Parser<'t> {
             }
         };
         let statement = Statement::Delete(Delete {
+            row_security: None,
             table,
             filter,
             returning,

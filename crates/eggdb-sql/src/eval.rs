@@ -29,6 +29,8 @@ pub(crate) struct Sources<'a> {
     pub(crate) out_of_reach: Vec<&'a str>,
     pub(crate) star: Vec<usize>,
     pub(crate) merged_names: Vec<MergedNames<'a>>,
+    /// The columns `FULL JOIN ... USING` merges, by name, each as what it is made of.
+    pub(crate) full_merged: Vec<(String, Expr)>,
 }
 
 /// The name `JOIN ... USING (columns) AS label` gives its merged columns, by their places.

@@ -151,7 +151,7 @@ fn stand_alone_plan(
     if crate::constraints::current_dialect() != crate::Dialect::PostgreSql {
         return Err(subplans_not_supported());
     }
-    super::nested::explain_query(reader, tables, query, &[])
+    super::nested::explain_query(reader, tables, query, &subquery::explained_with_tables())
 }
 
 fn subplan(
@@ -162,13 +162,27 @@ fn subplan(
     place: SubplanPlace,
     numbering: &mut Numbering,
 ) -> SqlResult<Subplan> {
-    let original = subquery::lone_select(&found.query).filter(|select| subquery::explains_as_subplans(select));
+    let with_tables = subquery::explained_with_tables();
+    let original = subquery::lone_select(&found.query)
+        .filter(|select| subquery::explains_as_subplans(select))
+        .filter(|select| !super::nested::names_common_table(select, &with_tables));
     let (plan, correlated) = match (&found.state, original) {
-        (SubqueryState::Correlated { .. }, None) => return Err(subplans_not_supported()),
+        (SubqueryState::Correlated { template, .. }, None) => {
+            let seen_from = prepared
+                .correlated
+                .get(*template)
+                .and_then(|inner| inner.seen_from.as_ref())
+                .ok_or_else(subplans_not_supported)?;
+            let plan = subquery::explained_inside(seen_from, || {
+                stand_alone_plan(reader, tables, &found.query)
+            })?;
+            (plan, true)
+        }
         (SubqueryState::Correlated { template, .. }, Some(original)) => {
             let inner = prepared
                 .correlated
                 .get(*template)
+                .and_then(|inner| inner.lone.as_ref())
                 .ok_or_else(missing_subplan)?;
             let select = if original.limit.is_none() && inner.select.limit.is_some() {
                 let mut uncapped = inner.select.clone();

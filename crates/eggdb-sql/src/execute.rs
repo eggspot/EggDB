@@ -394,7 +394,7 @@ pub(crate) fn create_table(
             .map_or(create.name.position, |column| column.name.position);
         indexes::check_orderable(columns[index].sql_type, position)?;
     }
-    let owned_sequences = sequence_backed_columns(create, &mut columns, &primary_key, dialect)?;
+    let owned_sequences = sequence_backed_columns(create, &mut columns, dialect)?;
     check_auto_increment(create, &columns, &primary_key)?;
     if crate::sequences::relation_exists(writer, &create.name.text)? {
         if create.if_not_exists {
@@ -584,7 +584,6 @@ pub(crate) fn create_table(
 fn sequence_backed_columns(
     create: &CreateTable,
     columns: &mut [Column],
-    primary_key: &[usize],
     dialect: Dialect,
 ) -> SqlResult<
     Vec<(
@@ -608,22 +607,11 @@ fn sequence_backed_columns(
             owned.push((index, options.clone(), generation(definition)));
         }
     }
-    if crate::temporary::is_temporary_name(&create.name.text) {
-        if let Some(&(index, _, _)) = owned.first() {
-            return Err(SqlError::not_supported(
-                "identity options with MAXVALUE, MINVALUE or CYCLE on a temporary table",
-            )
-            .at(create.columns[index].name.position));
-        }
-        return Ok(owned);
-    }
     if dialect != Dialect::PostgreSql {
         return Ok(owned);
     }
-    let counted = (0..columns.len())
-        .find(|&index| columns[index].auto_increment && primary_key.contains(&index));
     for (index, definition) in create.columns.iter().enumerate() {
-        if !columns[index].auto_increment || Some(index) == counted {
+        if !columns[index].auto_increment {
             continue;
         }
         columns[index].auto_increment = false;
@@ -1619,6 +1607,7 @@ fn with_selected_rows(
         })
         .collect();
     Ok(Insert {
+        row_security: insert.row_security.clone(),
         table: insert.table.clone(),
         columns: insert.columns.clone(),
         source: InsertSource::Values(rows),
@@ -1985,6 +1974,16 @@ pub(crate) fn insert_rows(
     stored.track = !matches!(insert.on_duplicate, OnDuplicate::Fail | OnDuplicate::Ignore)
         && constraints::is_referenced(&table);
     let mut inserted_children = ChildRows::new(&table);
+    let security = {
+        let image = BeforeStatement::of(&*writer);
+        crate::merge::Security::prepare(
+            image.reader(rows_read),
+            tables,
+            insert.row_security.as_deref(),
+            scope,
+        )?
+    };
+    let is_secured = insert.row_security.is_some();
     let mut result_rows = Vec::new();
     let mut affected = 0usize;
     let mut warnings = Vec::new();
@@ -2018,6 +2017,17 @@ pub(crate) fn insert_rows(
             if outcome == RowOutcome::Skip {
                 continue;
             }
+        }
+        if is_secured {
+            checks.generate(&*writer, &table, &mut row)?;
+            let image = BeforeStatement::of(&*writer);
+            security.check(
+                image.reader(rows_read),
+                scope,
+                &table.name,
+                &row,
+                crate::merge::CheckedRow::Proposed,
+            )?;
         }
         match stored.try_insert(writer, &mut row)? {
             None => {
@@ -2134,6 +2144,21 @@ pub(crate) fn insert_rows(
                         let Some(updated) = outcome.into_row() else {
                             continue;
                         };
+                        if is_secured {
+                            let image = BeforeStatement::of(&*writer);
+                            for (row, checked) in [
+                                (&updated.old, crate::merge::CheckedRow::InTheWay),
+                                (&updated.new, crate::merge::CheckedRow::Updated),
+                            ] {
+                                security.check(
+                                    image.reader(rows_read),
+                                    scope,
+                                    &table.name,
+                                    row,
+                                    checked,
+                                )?;
+                            }
+                        }
                         if let Some(projection) = &updated_returning {
                             let image = BeforeStatement::of(&*writer);
                             let correlation = repeated(updated_subqueries.as_ref())
@@ -3299,6 +3324,7 @@ fn insert_literals_into_view(
         );
     }
     let statement = Insert {
+        row_security: None,
         table: insert.table.clone(),
         columns: None,
         source: InsertSource::Values(rows),
@@ -3344,6 +3370,7 @@ fn insert_literals_routed(
         })
         .collect();
     let statement = Insert {
+        row_security: None,
         table: insert.table.clone(),
         columns: Some(columns),
         source: InsertSource::Values(rows),

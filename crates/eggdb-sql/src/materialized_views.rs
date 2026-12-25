@@ -4,7 +4,9 @@
 //! or change one, so a view restored from a dump is protected like one made here.
 
 use crate::dialect::Dialect;
-use crate::encoding::{TableDefinition, ViewColumn, ViewDefinition, decode_row, encode_row, is_view_record, table_key};
+use crate::encoding::{
+    TableDefinition, ViewColumn, ViewDefinition, decode_row, encode_row, is_view_record, table_key,
+};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{TableCache, every_row, row_key};
 use crate::incremental_views::{INTERNAL_SCHEMA, word_of};
@@ -21,7 +23,10 @@ use std::thread::LocalKey;
 pub(crate) const REGISTRY: &str = "materialized_views";
 pub(crate) const PATHS: &str = "materialized_view_paths";
 pub(crate) const UNPOPULATED: &str = "unpopulated_materialized_views";
-const INCREMENTAL_REGISTRIES: [(&str, &str); 2] = [("incremental_view_triggers", "view"), ("incremental_views", "name")];
+const INCREMENTAL_REGISTRIES: [(&str, &str); 2] = [
+    ("incremental_view_triggers", "view"),
+    ("incremental_views", "name"),
+];
 
 thread_local! {
     static MAINTAINING: Cell<bool> = const { Cell::new(false) };
@@ -36,7 +41,10 @@ pub(crate) struct ModeGuard {
 
 impl ModeGuard {
     fn set(mode: &'static LocalKey<Cell<bool>>, on: bool) -> Self {
-        Self { mode, previous: mode.replace(on) }
+        Self {
+            mode,
+            previous: mode.replace(on),
+        }
     }
 }
 
@@ -82,11 +90,19 @@ fn registry_seen(reader: &dyn KeyValueRead, seen: &mut SeenAt, registry: &str) -
 }
 
 fn is_target_of_change(verb: &str) -> bool {
-    matches!(verb, "insert into" | "update" | "delete from" | "merge into" | "truncate" | "copy to")
+    matches!(
+        verb,
+        "insert into" | "update" | "delete from" | "merge into" | "truncate" | "copy to"
+    )
 }
 
 /// Refuses the change `verb` names when `table` holds the rows of a materialized view.
-pub(crate) fn refuse_change(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str, verb: &str) -> SqlResult<()> {
+pub(crate) fn refuse_change(
+    reader: &dyn KeyValueRead,
+    seen: &mut RegistriesSeen,
+    table: &str,
+    verb: &str,
+) -> SqlResult<()> {
     if !is_target_of_change(verb)
         || MAINTAINING.get()
         || schema_of(table) == INTERNAL_SCHEMA
@@ -109,8 +125,14 @@ pub(crate) fn is_populated(reader: &dyn KeyValueRead, view: &MaterializedView) -
     Ok(registered_row(reader, UNPOPULATED, &view.key)?.is_none())
 }
 
-fn is_unpopulated(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str) -> SqlResult<bool> {
-    if schema_of(table) == INTERNAL_SCHEMA || !registry_seen(reader, &mut seen.unpopulated, UNPOPULATED)? {
+fn is_unpopulated(
+    reader: &dyn KeyValueRead,
+    seen: &mut RegistriesSeen,
+    table: &str,
+) -> SqlResult<bool> {
+    if schema_of(table) == INTERNAL_SCHEMA
+        || !registry_seen(reader, &mut seen.unpopulated, UNPOPULATED)?
+    {
         return Ok(false);
     }
     match of(reader, table)? {
@@ -120,25 +142,39 @@ fn is_unpopulated(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &
 }
 
 /// Refuses to read `table` when it is a materialized view that was never filled.
-pub(crate) fn check_populated(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str) -> SqlResult<()> {
+pub(crate) fn check_populated(
+    reader: &dyn KeyValueRead,
+    seen: &mut RegistriesSeen,
+    table: &str,
+) -> SqlResult<()> {
     if DESCRIBING.get() || !is_unpopulated(reader, seen, table)? {
         return Ok(());
     }
     Err(SqlError::new(
         SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-        format!("materialized view \"{}\" has not been populated", base_name(table)),
+        format!(
+            "materialized view \"{}\" has not been populated",
+            base_name(table)
+        ),
     )
     .with_hint("Use the REFRESH MATERIALIZED VIEW command."))
 }
 
 /// Refuses `COPY ... TO` from a materialized view that was never filled.
-pub(crate) fn check_copied_from(reader: &dyn KeyValueRead, seen: &mut RegistriesSeen, table: &str) -> SqlResult<()> {
+pub(crate) fn check_copied_from(
+    reader: &dyn KeyValueRead,
+    seen: &mut RegistriesSeen,
+    table: &str,
+) -> SqlResult<()> {
     if !is_unpopulated(reader, seen, table)? {
         return Ok(());
     }
     Err(SqlError::new(
         SqlState::FEATURE_NOT_SUPPORTED,
-        format!("cannot copy from unpopulated materialized view \"{}\"", base_name(table)),
+        format!(
+            "cannot copy from unpopulated materialized view \"{}\"",
+            base_name(table)
+        ),
     )
     .with_hint("Use the REFRESH MATERIALIZED VIEW command."))
 }
@@ -155,17 +191,24 @@ pub(crate) struct MaterializedView {
 fn registry_table(reader: &dyn KeyValueRead, name: &str) -> SqlResult<Option<TableDefinition>> {
     let internal = qualified(INTERNAL_SCHEMA, name);
     match reader.get(&table_key(&internal))? {
-        Some(bytes) if !is_view_record(&bytes) => TableDefinition::decode(&internal, &bytes).map(Some),
+        Some(bytes) if !is_view_record(&bytes) => {
+            TableDefinition::decode(&internal, &bytes).map(Some)
+        }
         _ => Ok(None),
     }
 }
 
-fn registered_row(reader: &dyn KeyValueRead, registry: &str, key: &str) -> SqlResult<Option<Vec<Value>>> {
+fn registered_row(
+    reader: &dyn KeyValueRead,
+    registry: &str,
+    key: &str,
+) -> SqlResult<Option<Vec<Value>>> {
     let Some(table) = registry_table(reader, registry)? else {
         return Ok(None);
     };
     let row = reader.get(&row_key(&table, &[Value::Text(key.to_owned())]))?;
-    row.map(|bytes| decode_row(&bytes, &table.columns)).transpose()
+    row.map(|bytes| decode_row(&bytes, &table.columns))
+        .transpose()
 }
 
 fn relation_exists(reader: &dyn KeyValueRead, internal: &str) -> SqlResult<bool> {
@@ -199,7 +242,11 @@ pub(crate) fn of(reader: &dyn KeyValueRead, internal: &str) -> SqlResult<Option<
         if let Some(row) = registered_row(reader, REGISTRY, &key)?
             && let Some(Value::Text(query)) = row.into_iter().nth(1)
         {
-            return Ok(Some(MaterializedView { internal: internal.to_owned(), key, query }));
+            return Ok(Some(MaterializedView {
+                internal: internal.to_owned(),
+                key,
+                query,
+            }));
         }
     }
     Ok(None)
@@ -216,7 +263,11 @@ pub(crate) fn every(reader: &dyn KeyValueRead) -> SqlResult<Vec<MaterializedView
         };
         let internal = relation_of_key(key);
         if relation_exists(reader, &internal)? {
-            views.push(MaterializedView { internal, key: key.clone(), query: query.clone() });
+            views.push(MaterializedView {
+                internal,
+                key: key.clone(),
+                query: query.clone(),
+            });
         }
     }
     Ok(views)
@@ -224,10 +275,12 @@ pub(crate) fn every(reader: &dyn KeyValueRead) -> SqlResult<Vec<MaterializedView
 
 /// The `search_path` the view registered as `key` was created under, as `SET` takes it.
 pub(crate) fn creation_path(reader: &dyn KeyValueRead, key: &str) -> SqlResult<Option<String>> {
-    Ok(match registered_row(reader, PATHS, key)?.and_then(|row| row.into_iter().nth(1)) {
-        Some(Value::Text(path)) => Some(path),
-        _ => None,
-    })
+    Ok(
+        match registered_row(reader, PATHS, key)?.and_then(|row| row.into_iter().nth(1)) {
+            Some(Value::Text(path)) => Some(path),
+            _ => None,
+        },
+    )
 }
 
 fn as_view(reader: &dyn KeyValueRead, view: &MaterializedView) -> SqlResult<ViewDefinition> {
@@ -248,30 +301,43 @@ fn as_view(reader: &dyn KeyValueRead, view: &MaterializedView) -> SqlResult<View
         columns_narrowed: false,
         security_barrier: false,
         security_invoker: false,
+        column_defaults: Vec::new(),
     })
 }
 
 /// Whether `error` says the store failed, rather than that a query names what is gone.
 fn is_store_failure(error: &SqlError) -> bool {
-    ["XX", "53", "57", "58"].iter().any(|class| error.state().code().starts_with(class))
+    ["XX", "53", "57", "58"]
+        .iter()
+        .any(|class| error.state().code().starts_with(class))
 }
 
 /// The relations `view` reads by name; none when its query no longer resolves, since what it
 /// read is gone already.
-fn references(reader: &dyn KeyValueRead, tables: &mut TableCache, view: &MaterializedView) -> SqlResult<Vec<String>> {
+fn references(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    view: &MaterializedView,
+) -> SqlResult<Vec<String>> {
     let mut definition = as_view(reader, view)?;
-    let Ok((mut query, _)) = name_resolution::parse_view(&definition, None, crate::parser::Nesting::default()) else {
+    let Ok((mut query, _)) =
+        name_resolution::parse_view(&definition, None, crate::parser::Nesting::default())
+    else {
         return Ok(Vec::new());
     };
     let path = std::mem::take(&mut definition.search_path);
-    match name_resolution::resolve_view_body(reader, tables, &view.internal, &mut query, path, None) {
+    match name_resolution::resolve_view_body(reader, tables, &view.internal, &mut query, path, None)
+    {
         Ok(resolution) => Ok(resolution.references),
         Err(error) if is_store_failure(&error) => Err(error),
         Err(_) => Ok(Vec::new()),
     }
 }
 
-pub(crate) fn every_with_references(reader: &dyn KeyValueRead, tables: &mut TableCache) -> SqlResult<Vec<(MaterializedView, Vec<String>)>> {
+pub(crate) fn every_with_references(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+) -> SqlResult<Vec<(MaterializedView, Vec<String>)>> {
     every(reader)?
         .into_iter()
         .map(|view| references(reader, tables, &view).map(|references| (view, references)))
@@ -279,17 +345,27 @@ pub(crate) fn every_with_references(reader: &dyn KeyValueRead, tables: &mut Tabl
 }
 
 /// The materialized views whose queries name the relation `referenced`.
-pub(crate) fn dependents(reader: &dyn KeyValueRead, tables: &mut TableCache, referenced: &str) -> SqlResult<Vec<MaterializedView>> {
+pub(crate) fn dependents(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    referenced: &str,
+) -> SqlResult<Vec<MaterializedView>> {
     Ok(every_with_references(reader, tables)?
         .into_iter()
-        .filter(|(view, references)| view.internal != referenced && references.iter().any(|name| name == referenced))
+        .filter(|(view, references)| {
+            view.internal != referenced && references.iter().any(|name| name == referenced)
+        })
         .map(|(view, _)| view)
         .collect())
 }
 
 /// The materialized views that read one of `roots`, directly or through views and other
 /// materialized views, each before the ones it reads.
-pub(crate) fn every_dependent(reader: &dyn KeyValueRead, tables: &mut TableCache, roots: &[String]) -> SqlResult<Vec<MaterializedView>> {
+pub(crate) fn every_dependent(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    roots: &[String],
+) -> SqlResult<Vec<MaterializedView>> {
     let known = every_with_references(reader, tables)?;
     if known.is_empty() {
         return Ok(Vec::new());
@@ -303,7 +379,10 @@ pub(crate) fn every_dependent(reader: &dyn KeyValueRead, tables: &mut TableCache
                 queue.push_back(view);
             }
         }
-        for (view, _) in known.iter().filter(|(_, references)| references.contains(&name)) {
+        for (view, _) in known
+            .iter()
+            .filter(|(_, references)| references.contains(&name))
+        {
             if seen.insert(view.internal.clone()) {
                 queue.push_back(view.internal.clone());
                 found.push(view.clone());
@@ -316,12 +395,21 @@ pub(crate) fn every_dependent(reader: &dyn KeyValueRead, tables: &mut TableCache
 
 /// The queries of the materialized views that read `table`, with the columns they give now, for
 /// a change of the table to be checked against.
-pub(crate) fn readers_of(reader: &dyn KeyValueRead, tables: &mut TableCache, table: &str) -> SqlResult<Vec<ViewDefinition>> {
-    let context = crate::views::ViewContext { settings: None, dialect: Dialect::PostgreSql };
+pub(crate) fn readers_of(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    table: &str,
+) -> SqlResult<Vec<ViewDefinition>> {
+    let context = crate::views::ViewContext {
+        settings: None,
+        dialect: Dialect::PostgreSql,
+    };
     let mut readers = Vec::new();
     for view in dependents(reader, tables, table)? {
         let mut definition = as_view(reader, &view)?;
-        let Ok((mut query, _)) = name_resolution::parse_view(&definition, None, crate::parser::Nesting::default()) else {
+        let Ok((mut query, _)) =
+            name_resolution::parse_view(&definition, None, crate::parser::Nesting::default())
+        else {
             continue;
         };
         let path = definition.search_path.clone();
@@ -329,7 +417,11 @@ pub(crate) fn readers_of(reader: &dyn KeyValueRead, tables: &mut TableCache, tab
             Ok((output, _)) => {
                 definition.columns = output
                     .into_iter()
-                    .map(|column| ViewColumn { source: column.name.clone(), name: column.name, sql_type: column.sql_type })
+                    .map(|column| ViewColumn {
+                        source: column.name.clone(),
+                        name: column.name,
+                        sql_type: column.sql_type,
+                    })
                     .collect();
                 readers.push(definition);
             }
@@ -400,8 +492,10 @@ pub(crate) fn rename(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -> Sq
         return Ok(());
     };
     if is_incremental(&*writer, from)? {
-        return Err(SqlError::not_supported("renaming an incremental materialized view")
-            .with_hint("Drop the view, then create it under the new name."));
+        return Err(
+            SqlError::not_supported("renaming an incremental materialized view")
+                .with_hint("Drop the view, then create it under the new name."),
+        );
     }
     for registry in [REGISTRY, PATHS, UNPOPULATED] {
         let Some(table) = registry_table(&*writer, registry)? else {

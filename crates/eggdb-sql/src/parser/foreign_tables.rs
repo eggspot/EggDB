@@ -2,7 +2,8 @@ use super::Parser;
 use crate::ast::Statement;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::foreign_tables::{
-    AlterForeignTableAction, AlterServerAction, ForeignColumn, ForeignDataCommand, OptionChange, Options, PUBLIC,
+    AlterForeignTableAction, AlterServerAction, ForeignColumn, ForeignDataCommand, OptionChange,
+    Options, PUBLIC,
 };
 use crate::lexer::TokenKind;
 
@@ -12,7 +13,9 @@ fn foreign(command: ForeignDataCommand) -> Statement {
 
 impl Parser<'_> {
     fn at_foreign_data_wrapper(&self, at: usize) -> bool {
-        self.is_word_at(at, "foreign") && self.is_word_at(at + 1, "data") && self.is_word_at(at + 2, "wrapper")
+        self.is_word_at(at, "foreign")
+            && self.is_word_at(at + 1, "data")
+            && self.is_word_at(at + 2, "wrapper")
     }
 
     pub(super) fn at_foreign_data_definition(&self) -> bool {
@@ -55,7 +58,11 @@ impl Parser<'_> {
                 OptionChange::Drop(name)
             } else {
                 let value = self.foreign_text()?;
-                if sets { OptionChange::Set(name, value) } else { OptionChange::Add(name, value) }
+                if sets {
+                    OptionChange::Set(name, value)
+                } else {
+                    OptionChange::Add(name, value)
+                }
             });
             if !self.take(&TokenKind::Comma) {
                 break;
@@ -75,7 +82,11 @@ impl Parser<'_> {
 
     fn mapped_role(&mut self) -> SqlResult<Option<String>> {
         self.expect_word("for")?;
-        if self.take_word("current_user") || self.take_word("current_role") || self.take_word("session_user") || self.take_word("user") {
+        if self.take_word("current_user")
+            || self.take_word("current_role")
+            || self.take_word("session_user")
+            || self.take_word("user")
+        {
             return Ok(None);
         }
         if self.take_word("public") {
@@ -96,7 +107,9 @@ impl Parser<'_> {
                 while self.take(&TokenKind::Dot) {
                     self.name()?;
                 }
-            } else if self.is_word("no") && (self.is_word_at(1, "handler") || self.is_word_at(1, "validator")) {
+            } else if self.is_word("no")
+                && (self.is_word_at(1, "handler") || self.is_word_at(1, "validator"))
+            {
                 self.at += 2;
             } else {
                 return Ok(());
@@ -104,19 +117,30 @@ impl Parser<'_> {
         }
     }
 
-    /// A column's options, past its constraints, which no foreign table checks.
-    fn column_extras(&mut self) -> SqlResult<Options> {
+    /// A column's options and default, past its constraints, which no foreign table checks.
+    fn column_extras(&mut self) -> SqlResult<(Options, Option<String>)> {
         let mut depth = 0usize;
         let mut options = Vec::new();
+        let mut default = None;
         loop {
             if depth == 0 && self.is_word("options") {
                 options = self.foreign_options()?;
                 continue;
             }
+            if depth == 0 && self.take_word("default") {
+                let start = self.peek().start;
+                self.binary_operand()?;
+                default = Some(self.slice(start, self.previous_end()));
+                continue;
+            }
             match self.peek_kind() {
-                TokenKind::End | TokenKind::Semicolon if depth == 0 => return Ok(options),
+                TokenKind::End | TokenKind::Semicolon if depth == 0 => {
+                    return Ok((options, default));
+                }
                 TokenKind::End | TokenKind::Semicolon => return Err(self.unexpected()),
-                TokenKind::Comma | TokenKind::RightParen if depth == 0 => return Ok(options),
+                TokenKind::Comma | TokenKind::RightParen if depth == 0 => {
+                    return Ok((options, default));
+                }
                 TokenKind::LeftParen => depth += 1,
                 TokenKind::RightParen => depth -= 1,
                 _ => {}
@@ -134,8 +158,13 @@ impl Parser<'_> {
     fn foreign_column(&mut self) -> SqlResult<ForeignColumn> {
         let name = self.name()?.text;
         let type_text = self.foreign_type()?;
-        let options = self.column_extras()?;
-        Ok(ForeignColumn { name, type_text, options })
+        let (options, default) = self.column_extras()?;
+        Ok(ForeignColumn {
+            name,
+            type_text,
+            options,
+            default,
+        })
     }
 
     pub(super) fn create_foreign_data(&mut self) -> SqlResult<Statement> {
@@ -153,7 +182,12 @@ impl Parser<'_> {
             self.expect_word("wrapper")?;
             let wrapper = self.name()?.text.to_ascii_lowercase();
             let options = self.foreign_options()?;
-            return Ok(foreign(ForeignDataCommand::CreateServer { name, wrapper, options, if_not_exists }));
+            return Ok(foreign(ForeignDataCommand::CreateServer {
+                name,
+                wrapper,
+                options,
+                if_not_exists,
+            }));
         }
         if self.take_word("user") {
             self.expect_word("mapping")?;
@@ -161,7 +195,12 @@ impl Parser<'_> {
             let role = self.mapped_role()?;
             let server = self.mapping_server()?;
             let options = self.foreign_options()?;
-            return Ok(foreign(ForeignDataCommand::CreateMapping { role, server, options, if_not_exists }));
+            return Ok(foreign(ForeignDataCommand::CreateMapping {
+                role,
+                server,
+                options,
+                if_not_exists,
+            }));
         }
         if self.at_foreign_data_wrapper(0) {
             self.at += 3;
@@ -180,7 +219,9 @@ impl Parser<'_> {
             if !columns.is_empty() {
                 self.expect(&TokenKind::Comma)?;
             }
-            if self.is_word("constraint") || (self.is_word("check") && matches!(self.peek_kind_at(1), TokenKind::LeftParen)) {
+            if self.is_word("constraint")
+                || (self.is_word("check") && matches!(self.peek_kind_at(1), TokenKind::LeftParen))
+            {
                 self.column_extras()?;
                 continue;
             }
@@ -198,7 +239,13 @@ impl Parser<'_> {
         self.expect(&TokenKind::RightParen)?;
         let server = self.mapping_server()?;
         let options = self.foreign_options()?;
-        Ok(foreign(ForeignDataCommand::CreateTable { name, columns, server, options, if_not_exists }))
+        Ok(foreign(ForeignDataCommand::CreateTable {
+            name,
+            columns,
+            server,
+            options,
+            if_not_exists,
+        }))
     }
 
     pub(super) fn alter_foreign_data(&mut self) -> SqlResult<Statement> {
@@ -215,7 +262,11 @@ impl Parser<'_> {
                 if self.take_word("version") {
                     self.foreign_text()?;
                 }
-                AlterServerAction::Options(if self.is_word("options") { self.option_changes()? } else { Vec::new() })
+                AlterServerAction::Options(if self.is_word("options") {
+                    self.option_changes()?
+                } else {
+                    Vec::new()
+                })
             };
             return Ok(foreign(ForeignDataCommand::AlterServer { name, action }));
         }
@@ -224,13 +275,21 @@ impl Parser<'_> {
             let role = self.mapped_role()?;
             let server = self.mapping_server()?;
             let changes = self.option_changes()?;
-            return Ok(foreign(ForeignDataCommand::AlterMapping { role, server, changes }));
+            return Ok(foreign(ForeignDataCommand::AlterMapping {
+                role,
+                server,
+                changes,
+            }));
         }
         if self.at_foreign_data_wrapper(0) {
             self.at += 3;
             let name = self.name()?;
             self.wrapper_functions()?;
-            let changes = if self.is_word("options") { self.option_changes()? } else { Vec::new() };
+            let changes = if self.is_word("options") {
+                self.option_changes()?
+            } else {
+                Vec::new()
+            };
             return Ok(foreign(ForeignDataCommand::AlterWrapper { name, changes }));
         }
         self.expect_word("foreign")?;
@@ -242,7 +301,11 @@ impl Parser<'_> {
         while self.take(&TokenKind::Comma) {
             actions.push(self.alter_foreign_table_action()?);
         }
-        Ok(foreign(ForeignDataCommand::AlterTable { name, if_exists, actions }))
+        Ok(foreign(ForeignDataCommand::AlterTable {
+            name,
+            if_exists,
+            actions,
+        }))
     }
 
     fn alter_foreign_table_action(&mut self) -> SqlResult<AlterForeignTableAction> {
@@ -256,7 +319,10 @@ impl Parser<'_> {
             let _ = self.take_word("column");
             let from = self.name()?.text;
             self.expect_word("to")?;
-            return Ok(AlterForeignTableAction::RenameColumn { from, to: self.name()?.text });
+            return Ok(AlterForeignTableAction::RenameColumn {
+                from,
+                to: self.name()?.text,
+            });
         }
         if self.take_word("owner") {
             self.expect_word("to")?;
@@ -286,7 +352,11 @@ impl Parser<'_> {
             if !cascade {
                 let _ = self.take_word("restrict");
             }
-            return Ok(AlterForeignTableAction::DropColumn { name, if_exists, cascade });
+            return Ok(AlterForeignTableAction::DropColumn {
+                name,
+                if_exists,
+                cascade,
+            });
         }
         self.expect_word("alter")?;
         let _ = self.take_word("column");
@@ -303,7 +373,10 @@ impl Parser<'_> {
             self.column_extras()?;
             return Ok(AlterForeignTableAction::ColumnType { name, type_text });
         }
-        if (self.is_word("set") || self.is_word("drop")) && self.is_word_at(1, "not") && self.is_word_at(2, "null") {
+        if (self.is_word("set") || self.is_word("drop"))
+            && self.is_word_at(1, "not")
+            && self.is_word_at(2, "null")
+        {
             self.at += 3;
             return Ok(AlterForeignTableAction::Unchecked);
         }
@@ -326,7 +399,13 @@ impl Parser<'_> {
         self.expect_word("into")?;
         let local = self.name()?.text;
         let options = self.foreign_options()?;
-        Ok(foreign(ForeignDataCommand::ImportSchema { remote, limit, server, local, options }))
+        Ok(foreign(ForeignDataCommand::ImportSchema {
+            remote,
+            limit,
+            server,
+            local,
+            options,
+        }))
     }
 
     fn column_texts(&mut self) -> SqlResult<Vec<String>> {
@@ -345,7 +424,11 @@ impl Parser<'_> {
             let if_exists = self.if_exists()?;
             let role = self.mapped_role()?;
             let server = self.mapping_server()?;
-            return Ok(foreign(ForeignDataCommand::DropMapping { role, server, if_exists }));
+            return Ok(foreign(ForeignDataCommand::DropMapping {
+                role,
+                server,
+                if_exists,
+            }));
         }
         let server = self.take_word("server");
         let wrapper = !server && self.at_foreign_data_wrapper(0);
@@ -357,18 +440,34 @@ impl Parser<'_> {
         }
         let if_exists = self.if_exists()?;
         let is_table = !server && !wrapper;
-        let mut names = vec![if is_table { self.table_name()? } else { self.name()? }];
+        let mut names = vec![if is_table {
+            self.table_name()?
+        } else {
+            self.name()?
+        }];
         while self.take(&TokenKind::Comma) {
-            names.push(if is_table { self.table_name()? } else { self.name()? });
+            names.push(if is_table {
+                self.table_name()?
+            } else {
+                self.name()?
+            });
         }
         let cascade = self.take_word("cascade");
         if !cascade {
             self.take_word("restrict");
         }
         Ok(foreign(if server {
-            ForeignDataCommand::DropServer { names, if_exists, cascade }
+            ForeignDataCommand::DropServer {
+                names,
+                if_exists,
+                cascade,
+            }
         } else if wrapper {
-            ForeignDataCommand::DropWrapper { names, if_exists, cascade }
+            ForeignDataCommand::DropWrapper {
+                names,
+                if_exists,
+                cascade,
+            }
         } else {
             ForeignDataCommand::DropTable { names, if_exists }
         }))

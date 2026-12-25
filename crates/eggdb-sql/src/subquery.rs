@@ -506,6 +506,7 @@ struct KeptScope {
     tables: Vec<(String, TableDefinition, usize)>,
     merged: Vec<usize>,
     merged_names: Vec<(String, Vec<usize>)>,
+    full_merged: Vec<(String, Expr)>,
     aggregates: Vec<Expr>,
 }
 
@@ -531,6 +532,10 @@ impl KeptScope {
                 .collect(),
             merged,
             merged_names,
+            full_merged: match scope {
+                Scope::Many(sources) => sources.full_merged.clone(),
+                _ => Vec::new(),
+            },
             aggregates: level.aggregates.borrow().clone(),
         }
     }
@@ -557,13 +562,14 @@ impl KeptScope {
                     offsets: offsets.clone(),
                 })
                 .collect(),
+            full_merged: self.full_merged.clone(),
         }
     }
 }
 
 /// What a correlated subquery that is prepared again for each outer row sees: the columns of the
 /// queries around it, nearest first, and the `WITH` queries in reach.
-struct Surrounding {
+pub(crate) struct Surrounding {
     scopes: Vec<KeptScope>,
     ctes: Vec<(String, String)>,
 }
@@ -585,9 +591,10 @@ impl Surrounding {
 
 type KnownRun<'r> = dyn FnMut(Option<&Outer<'_>>) -> SqlResult<QueryResult> + 'r;
 
+/// A query around the one being prepared, whose row is known unless only a plan is wanted.
 struct KnownLevel<'k> {
     sources: Sources<'k>,
-    row: &'k [Value],
+    row: Option<&'k [Value]>,
     aggregates: RefCell<Vec<Expr>>,
 }
 
@@ -603,7 +610,7 @@ fn with_known_rows(
     let outer = Outer {
         scope: Scope::Many(&level.sources),
         next,
-        row: Some(level.row),
+        row: level.row,
         read,
         aggregates: &level.aggregates,
     };
@@ -617,6 +624,8 @@ pub(crate) struct Template {
     test: SubqueryTest,
     lookup: Option<KeyLookup>,
     surrounding: Option<Surrounding>,
+    /// What the subquery sees around it, kept when only its plan is wanted.
+    seen_from: Option<Arc<Surrounding>>,
 }
 
 struct KeyLookup {
@@ -1305,7 +1314,7 @@ impl<'a> Correlation<'a> {
             .zip(rows.chain(std::iter::repeat(&[][..])))
             .map(|(scope, row)| KnownLevel {
                 sources: scope.sources(),
-                row,
+                row: Some(row),
                 aggregates: RefCell::new(scope.aggregates.clone()),
             })
             .collect();
@@ -1788,12 +1797,92 @@ pub(crate) fn needs_preparation(select: &Select) -> bool {
 
 pub(crate) struct PreparedForExplain {
     pub(crate) select: Select,
-    pub(crate) correlated: Vec<PreparedForExplain>,
+    pub(crate) correlated: Vec<CorrelatedForExplain>,
+    _temp: TempTables,
+}
+
+/// A correlated subquery as `EXPLAIN` plans it: as a lone `SELECT` where it is one, or by itself
+/// among the queries it sees around it.
+pub(crate) struct CorrelatedForExplain {
+    pub(crate) lone: Option<PreparedForExplain>,
+    pub(crate) seen_from: Option<Arc<Surrounding>>,
+}
+
+/// What the query `EXPLAIN` is planning may name: the queries around it and their `WITH` tables.
+#[derive(Clone, Default)]
+struct ExplainedAround {
+    outer: Option<Arc<Surrounding>>,
+    with: Vec<CommonTable>,
+}
+
+thread_local! {
+    static EXPLAINED_AROUND: RefCell<ExplainedAround> = RefCell::default();
+}
+
+fn explained_among<T>(around: ExplainedAround, run: impl FnOnce() -> T) -> T {
+    let before = EXPLAINED_AROUND.with(|current| current.replace(around));
+    let result = run();
+    EXPLAINED_AROUND.with(|current| current.replace(before));
+    result
+}
+
+/// The `WITH` tables the query being explained may name.
+pub(crate) fn explained_with_tables() -> Vec<CommonTable> {
+    EXPLAINED_AROUND.with(|around| around.borrow().with.clone())
+}
+
+/// Runs `run`, which plans a query that may name the `WITH` tables `with`.
+pub(crate) fn explained_with<T>(with: &[CommonTable], run: impl FnOnce() -> T) -> T {
+    let outer = EXPLAINED_AROUND.with(|around| around.borrow().outer.clone());
+    let with = with.to_vec();
+    explained_among(ExplainedAround { outer, with }, run)
+}
+
+/// Runs `run`, which plans a subquery that sees the queries `outer` tells.
+pub(crate) fn explained_inside<T>(outer: &Arc<Surrounding>, run: impl FnOnce() -> T) -> T {
+    let around = ExplainedAround {
+        outer: Some(Arc::clone(outer)),
+        with: explained_with_tables(),
+    };
+    explained_among(around, run)
+}
+
+fn prepare_explained(
+    env: &Env<'_>,
+    tables: &mut TableCache,
+    query: &Query,
+    prepared: &mut Prepared,
+) -> SqlResult<Query> {
+    let outer = EXPLAINED_AROUND.with(|around| around.borrow().outer.clone());
+    let Some(outer) = outer else {
+        return prepare_query(env, tables, query, None, None, prepared).map(|(query, _)| query);
+    };
+    let levels: Vec<KnownLevel<'_>> = outer
+        .scopes
+        .iter()
+        .map(|scope| KnownLevel {
+            sources: scope.sources(),
+            row: None,
+            aggregates: RefCell::new(scope.aggregates.clone()),
+        })
+        .collect();
+    let ctes = CteScope {
+        names: &outer.ctes,
+        parent: None,
+    };
+    let read = RefCell::new(Vec::new());
+    let mut planned = None;
+    with_known_rows(&levels, &read, None, &mut |around| {
+        let (query, _) = prepare_query(env, tables, query, around, Some(&ctes), prepared)?;
+        planned = Some(query);
+        Ok(QueryResult::command("EXPLAIN"))
+    })?;
+    planned.ok_or_else(|| internal("a subquery lost its plan"))
 }
 
 pub(crate) fn subplans_not_supported() -> SqlError {
     SqlError::not_supported(
-        "EXPLAIN of a query with derived tables, table functions, FULL JOIN ... USING, or WITH, set operations or an outer ORDER BY or LIMIT in a subquery that reads the row around it",
+        "EXPLAIN of a query with derived tables, table functions, FULL JOIN ... USING, or WITH, set operations or an outer ORDER BY or LIMIT in a subquery",
     )
 }
 
@@ -1843,7 +1932,7 @@ pub(crate) fn explain_prepared_query(
         columns_only: true,
     };
     let mut prepared = Prepared::new();
-    let (prepared_query, _) = prepare_query(&env, tables, query, None, None, &mut prepared)?;
+    let prepared_query = prepare_explained(&env, tables, query, &mut prepared)?;
     let SetExpr::Select(select) = &prepared_query.body else {
         return Err(subplans_not_supported());
     };
@@ -1866,27 +1955,33 @@ pub(crate) fn prepare_for_explain(
         columns_only: true,
     };
     let mut prepared = Prepared::new();
-    let (query, _) = prepare_query(
-        &env,
-        tables,
-        &Query::of_select(select.clone(), 0),
-        None,
-        None,
-        &mut prepared,
-    )?;
-    prepared_for_explain(&query, prepared)
+    let scoped = Query {
+        with: explained_with_tables(),
+        ..Query::of_select(select.clone(), 0)
+    };
+    let query = prepare_explained(&env, tables, &scoped, &mut prepared)?;
+    let SetExpr::Select(select) = query.body else {
+        return Err(subplans_not_supported());
+    };
+    Ok(prepared_for_explain(*select, prepared))
 }
 
-fn prepared_for_explain(query: &Query, prepared: Prepared) -> SqlResult<PreparedForExplain> {
-    let select = lone_select(query)
-        .ok_or_else(subplans_not_supported)?
-        .clone();
+fn prepared_for_explain(select: Select, prepared: Prepared) -> PreparedForExplain {
     let correlated = prepared
         .templates
         .into_iter()
-        .map(|template| prepared_for_explain(&template.query, template.prepared))
-        .collect::<SqlResult<_>>()?;
-    Ok(PreparedForExplain { select, correlated })
+        .map(|template| CorrelatedForExplain {
+            seen_from: template.seen_from,
+            lone: lone_select(&template.query)
+                .cloned()
+                .map(|select| prepared_for_explain(select, template.prepared)),
+        })
+        .collect();
+    PreparedForExplain {
+        select,
+        correlated,
+        _temp: prepared.temp,
+    }
 }
 
 pub(crate) struct RowSubqueries {
@@ -2709,11 +2804,13 @@ fn prepare_select(
         crate::join_order::order_inner_joins(env.reader, select)?;
     }
     let most_generated_rows = rows_a_lone_function_needs(select);
+    let mut late_conditions: Vec<Expr> = Vec::new();
     if let Some(from) = &mut select.from {
         for index in 0..=from.joins.len() {
             if is_lateral(env, tables, prepared, from, index, ctes) {
-                correlated_from |=
-                    prepare_lateral(env, tables, from, index, parent, ctes, prepared)?;
+                let lateral = prepare_lateral(env, tables, from, index, parent, ctes, prepared)?;
+                correlated_from |= lateral.correlated;
+                late_conditions.extend(lateral.condition);
                 continue;
             }
             let checked = std::iter::once(&from.first)
@@ -2738,6 +2835,13 @@ fn prepare_select(
             correlated_from |= prepare_reference(env, tables, reference, prepared, surroundings)?;
         }
     }
+    if let Some(position) = late_conditions.first().map(|condition| condition.position) {
+        late_conditions.extend(select.filter.take());
+        select.filter = Some(Expr {
+            kind: ExprKind::And(late_conditions),
+            position,
+        });
+    }
     let overlay = Overlay::new(env.reader, &prepared.temp);
     let definitions: Vec<Arc<TableDefinition>> = match &select.from {
         Some(from) => std::iter::once(&from.first)
@@ -2746,14 +2850,19 @@ fn prepare_select(
             .collect::<SqlResult<_>>()?,
         None => Vec::new(),
     };
-    if select.from.as_ref().is_some_and(join::has_full_using) {
-        join::merge_full_using(select, &definitions)?;
-    }
+    let full_merged = if select.from.as_ref().is_some_and(join::has_full_using) {
+        join::merge_full_using(select, &definitions)?
+    } else {
+        Vec::new()
+    };
     let from = select.from.clone();
-    let joined = match &from {
+    let mut joined = match &from {
         Some(from) if !from.joins.is_empty() => Some(join::resolve(from, &definitions, None)?),
         _ => None,
     };
+    if let Some(joined) = &mut joined {
+        joined.sources.full_merged = full_merged;
+    }
     let scope = match (&from, &joined, definitions.first()) {
         (_, Some(joined), _) => Scope::Many(&joined.sources),
         (Some(from), None, Some(table)) => Scope::One(Source {
@@ -3497,6 +3606,13 @@ fn lateral_rows(
     })
 }
 
+/// What preparing a `LATERAL` item left to do: whether it reads the queries around it, and the
+/// condition that joins its rows to those they were made for when its `JOIN` can't hold it.
+struct PreparedLateral {
+    correlated: bool,
+    condition: Option<Expr>,
+}
+
 fn prepare_lateral(
     env: &Env<'_>,
     tables: &mut TableCache,
@@ -3505,9 +3621,12 @@ fn prepare_lateral(
     parent: Option<&Outer<'_>>,
     ctes: Option<&CteScope<'_>>,
     prepared: &mut Prepared,
-) -> SqlResult<bool> {
+) -> SqlResult<PreparedLateral> {
     let Some(join_at) = index.checked_sub(1) else {
-        return Ok(false);
+        return Ok(PreparedLateral {
+            correlated: false,
+            condition: None,
+        });
     };
     let kind = from
         .joins
@@ -3520,15 +3639,38 @@ fn prepare_lateral(
         .and_then(lateral_source)
         .ok_or_else(|| internal("a LATERAL item lost its query"))?;
     let earlier = from.joins.get(..join_at).unwrap_or(&[]);
+    let group_starts_at = earlier
+        .iter()
+        .rposition(|join| join.kind == crate::ast::JoinKind::Comma)
+        .map_or(0, |at| at + 1);
+    let is_outer = |join: &Join| {
+        matches!(
+            join.kind,
+            crate::ast::JoinKind::Right | crate::ast::JoinKind::Full
+        )
+    };
     let widens_an_outer_join = earlier
         .iter()
         .skip_while(|join| join.kind != crate::ast::JoinKind::Comma)
-        .any(|join| {
-            matches!(
-                join.kind,
-                crate::ast::JoinKind::Right | crate::ast::JoinKind::Full
-            )
-        });
+        .any(is_outer);
+    let ends_its_group = !from
+        .joins
+        .get(join_at + 1..)
+        .unwrap_or(&[])
+        .iter()
+        .take_while(|join| join.kind != crate::ast::JoinKind::Comma)
+        .any(is_outer);
+    let group_labels: Vec<String> = std::iter::once(&from.first)
+        .chain(from.joins.iter().map(|join| &join.table))
+        .take(index)
+        .skip(group_starts_at)
+        .map(|reference| {
+            reference
+                .alias
+                .clone()
+                .unwrap_or_else(|| reference.name.text.clone())
+        })
+        .collect();
     let prior = FromClause {
         first: from.first.clone(),
         joins: earlier.to_vec(),
@@ -3550,9 +3692,19 @@ fn prepare_lateral(
         .with_hint("The combining JOIN type must be INNER or LEFT for a LATERAL reference.")
         .at(source.position));
     }
-    if !built.keys.is_empty() && widens_an_outer_join {
+    let stays_in_its_group = kind != crate::ast::JoinKind::Comma
+        && built
+            .keys
+            .iter()
+            .all(|key| group_labels.contains(&key.label));
+    let joins_in_where = widens_an_outer_join && !stays_in_its_group;
+    let may_join_in_where = matches!(
+        kind,
+        crate::ast::JoinKind::Comma | crate::ast::JoinKind::Cross | crate::ast::JoinKind::Inner
+    ) && ends_its_group;
+    if !built.keys.is_empty() && joins_in_where && !may_join_in_where {
         return Err(SqlError::not_supported(
-            "a LATERAL item after a comma and a RIGHT or FULL join in UPDATE or DELETE is not supported yet",
+            "a LATERAL item of an outer join that reads a FROM item before the comma, after a RIGHT or FULL join",
         )
         .with_hint("Put the RIGHT or FULL join in a subquery.")
         .at(source.position));
@@ -3593,7 +3745,10 @@ fn prepare_lateral(
         reference.generated = None;
     }
     if built.keys.is_empty() {
-        return Ok(correlated);
+        return Ok(PreparedLateral {
+            correlated,
+            condition: None,
+        });
     }
     let position = source.position;
     let mut conditions: Vec<Expr> = Vec::with_capacity(built.keys.len() + 1);
@@ -3625,11 +3780,6 @@ fn prepare_lateral(
             position,
         });
     }
-    for join in from.joins.iter_mut().take(join_at) {
-        if join.kind == crate::ast::JoinKind::Comma {
-            join.kind = crate::ast::JoinKind::Cross;
-        }
-    }
     let all_of = |mut conditions: Vec<Expr>| match conditions.len() {
         1 => conditions.remove(0),
         _ => Expr {
@@ -3637,6 +3787,19 @@ fn prepare_lateral(
             position,
         },
     };
+    if joins_in_where {
+        return Ok(PreparedLateral {
+            correlated,
+            condition: Some(all_of(conditions)),
+        });
+    }
+    if !widens_an_outer_join {
+        for join in from.joins.iter_mut().take(join_at) {
+            if join.kind == crate::ast::JoinKind::Comma {
+                join.kind = crate::ast::JoinKind::Cross;
+            }
+        }
+    }
     if let Some(join) = from.joins.get_mut(join_at) {
         if matches!(
             join.kind,
@@ -3656,7 +3819,10 @@ fn prepare_lateral(
             }
         }
     }
-    Ok(correlated)
+    Ok(PreparedLateral {
+        correlated,
+        condition: None,
+    })
 }
 
 enum Filling {
@@ -3885,6 +4051,20 @@ fn rewrite(
             let mut farther = parent;
             let mut depth = 1;
             while let Some(level) = farther {
+                let merged = match level.scope {
+                    Scope::Many(sources) if qualifier.is_none() => sources
+                        .full_merged
+                        .iter()
+                        .find(|(merged, _)| merged == name)
+                        .map(|(_, merged)| merged.clone()),
+                    _ => None,
+                };
+                if let Some(merged) = merged {
+                    *expr = merged;
+                    return rewrite(
+                        env, tables, expr, scope, parent, ctes, templates, correlated,
+                    );
+                }
                 if let Ok(index) = level
                     .scope
                     .column(qualifier.as_deref(), name, expr.position)
@@ -4140,6 +4320,9 @@ fn prepare_for_each_row(
         test: subquery.test.clone(),
         lookup: None,
         surrounding: Some(Surrounding::of(outer, ctes)),
+        seen_from: env
+            .columns_only
+            .then(|| Arc::new(Surrounding::of(outer, ctes))),
     });
     subquery.state = SubqueryState::Correlated {
         template: templates.len() - 1,
@@ -4159,6 +4342,9 @@ fn prepare_subquery(
     templates: &mut Vec<Template>,
 ) -> SqlResult<bool> {
     let query = with_cap(subquery.query.clone(), row_cap(subquery));
+    let seen_from = env
+        .columns_only
+        .then(|| Arc::new(Surrounding::of(outer, ctes)));
     let mut inner = Prepared::new();
     let attempt = prepare_query(env, tables, &query, Some(outer), ctes, &mut inner);
     let (query, correlated) = match attempt {
@@ -4222,6 +4408,7 @@ fn prepare_subquery(
             test: subquery.test.clone(),
             lookup,
             surrounding: None,
+            seen_from,
         });
         subquery.state = SubqueryState::Correlated {
             template: templates.len() - 1,

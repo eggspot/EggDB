@@ -107,6 +107,7 @@ pub(crate) fn settled(
             kind: RenamedKind::RoutineWithItsSchema,
             from: name,
             to: name,
+            overload: None,
         };
         if let Some(written) = named.rewritten(&text, &[schema_of(name).to_owned()]) {
             text = written;
@@ -144,14 +145,19 @@ impl Settling<'_> {
         if candidates.iter().any(|routine| routine.returns.is_set()) {
             return Err(self.kept_by.set_function_refusal().at(expr.position));
         }
-        if candidates.iter().any(|routine| routine.volatility != Volatility::Immutable)
+        if candidates
+            .iter()
+            .any(|routine| routine.volatility != Volatility::Immutable)
             && let Some(refusal) = self.kept_by.changing_function_refusal()
         {
             return Err(refusal.at(expr.position));
         }
         let internal = first.name.clone();
-        let result = returned_type(first)
-            .filter(|&result| candidates.iter().all(|routine| returned_type(routine) == Some(result)));
+        let result = returned_type(first).filter(|&result| {
+            candidates
+                .iter()
+                .all(|routine| returned_type(routine) == Some(result))
+        });
         if !self.called.contains(&internal) {
             self.called.push(internal);
         }
@@ -161,10 +167,16 @@ impl Settling<'_> {
 
     /// The functions a call with `arguments` may run: those that take as many, and among them
     /// those whose parameters have exactly the arguments' types when there are any.
-    fn candidates(&self, routines: &[Arc<RoutineDefinition>], arguments: &[Expr]) -> Vec<Arc<RoutineDefinition>> {
+    fn candidates(
+        &self,
+        routines: &[Arc<RoutineDefinition>],
+        arguments: &[Expr],
+    ) -> Vec<Arc<RoutineDefinition>> {
         let takes_as_many: Vec<Arc<RoutineDefinition>> = routines
             .iter()
-            .filter(|routine| routine.kind == RoutineKind::Function && accepts(routine, arguments.len()))
+            .filter(|routine| {
+                routine.kind == RoutineKind::Function && accepts(routine, arguments.len())
+            })
             .cloned()
             .collect();
         let types: Vec<Option<SqlType>> = arguments
@@ -178,18 +190,33 @@ impl Settling<'_> {
                     .input_types()
                     .iter()
                     .zip(&types)
-                    .all(|(parameter, given)| given.is_some_and(|given| given.without_modifier() == parameter.without_modifier()))
+                    .all(|(parameter, given)| {
+                        given.is_some_and(|given| {
+                            given.without_modifier() == parameter.without_modifier()
+                        })
+                    })
             })
             .cloned()
             .collect();
-        if exact.is_empty() { takes_as_many } else { exact }
+        if exact.is_empty() {
+            takes_as_many
+        } else {
+            exact
+        }
     }
 }
 
 fn accepts(routine: &RoutineDefinition, given: usize) -> bool {
-    let inputs = || routine.parameters.iter().filter(|parameter| parameter.mode.is_input());
+    let inputs = || {
+        routine
+            .parameters
+            .iter()
+            .filter(|parameter| parameter.mode.is_input())
+    };
     let needed = inputs()
-        .filter(|parameter| parameter.default.is_none() && parameter.mode != ParameterMode::Variadic)
+        .filter(|parameter| {
+            parameter.default.is_none() && parameter.mode != ParameterMode::Variadic
+        })
         .count();
     let any_more = inputs().any(|parameter| parameter.mode == ParameterMode::Variadic);
     given >= needed && (any_more || given <= inputs().count())
@@ -316,7 +343,10 @@ impl Dependent {
             Self::Constraint(name) => format!("constraint {name} on table {}", display(table)),
             Self::GeneratedColumn(name) => format!("column {name} of table {}", display(table)),
             Self::Default(name) => {
-                format!("default value for column {name} of table {}", display(table))
+                format!(
+                    "default value for column {name} of table {}",
+                    display(table)
+                )
             }
         }
     }
@@ -370,12 +400,16 @@ impl Dependent {
     }
 }
 
-fn first_dependent(reader: &dyn KeyValueRead, function: &str) -> SqlResult<Option<(String, Dependent)>> {
+fn first_dependent(
+    reader: &dyn KeyValueRead,
+    function: &str,
+) -> SqlResult<Option<(String, Dependent)>> {
     let session_path = crate::schemas::relation_path(reader)?;
     let named = RenamedObject {
         kind: RenamedKind::Routine,
         from: function,
         to: function,
+        overload: None,
     };
     for table in crate::indexes::every_table(reader)? {
         let mut path = session_path.clone();
@@ -383,7 +417,8 @@ fn first_dependent(reader: &dyn KeyValueRead, function: &str) -> SqlResult<Optio
         let calls = |text: &str, dialect: Dialect| {
             dialect == Dialect::PostgreSql && named.rewritten(text, &path).is_some()
         };
-        let column_name = |column: usize| table.columns.get(column).map(|column| column.name.clone());
+        let column_name =
+            |column: usize| table.columns.get(column).map(|column| column.name.clone());
         let index = table.indexes.iter().find(|index| {
             index
                 .computed
@@ -399,9 +434,17 @@ fn first_dependent(reader: &dyn KeyValueRead, function: &str) -> SqlResult<Optio
             } else {
                 Dependent::Index(index.name.clone())
             })
-        } else if let Some(check) = table.checks.iter().find(|check| calls(&check.expression, check.dialect)) {
+        } else if let Some(check) = table
+            .checks
+            .iter()
+            .find(|check| calls(&check.expression, check.dialect))
+        {
             Some(Dependent::Constraint(check.name.clone()))
-        } else if let Some(entry) = table.generated.iter().find(|entry| calls(&entry.expression, entry.dialect)) {
+        } else if let Some(entry) = table
+            .generated
+            .iter()
+            .find(|entry| calls(&entry.expression, entry.dialect))
+        {
             column_name(entry.column).map(Dependent::GeneratedColumn)
         } else {
             let elsewhere = |at: usize| {
@@ -475,12 +518,16 @@ fn still_needed(described: &str, signature: &str) -> SqlError {
     .with_hint("Use DROP ... CASCADE to drop the dependent objects too.")
 }
 
-fn domain_check_calling(reader: &dyn KeyValueRead, function: &str) -> SqlResult<Option<(String, String)>> {
+fn domain_check_calling(
+    reader: &dyn KeyValueRead,
+    function: &str,
+) -> SqlResult<Option<(String, String)>> {
     let session_path = crate::schemas::relation_path(reader)?;
     let named = RenamedObject {
         kind: RenamedKind::Routine,
         from: function,
         to: function,
+        overload: None,
     };
     crate::user_types::domain_check_calling(reader, &|text, schema| {
         let mut path = session_path.clone();

@@ -1,11 +1,16 @@
+use crate::ast::ExprKind;
 use crate::dialect::Dialect;
-use crate::encoding::table_key;
+use crate::encoding::{TableDefinition, table_key};
 use crate::error::SqlResult;
+use crate::eval::{Scope, Source};
 use crate::lexer::{Token, TokenKind, tokenize};
 use crate::partitions::KeyPart;
 use crate::pg_keywords::quote_ident;
 use crate::schemas::{base_name, schema_of};
 use crate::store::KeyValueWrite;
+use crate::types::SqlType;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 const SEQUENCE_FUNCTIONS: [&str; 3] = ["nextval", "currval", "setval"];
 
@@ -25,6 +30,140 @@ pub(crate) struct RenamedObject<'n> {
     pub(crate) kind: RenamedKind,
     pub(crate) from: &'n str,
     pub(crate) to: &'n str,
+    /// Which of the routines called `from` is renamed, when others keep the name.
+    pub(crate) overload: Option<&'n OverloadChoice>,
+}
+
+/// The parameters a call of a routine fills: their types, and how many have no default.
+pub(crate) struct Signature {
+    pub(crate) types: Vec<SqlType>,
+    pub(crate) required: usize,
+}
+
+impl Signature {
+    fn takes(&self, arguments: usize) -> bool {
+        (self.required..=self.types.len()).contains(&arguments)
+    }
+
+    fn matches(&self, given: &[Option<SqlType>]) -> bool {
+        given.iter().zip(&self.types).all(|(given, wanted)| {
+            given.map(SqlType::without_modifier) == Some(wanted.without_modifier())
+        })
+    }
+}
+
+/// Tells the calls of the renamed routine from those of the others with its name: by how many
+/// arguments they have, then by the arguments' types.
+pub(crate) struct OverloadChoice {
+    renamed: Signature,
+    others: Vec<Signature>,
+    types_at: RefCell<HashMap<usize, Vec<Option<SqlType>>>>,
+    undecided: Cell<bool>,
+}
+
+impl OverloadChoice {
+    pub(crate) fn new(renamed: Signature, others: Vec<Signature>) -> Self {
+        Self {
+            renamed,
+            others,
+            types_at: RefCell::default(),
+            undecided: Cell::new(false),
+        }
+    }
+
+    /// Whether a call was met that more than one of the routines could answer.
+    pub(crate) fn is_undecided(&self) -> bool {
+        self.undecided.get()
+    }
+
+    /// Notes the argument types of the calls in `text`, an expression over the columns of `table`.
+    fn read_calls(&self, text: &str, table: Option<&TableDefinition>) {
+        let mut types_at = self.types_at.borrow_mut();
+        types_at.clear();
+        let settings = crate::pg_catalog::statement_settings();
+        let Ok(expr) = crate::row_security::condition_expression(text, &settings) else {
+            return;
+        };
+        let scope = match table {
+            Some(table) => Scope::One(Source {
+                table,
+                label: base_name(&table.name),
+                offset: 0,
+            }),
+            None => Scope::empty(),
+        };
+        crate::expression_walk::visit(&expr, &mut |part| {
+            if let ExprKind::Function { name, arguments } = &part.kind {
+                let written = if name == crate::routines::ROUTINE_CALL {
+                    arguments.get(2..).unwrap_or(&[])
+                } else {
+                    arguments.as_slice()
+                };
+                let types = written
+                    .iter()
+                    .map(|argument| match argument.kind {
+                        ExprKind::Literal(
+                            crate::ast::Literal::String(_) | crate::ast::Literal::Null,
+                        ) => None,
+                        _ => crate::typing::static_type(argument, scope),
+                    })
+                    .collect();
+                types_at.insert(part.position, types);
+            }
+        });
+    }
+
+    fn forget_calls(&self) {
+        self.types_at.borrow_mut().clear();
+    }
+
+    /// Whether the call whose name is the tokens from `first` to `last` is of the renamed routine.
+    fn is_called(&self, tokens: &[Token<'_>], first: usize, last: usize) -> bool {
+        let count = argument_count(tokens, last + 1);
+        if !self.renamed.takes(count) {
+            return false;
+        }
+        if !self.others.iter().any(|other| other.takes(count)) {
+            return true;
+        }
+        let types_at = self.types_at.borrow();
+        let given = [first, last]
+            .into_iter()
+            .filter_map(|at| tokens.get(at))
+            .find_map(|token| types_at.get(&token.start));
+        if let Some(given) = given {
+            if self.renamed.matches(given) {
+                return true;
+            }
+            if self
+                .others
+                .iter()
+                .any(|other| other.takes(count) && other.matches(given))
+            {
+                return false;
+            }
+        }
+        self.undecided.set(true);
+        false
+    }
+}
+
+/// How many arguments stand in the parentheses that open at `open`.
+fn argument_count(tokens: &[Token<'_>], open: usize) -> usize {
+    let mut depth = 0usize;
+    let mut commas = 0;
+    let mut is_empty = true;
+    for token in tokens.iter().skip(open + 1) {
+        match &token.kind {
+            TokenKind::RightParen if depth == 0 => break,
+            TokenKind::LeftParen | TokenKind::LeftBracket => depth += 1,
+            TokenKind::RightParen | TokenKind::RightBracket => depth = depth.saturating_sub(1),
+            TokenKind::Comma if depth == 0 => commas += 1,
+            _ => {}
+        }
+        is_empty = false;
+    }
+    if is_empty { 0 } else { commas + 1 }
 }
 
 impl RenamedObject<'_> {
@@ -34,9 +173,7 @@ impl RenamedObject<'_> {
                 *name == base_name(self.from)
                     && path.iter().any(|schema| schema == schema_of(self.from))
             }
-            [.., schema, name] => {
-                *name == base_name(self.from) && *schema == schema_of(self.from)
-            }
+            [.., schema, name] => *name == base_name(self.from) && *schema == schema_of(self.from),
             [] => false,
         }
     }
@@ -106,7 +243,9 @@ impl RenamedObject<'_> {
         let mut parts = vec![identifier(&tokens.get(at)?.kind)?];
         let mut end = at;
         while tokens.get(end + 1).map(|token| &token.kind) == Some(&TokenKind::Dot)
-            && let Some(part) = tokens.get(end + 2).and_then(|token| identifier(&token.kind))
+            && let Some(part) = tokens
+                .get(end + 2)
+                .and_then(|token| identifier(&token.kind))
         {
             parts.push(part);
             end += 2;
@@ -123,7 +262,12 @@ impl RenamedObject<'_> {
             }
             RenamedKind::Sequence => is_word(previous, "from") || is_word(previous, "join"),
         };
-        (used && self.is_named_by(&parts, path)).then(|| (end, self.new_name(parts.len() > 1)))
+        let is_chosen = || {
+            self.overload
+                .is_none_or(|choice| choice.is_called(tokens, at, end))
+        };
+        (used && self.is_named_by(&parts, path) && is_chosen())
+            .then(|| (end, self.new_name(parts.len() > 1)))
     }
 
     fn sequence_constant(&self, written: &str, path: &[String]) -> Option<String> {
@@ -175,7 +319,14 @@ pub(crate) fn rewrite_uses(
         let mut path = session_path.clone();
         path.push(schema_of(&table.name).to_owned());
         let mut changed = false;
+        let shape = renamed.overload.map(|_| table.clone());
+        let read_calls = |text: &str| {
+            if let Some(choice) = renamed.overload {
+                choice.read_calls(text, shape.as_ref());
+            }
+        };
         let mut rewrite = |text: &mut String| {
+            read_calls(text);
             if let Some(new) = renamed.rewritten(text, &path) {
                 *text = new;
                 changed = true;
@@ -224,10 +375,14 @@ pub(crate) fn rewrite_uses(
             crate::alter::save(writer, &table)?;
         }
         any |= changed;
-        any |= rewrite_partition_key(writer, &table.name, renamed, &path)?;
+        any |= rewrite_partition_key(writer, &table.name, renamed, &path, &read_calls)?;
         any |= crate::row_security::rewrite_conditions(writer, &table.name, &|text| {
+            read_calls(text);
             renamed.rewritten(text, &path)
         })?;
+    }
+    if let Some(choice) = renamed.overload {
+        choice.forget_calls();
     }
     for mut view in crate::views::every_view(&*writer)? {
         if view.dialect != Dialect::PostgreSql {
@@ -256,6 +411,7 @@ fn rewrite_partition_key(
     table: &str,
     renamed: &RenamedObject<'_>,
     path: &[String],
+    read_calls: &dyn Fn(&str),
 ) -> SqlResult<bool> {
     let mut record = crate::partitions::stored(&*writer, table)?;
     let Some(key) = &mut record.key else {
@@ -267,7 +423,10 @@ fn rewrite_partition_key(
             text,
             dialect: Dialect::PostgreSql,
         } = part
-            && let Some(new) = renamed.rewritten(text, path)
+            && let Some(new) = {
+                read_calls(text);
+                renamed.rewritten(text, path)
+            }
         {
             *text = new;
             changed = true;
@@ -281,12 +440,19 @@ fn rewrite_partition_key(
 
 #[cfg(test)]
 mod tests {
-    use super::{RenamedKind, RenamedObject};
+    use super::{OverloadChoice, RenamedKind, RenamedObject, Signature};
     use crate::schemas::qualified;
+    use crate::types::SqlType;
 
     fn rewritten(kind: RenamedKind, from: &str, to: &str, text: &str) -> Option<String> {
         let path = ["public".to_owned(), "app".to_owned()];
-        RenamedObject { kind, from, to }.rewritten(text, &path)
+        RenamedObject {
+            kind,
+            from,
+            to,
+            overload: None,
+        }
+        .rewritten(text, &path)
     }
 
     #[test]
@@ -294,7 +460,10 @@ mod tests {
         let app = qualified("app", "s");
         let moved = qualified("app", "Orders");
         let sequence = |text: &str| rewritten(RenamedKind::Sequence, &app, &moved, text);
-        assert_eq!(sequence("nextval('s')").as_deref(), Some("nextval('\"Orders\"')"));
+        assert_eq!(
+            sequence("nextval('s')").as_deref(),
+            Some("nextval('\"Orders\"')")
+        );
         assert_eq!(
             sequence("nextval('app.s'::regclass) + 1").as_deref(),
             Some("nextval('app.\"Orders\"'::regclass) + 1")
@@ -306,12 +475,54 @@ mod tests {
     #[test]
     fn a_function_is_found_where_it_is_called() {
         let routine = |text: &str| rewritten(RenamedKind::Routine, "f", "g", text);
-        assert_eq!(routine("f(f) > public.f (2)").as_deref(), Some("g(f) > public.g (2)"));
+        assert_eq!(
+            routine("f(f) > public.f (2)").as_deref(),
+            Some("g(f) > public.g (2)")
+        );
         assert_eq!(routine("app.f(1) + f + 'f(1)'"), None);
         assert_eq!(
-            rewritten(RenamedKind::RoutineWithItsSchema, "f", "f", "f(g(a)) + public.f(1)").as_deref(),
+            rewritten(
+                RenamedKind::RoutineWithItsSchema,
+                "f",
+                "f",
+                "f(g(a)) + public.f(1)"
+            )
+            .as_deref(),
             Some("public.f(g(a)) + public.f(1)")
         );
+    }
+
+    #[test]
+    fn one_overload_is_told_from_the_others_by_its_arguments() {
+        let signature = |types: &[SqlType]| Signature {
+            types: types.to_vec(),
+            required: types.len(),
+        };
+        let choice = OverloadChoice::new(
+            signature(&[SqlType::Integer]),
+            vec![
+                signature(&[SqlType::Text]),
+                signature(&[SqlType::Integer, SqlType::Integer]),
+            ],
+        );
+        let renamed = RenamedObject {
+            kind: RenamedKind::Routine,
+            from: "f",
+            to: "g",
+            overload: Some(&choice),
+        };
+        let path = ["public".to_owned()];
+        let mut rewritten = |text: &str| {
+            choice.read_calls(text, None);
+            renamed.rewritten(text, &path)
+        };
+        assert_eq!(
+            rewritten("f(1) + f(1, 2) + length(f('a'::text))").as_deref(),
+            Some("g(1) + f(1, 2) + length(f('a'::text))")
+        );
+        assert!(!choice.is_undecided());
+        assert_eq!(rewritten("f(unknown_column)"), None);
+        assert!(choice.is_undecided());
     }
 
     #[test]

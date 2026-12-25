@@ -1,6 +1,6 @@
 use crate::ast::{
-    CommonTable, Expr, ExprKind, GeneratedTable, Literal, Query, Select, SetExpr, SetOperator, Statement,
-    TableReference,
+    CommonTable, Expr, ExprKind, GeneratedTable, Literal, Query, Select, SetExpr, SetOperator,
+    Statement, TableReference,
 };
 use crate::error::{SqlError, SqlResult};
 use crate::execute::{ExplainedQuery, TableCache};
@@ -39,19 +39,26 @@ fn reads_generated_tables(select: &Select) -> bool {
 }
 
 fn label_of(table: &TableReference) -> String {
-    table.alias.clone().unwrap_or_else(|| table.name.text.clone())
+    table
+        .alias
+        .clone()
+        .unwrap_or_else(|| table.name.text.clone())
 }
 
 fn generated_scan(generated: &GeneratedTable, label: &str) -> String {
     match generated {
         GeneratedTable::Values(list) if list.rows.len() == 1 => "Result".to_owned(),
         GeneratedTable::Values(_) => super::VALUES_SCAN.to_owned(),
-        GeneratedTable::Function(function) => super::scan_text("Function Scan", &function.name, label),
+        GeneratedTable::Function(function) => {
+            super::scan_text("Function Scan", &function.name, label)
+        }
         GeneratedTable::Catalog(relation) => super::scan_text("Seq Scan", relation.name(), label),
-        GeneratedTable::Variable(variable) => match crate::with_statement::common_table_of(variable) {
-            Some(name) => super::scan_text("CTE Scan", name, label),
-            None => super::scan_text("Named Tuplestore Scan", variable, label),
-        },
+        GeneratedTable::Variable(variable) => {
+            match crate::with_statement::common_table_of(variable) {
+                Some(name) => super::scan_text("CTE Scan", name, label),
+                None => super::scan_text("Named Tuplestore Scan", variable, label),
+            }
+        }
         GeneratedTable::Sequence(name) | GeneratedTable::SystemColumns(name) => {
             super::scan_text("Seq Scan", crate::schemas::base_name(name), label)
         }
@@ -59,11 +66,13 @@ fn generated_scan(generated: &GeneratedTable, label: &str) -> String {
     }
 }
 
-fn names_common_table(select: &Select, ctes: &[CommonTable]) -> bool {
+pub(super) fn names_common_table(select: &Select, ctes: &[CommonTable]) -> bool {
     select.from.as_ref().is_some_and(|from| {
         std::iter::once(&from.first)
             .chain(from.joins.iter().map(|join| &join.table))
-            .any(|table| table.derived.is_none() && ctes.iter().any(|cte| cte.name.text == table.name.text))
+            .any(|table| {
+                table.derived.is_none() && ctes.iter().any(|cte| cte.name.text == table.name.text)
+            })
     })
 }
 
@@ -78,7 +87,8 @@ pub(crate) fn explain_statement(
         Statement::Query(query) => explain_query(reader, tables, query, &[]).map(Some),
         Statement::Select(select)
             if reads_generated_tables(select)
-                || (reads_derived_tables(select) && crate::execute::union_branches(select).is_none()) =>
+                || (reads_derived_tables(select)
+                    && crate::execute::union_branches(select).is_none()) =>
         {
             explain_select(reader, tables, select, &[], None).map(Some)
         }
@@ -89,7 +99,9 @@ pub(crate) fn explain_statement(
 fn literal_count(expr: &Expr) -> Option<u64> {
     match &expr.kind {
         ExprKind::Literal(Literal::Integer(number)) => u64::try_from(*number).ok(),
-        ExprKind::Constant { value, .. } => value.as_integer().and_then(|number| u64::try_from(number).ok()),
+        ExprKind::Constant { value, .. } => value
+            .as_integer()
+            .and_then(|number| u64::try_from(number).ok()),
         _ => None,
     }
 }
@@ -118,11 +130,17 @@ fn recursive_plan(
     let non_recursive = match &operation.left {
         SetExpr::Select(select) => explain_select(reader, tables, select, &in_scope, None)?,
         SetExpr::Query(query) => explain_query(reader, tables, query, &in_scope)?,
-        SetExpr::Operation(_) => return Err(not_supported("a recursive WITH table whose first part is a set operation")),
+        SetExpr::Operation(_) => {
+            return Err(not_supported(
+                "a recursive WITH table whose first part is a set operation",
+            ));
+        }
     };
     in_scope.push(cte.clone());
     let SetExpr::Select(recursive) = &operation.right else {
-        return Err(not_supported("a recursive WITH table whose recursive part is not a SELECT"));
+        return Err(not_supported(
+            "a recursive WITH table whose recursive part is not a SELECT",
+        ));
     };
     let recursive = explain_select(reader, tables, recursive, &in_scope, Some(&cte.name.text))?;
     let mut plan = ExplainedQuery::default();
@@ -140,11 +158,12 @@ pub(super) fn explain_query(
     let mut ctes: Vec<CommonTable> = outer.to_vec();
     let mut cte_plans = Vec::with_capacity(query.with.len());
     for cte in &query.with {
-        let plan = if query.recursive && crate::subquery::references_table(&cte.query, &cte.name.text) {
-            recursive_plan(reader, tables, cte, &ctes)?
-        } else {
-            explain_query(reader, tables, &cte.query, &ctes)?
-        };
+        let plan =
+            if query.recursive && crate::subquery::references_table(&cte.query, &cte.name.text) {
+                recursive_plan(reader, tables, cte, &ctes)?
+            } else {
+                explain_query(reader, tables, &cte.query, &ctes)?
+            };
         cte_plans.push((cte.name.text.clone(), plan));
         ctes.push(cte.clone());
     }
@@ -180,7 +199,12 @@ fn branches<'q>(body: &'q SetExpr, operator: SetOperator, all: bool, out: &mut V
     }
 }
 
-fn set_operation(reader: &dyn KeyValueRead, tables: &mut TableCache, body: &SetExpr, ctes: &[CommonTable]) -> SqlResult<SetOperationPlan> {
+fn set_operation(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    body: &SetExpr,
+    ctes: &[CommonTable],
+) -> SqlResult<SetOperationPlan> {
     let SetExpr::Operation(operation) = body else {
         return Err(not_supported("this set operation"));
     };
@@ -208,11 +232,16 @@ fn set_operation(reader: &dyn KeyValueRead, tables: &mut TableCache, body: &SetE
 fn with_prepared_names(original: &Select, prepared: &Select) -> Select {
     let mut renamed = original.clone();
     if let (Some(from), Some(prepared_from)) = (&mut renamed.from, &prepared.from) {
-        let prepared_tables = std::iter::once(&prepared_from.first).chain(prepared_from.joins.iter().map(|join| &join.table));
-        let tables = std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
+        let prepared_tables = std::iter::once(&prepared_from.first)
+            .chain(prepared_from.joins.iter().map(|join| &join.table));
+        let tables = std::iter::once(&mut from.first)
+            .chain(from.joins.iter_mut().map(|join| &mut join.table));
         for (table, prepared_table) in tables.zip(prepared_tables) {
             if table.alias.is_none() {
-                table.alias = prepared_table.alias.clone().or_else(|| Some(table.name.text.clone()));
+                table.alias = prepared_table
+                    .alias
+                    .clone()
+                    .or_else(|| Some(table.name.text.clone()));
             }
             table.name.text = prepared_table.name.text.clone();
             table.derived = None;
@@ -229,25 +258,37 @@ fn explain_select(
     ctes: &[CommonTable],
     worktable: Option<&str>,
 ) -> SqlResult<ExplainedQuery> {
-    let nested =
-        reads_derived_tables(select) || reads_generated_tables(select) || names_common_table(select, ctes);
+    let nested = reads_derived_tables(select)
+        || reads_generated_tables(select)
+        || names_common_table(select, ctes);
     if !nested {
         return if crate::subquery::needs_preparation(select) {
-            super::explain_subplans(reader, tables, select)
+            crate::subquery::explained_with(ctes, || {
+                super::explain_subplans(reader, tables, select)
+            })
         } else {
             crate::execute::explain_select(reader, tables, select)
         };
     }
-    let with_subqueries = crate::subquery::select_expressions(select).any(crate::subquery::mentions_subquery);
+    let with_subqueries =
+        crate::subquery::select_expressions(select).any(crate::subquery::mentions_subquery);
     let mut scoped = with_scope(&Query::of_select(select.clone(), 0), ctes);
     scoped.recursive = worktable.is_some();
-    let mut explained = crate::subquery::explain_prepared_query(reader, tables, &scoped, &mut |reader, tables, prepared| {
-        if with_subqueries {
-            super::explain_subplans(reader, tables, &with_prepared_names(select, prepared))
-        } else {
-            crate::execute::explain_select(reader, tables, prepared)
-        }
-    })?;
+    let mut explained = crate::subquery::explain_prepared_query(
+        reader,
+        tables,
+        &scoped,
+        &mut |reader, tables, prepared| {
+            if with_subqueries {
+                let named = with_prepared_names(select, prepared);
+                crate::subquery::explained_with(ctes, || {
+                    super::explain_subplans(reader, tables, &named)
+                })
+            } else {
+                crate::execute::explain_select(reader, tables, prepared)
+            }
+        },
+    )?;
     let Some(from) = &select.from else {
         return Ok(explained);
     };
@@ -260,14 +301,19 @@ fn explain_select(
         }
         match &table.derived {
             Some(derived) => {
-                let label = crate::join_groups::shown_label(table.alias.as_deref().unwrap_or("unnamed_subquery")).to_owned();
+                let label = crate::join_groups::shown_label(
+                    table.alias.as_deref().unwrap_or("unnamed_subquery"),
+                )
+                .to_owned();
                 let plan = explain_query(reader, tables, &derived.query, ctes)?;
                 explained.derived_plans.push((label, plan));
             }
             None => {
                 let label = label_of(table);
                 if worktable == Some(table.name.text.as_str()) {
-                    explained.worktable_scans.push((label, table.name.text.clone()));
+                    explained
+                        .worktable_scans
+                        .push((label, table.name.text.clone()));
                 } else if ctes.iter().any(|cte| cte.name.text == table.name.text) {
                     explained.cte_scans.push((label, table.name.text.clone()));
                 }

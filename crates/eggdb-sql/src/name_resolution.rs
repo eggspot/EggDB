@@ -2,8 +2,8 @@ use crate::OutputColumn;
 use crate::ast::{
     AlterAction, AlterTable, ConflictResolution, ConstraintKind, CreateTable, Delete, DerivedTable,
     Expr, ExprKind, FromClause, GeneratedTable, Insert, InsertSource, InsertValue, JoinCondition,
-    JoinedTables, MergeStatement, Name, OnDuplicate, Query, RowSecurityConditions, Select, SelectItem,
-    SetExpr, Statement, TableReference, TargetRowSecurity, Update,
+    JoinedTables, MergeStatement, Name, OnDuplicate, Query, RowSecurityConditions, Select,
+    SelectItem, SetExpr, Statement, TableReference, TargetRowSecurity, Update,
 };
 use crate::column_privileges::{ColumnScopes, ScopeItem};
 use crate::dialect::Dialect;
@@ -262,33 +262,21 @@ impl<'a> Resolver<'a> {
     }
 
     /// Checks the tables under a `security_invoker` view the statement changes, as if it named
-    /// them itself.
+    /// them itself, and tells the last one, whose policies the statement must meet.
     fn check_invoker_tables(
         &mut self,
         target: &TableReference,
         privilege: crate::roles::Privilege,
         written: &[String],
         read: &crate::updatable_views::ColumnsRead,
-    ) -> SqlResult<()> {
-        let Some(settings) = self.settings else {
-            return Ok(());
-        };
-        if self.target_privilege.is_none() {
-            return Ok(());
+    ) -> SqlResult<Option<String>> {
+        if self.settings.is_none() || self.target_privilege.is_none() {
+            return Ok(None);
         }
-        let (event, command) = match privilege {
-            crate::roles::Privilege::Insert => (
-                crate::triggers::TriggerEvent::Insert,
-                crate::row_security::PolicyCommand::Insert,
-            ),
-            crate::roles::Privilege::Update => (
-                crate::triggers::TriggerEvent::Update,
-                crate::row_security::PolicyCommand::Update,
-            ),
-            _ => (
-                crate::triggers::TriggerEvent::Delete,
-                crate::row_security::PolicyCommand::Delete,
-            ),
+        let event = match privilege {
+            crate::roles::Privilege::Insert => crate::triggers::TriggerEvent::Insert,
+            crate::roles::Privilege::Update => crate::triggers::TriggerEvent::Update,
+            _ => crate::triggers::TriggerEvent::Delete,
         };
         let used = crate::updatable_views::tables_used_by_invoker(
             self.reader,
@@ -298,6 +286,7 @@ impl<'a> Resolver<'a> {
             written,
             read,
         )?;
+        let base = used.last().map(|used| used.table.clone());
         for used in used {
             if event == crate::triggers::TriggerEvent::Delete {
                 self.check_privilege(&used.table, privilege)?;
@@ -311,16 +300,8 @@ impl<'a> Resolver<'a> {
                     &used.read,
                 )?;
             }
-            let secured =
-                crate::row_security::visible_rows(self.reader, settings, &used.table, command)?;
-            if secured.is_some() {
-                return Err(SqlError::not_supported(
-                    "changing a table with row-level security for this role through a security_invoker view",
-                )
-                .with_hint("Change the table itself."));
-            }
         }
-        Ok(())
+        Ok(base)
     }
 
     fn open_target_scope(&mut self, reference: &TableReference) -> SqlResult<()> {
@@ -526,13 +507,54 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
+    /// What the role's policies on `table` ask of the rows a statement on a view over it changes
+    /// and leaves.
+    fn security_under_view(
+        &mut self,
+        table: &str,
+        command: crate::row_security::PolicyCommand,
+        reads_rows: bool,
+    ) -> SqlResult<Option<Box<RowSecurityConditions>>> {
+        let mut conditions = RowSecurityConditions::default();
+        self.restrict_to_policies(table, &[command], &mut conditions.visible)?;
+        if reads_rows {
+            let select = crate::row_security::PolicyCommand::Select;
+            self.restrict_to_policies(table, &[select], &mut conditions.visible)?;
+        }
+        if command == crate::row_security::PolicyCommand::Update {
+            conditions.updated = self.new_row_check(table, command, reads_rows)?;
+        }
+        Ok((conditions != RowSecurityConditions::default()).then(|| Box::new(conditions)))
+    }
+
+    /// What the role's policies on `table` ask of the rows an `INSERT` proposes and, when it
+    /// updates the ones in its way, of those before and after.
+    fn security_of_insert(
+        &mut self,
+        table: &str,
+        updates: bool,
+        returns_rows: bool,
+    ) -> SqlResult<Option<Box<RowSecurityConditions>>> {
+        use crate::row_security::PolicyCommand;
+        let mut conditions = RowSecurityConditions {
+            inserted: self.new_row_check(table, PolicyCommand::Insert, updates || returns_rows)?,
+            ..RowSecurityConditions::default()
+        };
+        if updates {
+            let commands = [PolicyCommand::Update, PolicyCommand::Select];
+            self.restrict_to_policies(table, &commands, &mut conditions.updatable)?;
+            conditions.updated = self.new_row_check(table, PolicyCommand::Update, true)?;
+        }
+        Ok((conditions != RowSecurityConditions::default()).then(|| Box::new(conditions)))
+    }
+
     fn merge_row_security(
         &mut self,
-        merge: &MergeStatement,
+        table: &str,
+        returns_rows: bool,
         checks_new_rows: bool,
     ) -> SqlResult<Option<crate::ast::RowSecurityConditions>> {
         use crate::row_security::PolicyCommand;
-        let table = merge.target.name.text.as_str();
         let mut found = crate::ast::RowSecurityConditions {
             visible: self.row_security_filter(table, PolicyCommand::Select)?,
             updatable: self.row_security_filter(table, PolicyCommand::Update)?,
@@ -546,12 +568,18 @@ impl<'a> Resolver<'a> {
             && let Some(settings) = self.settings
         {
             let condition = |command, returns_rows| {
-                crate::row_security::new_row_condition(self.reader, settings, table, command, returns_rows)?
-                    .map(|text| crate::row_security::condition_expression(&text, settings))
-                    .transpose()
+                crate::row_security::new_row_condition(
+                    self.reader,
+                    settings,
+                    table,
+                    command,
+                    returns_rows,
+                )?
+                .map(|text| crate::row_security::condition_expression(&text, settings))
+                .transpose()
             };
             found.updated = condition(PolicyCommand::Update, true)?;
-            found.inserted = condition(PolicyCommand::Insert, merge.output.is_some())?;
+            found.inserted = condition(PolicyCommand::Insert, returns_rows)?;
         }
         let mut limited = false;
         for condition in [
@@ -574,22 +602,17 @@ impl<'a> Resolver<'a> {
         if self.target_privilege.is_none() {
             return Ok(());
         }
-        let (command, form) = match action {
+        match action {
             OnDuplicate::Update(assignments, _) => {
                 let written: Vec<String> = assignments
                     .iter()
                     .map(|(name, _)| name.text.clone())
                     .collect();
-                self.check_written_columns(table, crate::roles::Privilege::Update, &written)?;
-                (
-                    crate::row_security::PolicyCommand::Update,
-                    "INSERT ... ON CONFLICT DO UPDATE",
-                )
+                self.check_written_columns(table, crate::roles::Privilege::Update, &written)
             }
-            OnDuplicate::Replace => return self.check_replacing_deletes(table, "REPLACE"),
-            OnDuplicate::Fail | OnDuplicate::Ignore => return Ok(()),
-        };
-        self.refuse_under_row_security(table, command, form)
+            OnDuplicate::Replace => self.check_replacing_deletes(table, "REPLACE"),
+            OnDuplicate::Fail | OnDuplicate::Ignore => Ok(()),
+        }
     }
 
     fn check_replacing_deletes(&self, table: &str, form: &str) -> SqlResult<()> {
@@ -687,6 +710,7 @@ impl<'a> Resolver<'a> {
             columns_narrowed: false,
             security_barrier: true,
             security_invoker: false,
+            column_defaults: Vec::new(),
         };
         self.expand(reference, Arc::new(view))?;
         Ok(true)
@@ -799,7 +823,11 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    fn order_mysql_enums(&mut self, select: &Select, order_by: &mut [crate::ast::OrderItem]) -> SqlResult<()> {
+    fn order_mysql_enums(
+        &mut self,
+        select: &Select,
+        order_by: &mut [crate::ast::OrderItem],
+    ) -> SqlResult<()> {
         if order_by.is_empty() || crate::constraints::current_dialect() != crate::Dialect::MySql {
             return Ok(());
         }
@@ -810,7 +838,8 @@ impl<'a> Resolver<'a> {
         if !from.joins.is_empty() || first.derived.is_some() || first.generated.is_some() {
             return Ok(());
         }
-        let Some(Relation::Table(table)) = self.tables.relation(self.reader, &first.name.text)? else {
+        let Some(Relation::Table(table)) = self.tables.relation(self.reader, &first.name.text)?
+        else {
             return Ok(());
         };
         let own_name = crate::schemas::base_name(&table.name);
@@ -818,9 +847,9 @@ impl<'a> Resolver<'a> {
             let ExprKind::Column { qualifier, name } = &item.expr.kind else {
                 continue;
             };
-            let named_here = qualifier
-                .as_deref()
-                .is_none_or(|written| Some(written) == first.alias.as_deref() || written == own_name);
+            let named_here = qualifier.as_deref().is_none_or(|written| {
+                Some(written) == first.alias.as_deref() || written == own_name
+            });
             let Some(members) = named_here.then(|| enum_members(&table, name)).flatten() else {
                 continue;
             };
@@ -872,9 +901,11 @@ impl<'a> Resolver<'a> {
             return Err(too_many_queries(0));
         }
         {
-            let named = matches!(crate::constraints::current_dialect(), Dialect::PostgreSql | Dialect::Oracle)
-                && (crate::system_columns::named_in(select, query_order)
-                    || self.system_columns_named && crate::join_groups::is_group_select(select));
+            let named = matches!(
+                crate::constraints::current_dialect(),
+                Dialect::PostgreSql | Dialect::Oracle
+            ) && (crate::system_columns::named_in(select, query_order)
+                || self.system_columns_named && crate::join_groups::is_group_select(select));
             let outer = std::mem::replace(&mut self.system_columns_named, named);
             let walked = self.walk_from(select, ctes);
             self.system_columns_named = outer;
@@ -1001,20 +1032,26 @@ impl<'a> Resolver<'a> {
         };
         let position = arguments[0].position;
         let resolved = self.resolve_name(table)?;
-        let columns: Vec<(String, crate::types::SqlType)> = match self.tables.relation(self.reader, &resolved)? {
-            Some(Relation::Table(definition)) => definition
-                .columns
-                .iter()
-                .filter(|column| !crate::temp_tables::is_hidden_column(&column.name))
-                .map(|column| (column.name.clone(), column.sql_type))
-                .collect(),
-            Some(Relation::View(view)) => view
-                .columns
-                .iter()
-                .map(|column| (column.name.clone(), column.sql_type.unwrap_or(crate::types::SqlType::Text)))
-                .collect(),
-            None => return Ok(()),
-        };
+        let columns: Vec<(String, crate::types::SqlType)> =
+            match self.tables.relation(self.reader, &resolved)? {
+                Some(Relation::Table(definition)) => definition
+                    .columns
+                    .iter()
+                    .filter(|column| !crate::temp_tables::is_hidden_column(&column.name))
+                    .map(|column| (column.name.clone(), column.sql_type))
+                    .collect(),
+                Some(Relation::View(view)) => view
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        (
+                            column.name.clone(),
+                            column.sql_type.unwrap_or(crate::types::SqlType::Text),
+                        )
+                    })
+                    .collect(),
+                None => return Ok(()),
+            };
         for (column, sql_type) in columns {
             arguments.push(Expr {
                 kind: ExprKind::Literal(crate::ast::Literal::String(column)),
@@ -1145,7 +1182,8 @@ impl<'a> Resolver<'a> {
         }
         if reference.system_time.is_some()
             && (ctes.contains(&reference.name.text)
-                || crate::pg_catalog::catalog_reference(self.reader, &reference.name.text)?.is_some())
+                || crate::pg_catalog::catalog_reference(self.reader, &reference.name.text)?
+                    .is_some())
         {
             return Err(not_system_versioned(&reference.name));
         }
@@ -1176,8 +1214,12 @@ impl<'a> Resolver<'a> {
         if let Some(Relation::Table(table)) = &relation
             && self.recorded_at.is_none()
         {
-            crate::materialized_views::check_populated(self.reader, &mut self.tables.view_registries, &table.name)
-                .map_err(|error| error.at_if_unplaced(reference.name.position))?;
+            crate::materialized_views::check_populated(
+                self.reader,
+                &mut self.tables.view_registries,
+                &table.name,
+            )
+            .map_err(|error| error.at_if_unplaced(reference.name.position))?;
         }
         let item = match &relation {
             Some(found) if self.checks_columns() => {
@@ -1238,7 +1280,11 @@ impl<'a> Resolver<'a> {
             return Ok(None);
         };
         let schema = schemas::schema_of(table);
-        let schema = if schema.is_empty() { DEFAULT_SCHEMA } else { schema };
+        let schema = if schema.is_empty() {
+            DEFAULT_SCHEMA
+        } else {
+            schema
+        };
         let name = base_name(table);
         for (_, row) in crate::execute::every_row(self.reader, &registry)? {
             let text = |at: usize| row.get(at).and_then(crate::types::Value::character_text);
@@ -1445,14 +1491,17 @@ impl<'a> Resolver<'a> {
         table: &crate::encoding::TableDefinition,
         member: &str,
     ) -> SqlResult<bool> {
-        Ok(self.tables.table(self.reader, member)?.is_some_and(|found| {
-            found.columns.len() == table.columns.len()
-                && found
-                    .columns
-                    .iter()
-                    .zip(&table.columns)
-                    .all(|(left, right)| left.name == right.name)
-        }))
+        Ok(self
+            .tables
+            .table(self.reader, member)?
+            .is_some_and(|found| {
+                found.columns.len() == table.columns.len()
+                    && found
+                        .columns
+                        .iter()
+                        .zip(&table.columns)
+                        .all(|(left, right)| left.name == right.name)
+            }))
     }
 
     fn members_to_read(
@@ -1466,9 +1515,7 @@ impl<'a> Resolver<'a> {
         let catalog = crate::partitions::catalog(self.reader, self.tables)?;
         if catalog.key_of(&table.name).is_none() {
             if selection.is_some() {
-                return Err(
-                    crate::partition_selection::not_partitioned(&table.name).at(position)
-                );
+                return Err(crate::partition_selection::not_partitioned(&table.name).at(position));
             }
             if reference.only {
                 return Ok(Vec::new());
@@ -1915,10 +1962,7 @@ fn by_source_position(
 fn not_system_versioned(name: &Name) -> SqlError {
     SqlError::new(
         SqlState::WRONG_OBJECT_TYPE,
-        format!(
-            "table \"{}\" is not system-versioned",
-            display(&name.text)
-        ),
+        format!("table \"{}\" is not system-versioned", display(&name.text)),
     )
     .with_hint("Make it system-versioned with eggdb_temporal.enable(schema, table, key_columns).")
     .at(name.position)
@@ -2080,13 +2124,18 @@ fn merged_columns(
     }
     let mut written = Vec::new();
     for insert in &merge.inserts {
-        let crate::ast::MergeInsertAction::Values { columns, values, .. } = &insert.action else {
+        let crate::ast::MergeInsertAction::Values {
+            columns, values, ..
+        } = &insert.action
+        else {
             continue;
         };
         match columns {
             Some(columns) => written.extend(columns.iter().map(|name| name.text.clone())),
             None => {
-                if let Some(Relation::View(view)) = tables.relation(reader, &merge.target.name.text)? {
+                if let Some(Relation::View(view)) =
+                    tables.relation(reader, &merge.target.name.text)?
+                {
                     let first = view.columns.iter().take(values.len());
                     written.extend(first.map(|column| column.name.clone()));
                 }
@@ -2178,6 +2227,7 @@ impl Binding<'_> {
         if let OnDuplicate::Update(assignments, _) = &mut insert.on_duplicate {
             resolver.give_part_types(&table, assigned_parts(assignments))?;
         }
+        let mut invoked = None;
         if resolver.target_privilege.is_some() {
             let written = inserted_columns(reader, &table, insert)?;
             resolver.check_written_columns(&table, crate::roles::Privilege::Insert, &written)?;
@@ -2194,7 +2244,7 @@ impl Binding<'_> {
                     read.add(filter);
                 }
             }
-            resolver.check_invoker_tables(
+            invoked = resolver.check_invoker_tables(
                 &insert.table,
                 crate::roles::Privilege::Insert,
                 &written,
@@ -2246,6 +2296,12 @@ impl Binding<'_> {
             &conflict_columns,
         )?;
         let returns_rows = insert.returning.is_some();
+        let updates = matches!(insert.on_duplicate, OnDuplicate::Update(..));
+        if updates || invoked.is_some() {
+            let secured = invoked.as_deref().unwrap_or(&table);
+            insert.row_security = resolver.security_of_insert(secured, updates, returns_rows)?;
+            return Ok(());
+        }
         resolver.add_new_row_check(
             &table,
             crate::row_security::PolicyCommand::Insert,
@@ -2277,7 +2333,13 @@ impl Binding<'_> {
         tables: &mut TableCache,
         update: &mut Update,
     ) -> SqlResult<()> {
-        self.current_row(reader, tables, &update.table, &mut update.filter, update.from.is_some())?;
+        self.current_row(
+            reader,
+            tables,
+            &update.table,
+            &mut update.filter,
+            update.from.is_some(),
+        )?;
         if update.from.is_some() {
             return self.joined_update(reader, tables, update);
         }
@@ -2286,6 +2348,7 @@ impl Binding<'_> {
         crate::system_columns::rewrite_update(resolver.reader, resolver.tables, update)?;
         let table = update.table.name.text.clone();
         resolver.give_part_types(&table, assigned_parts(&mut update.assignments))?;
+        let mut invoked = None;
         if resolver.target_privilege.is_some() {
             let written: Vec<String> = update
                 .assignments
@@ -2302,7 +2365,7 @@ impl Binding<'_> {
             if let Some(filter) = &update.filter {
                 read.add(filter);
             }
-            resolver.check_invoker_tables(
+            invoked = resolver.check_invoker_tables(
                 &update.table,
                 crate::roles::Privilege::Update,
                 &written,
@@ -2323,6 +2386,10 @@ impl Binding<'_> {
             .collect();
         exprs.extend(update.filter.iter_mut());
         resolver.walk_in_target_scope(&update.table, &mut update.returning, exprs, &[])?;
+        if let Some(base) = invoked {
+            let command = crate::row_security::PolicyCommand::Update;
+            update.row_security = resolver.security_under_view(&base, command, reads_rows)?;
+        }
         let commands: &[crate::row_security::PolicyCommand] = if reads_rows {
             &[
                 crate::row_security::PolicyCommand::Update,
@@ -2380,15 +2447,22 @@ impl Binding<'_> {
                     .with_hint("MERGE reads the target's columns: it needs SELECT on the whole target table."));
             }
         }
+        let mut secured = merge.target.name.text.clone();
         for privilege in merge_privileges(merge) {
             let written = merged_columns(resolver.reader, resolver.tables, merge, privilege)?;
             let mut read = crate::updatable_views::ColumnsRead::of(&merge.output);
             for expr in merge.clause_exprs() {
                 read.add(expr);
             }
-            resolver.check_invoker_tables(&merge.target, privilege, &written, &read)?;
+            if let Some(base) =
+                resolver.check_invoker_tables(&merge.target, privilege, &written, &read)?
+            {
+                secured = base;
+            }
         }
-        merge.row_security = resolver.merge_row_security(merge, checked.is_some())?.map(Box::new);
+        merge.row_security = resolver
+            .merge_row_security(&secured, merge.output.is_some(), checked.is_some())?
+            .map(Box::new);
         if !self.walk_expressions {
             return Ok(());
         }
@@ -2402,7 +2476,13 @@ impl Binding<'_> {
         tables: &mut TableCache,
         delete: &mut Delete,
     ) -> SqlResult<()> {
-        self.current_row(reader, tables, &delete.table, &mut delete.filter, delete.using.is_some())?;
+        self.current_row(
+            reader,
+            tables,
+            &delete.table,
+            &mut delete.filter,
+            delete.using.is_some(),
+        )?;
         if delete.using.is_some() {
             return self.joined_delete(reader, tables, delete);
         }
@@ -2414,10 +2494,19 @@ impl Binding<'_> {
         if let Some(filter) = &delete.filter {
             read.add(filter);
         }
-        resolver.check_invoker_tables(&delete.table, crate::roles::Privilege::Delete, &[], &read)?;
+        let invoked = resolver.check_invoker_tables(
+            &delete.table,
+            crate::roles::Privilege::Delete,
+            &[],
+            &read,
+        )?;
         let reads_rows = delete.filter.is_some() || delete.returning.is_some();
         let exprs: Vec<&mut Expr> = delete.filter.iter_mut().collect();
         resolver.walk_in_target_scope(&delete.table, &mut delete.returning, exprs, &[])?;
+        if let Some(base) = invoked {
+            let command = crate::row_security::PolicyCommand::Delete;
+            delete.row_security = resolver.security_under_view(&base, command, reads_rows)?;
+        }
         let commands: &[crate::row_security::PolicyCommand] = if reads_rows {
             &[
                 crate::row_security::PolicyCommand::Delete,
@@ -2667,7 +2756,11 @@ struct SecuredTarget {
 }
 
 fn secure_targets(joined: &mut JoinedTables, secured: Vec<SecuredTarget>) {
-    for SecuredTarget { reference, security } in secured {
+    for SecuredTarget {
+        reference,
+        security,
+    } in secured
+    {
         if let Some(listed) = security
             .listed_at
             .and_then(|at| listed_reference_mut(&mut joined.tables, at))
@@ -2717,6 +2810,7 @@ impl Resolver<'_> {
         listed_at: Option<usize>,
         command: crate::row_security::PolicyCommand,
         updated_columns: Option<&[String]>,
+        read: &crate::updatable_views::ColumnsRead,
     ) -> SqlResult<Option<SecuredTarget>> {
         match updated_columns {
             Some(columns) => {
@@ -2728,7 +2822,27 @@ impl Resolver<'_> {
             }
             None => self.target(reference)?,
         }
-        self.secured_target(reference, listed_at, command)
+        if !crate::updatable_views::is_view(self.reader, self.tables, reference)? {
+            return self.secured_target(reference, listed_at, command);
+        }
+        let privilege = match updated_columns {
+            Some(_) => crate::roles::Privilege::Update,
+            None => crate::roles::Privilege::Delete,
+        };
+        let base =
+            self.check_invoker_tables(reference, privilege, updated_columns.unwrap_or(&[]), read)?;
+        let conditions = match &base {
+            Some(base) => self.security_under_view(base, command, true)?,
+            None => None,
+        };
+        Ok(Some(SecuredTarget {
+            reference: reference.clone(),
+            security: TargetRowSecurity {
+                listed_at,
+                table: base.unwrap_or_else(|| reference.name.text.clone()),
+                conditions: conditions.map(|found| *found).unwrap_or_default(),
+            },
+        }))
     }
 }
 
@@ -2818,8 +2932,9 @@ impl Binding<'_> {
         }
         let mut candidates = Vec::new();
         for (at, reference) in joined.references().enumerate() {
-            let named = listed_reference(written, at)
-                .filter(|named| reference.derived.is_some() && named.derived.is_none() && named.generated.is_none());
+            let named = listed_reference(written, at).filter(|named| {
+                reference.derived.is_some() && named.derived.is_none() && named.generated.is_none()
+            });
             let own_table = match named {
                 Some(named) => {
                     let mut named = named.clone();
@@ -2831,6 +2946,10 @@ impl Binding<'_> {
             let reference = own_table.as_ref().unwrap_or(reference);
             if let Some(table) = crate::joined_dml::stored_table(reader, tables, reference)? {
                 candidates.push((at, table));
+            } else if own_table.is_some()
+                && let Some(Relation::View(view)) = tables.relation(reader, &reference.name.text)?
+            {
+                candidates.push((at, Arc::new(crate::triggers::view_table(&view))));
             }
         }
         joined.assigned_at.resize(update.assignments.len(), None);
@@ -2900,8 +3019,26 @@ impl Binding<'_> {
         let main_columns = written_columns(main);
         let mut resolver = self.resolver(reader, tables)?;
         let update_command = crate::row_security::PolicyCommand::Update;
+        let mut read = crate::updatable_views::ColumnsRead::of(&update.returning);
+        let assigned = update
+            .assignments
+            .iter()
+            .filter_map(|(_, value)| match value {
+                InsertValue::Expr(expr) => Some(expr),
+                InsertValue::Default => None,
+            });
+        assigned
+            .chain(&update.filter)
+            .chain(crate::joined_dml::join_conditions(joined))
+            .for_each(|expr| read.add(expr));
         let mut secured = Vec::new();
-        secured.extend(resolver.joined_target(&mut update.table, main, update_command, Some(&main_columns))?);
+        secured.extend(resolver.joined_target(
+            &mut update.table,
+            main,
+            update_command,
+            Some(&main_columns),
+            &read,
+        )?);
         resolver.check_version_reads(&update.table, &update.returning)?;
         let target = update.table.name.text.clone();
         resolver.give_part_types(&target, assigned_parts(&mut update.assignments))?;
@@ -2911,7 +3048,13 @@ impl Binding<'_> {
             }
             if let Some(mut reference) = listed_reference(&written, at).cloned() {
                 let columns = written_columns(Some(at));
-                secured.extend(resolver.joined_target(&mut reference, Some(at), update_command, Some(&columns))?);
+                secured.extend(resolver.joined_target(
+                    &mut reference,
+                    Some(at),
+                    update_command,
+                    Some(&columns),
+                    &read,
+                )?);
             }
         }
         if let Some(joined) = &mut update.from {
@@ -2931,6 +3074,7 @@ impl Binding<'_> {
             filter,
             returning,
             using,
+            ..
         } = delete;
         let Some(joined) = using else {
             return Ok(());
@@ -2939,12 +3083,29 @@ impl Binding<'_> {
         self.joined_reads(reader, tables, table, joined, Vec::new(), returning, filter)?;
         let mut resolver = self.resolver(reader, tables)?;
         let delete_command = crate::row_security::PolicyCommand::Delete;
+        let mut read = crate::updatable_views::ColumnsRead::of(returning);
+        filter
+            .iter()
+            .chain(crate::joined_dml::join_conditions(joined))
+            .for_each(|expr| read.add(expr));
         let mut secured = Vec::new();
-        secured.extend(resolver.joined_target(table, joined.target_at, delete_command, None)?);
+        secured.extend(resolver.joined_target(
+            table,
+            joined.target_at,
+            delete_command,
+            None,
+            &read,
+        )?);
         resolver.check_version_reads(table, returning)?;
         for &at in &joined.more_targets_at {
             if let Some(mut reference) = listed_reference(&written, at).cloned() {
-                secured.extend(resolver.joined_target(&mut reference, Some(at), delete_command, None)?);
+                secured.extend(resolver.joined_target(
+                    &mut reference,
+                    Some(at),
+                    delete_command,
+                    None,
+                    &read,
+                )?);
             }
         }
         secure_targets(joined, secured);

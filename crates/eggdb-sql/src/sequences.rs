@@ -1,6 +1,5 @@
 use crate::ast::{AlterSequence, CreateSequence, Expr, ExprKind, Literal, Name, SequenceOptions};
 use crate::dialect::Dialect;
-use crate::roles::ObjectPrivilege;
 use crate::encoding::{
     SequenceDefinition, TableDefinition, integer_type_range, prefix_end, sequence_key,
     sequences_prefix, table_key,
@@ -10,6 +9,7 @@ use crate::execute::TableCache;
 use crate::lexer::{swap_uniform_case, tokenize};
 use crate::memory::WorkMemory;
 use crate::parser::Parser;
+use crate::roles::ObjectPrivilege;
 use crate::session::{OutputColumn, QueryResult};
 use crate::set_returning::GeneratedRows;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
@@ -134,7 +134,12 @@ thread_local! {
     static STATEMENT: RefCell<Vec<StatementSequences>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(crate) fn enter(session: SessionSequences, dialect: Dialect, wanted: bool, checked_role: Option<String>) {
+pub(crate) fn enter(
+    session: SessionSequences,
+    dialect: Dialect,
+    wanted: bool,
+    checked_role: Option<String>,
+) {
     STATEMENT.with(|state| {
         state.borrow_mut().push(StatementSequences {
             dialect,
@@ -293,8 +298,12 @@ pub(crate) fn load_all(reader: &dyn KeyValueRead) -> SqlResult<()> {
     if let Some(error) = failure {
         return Err(error);
     }
-    let checked_role =
-        STATEMENT.with(|state| state.borrow().last().and_then(|state| state.checked_role.clone()));
+    let checked_role = STATEMENT.with(|state| {
+        state
+            .borrow()
+            .last()
+            .and_then(|state| state.checked_role.clone())
+    });
     let mut usable = HashMap::new();
     if let Some(role) = checked_role {
         let held = crate::roles::role_closure(reader, &role)?;
@@ -949,6 +958,7 @@ pub(crate) fn alter_sequence(
                 kind: crate::renamed_objects::RenamedKind::Sequence,
                 from: name,
                 to: &to.text,
+                overload: None,
             },
         )?;
         forget_loaded();
@@ -1465,7 +1475,10 @@ fn next_value(name: &str, sequence: &mut SequenceDefinition, dialect: Dialect) -
 fn permission_denied_for_sequence(name: &str) -> SqlError {
     SqlError::new(
         SqlState::INSUFFICIENT_PRIVILEGE,
-        format!("permission denied for sequence {}", crate::schemas::display(name)),
+        format!(
+            "permission denied for sequence {}",
+            crate::schemas::display(name)
+        ),
     )
 }
 
@@ -1498,7 +1511,11 @@ fn nextval(name: &str) -> SqlResult<Value> {
         }
         let dialect = state.dialect;
         loaded(state, name)?;
-        check_use(state, name, &[ObjectPrivilege::Usage, ObjectPrivilege::Update])?;
+        check_use(
+            state,
+            name,
+            &[ObjectPrivilege::Usage, ObjectPrivilege::Update],
+        )?;
         let sequence = loaded(state, name)?;
         let value = next_value(name, sequence, dialect)?;
         mark_changed(state, name, NEXTVAL);
@@ -1513,7 +1530,11 @@ fn currval(name: &str) -> SqlResult<Value> {
         let dialect = state.dialect;
         if identity_counter(state, name).is_none() {
             loaded(state, name)?;
-            check_use(state, name, &[ObjectPrivilege::Usage, ObjectPrivilege::Select])?;
+            check_use(
+                state,
+                name,
+                &[ObjectPrivilege::Usage, ObjectPrivilege::Select],
+            )?;
         }
         match state.session.currval.get(name) {
             Some(&value) => Ok(Value::BigInt(value)),
@@ -1552,7 +1573,11 @@ fn lastval() -> SqlResult<Value> {
             return Err(undefined());
         }
         if identity_counter(state, &name).is_none() {
-            check_use(state, &name, &[ObjectPrivilege::Usage, ObjectPrivilege::Select])?;
+            check_use(
+                state,
+                &name,
+                &[ObjectPrivilege::Usage, ObjectPrivilege::Select],
+            )?;
         }
         state
             .session
@@ -1681,9 +1706,8 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
 
 pub(crate) fn result_type(name: &str) -> Option<SqlType> {
     match name {
-        "nextval" | "currval" | "lastval" | "setval" | "oracle_nextval" | "oracle_currval" | LAST_USED_FUNCTION => {
-            Some(SqlType::BigInt)
-        }
+        "nextval" | "currval" | "lastval" | "setval" | "oracle_nextval" | "oracle_currval"
+        | LAST_USED_FUNCTION => Some(SqlType::BigInt),
         "regclass_cast" => Some(SqlType::Catalog(crate::pg_catalog::CatalogType::Reg(
             crate::pg_catalog::RegKind::Class,
         ))),

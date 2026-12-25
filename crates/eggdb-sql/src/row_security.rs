@@ -17,7 +17,8 @@ pub(crate) const DYNAMIC_POLICIES_TABLE: &str = "eggdb_internal.oracle_rls_dynam
 
 type PolicyKey = (String, String, String);
 
-static DYNAMIC_POLICY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DYNAMIC_POLICY_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 thread_local! {
     static DYNAMIC_PREDICATES: std::cell::RefCell<Option<std::collections::HashMap<PolicyKey, Option<String>>>> =
@@ -57,7 +58,9 @@ pub(crate) fn evaluate_dynamic_policies() -> EvaluatingDynamicPolicies {
 pub(crate) struct DynamicPredicates;
 
 impl DynamicPredicates {
-    pub(crate) fn install(predicates: std::collections::HashMap<PolicyKey, Option<String>>) -> Self {
+    pub(crate) fn install(
+        predicates: std::collections::HashMap<PolicyKey, Option<String>>,
+    ) -> Self {
         DYNAMIC_PREDICATES.with(|slot| *slot.borrow_mut() = Some(predicates));
         Self
     }
@@ -503,7 +506,10 @@ fn applicable(
     if owner.is_some_and(|owner| held.contains(&owner)) && !switch_state(reader, table)?.forced {
         return Ok(None);
     }
-    if settings.get("row_security").is_ok_and(|value| value == "off") {
+    if settings
+        .get("row_security")
+        .is_ok_and(|value| value == "off")
+    {
         return Err(SqlError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
             format!(
@@ -600,6 +606,17 @@ pub(crate) fn new_row_violation(table: &str) -> SqlError {
         SqlState::INSUFFICIENT_PRIVILEGE,
         format!(
             "new row violates row-level security policy for table \"{}\"",
+            crate::schemas::display(table)
+        ),
+    )
+}
+
+/// The error for a row `ON CONFLICT DO UPDATE` would change that the role may not.
+pub(crate) fn conflicting_row_violation(table: &str) -> SqlError {
+    SqlError::new(
+        SqlState::INSUFFICIENT_PRIVILEGE,
+        format!(
+            "new row violates row-level security policy (USING expression) for table \"{}\"",
             crate::schemas::display(table)
         ),
     )

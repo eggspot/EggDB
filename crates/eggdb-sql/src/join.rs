@@ -1,6 +1,7 @@
 use crate::aggregate::{bind, rebuild};
 use crate::ast::{
-    BinaryOperator, Expr, ExprKind, FromClause, JoinCondition, JoinKind, Select, SelectItem, SubqueryState,
+    BinaryOperator, Expr, ExprKind, FromClause, JoinCondition, JoinKind, Select, SelectItem,
+    SubqueryState,
 };
 use crate::encoding::{
     TableDefinition, decode_row_into, encode_column_key, index_prefix, prefix_end, rows_prefix,
@@ -8,7 +9,8 @@ use crate::encoding::{
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{
-    Evaluator, MergedNames, Scope, Source, Sources, check_columns, children, compare_truth, reject_aggregates,
+    Evaluator, MergedNames, Scope, Source, Sources, check_columns, children, compare_truth,
+    reject_aggregates,
 };
 use crate::hash_index::HashIndex;
 use crate::index_expressions::KeyValues;
@@ -41,6 +43,7 @@ fn sources_between<'a>(
     visible: std::ops::Range<usize>,
     merged: &[usize],
     merged_names: &[MergedNames<'a>],
+    full_merged: Vec::new(),
 ) -> Sources<'a> {
     Sources {
         list: list[visible.clone()].to_vec(),
@@ -51,6 +54,7 @@ fn sources_between<'a>(
             .collect(),
         star: Vec::new(),
         merged_names: merged_names.to_vec(),
+        full_merged: Vec::new(),
     }
 }
 
@@ -196,7 +200,12 @@ pub(crate) fn resolve<'a>(
                 on: None,
                 using: Vec::new(),
                 where_keys: Vec::new(),
-                visible: sources_between(&list, right_index..right_index + 1, &merged, &merged_names),
+                visible: sources_between(
+                    &list,
+                    right_index..right_index + 1,
+                    &merged,
+                    &merged_names,
+                ),
             });
             continue;
         }
@@ -211,7 +220,10 @@ pub(crate) fn resolve<'a>(
                 check_correlated_reads(expr, &visible)?;
                 on = Some(expr);
             }
-            JoinCondition::Using { names, alias: given } => {
+            JoinCondition::Using {
+                names,
+                alias: given,
+            } => {
                 alias = given.as_deref();
                 let left = sources_between(&list, group_start..right_index, &merged, &merged_names);
                 using = using_pairs(&left, right, names)?;
@@ -266,6 +278,7 @@ pub(crate) fn resolve<'a>(
             out_of_reach: Vec::new(),
             star,
             merged_names,
+            full_merged: Vec::new(),
         },
         shapes,
     };
@@ -433,12 +446,14 @@ fn with_merged_columns(expr: &Expr, merged: &[MergedColumn]) -> SqlResult<Expr> 
     rebuild(expr, &mut |child| with_merged_columns(child, merged))
 }
 
+/// Writes the columns `FULL JOIN ... USING` merges as what they are made of, and tells them by
+/// name for the subqueries that read them.
 pub(crate) fn merge_full_using(
     select: &mut Select,
     tables: &[Arc<TableDefinition>],
-) -> SqlResult<()> {
+) -> SqlResult<Vec<(String, Expr)>> {
     let Some(from) = &select.from else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     let (merged, star, conditions) = {
         let joined = resolve(from, tables, None)?;
@@ -573,12 +588,11 @@ pub(crate) fn merge_full_using(
             SelectItem::Expr { expr, alias } => {
                 let alias = match (&expr.kind, alias) {
                     (_, Some(alias)) => Some(alias),
-                    (
-                        ExprKind::Column { qualifier, name },
-                        None,
-                    ) if merged.iter().any(|column| {
-                        &column.name == name && (qualifier.is_none() || *qualifier == column.alias)
-                    }) =>
+                    (ExprKind::Column { qualifier, name }, None)
+                        if merged.iter().any(|column| {
+                            &column.name == name
+                                && (qualifier.is_none() || *qualifier == column.alias)
+                        }) =>
                     {
                         Some(name.clone())
                     }
@@ -619,7 +633,10 @@ pub(crate) fn merge_full_using(
             }
         }
     }
-    Ok(())
+    Ok(merged
+        .into_iter()
+        .map(|column| (column.name, column.merged))
+        .collect())
 }
 
 fn source_at(list: &[Source<'_>], offset: usize) -> Option<usize> {
@@ -708,7 +725,8 @@ fn primary_key_lefts(
 ) -> Option<Vec<usize>> {
     if table.primary_key.is_empty()
         || !crate::postgresql_settings::key_lookups_are_on()
-        || !key_lookups_fit(table, &table.primary_key) {
+        || !key_lookups_fit(table, &table.primary_key)
+    {
         return None;
     }
     table
@@ -742,7 +760,12 @@ fn index_lefts(
         return best;
     }
     for (position, index) in table.indexes.iter().enumerate() {
-        if index.building || !index.answers_lookups(table) || index.has_collations() || index.has_own_order() || !index.is_over_columns() {
+        if index.building
+            || !index.answers_lookups(table)
+            || index.has_collations()
+            || index.has_own_order()
+            || !index.is_over_columns()
+        {
             continue;
         }
         let lefts: Vec<usize> = index
@@ -1040,14 +1063,17 @@ fn mark_part(source: &Source<'_>, columns: &mut [bool], label: &str, name: &str)
             && part == label
         {
             found = true;
-            *slot |= name == "*" || inner == name || crate::temp_tables::system_column(name) == Some(inner);
+            *slot |= name == "*"
+                || inner == name
+                || crate::temp_tables::system_column(name) == Some(inner);
         }
     }
     found
 }
 
 fn mark_column(list: &[Source<'_>], needed: &mut [Vec<bool>], qualifier: Option<&str>, name: &str) {
-    let label = qualifier.map(|qualifier| crate::temp_tables::wildcard_part(qualifier).unwrap_or(qualifier));
+    let label = qualifier
+        .map(|qualifier| crate::temp_tables::wildcard_part(qualifier).unwrap_or(qualifier));
     let label = label.filter(|label| {
         let mut named = false;
         for (source, columns) in list.iter().zip(needed.iter_mut()) {
@@ -1470,7 +1496,8 @@ impl<'a> JoinedRows<'a> {
                     .zip(&table.primary_key)
                     .map(|(&outer, &index)| (outer, offset + index))
                     .collect();
-                let bounded = if outer_is_scanned && crate::postgresql_settings::hash_joins_are_on() {
+                let bounded = if outer_is_scanned && crate::postgresql_settings::hash_joins_are_on()
+                {
                     build_hash(
                         reader,
                         shape,
@@ -1499,7 +1526,8 @@ impl<'a> JoinedRows<'a> {
                     None => Access::Lookup(lefts),
                 }
             } else if let Some((position, lefts)) = index_lookup {
-                let bounded = if outer_is_scanned && crate::postgresql_settings::hash_joins_are_on() {
+                let bounded = if outer_is_scanned && crate::postgresql_settings::hash_joins_are_on()
+                {
                     build_hash(
                         reader,
                         shape,
@@ -1614,7 +1642,11 @@ impl<'a> JoinedRows<'a> {
                 found = true;
                 Ok(())
             })?;
-            crate::usage_counters::index_scanned(self.first.id, crate::usage_counters::PRIMARY_KEY, u64::from(found));
+            crate::usage_counters::index_scanned(
+                self.first.id,
+                crate::usage_counters::PRIMARY_KEY,
+                u64::from(found),
+            );
             if found {
                 self.extend(0, &mut row, visit)?;
             }
@@ -1780,7 +1812,9 @@ impl<'a> JoinedRows<'a> {
         }
         let looked_up = match &step.access {
             Access::Lookup(lefts) => Some((step.table.primary_key.as_slice(), lefts.as_slice())),
-            Access::IndexLookup { position, lefts, .. } => {
+            Access::IndexLookup {
+                position, lefts, ..
+            } => {
                 let columns = &step.table.indexes[*position].columns;
                 Some((&columns[..lefts.len().min(columns.len())], lefts.as_slice()))
             }
@@ -1900,7 +1934,13 @@ impl<'a> JoinedRows<'a> {
                 })?;
                 let matches = found
                     && row.get(base..).is_some_and(|inner| {
-                        write_entry_key(expected_entry, table, index, &KeyValues::of_columns(index, inner), row_key);
+                        write_entry_key(
+                            expected_entry,
+                            table,
+                            index,
+                            &KeyValues::of_columns(index, inner),
+                            row_key,
+                        );
                         expected_entry.as_slice() == entry
                     });
                 if !matches {
@@ -1979,7 +2019,13 @@ impl<'a> JoinedRows<'a> {
     }
 }
 
-fn probe_key(step: &Step<'_>, columns: &[usize], lefts: &[usize], row: &[Value], key: &mut Vec<u8>) -> bool {
+fn probe_key(
+    step: &Step<'_>,
+    columns: &[usize],
+    lefts: &[usize],
+    row: &[Value],
+    key: &mut Vec<u8>,
+) -> bool {
     key.clear();
     for (&column, &left) in columns.iter().zip(lefts) {
         let sql_type = step.table.columns[column].sql_type;
@@ -2186,7 +2232,9 @@ mod tests {
     fn answer(session: &mut crate::Session<'_>, sql: &str) -> String {
         let mut outputs = Vec::new();
         session
-            .execute(sql, &mut |result| outputs.push(crate::tests::render(&result)))
+            .execute(sql, &mut |result| {
+                outputs.push(crate::tests::render(&result))
+            })
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
         outputs.pop().unwrap_or_default()
     }
@@ -2212,15 +2260,22 @@ mod tests {
                 &mut session,
                 "SELECT count(*), sum(o.amount) FROM orders o JOIN customers c ON c.id = o.customer WHERE o.id > 100"
             ),
-            "count|sum\n8900|26696\nSELECT 1"
-                .replace("26696", &((101..=9000).map(|n: i64| n % 7).sum::<i64>()).to_string())
+            "count|sum\n8900|26696\nSELECT 1".replace(
+                "26696",
+                &((101..=9000).map(|n: i64| n % 7).sum::<i64>()).to_string()
+            )
         );
         assert_eq!(
             answer(
                 &mut session,
                 "SELECT count(*) FROM orders o JOIN customers c ON c.region = o.amount WHERE o.id > 10"
             ),
-            format!("count\n{}\nSELECT 1", (11..=9000).map(|n: i64| if n % 7 < 50 { 60 } else { 0 }).sum::<i64>())
+            format!(
+                "count\n{}\nSELECT 1",
+                (11..=9000)
+                    .map(|n: i64| if n % 7 < 50 { 60 } else { 0 })
+                    .sum::<i64>()
+            )
         );
     }
 }

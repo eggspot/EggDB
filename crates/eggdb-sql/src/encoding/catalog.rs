@@ -19,7 +19,9 @@ const LOCAL_CHECK_FLAG: u8 = 4;
 const CASCADED_CHECK_FLAG: u8 = 8;
 const SECURITY_BARRIER_FLAG: u8 = 16;
 const SECURITY_INVOKER_FLAG: u8 = 32;
-const KNOWN_VIEW_FLAGS: u8 = WILDCARD_FLAG
+const COLUMN_DEFAULTS_FLAG: u8 = 64;
+const KNOWN_VIEW_FLAGS: u8 = COLUMN_DEFAULTS_FLAG
+    | WILDCARD_FLAG
     | COLUMN_LIST_FLAG
     | LOCAL_CHECK_FLAG
     | CASCADED_CHECK_FLAG
@@ -196,6 +198,8 @@ pub(crate) struct ViewDefinition {
     pub(crate) security_barrier: bool,
     /// What it reads is checked against the privileges of the role using it, not its owner's.
     pub(crate) security_invoker: bool,
+    /// The defaults `INSERT` gives its columns, as SQL text by column position.
+    pub(crate) column_defaults: Vec<(usize, String)>,
 }
 
 impl ViewDefinition {
@@ -242,6 +246,9 @@ impl ViewDefinition {
         if self.security_invoker {
             flags |= SECURITY_INVOKER_FLAG;
         }
+        if !self.column_defaults.is_empty() {
+            flags |= COLUMN_DEFAULTS_FLAG;
+        }
         flags |= match self.check_option {
             Some(CheckOption::Local) => LOCAL_CHECK_FLAG,
             Some(CheckOption::Cascaded) => CASCADED_CHECK_FLAG,
@@ -265,6 +272,13 @@ impl ViewDefinition {
         put_varint(&mut out, self.references.len() as u64);
         for reference in &self.references {
             put_bytes(&mut out, reference.as_bytes());
+        }
+        if !self.column_defaults.is_empty() {
+            put_varint(&mut out, self.column_defaults.len() as u64);
+            for (column, default) in &self.column_defaults {
+                put_varint(&mut out, *column as u64);
+                put_bytes(&mut out, default.as_bytes());
+            }
         }
         out
     }
@@ -358,6 +372,23 @@ impl ViewDefinition {
             }
             references.push(reference);
         }
+        let mut column_defaults: Vec<(usize, String)> = Vec::new();
+        if flags & COLUMN_DEFAULTS_FLAG != 0 {
+            let default_count = reader.count()?;
+            if default_count == 0 || default_count > count {
+                return Err(reader.damaged());
+            }
+            for _ in 0..default_count {
+                let column = reader.count()?;
+                let is_after_last = column_defaults
+                    .last()
+                    .is_none_or(|(last, _)| *last < column);
+                if column >= count || !is_after_last {
+                    return Err(reader.damaged());
+                }
+                column_defaults.push((column, reader.text()?));
+            }
+        }
         reader.finish()?;
         let view = Self {
             name: name.to_owned(),
@@ -370,6 +401,7 @@ impl ViewDefinition {
             has_column_list: flags & COLUMN_LIST_FLAG != 0,
             security_barrier: flags & SECURITY_BARRIER_FLAG != 0,
             security_invoker: flags & SECURITY_INVOKER_FLAG != 0,
+            column_defaults,
             columns_narrowed: false,
             security_barrier: false,
             security_invoker: false,
@@ -443,6 +475,7 @@ mod tests {
             columns_narrowed: false,
             security_barrier: false,
             security_invoker: false,
+            column_defaults: Vec::new(),
         }
     }
 
@@ -735,6 +768,7 @@ mod tests {
             columns_narrowed: false,
             security_barrier: false,
             security_invoker: false,
+            column_defaults: Vec::new(),
         }
     }
 

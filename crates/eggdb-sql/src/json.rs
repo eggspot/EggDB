@@ -527,6 +527,85 @@ pub(crate) fn comparable(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// The order of two `jsonb` documents: an object after an array after a scalar, an empty array
+/// before every scalar, and otherwise as [`compare_parts`] orders their parts.
+pub(crate) fn compare(left: &str, right: &str) -> Ordering {
+    if left == right {
+        return Ordering::Equal;
+    }
+    let (Ok(left_node), Ok(right_node)) = (parse(left, true), parse(right, true)) else {
+        return left.as_bytes().cmp(right.as_bytes());
+    };
+    let is_scalar = |value: &Json| !matches!(value, Json::Array(_) | Json::Object(_));
+    match (&left_node.value, &right_node.value) {
+        (Json::Array(items), other) if is_scalar(other) => {
+            if items.is_empty() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (other, Json::Array(items)) if is_scalar(other) => {
+            if items.is_empty() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (left, right) => compare_parts(left, right),
+    }
+}
+
+/// The order of two values inside `jsonb` documents: by kind (null, string, number, boolean,
+/// array, object), then the longer array or object after the shorter one, then member by member.
+fn compare_parts(left: &Json, right: &Json) -> Ordering {
+    let rank = |value: &Json| match value {
+        Json::Null => 0,
+        Json::String(_) => 1,
+        Json::Number(_) => 2,
+        Json::Boolean(_) => 3,
+        Json::Array(_) => 4,
+        Json::Object(_) => 5,
+    };
+    match (left, right) {
+        (Json::Null, Json::Null) => Ordering::Equal,
+        (Json::String(left), Json::String(right)) => left.as_bytes().cmp(right.as_bytes()),
+        (Json::Boolean(left), Json::Boolean(right)) => left.cmp(right),
+        (Json::Number(left), Json::Number(right)) => {
+            match (
+                crate::numeric::Numeric::parse(left),
+                crate::numeric::Numeric::parse(right),
+            ) {
+                (Ok(left), Ok(right)) => left.compare(&right),
+                _ => left.cmp(right),
+            }
+        }
+        (Json::Array(left), Json::Array(right)) => left.len().cmp(&right.len()).then_with(|| {
+            left.iter()
+                .zip(right)
+                .map(|(left, right)| compare_parts(&left.value, &right.value))
+                .find(|order| order.is_ne())
+                .unwrap_or(Ordering::Equal)
+        }),
+        (Json::Object(left), Json::Object(right)) => {
+            let (left, right) = (normalized_members(left), normalized_members(right));
+            left.len().cmp(&right.len()).then_with(|| {
+                left.iter()
+                    .zip(&right)
+                    .map(|((left_key, left), (right_key, right))| {
+                        left_key
+                            .as_bytes()
+                            .cmp(right_key.as_bytes())
+                            .then_with(|| compare_parts(left, right))
+                    })
+                    .find(|order| order.is_ne())
+                    .unwrap_or(Ordering::Equal)
+            })
+        }
+        (left, right) => rank(left).cmp(&rank(right)),
+    }
+}
+
 const MAX_NORMALIZED_GROWTH: usize = 16;
 const NORMALIZED_ALLOWANCE: usize = 1 << 20;
 
@@ -980,16 +1059,33 @@ mod tests {
             scan_json_input(&objects).map(|scanned| scanned.outer),
             Some(OuterKind::Object)
         );
-        let repeated = format!(r#"{{"a": {}{{"k": 1, "k": 2}}{}}}"#, "[".repeat(300), "]".repeat(300));
+        let repeated = format!(
+            r#"{{"a": {}{{"k": 1, "k": 2}}{}}}"#,
+            "[".repeat(300),
+            "]".repeat(300)
+        );
         assert_eq!(
             scan_json_input(&repeated).map(|scanned| scanned.repeats_keys),
             Some(true)
         );
-        for broken in ["[1,]", "[1 2]", r#"{"a" 1}"#, r#"{"a": 1,}"#, "[[]", "[]]", "", " ", "{1: 2}"] {
+        for broken in [
+            "[1,]",
+            "[1 2]",
+            r#"{"a" 1}"#,
+            r#"{"a": 1,}"#,
+            "[[]",
+            "[]]",
+            "",
+            " ",
+            "{1: 2}",
+        ] {
             assert_eq!(scan_json_input(broken), None, "{broken:?}");
         }
         for scalar in ["1", " \"x\" ", "null", "-2.5e3"] {
-            assert_eq!(scan_json_input(scalar).map(|scanned| scanned.outer), Some(OuterKind::Scalar));
+            assert_eq!(
+                scan_json_input(scalar).map(|scanned| scanned.outer),
+                Some(OuterKind::Scalar)
+            );
         }
         assert_eq!(
             scan_json_input(r#"{"a": 1, "b": [{}, {"a": 2}]}"#),

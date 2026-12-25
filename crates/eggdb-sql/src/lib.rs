@@ -551,6 +551,8 @@ mod view_change_tests;
 #[cfg(test)]
 mod view_option_tests;
 #[cfg(test)]
+mod view_write_tests;
+#[cfg(test)]
 mod visible_tables_tests;
 #[cfg(test)]
 mod visible_writes_tests;

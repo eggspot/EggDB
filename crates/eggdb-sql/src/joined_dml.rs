@@ -1,7 +1,8 @@
 use crate::assigned_rows::{AssignedRow, assigned_field};
 use crate::ast::{
-    Delete, DerivedTable, Expr, ExprKind, FromClause, GeneratedTable, InsertValue, Join, JoinCondition, JoinKind,
-    JoinedTables, Name, Query, Select, SelectItem, TableReference, TargetRowSecurity, Update,
+    Delete, DerivedTable, Expr, ExprKind, FromClause, GeneratedTable, InsertValue, Join,
+    JoinCondition, JoinKind, JoinedTables, Name, Query, Select, SelectItem, TableReference,
+    TargetRowSecurity, Update,
 };
 use crate::encoding::TableDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
@@ -10,8 +11,8 @@ use crate::execute::{self, TableCache};
 use crate::memory::WorkMemory;
 use crate::merge::{PlannedUpdate, check_updated_rows, source_definition, store_updates_resolving};
 use crate::partition_dml::{Members, MovedRow};
-use crate::session::{OutputColumn, QueryResult};
 use crate::row_versions;
+use crate::session::{OutputColumn, QueryResult};
 use crate::statement_image::{BeforeStatement, RememberingWrite, RowsRead};
 use crate::store::{KeyValueRead, KeyValueWrite};
 use crate::subquery::RowSubqueries;
@@ -107,6 +108,29 @@ fn derived_table(rows: Select, position: usize) -> DerivedTable {
     }
 }
 
+/// A `FROM` item called `label` with the rows of `query`.
+pub(crate) fn derived_query(query: Query, label: &str, position: usize) -> TableReference {
+    let name = Name {
+        text: label.to_owned(),
+        position,
+    };
+    let placeholder = every_column_select(
+        FromClause {
+            first: TableReference::named(name.clone(), None),
+            joins: Vec::new(),
+        },
+        Vec::new(),
+        None,
+    );
+    TableReference {
+        derived: Some(Box::new(DerivedTable {
+            query,
+            ..derived_table(placeholder, position)
+        })),
+        ..TableReference::named(name, Some(label.to_owned()))
+    }
+}
+
 /// `rows` as a table in `FROM`, named `label`.
 pub(crate) fn derived_from(rows: Select, label: &str, position: usize) -> TableReference {
     let name = Name {
@@ -147,14 +171,22 @@ impl Written<'_> {
 
     /// `joined_row` as `RETURNING` reads it after its row of this table became `new`, or was
     /// deleted, with both versions after the `width` joined columns when `versions` are read.
-    fn returned_row(&self, joined_row: &[Value], new: Option<&[Value]>, width: usize, versions: bool) -> Vec<Value> {
+    fn returned_row(
+        &self,
+        joined_row: &[Value],
+        new: Option<&[Value]>,
+        width: usize,
+        versions: bool,
+    ) -> Vec<Value> {
         let mut row = match new {
             Some(new) => self.with_row(joined_row, new),
             None => joined_row.to_vec(),
         };
         row.truncate(width);
         if versions {
-            let changed = new.and_then(|_| row.get(self.item.columns())).map(<[Value]>::to_vec);
+            let changed = new
+                .and_then(|_| row.get(self.item.columns()))
+                .map(<[Value]>::to_vec);
             row_versions::append_versions(
                 &mut row,
                 self.item.definition.columns.len(),
@@ -320,7 +352,8 @@ fn joined_source(
     written: &[usize],
     names_system_columns: bool,
 ) -> SqlResult<JoinedSource> {
-    let listed = std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
+    let listed =
+        std::iter::once(&mut from.first).chain(from.joins.iter_mut().map(|join| &mut join.table));
     for (at, reference) in listed.enumerate() {
         if written.contains(&at) {
             show_system_columns(reader, tables, reference, names_system_columns)?;
@@ -332,7 +365,10 @@ fn joined_source(
         let stored = stored_table(reader, tables, reference)?;
         let (label, definition) = match &stored {
             Some(table) => (
-                reference.alias.clone().unwrap_or_else(|| table.name.clone()),
+                reference
+                    .alias
+                    .clone()
+                    .unwrap_or_else(|| table.name.clone()),
                 match &reference.generated {
                     Some(_) => Arc::new(system_columns::with_system_columns(table)),
                     None => Arc::clone(table),
@@ -359,6 +395,186 @@ fn joined_source(
         offset += width;
     }
     Ok(JoinedSource { from, items })
+}
+
+/// The label of each table `from` lists and the names of the columns it shows.
+pub(crate) fn columns_by_label(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    from: &FromClause,
+) -> SqlResult<Vec<(String, Vec<String>)>> {
+    let source = joined_source(reader, tables, from.clone(), &[], false)?;
+    Ok(source
+        .items
+        .iter()
+        .map(|item| {
+            let columns = item
+                .definition
+                .columns
+                .iter()
+                .filter(|column| !crate::temp_tables::is_hidden_column(&column.name))
+                .map(|column| column.name.clone())
+                .collect();
+            (item.label.clone(), columns)
+        })
+        .collect())
+}
+
+/// The write `INSTEAD OF` triggers of the view at the main target carry out for each joined row.
+struct InsteadOf<'s> {
+    event: TriggerEvent,
+    target: &'s TableReference,
+    joined: &'s JoinedTables,
+    assignments: &'s [(Name, InsertValue)],
+    filter: Option<&'s Expr>,
+    returning: &'s Option<Vec<SelectItem>>,
+    rows_read: RowsRead,
+}
+
+impl InsteadOf<'_> {
+    /// Fires the triggers; `None` when the target is no view that has any for the event.
+    fn fire(
+        &self,
+        writer: &mut dyn KeyValueWrite,
+        tables: &mut TableCache,
+    ) -> SqlResult<Option<QueryResult>> {
+        let main = target_position(self.joined);
+        let relation = tables.relation(&*writer, &self.target.name.text)?;
+        let Some(execute::Relation::View(view)) = relation else {
+            return Ok(None);
+        };
+        let names: Vec<&str> = self
+            .assignments
+            .iter()
+            .map(|(name, _)| name.text.as_str())
+            .collect();
+        let Some(mut firing) = Firing::for_view(&mut *writer, tables, &view, self.event, &names)?
+        else {
+            return Ok(None);
+        };
+        let position = self.target.name.position;
+        let mut from = full_from(self.target, self.joined);
+        let image = BeforeStatement::of(&*writer);
+        let settings = crate::pg_catalog::statement_settings();
+        let shown = crate::name_resolution::read_by_query(
+            image.reader(self.rows_read),
+            tables,
+            Some(&settings),
+            self.target,
+        )?;
+        let listed = match main.checked_sub(1) {
+            None => Some(&mut from.first),
+            Some(join) => from.joins.get_mut(join).map(|join| &mut join.table),
+        };
+        if let Some(listed) = listed {
+            *listed = shown;
+        }
+        let source = joined_source(image.reader(self.rows_read), tables, from, &[], false)?;
+        let extra: Vec<Expr> = self
+            .assignments
+            .iter()
+            .map(
+                |(_, value)| match (assigned_field(value).and_then(|field| field.row), value) {
+                    (Some(row), _) => row.clone(),
+                    (None, InsertValue::Expr(expr)) => expr.clone(),
+                    (None, InsertValue::Default) => Expr {
+                        kind: ExprKind::Literal(crate::ast::Literal::Null),
+                        position,
+                    },
+                },
+            )
+            .collect();
+        let mut memory = WorkMemory::new();
+        let rows = source.joined_rows(
+            image.reader(self.rows_read),
+            tables,
+            self.filter,
+            position,
+            &extra,
+            &mut memory,
+        )?;
+        let Some(item) = source.items.get(main) else {
+            return Ok(None);
+        };
+        let mut targets = Vec::with_capacity(self.assignments.len());
+        for (name, _) in self.assignments {
+            targets.push(
+                item.definition
+                    .column_index(&name.text)
+                    .ok_or_else(|| unknown_column(name))?,
+            );
+        }
+        let versions = row_versions::mentions_versions(self.returning.as_deref());
+        let width = source.width();
+        let may_miss_target = self
+            .joined
+            .tables
+            .joins
+            .iter()
+            .any(|join| matches!(join.kind, JoinKind::Left | JoinKind::Right | JoinKind::Full));
+        let mut answered = Vec::new();
+        let mut count = 0usize;
+        for row in rows {
+            let old: Vec<Value> = row
+                .get(item.columns())
+                .map(<[Value]>::to_vec)
+                .unwrap_or_default();
+            if may_miss_target && old.iter().all(Value::is_null) {
+                continue;
+            }
+            let mut new = (self.event == TriggerEvent::Update).then(|| old.clone());
+            if let Some(new) = &mut new {
+                let mut assigned_row = AssignedRow::default();
+                let computed = row.iter().skip(width).cloned();
+                for ((value, &target), (_, written)) in computed.zip(&targets).zip(self.assignments)
+                {
+                    let value = match assigned_field(written) {
+                        Some(field) => assigned_row.value(&field, |_| Ok(value))?,
+                        None => value,
+                    };
+                    if let Some(slot) = new.get_mut(target) {
+                        *slot = value;
+                    }
+                }
+            }
+            let outcome = firing.instead_row(writer, tables, Some(old.as_slice()), new.as_mut())?;
+            if outcome == RowOutcome::Skip {
+                continue;
+            }
+            count += 1;
+            if self.returning.is_some() {
+                let mut shown = row;
+                shown.truncate(width);
+                if let (Some(part), Some(new)) = (shown.get_mut(item.columns()), &new) {
+                    part.clone_from_slice(new);
+                }
+                if versions {
+                    let columns = item.definition.columns.len();
+                    row_versions::append_versions(&mut shown, columns, Some(&old), new.as_deref());
+                }
+                answered.push(shown);
+            }
+        }
+        firing.finish();
+        let sources = source.sources(versions.then_some(main));
+        let scope = Scope::Many(&sources);
+        let mut returning = self.returning.clone();
+        let subqueries =
+            execute::returning_subqueries(&*writer, tables, &mut returning, scope, self.rows_read)?;
+        let command = if self.event == TriggerEvent::Update {
+            "UPDATE"
+        } else {
+            "DELETE"
+        };
+        let answer = Answer {
+            returning: &returning,
+            subqueries: subqueries.as_ref(),
+            rows_read: self.rows_read,
+            rows: answered,
+            tag: format!("{command} {count}"),
+        };
+        answer.result(&*writer, scope).map(Some)
+    }
 }
 
 impl JoinedSource {
@@ -395,7 +611,10 @@ impl JoinedSource {
             })
             .collect();
         if let Some(item) = versions_of.and_then(|at| self.items.get(at)) {
-            list.extend(row_versions::version_sources(&item.definition, self.width()));
+            list.extend(row_versions::version_sources(
+                &item.definition,
+                self.width(),
+            ));
         }
         let star = self
             .items
@@ -415,6 +634,7 @@ impl JoinedSource {
             out_of_reach: Vec::new(),
             star,
             merged_names: Vec::new(),
+            full_merged: Vec::new(),
         }
     }
 
@@ -514,7 +734,8 @@ fn matched_rows(
         let Some(key) = written.item.key_in(written.table, row) else {
             continue;
         };
-        if seen.contains(&key) || rows_read == RowsRead::BeforeStatement && image.has_changed(&key) {
+        if seen.contains(&key) || rows_read == RowsRead::BeforeStatement && image.has_changed(&key)
+        {
             continue;
         }
         memory.charge(key.len() * 2)?;
@@ -524,11 +745,15 @@ fn matched_rows(
     Ok(matched)
 }
 
-fn join_conditions(joined: &JoinedTables) -> impl Iterator<Item = &Expr> {
-    joined.tables.joins.iter().filter_map(|join| match &join.condition {
-        JoinCondition::On(on) => Some(on),
-        _ => None,
-    })
+pub(crate) fn join_conditions(joined: &JoinedTables) -> impl Iterator<Item = &Expr> {
+    joined
+        .tables
+        .joins
+        .iter()
+        .filter_map(|join| match &join.condition {
+            JoinCondition::On(on) => Some(on),
+            _ => None,
+        })
 }
 
 fn returning_exprs(returning: &Option<Vec<SelectItem>>) -> impl Iterator<Item = &Expr> {
@@ -612,9 +837,10 @@ struct Answer<'a> {
 impl Answer<'_> {
     fn result(self, reader: &dyn KeyValueRead, scope: Scope<'_>) -> SqlResult<QueryResult> {
         let image = BeforeStatement::of(reader);
-        let correlation =
-            execute::repeated(self.subqueries).map(|found| found.correlation(image.reader(self.rows_read)));
-        let returned = execute::returned_rows(self.returning, scope, &self.rows, correlation.as_ref())?;
+        let correlation = execute::repeated(self.subqueries)
+            .map(|found| found.correlation(image.reader(self.rows_read)));
+        let returned =
+            execute::returned_rows(self.returning, scope, &self.rows, correlation.as_ref())?;
         Ok(match returned {
             Some((columns, rows)) => QueryResult::rows(self.tag, columns, rows),
             None => QueryResult::command(self.tag),
@@ -623,10 +849,13 @@ impl Answer<'_> {
 }
 
 fn assigned_exprs(update: &Update) -> impl Iterator<Item = &Expr> + Clone {
-    update.assignments.iter().filter_map(|(_, value)| match value {
-        InsertValue::Expr(expr) => Some(expr),
-        InsertValue::Default => None,
-    })
+    update
+        .assignments
+        .iter()
+        .filter_map(|(_, value)| match value {
+            InsertValue::Expr(expr) => Some(expr),
+            InsertValue::Default => None,
+        })
 }
 
 pub(crate) fn update(
@@ -639,7 +868,9 @@ pub(crate) fn update(
 ) -> SqlResult<QueryResult> {
     let position = update.table.name.position;
     if let Some((table, members)) = target_members(&*writer, tables, &update.table, joined)? {
-        return crate::partition_dml::update(writer, tables, update, &table, &members, moved, rows_read);
+        return crate::partition_dml::update(
+            writer, tables, update, &table, &members, moved, rows_read,
+        );
     }
     if rows_read == RowsRead::AsStored && execute::returning_mentions_subquery(&update.returning) {
         let mut remembering = RememberingWrite::new(writer);
@@ -651,6 +882,32 @@ pub(crate) fn update(
             moved,
             RowsRead::BeforeStatement,
         );
+    }
+    let instead = InsteadOf {
+        event: TriggerEvent::Update,
+        target: &update.table,
+        joined,
+        assignments: &update.assignments,
+        filter: update.filter.as_ref(),
+        returning: &update.returning,
+        rows_read,
+    };
+    if let Some(result) = instead.fire(writer, tables)? {
+        return Ok(result);
+    }
+    let on_tables = {
+        let image = BeforeStatement::of(&*writer);
+        crate::updatable_views::joined_update_on_tables(
+            image.reader(rows_read),
+            tables,
+            update,
+            joined,
+        )?
+    };
+    if let Some(on_tables) = &on_tables
+        && let Some(joined) = &on_tables.from
+    {
+        return self::update(writer, tables, on_tables, joined, moved, rows_read);
     }
     let from = full_from(&update.table, joined);
     let main = target_position(joined);
@@ -669,7 +926,13 @@ pub(crate) fn update(
     );
     let source = {
         let image = BeforeStatement::of(&*writer);
-        let mut source = joined_source(image.reader(rows_read), tables, from, &targets, names_system_columns)?;
+        let mut source = joined_source(
+            image.reader(rows_read),
+            tables,
+            from,
+            &targets,
+            names_system_columns,
+        )?;
         source.hide_secured_rows(joined);
         source
     };
@@ -708,17 +971,31 @@ pub(crate) fn update(
         }
     }
     let mut returning = update.returning.clone();
-    let subqueries = execute::returning_subqueries(&*writer, tables, &mut returning, scope, rows_read)?;
+    let subqueries =
+        execute::returning_subqueries(&*writer, tables, &mut returning, scope, rows_read)?;
     execute::returned_columns(&returning, scope)?;
     let width = source.width();
     let mut memory = WorkMemory::new();
     let (joined_rows, matches) = {
         let image = BeforeStatement::of(&*writer);
         let filter = update.filter.as_ref();
-        let rows = source.joined_rows(image.reader(rows_read), tables, filter, position, &extra, &mut memory)?;
+        let rows = source.joined_rows(
+            image.reader(rows_read),
+            tables,
+            filter,
+            position,
+            &extra,
+            &mut memory,
+        )?;
         let mut matches = Vec::with_capacity(written_tables.len());
         for &written in &written_tables {
-            matches.push(matched_rows(&image, rows_read, written, &rows, &mut memory)?);
+            matches.push(matched_rows(
+                &image,
+                rows_read,
+                written,
+                &rows,
+                &mut memory,
+            )?);
         }
         (rows, matches)
     };
@@ -749,13 +1026,18 @@ pub(crate) fn update(
             };
             let mut new_row = old_row.clone();
             let mut assigned_row = AssignedRow::default();
-            for (((_, value), &column), &assignment) in assignments.iter().zip(&columns).zip(&written) {
+            for (((_, value), &column), &assignment) in
+                assignments.iter().zip(&columns).zip(&written)
+            {
                 let computed = computed_in_query
                     .iter()
                     .position(|&index| index == assignment)
                     .and_then(|slot| joined_rows[joined_row].get(width + slot));
                 let field_of_row = match assigned_field(value) {
-                    Some(field) => Some(assigned_row.value(&field, |_| computed.cloned().ok_or_else(width_mismatch))?),
+                    Some(field) => Some(
+                        assigned_row
+                            .value(&field, |_| computed.cloned().ok_or_else(width_mismatch))?,
+                    ),
                     None => None,
                 };
                 let value = match field_of_row.as_ref().or(computed) {
@@ -794,7 +1076,10 @@ pub(crate) fn update(
             .find(|secured| secured_position(joined, secured) == target.at)
         {
             let image = BeforeStatement::of(&*writer);
-            let new_rows = stored.changes.iter().map(|(_, _, new_row)| new_row.as_slice());
+            let new_rows = stored
+                .changes
+                .iter()
+                .map(|(_, _, new_row)| new_row.as_slice());
             check_updated_rows(
                 image.reader(rows_read),
                 tables,
@@ -885,11 +1170,45 @@ pub(crate) fn delete(
 ) -> SqlResult<QueryResult> {
     let position = delete.table.name.position;
     if let Some((table, members)) = target_members(&*writer, tables, &delete.table, joined)? {
-        return crate::partition_dml::delete(writer, tables, delete, &table, &members, true, rows_read);
+        return crate::partition_dml::delete(
+            writer, tables, delete, &table, &members, true, rows_read,
+        );
     }
     if rows_read == RowsRead::AsStored && execute::returning_mentions_subquery(&delete.returning) {
         let mut remembering = RememberingWrite::new(writer);
-        return self::delete(&mut remembering, tables, delete, joined, RowsRead::BeforeStatement);
+        return self::delete(
+            &mut remembering,
+            tables,
+            delete,
+            joined,
+            RowsRead::BeforeStatement,
+        );
+    }
+    let instead = InsteadOf {
+        event: TriggerEvent::Delete,
+        target: &delete.table,
+        joined,
+        assignments: &[],
+        filter: delete.filter.as_ref(),
+        returning: &delete.returning,
+        rows_read,
+    };
+    if let Some(result) = instead.fire(writer, tables)? {
+        return Ok(result);
+    }
+    let on_tables = {
+        let image = BeforeStatement::of(&*writer);
+        crate::updatable_views::joined_delete_on_tables(
+            image.reader(rows_read),
+            tables,
+            delete,
+            joined,
+        )?
+    };
+    if let Some(on_tables) = &on_tables
+        && let Some(joined) = &on_tables.using
+    {
+        return self::delete(writer, tables, on_tables, joined, rows_read);
     }
     let main = target_position(joined);
     let mut targets = vec![main];
@@ -909,7 +1228,13 @@ pub(crate) fn delete(
     let source = {
         let image = BeforeStatement::of(&*writer);
         let from = full_from(&delete.table, joined);
-        let mut source = joined_source(image.reader(rows_read), tables, from, &targets, names_system_columns)?;
+        let mut source = joined_source(
+            image.reader(rows_read),
+            tables,
+            from,
+            &targets,
+            names_system_columns,
+        )?;
         source.hide_secured_rows(joined);
         source
     };
@@ -924,16 +1249,30 @@ pub(crate) fn delete(
     let sources = source.sources(versions.then_some(main));
     let scope = Scope::Many(&sources);
     let mut returning = delete.returning.clone();
-    let subqueries = execute::returning_subqueries(&*writer, tables, &mut returning, scope, rows_read)?;
+    let subqueries =
+        execute::returning_subqueries(&*writer, tables, &mut returning, scope, rows_read)?;
     execute::returned_columns(&returning, scope)?;
     let mut memory = WorkMemory::new();
     let (joined_rows, matches) = {
         let image = BeforeStatement::of(&*writer);
         let filter = delete.filter.as_ref();
-        let rows = source.joined_rows(image.reader(rows_read), tables, filter, position, &[], &mut memory)?;
+        let rows = source.joined_rows(
+            image.reader(rows_read),
+            tables,
+            filter,
+            position,
+            &[],
+            &mut memory,
+        )?;
         let mut matches = Vec::with_capacity(written_tables.len());
         for &written in &written_tables {
-            matches.push(matched_rows(&image, rows_read, written, &rows, &mut memory)?);
+            matches.push(matched_rows(
+                &image,
+                rows_read,
+                written,
+                &rows,
+                &mut memory,
+            )?);
         }
         (rows, matches)
     };
@@ -947,7 +1286,9 @@ pub(crate) fn delete(
                 deleted
                     .into_iter()
                     .filter_map(|joined_row| joined_rows.get(joined_row))
-                    .map(|joined_row| target.returned_row(joined_row, None, source.width(), versions)),
+                    .map(|joined_row| {
+                        target.returned_row(joined_row, None, source.width(), versions)
+                    }),
             );
         }
     }
@@ -989,8 +1330,7 @@ fn described_columns(
     target: &TableReference,
     returning: &Option<Vec<SelectItem>>,
 ) -> SqlResult<Option<Vec<OutputColumn>>> {
-    let described =
-        crate::system_columns::described_returning(reader, tables, target, returning)?;
+    let described = crate::system_columns::described_returning(reader, tables, target, returning)?;
     execute::returning_columns(reader, tables, target, &described)
 }
 
@@ -1006,7 +1346,28 @@ fn joined_columns(
     }
     let main = target_position(joined);
     let names_system_columns = system_columns::named_among(returning_exprs(returning));
-    let from = full_from(target, joined);
+    let mut from = full_from(target, joined);
+    let shown_at: Vec<usize> = std::iter::once(main)
+        .chain(
+            joined
+                .row_security
+                .iter()
+                .map(|secured| secured_position(joined, secured)),
+        )
+        .collect();
+    for at in shown_at {
+        let listed = match at.checked_sub(1) {
+            None => Some(&mut from.first),
+            Some(join) => from.joins.get_mut(join).map(|join| &mut join.table),
+        };
+        if let Some(listed) = listed
+            && listed.derived.is_none()
+            && listed.generated.is_none()
+            && crate::updatable_views::is_view(reader, tables, listed)?
+        {
+            *listed = crate::name_resolution::read_by_query(reader, tables, None, listed)?;
+        }
+    }
     let source = joined_source(reader, tables, from, &[main], names_system_columns)?;
     let versions = row_versions::mentions_versions(returning.as_deref());
     let sources = source.sources(versions.then_some(main));

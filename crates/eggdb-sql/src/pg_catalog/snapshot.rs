@@ -103,17 +103,24 @@ fn names_snapshot_function(word: &str) -> bool {
     crate::server_functions::reads_catalog(word)
         || word
             .as_bytes()
-        .first()
-        .is_some_and(|first| SNAPSHOT_FUNCTION_INITIALS[usize::from(*first)])
-        && SNAPSHOT_FUNCTIONS
-            .iter()
-            .any(|name| word.eq_ignore_ascii_case(name))
+            .first()
+            .is_some_and(|first| SNAPSHOT_FUNCTION_INITIALS[usize::from(*first)])
+            && SNAPSHOT_FUNCTIONS
+                .iter()
+                .any(|name| word.eq_ignore_ascii_case(name))
 }
 
 const SEQUENCE_FUNCTIONS: [&str; 3] = ["nextval", "currval", "setval"];
 
 const CATALOG_TEXT_HINTS: [&str; 8] = [
-    "reg", "pg_", "description", "privilege", "acl", "get_ddl", "_to_xml", "_and_xmlschema",
+    "reg",
+    "pg_",
+    "description",
+    "privilege",
+    "acl",
+    "get_ddl",
+    "_to_xml",
+    "_and_xmlschema",
 ];
 
 pub(crate) fn text_needs_catalog(text: &str) -> bool {
@@ -336,7 +343,11 @@ pub(crate) fn session_is_superuser() -> bool {
         frames
             .try_borrow()
             .ok()
-            .and_then(|frames| frames.last().map(|frame| frame.settings.checked_role.is_none()))
+            .and_then(|frames| {
+                frames
+                    .last()
+                    .map(|frame| frame.settings.checked_role.is_none())
+            })
             .unwrap_or(false)
     })
 }
@@ -475,7 +486,10 @@ impl ConstraintSource {
     }
 
     /// The index of `table` that backs the constraint, when the rows aren't stored under its key.
-    pub(crate) fn index_of(self, table: &TableDefinition) -> Option<&crate::encoding::IndexDefinition> {
+    pub(crate) fn index_of(
+        self,
+        table: &TableDefinition,
+    ) -> Option<&crate::encoding::IndexDefinition> {
         match self {
             Self::Unique(at) | Self::Exclusion(at) => table.indexes.get(at),
             _ => None,
@@ -483,7 +497,10 @@ impl ConstraintSource {
     }
 
     pub(crate) fn is_primary_key_of(self, table: &TableDefinition) -> bool {
-        self == Self::Primary || self.index_of(table).is_some_and(|index| index.computed.primary)
+        self == Self::Primary
+            || self
+                .index_of(table)
+                .is_some_and(|index| index.computed.primary)
     }
 }
 
@@ -498,8 +515,12 @@ pub(crate) struct ConstraintEntry {
 impl ConstraintEntry {
     pub(crate) fn is_deferrable(&self, table: &TableDefinition) -> bool {
         match self.source {
-            ConstraintSource::Foreign(at) => table.foreign_keys.get(at).is_some_and(|key| key.deferrable),
-            source => source.index_of(table).is_some_and(|index| !index.is_immediate()),
+            ConstraintSource::Foreign(at) => {
+                table.foreign_keys.get(at).is_some_and(|key| key.deferrable)
+            }
+            source => source
+                .index_of(table)
+                .is_some_and(|index| !index.is_immediate()),
         }
     }
 
@@ -575,7 +596,8 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) unlogged: std::collections::HashSet<String>,
     pub(crate) row_counts: std::collections::HashMap<String, u64>,
     pub(crate) column_statistics: crate::column_statistics::EveryColumnStatistics,
-    pub(crate) extended_statistics: HashMap<String, Vec<crate::extended_statistics::ExtendedObject>>,
+    pub(crate) extended_statistics:
+        HashMap<String, Vec<crate::extended_statistics::ExtendedObject>>,
     pub(crate) materialized_views: HashMap<String, String>,
     pub(crate) unpopulated_views: std::collections::HashSet<String>,
     pub(crate) mysql_events: Vec<Vec<(String, Value)>>,
@@ -633,7 +655,10 @@ fn row_type_oids(
     let mut taken: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut row_types = HashMap::new();
     for (at, entry) in relations.iter().enumerate() {
-        if !matches!(entry.source, RelationSource::Table(_) | RelationSource::View(_)) {
+        if !matches!(
+            entry.source,
+            RelationSource::Table(_) | RelationSource::View(_)
+        ) {
             continue;
         }
         let hash = b"row type\xFF"
@@ -644,7 +669,11 @@ fn row_type_oids(
             });
         let mut oid = first + (u64::from(hash) % span) as u32;
         while user_types.of_oid(oid).is_some() || !taken.insert(oid) {
-            oid = if oid >= i32::MAX as u32 { first } else { oid + 1 };
+            oid = if oid >= i32::MAX as u32 {
+                first
+            } else {
+                oid + 1
+            };
         }
         row_types.insert(at, oid);
     }
@@ -736,10 +765,9 @@ fn implicit_identity_sequences(
             let (low, high) =
                 crate::encoding::integer_type_range(sql_type).unwrap_or((i64::MIN, i64::MAX));
             let seed = table.identity_seed();
-            let furthest =
-                crate::partition_dml::furthest_in_table(reader, table, index, seed)
-                    .ok()
-                    .flatten();
+            let furthest = crate::partition_dml::furthest_in_table(reader, table, index, seed)
+                .ok()
+                .flatten();
             let (min, max) = if seed.increment < 0 {
                 (low, -1)
             } else {
@@ -900,7 +928,11 @@ impl CatalogSnapshot {
             .filter(|found| matches!(found.body, crate::user_types::TypeBody::Composite(_)))
             .collect();
         let mut requests: Vec<OidRequest> = pending.iter().map(relation_request).collect();
-        requests.extend(composites.iter().map(|found| composite_class_request(found.oid)));
+        requests.extend(
+            composites
+                .iter()
+                .map(|found| composite_class_request(found.oid)),
+        );
         let mut assigned = oids::assign(Space::Relation, &requests);
         let composite_oids = assigned.split_off(pending.len());
         let namespace_of = |schema: &str| {
@@ -1156,6 +1188,21 @@ impl CatalogSnapshot {
             Vec::new();
         let mut defaults: Vec<(OidRequest, usize, usize)> = Vec::new();
         for (at, entry) in self.relations.iter().enumerate() {
+            if let RelationSource::View(view) = &entry.source {
+                for (column_at, _) in &view.column_defaults {
+                    if let Some(column) = view.columns.get(*column_at) {
+                        defaults.push((
+                            OidRequest {
+                                kind: b'd',
+                                owner: entry.internal.clone(),
+                                name: column.name.clone(),
+                            },
+                            at,
+                            *column_at,
+                        ));
+                    }
+                }
+            }
             let Some(table) = entry.table() else {
                 continue;
             };
@@ -1182,7 +1229,9 @@ impl CatalogSnapshot {
                 );
             }
             for (position, index) in table.indexes.iter().enumerate() {
-                if (index.unique || index.computed.without_overlaps) && index.backs_unique_constraint {
+                if (index.unique || index.computed.without_overlaps)
+                    && index.backs_unique_constraint
+                {
                     add(
                         if index.computed.primary { b'p' } else { b'u' },
                         index.name.clone(),
@@ -1379,11 +1428,16 @@ impl CatalogSnapshot {
 
     /// Whether `CREATE EXTENSION` made `extension` part of this database, or it always is.
     pub(crate) fn has_extension(&self, extension: &crate::extensions::Described) -> bool {
-        crate::extensions::is_installed(extension, &self.extensions, &|schema| self.schema_named(schema).is_some())
+        crate::extensions::is_installed(extension, &self.extensions, &|schema| {
+            self.schema_named(schema).is_some()
+        })
     }
 
     /// The foreign objects of `kind` (see [`crate::foreign_tables::kind`]) with their options.
-    pub(crate) fn foreign_objects<'s>(&'s self, kind: &'s str) -> impl Iterator<Item = (&'s str, &'s [(String, String)])> {
+    pub(crate) fn foreign_objects<'s>(
+        &'s self,
+        kind: &'s str,
+    ) -> impl Iterator<Item = (&'s str, &'s [(String, String)])> {
         self.foreign_options
             .iter()
             .filter(move |(known, _, _)| known == kind)
@@ -1401,7 +1455,9 @@ impl CatalogSnapshot {
     /// The server the foreign table `internal` reads from; `None` for every other relation.
     pub(crate) fn foreign_server_of(&self, internal: &str) -> Option<String> {
         let text = |row: &[(String, Value)], name: &str| {
-            row.iter().find(|(column, _)| column == name).and_then(|(_, value)| value.to_text())
+            row.iter()
+                .find(|(column, _)| column == name)
+                .and_then(|(_, value)| value.to_text())
         };
         self.foreign_tables
             .iter()
@@ -1411,10 +1467,13 @@ impl CatalogSnapshot {
 
     /// The type a table's rows have, or a type a user made, called `name`.
     pub(super) fn type_named(&self, schema: Option<&str>, name: &str) -> Option<u32> {
-        self.user_types.resolve(schema, name).map(|found| found.oid).or_else(|| {
-            let at = self.find_relation(schema, name)?;
-            self.row_types.get(&at).copied()
-        })
+        self.user_types
+            .resolve(schema, name)
+            .map(|found| found.oid)
+            .or_else(|| {
+                let at = self.find_relation(schema, name)?;
+                self.row_types.get(&at).copied()
+            })
     }
 
     fn row_type_name(&self, oid: u32) -> Option<String> {
@@ -1617,7 +1676,12 @@ pub(crate) fn reg_from_text(kind: RegKind, text: &str) -> SqlResult<RegValue> {
         RegKind::Operator => found(super::object_names::operator_with_operands_oid(text)?),
         RegKind::Collation | RegKind::Config | RegKind::Dictionary => {
             let (schema, name) = split_object_name(text, kind)?;
-            found(super::object_names::named_object_oid(&*require()?, kind, schema.as_deref(), &name)?)
+            found(super::object_names::named_object_oid(
+                &*require()?,
+                kind,
+                schema.as_deref(),
+                &name,
+            )?)
         }
         RegKind::Class | RegKind::Namespace | RegKind::Role => {
             let (schema, name) = split_object_name(text, kind)?;
@@ -1737,8 +1801,8 @@ fn procedure_oid(text: &str) -> SqlResult<u32> {
     let known = schema
         .as_deref()
         .is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA);
-    if let Some(function) = builtin_functions::named(&base)
-        .find(|function| known && function.argument_types == wanted)
+    if let Some(function) =
+        builtin_functions::named(&base).find(|function| known && function.argument_types == wanted)
     {
         return Ok(function.oid);
     }
@@ -1807,7 +1871,11 @@ pub(crate) fn reg_from_oid(kind: RegKind, oid: u32) -> RegValue {
         }),
         RegKind::Type => Some(oids::format_type(oid, None))
             .filter(|name| name != "???")
-            .or_else(|| snapshot.as_ref().and_then(|snapshot| snapshot.row_type_name(oid))),
+            .or_else(|| {
+                snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.row_type_name(oid))
+            }),
         RegKind::Namespace => oids::SYSTEM_SCHEMAS
             .iter()
             .find(|(found, ..)| *found == oid)
@@ -1825,7 +1893,9 @@ pub(crate) fn reg_from_oid(kind: RegKind, oid: u32) -> RegValue {
                     snapshot
                         .stored_roles
                         .iter()
-                        .find(|role| super::server_relations::role_oid_of(snapshot, &role.name) == oid)
+                        .find(|role| {
+                            super::server_relations::role_oid_of(snapshot, &role.name) == oid
+                        })
                         .map(|role| role.name.clone())
                 })
             })
@@ -1888,27 +1958,31 @@ fn materialized_view_queries(
     reader: &dyn KeyValueRead,
     relations: &[RelationEntry],
 ) -> SqlResult<HashMap<String, String>> {
-    Ok(internal_rows(reader, relations, crate::materialized_views::REGISTRY)?
-        .into_iter()
-        .filter_map(|row| {
-            let mut values = row.into_iter().map(|(_, value)| value);
-            match (values.next(), values.next()) {
-                (Some(Value::Text(name)), Some(Value::Text(query))) => Some((name, query)),
-                _ => None,
-            }
-        })
-        .collect())
+    Ok(
+        internal_rows(reader, relations, crate::materialized_views::REGISTRY)?
+            .into_iter()
+            .filter_map(|row| {
+                let mut values = row.into_iter().map(|(_, value)| value);
+                match (values.next(), values.next()) {
+                    (Some(Value::Text(name)), Some(Value::Text(query))) => Some((name, query)),
+                    _ => None,
+                }
+            })
+            .collect(),
+    )
 }
 
 fn unpopulated_view_keys(
     reader: &dyn KeyValueRead,
     relations: &[RelationEntry],
 ) -> SqlResult<std::collections::HashSet<String>> {
-    Ok(internal_rows(reader, relations, crate::materialized_views::UNPOPULATED)?
-        .into_iter()
-        .filter_map(|row| match row.into_iter().next() {
-            Some((_, Value::Text(name))) => Some(name),
-            _ => None,
-        })
-        .collect())
+    Ok(
+        internal_rows(reader, relations, crate::materialized_views::UNPOPULATED)?
+            .into_iter()
+            .filter_map(|row| match row.into_iter().next() {
+                Some((_, Value::Text(name))) => Some(name),
+                _ => None,
+            })
+            .collect(),
+    )
 }
