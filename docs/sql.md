@@ -6542,6 +6542,9 @@ These differ:
 - An attached database file is read when it is attached. A commit writes the tables it changed back
   into the file, in one step with the main database; what other programs write to it meanwhile is not
   seen until it is attached again.
+- A column or index kept by a collating sequence of the program's (`sqlite3_create_collation`) is
+  compared by its function; the planner reads such a column without the index, and `UNIQUE` on it
+  reads the table for each new row.
 - `REINDEX [name]` is accepted and changes nothing, since indexes are kept exact (D384).
 - `VACUUM [schema] INTO 'file'` writes the database as a new SQLite file in embedded use (`eggdb sql`,
   `eggdb shell`, the `libsqlite3` library, and sessions given `eggdb::sql::LOCAL_FILES`); a server

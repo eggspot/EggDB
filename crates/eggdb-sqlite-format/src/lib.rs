@@ -730,8 +730,9 @@ pub use storage::{
 pub use tree::TreeKind;
 pub use wal::{Checkpoint, CheckpointMode};
 pub use writer::{
-    FileShape, KeyCollation, KeyOrder, SqliteObject, compare_collated, compare_entries,
-    compare_values, encode_record, encode_record_in, write_database, write_database_as,
+    FileShape, KeyCollation, KeyOrder, OwnCollation, SqliteObject, compare_collated,
+    compare_entries, compare_values, encode_record, encode_record_in, write_database,
+    write_database_as,
 };
 
 /// Whether an SQLite `CREATE TABLE` statement ends with the `WITHOUT ROWID` option.

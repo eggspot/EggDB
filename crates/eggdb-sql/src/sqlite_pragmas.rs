@@ -472,6 +472,13 @@ fn is_strict(sql: &str) -> bool {
 }
 
 fn collation_name(table: &DescribedTable, key: &DescribedKey, position: usize) -> &'static str {
+    let own = match table.orders(key).get(position).map(|order| order.collation) {
+        Some(eggdb_sqlite_format::KeyCollation::Own(own)) => Some(own.number),
+        _ => None,
+    };
+    if let Some(number) = own {
+        return crate::native_functions::collation_name(number);
+    }
     match table.orders(key).get(position).map(|order| order.collation) {
         Some(eggdb_sqlite_format::KeyCollation::NoCase) => "NOCASE",
         Some(eggdb_sqlite_format::KeyCollation::Rtrim) => "RTRIM",

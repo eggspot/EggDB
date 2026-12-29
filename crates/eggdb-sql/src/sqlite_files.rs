@@ -208,7 +208,9 @@ pub fn read_sqlite_file<S: KeyValueStore>(
     let mut warnings = Vec::new();
     let mut session = Session::with_dialect(store, Dialect::Sqlite);
     let mut run = |sql: &str, warnings: &mut Vec<String>| {
-        let failed = session.execute(sql, &mut |_| {}).err();
+        let failed = crate::native_functions::while_reading_a_schema(|| {
+            session.execute(sql, &mut |_| {}).err()
+        });
         if let Some(error) = &failed {
             let shown = sql.lines().next().unwrap_or(sql);
             warnings.push(format!("skipped `{shown}`: {error}"));
@@ -228,7 +230,9 @@ pub fn read_sqlite_file<S: KeyValueStore>(
     }
     for entry in tables {
         let name = entry.name.to_lowercase();
-        read_rows(store, file, &name, entry, &mut warnings)?;
+        crate::native_functions::while_reading_a_schema(|| {
+            read_rows(store, file, &name, entry, &mut warnings)
+        })?;
     }
     let mut writer = store.begin_write()?;
     for entry in schema
@@ -745,6 +749,7 @@ pub fn write_sqlite_file(
         }
     }
     mirror.follow_sequences(reader, &described.tables)?;
+    crate::native_functions::check_missing_collation()?;
     let header = crate::sqlite_values::header_values(reader)?;
     if in_file(file.user_version())? != header.user_version {
         in_file(file.set_user_version(header.user_version))?;
@@ -766,7 +771,8 @@ pub(crate) fn rewrite_sqlite_file(
     in_file(file.empty(auto_vacuum))?;
     let mut mirror = Mirror::open(file)?;
     mirror.follow_schema(reader, &described.tables, &described.others)?;
-    mirror.follow_sequences(reader, &described.tables)
+    mirror.follow_sequences(reader, &described.tables)?;
+    crate::native_functions::check_missing_collation()
 }
 
 fn refuse_what_no_file_holds(reader: &dyn KeyValueRead) -> SqlResult<()> {

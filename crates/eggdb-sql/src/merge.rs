@@ -125,7 +125,7 @@ fn same_family(a: SqlType, b: SqlType) -> bool {
             SqlType::SmallInt | SqlType::Integer | SqlType::BigInt | SqlType::Numeric(_)
         )
     };
-    (exact(a) && exact(b)) || crate::join::type_family(a) == crate::join::type_family(b)
+    (exact(a) && exact(b)) || crate::join::have_common_keys(a, b)
 }
 
 fn equality_columns(

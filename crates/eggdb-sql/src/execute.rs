@@ -3286,6 +3286,14 @@ impl<'a> StoredRows<'a> {
         for &index in &table.primary_key {
             encode_column_key(&mut self.key, &row[index], table.columns[index].sql_type);
         }
+        if let Some(row_key) =
+            indexes::primary_key_conflict_by_function(writer, table, row, &self.key)?
+        {
+            return Ok(Some(Conflict {
+                index: None,
+                row_key,
+            }));
+        }
         let inserted = if table.indexes.is_empty() {
             writer.put_if_absent(&self.key, &self.encoded)?
         } else if writer.get(&self.key)?.is_some() {

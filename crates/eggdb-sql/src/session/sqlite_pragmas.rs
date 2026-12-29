@@ -224,6 +224,7 @@ impl Session<'_> {
             return Ok(());
         }
         pragmas::forget_kept();
+        crate::native_functions::forget_missing_collation();
         self.prepare_page_tables(text)?;
         for name in pragmas::session_pragmas_in(text) {
             let function = format!("pragma_{name}");

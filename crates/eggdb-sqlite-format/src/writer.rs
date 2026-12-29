@@ -20,7 +20,26 @@ pub enum KeyCollation {
     NoCase,
     /// Without the spaces at the end.
     Rtrim,
+    /// By a function of the program that uses the file.
+    Own(OwnCollation),
 }
+
+/// A program's own order of text.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnCollation {
+    /// What the program knows the order by.
+    pub number: u16,
+    /// Compares two texts in the order of this number.
+    pub compare: fn(u16, &str, &str) -> Ordering,
+}
+
+impl PartialEq for OwnCollation {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number
+    }
+}
+
+impl Eq for OwnCollation {}
 
 /// How one key column of an index sorts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -640,6 +659,7 @@ pub fn compare_collated(
                     .trim_end_matches(' ')
                     .as_bytes()
                     .cmp(right.trim_end_matches(' ').as_bytes()),
+                KeyCollation::Own(own) => (own.compare)(own.number, left, right),
             },
             (SqliteValue::Blob(left), SqliteValue::Blob(right)) => left.cmp(right),
             (SqliteValue::Null, SqliteValue::Null) => Ordering::Equal,

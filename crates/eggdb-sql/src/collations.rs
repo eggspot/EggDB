@@ -28,7 +28,7 @@ pub enum TextOrder {
     NoCase,
     /// Without the spaces at the end: SQLite's `RTRIM`.
     Rtrim,
-    /// By a function the application gave, at this place of its list.
+    /// By a function the application gave, under this number.
     Application(u16),
 }
 
@@ -49,12 +49,18 @@ pub(crate) fn shown_name(name: &str) -> String {
         .map_or_else(|| name.to_owned(), str::to_ascii_uppercase)
 }
 
+/// Whether the keys of a column kept in this order say nothing of how its values compare: an
+/// application's function orders and equates them, and may change.
+pub(crate) fn is_applications(order: Option<TextOrder>) -> bool {
+    matches!(order, Some(TextOrder::Application(_)))
+}
+
 fn sqlite_named(name: &str) -> Option<Collation> {
     Some(Collation::of_order(match name {
         "binary" => TextOrder::Binary,
         "nocase" => TextOrder::NoCase,
         "rtrim" => TextOrder::Rtrim,
-        other => TextOrder::Application(crate::native_functions::collation_place(other)?),
+        other => TextOrder::Application(crate::native_functions::stored_collation(other)?),
     }))
 }
 

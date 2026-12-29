@@ -8,7 +8,7 @@ use crate::schema::{TableSchema, read_tables};
 use crate::store::KeyValueRead;
 use crate::types::Value;
 use eggdb_sqlite_format::{
-    KeyCollation, KeyOrder, SchemaEntry, SqliteObject, SqliteRow, SqliteValue,
+    KeyCollation, KeyOrder, OwnCollation, SchemaEntry, SqliteObject, SqliteRow, SqliteValue,
 };
 use std::sync::Arc;
 
@@ -356,8 +356,16 @@ fn collation_of(order: crate::collations::TextOrder) -> KeyCollation {
     match order {
         crate::collations::TextOrder::NoCase => KeyCollation::NoCase,
         crate::collations::TextOrder::Rtrim => KeyCollation::Rtrim,
+        crate::collations::TextOrder::Application(number) => KeyCollation::Own(OwnCollation {
+            number,
+            compare: compare_by_function,
+        }),
         _ => KeyCollation::Binary,
     }
+}
+
+fn compare_by_function(number: u16, left: &str, right: &str) -> std::cmp::Ordering {
+    crate::native_functions::compare_collated(number, left, right)
 }
 
 fn constraint_keys(

@@ -96,6 +96,8 @@ fn shown_columns_of<'s>(source: &'s Source<'_>) -> impl Iterator<Item = usize> +
         .map(move |(index, _)| source.offset + index)
 }
 
+const UNKEYED_FAMILY: u8 = u8::MAX;
+
 pub(crate) fn type_family(sql_type: SqlType) -> u8 {
     match sql_type {
         SqlType::SmallInt | SqlType::Integer | SqlType::BigInt => 0,
@@ -130,9 +132,16 @@ pub(crate) fn type_family(sql_type: SqlType) -> u8 {
                 _ => 26,
             },
             Some(crate::collations::TextOrder::NoCase) => 23,
+            Some(crate::collations::TextOrder::Application(_)) => UNKEYED_FAMILY,
             Some(_) => 24,
         },
     }
+}
+
+/// Whether equal values of the two types have the same key, so rows can be joined by it.
+pub(crate) fn have_common_keys(left: SqlType, right: SqlType) -> bool {
+    let family = type_family(left);
+    family != UNKEYED_FAMILY && family == type_family(right)
 }
 
 fn has_integer_keys(sql_type: SqlType) -> bool {
@@ -142,7 +151,7 @@ fn has_integer_keys(sql_type: SqlType) -> bool {
 fn same_family(all: &Sources<'_>, outer: usize, inner: usize) -> bool {
     let scope = Scope::Many(all);
     match (scope.column_type(outer), scope.column_type(inner)) {
-        (Some(x), Some(y)) => type_family(x) == type_family(y),
+        (Some(x), Some(y)) => have_common_keys(x, y),
         _ => false,
     }
 }

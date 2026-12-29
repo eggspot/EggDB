@@ -25,6 +25,10 @@ pub enum TypeAffinity {
     BlobNoCase,
     /// `BLOB`, or no declared type, declared `COLLATE RTRIM`.
     BlobRtrim,
+    /// `TEXT` declared with a collating sequence of the application's.
+    TextOwn(u16),
+    /// `BLOB`, or no declared type, declared with a collating sequence of the application's.
+    BlobOwn(u16),
 }
 
 const LARGEST_WHOLE_REAL: f64 = 9_223_372_036_854_775_808.0;
@@ -42,11 +46,23 @@ impl TypeAffinity {
         Self::BlobRtrim,
     ];
 
+    pub(crate) const TEXT_OWN_CODE: u8 = 10;
+    pub(crate) const BLOB_OWN_CODE: u8 = 11;
+
+    /// The affinity with this code and the application's collating sequence of this number.
+    pub(crate) fn own(code: u8, number: u16) -> Option<Self> {
+        match code {
+            Self::TEXT_OWN_CODE => Some(Self::TextOwn(number)),
+            Self::BLOB_OWN_CODE => Some(Self::BlobOwn(number)),
+            _ => None,
+        }
+    }
+
     /// The affinity without its collation.
     pub(crate) fn plain(self) -> Self {
         match self {
-            Self::TextNoCase | Self::TextRtrim => Self::Text,
-            Self::BlobNoCase | Self::BlobRtrim => Self::Blob,
+            Self::TextNoCase | Self::TextRtrim | Self::TextOwn(_) => Self::Text,
+            Self::BlobNoCase | Self::BlobRtrim | Self::BlobOwn(_) => Self::Blob,
             other => other,
         }
     }
@@ -56,6 +72,7 @@ impl TypeAffinity {
         match self {
             Self::TextNoCase | Self::BlobNoCase => Some(TextOrder::NoCase),
             Self::TextRtrim | Self::BlobRtrim => Some(TextOrder::Rtrim),
+            Self::TextOwn(number) | Self::BlobOwn(number) => Some(TextOrder::Application(number)),
             _ => None,
         }
     }
@@ -68,6 +85,8 @@ impl TypeAffinity {
             (Self::Text, TextOrder::Rtrim) => Self::TextRtrim,
             (Self::Blob, TextOrder::NoCase) => Self::BlobNoCase,
             (Self::Blob, TextOrder::Rtrim) => Self::BlobRtrim,
+            (Self::Text, TextOrder::Application(number)) => Self::TextOwn(number),
+            (Self::Blob, TextOrder::Application(number)) => Self::BlobOwn(number),
             (plain, _) => plain,
         }
     }
@@ -83,6 +102,8 @@ impl TypeAffinity {
             Self::TextRtrim => 7,
             Self::BlobNoCase => 8,
             Self::BlobRtrim => 9,
+            Self::TextOwn(_) => Self::TEXT_OWN_CODE,
+            Self::BlobOwn(_) => Self::BLOB_OWN_CODE,
         }
     }
 

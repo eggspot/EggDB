@@ -5017,6 +5017,7 @@ impl<'s> Session<'s> {
         let body = |reader: &dyn crate::store::KeyValueRead, tables: &mut TableCache| {
             let answer = body(reader, tables)?;
             crate::user_types::check_left_domain_values(reader)?;
+            crate::native_functions::check_missing_collation()?;
             Ok(answer)
         };
         let store_id = self.store.erased_store_id();
@@ -5347,6 +5348,7 @@ impl<'s> Session<'s> {
             let result =
                 body(writer, tables).map_err(|error| sequences::explain_missing(writer, error))?;
             crate::user_types::check_left_domain_values(&*writer)?;
+            crate::native_functions::check_missing_collation()?;
             sequences::save_changed(writer).map_err(|error| {
                 if error.state() == SqlState::READ_ONLY_SQL_TRANSACTION {
                     let refused = read_only::refused_in_read_only_transaction(

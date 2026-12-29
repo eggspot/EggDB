@@ -9,6 +9,7 @@ pub(super) const BLOB_CLASS: u8 = 0x03;
 const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
 
 pub(super) fn encode_dynamic_key(out: &mut Vec<u8>, value: &Value, order: Option<TextOrder>) {
+    let order = order.filter(|order| !crate::collations::is_applications(Some(*order)));
     if let (Some(order), Some(text)) = (order, value.character_text()) {
         let key = crate::collations::sort_key(text, crate::collations::Collation::of_order(order));
         return class_key(out, TEXT_CLASS, &key);

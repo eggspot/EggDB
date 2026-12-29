@@ -260,6 +260,92 @@ pub(crate) fn write_row_key_of_entry(
 
 /// The key of a stored row that `index`, unique or an exclusion constraint's, keeps from standing
 /// beside `row`.
+type OwnOrderPart = (usize, Option<crate::collations::TextOrder>);
+
+fn index_order(
+    table: &TableDefinition,
+    index: &IndexDefinition,
+    position: usize,
+) -> Option<crate::collations::TextOrder> {
+    match index.collation_at(position) {
+        Some(collation) => Some(collation.order),
+        None => part_type(table, index, position).text_order(),
+    }
+}
+
+/// The other row a primary key kept by an application's collating sequence is equal to.
+pub(crate) fn primary_key_conflict_by_function(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    row: &[Value],
+    own_row_key: &[u8],
+) -> SqlResult<Option<Vec<u8>>> {
+    let parts: Vec<OwnOrderPart> = table
+        .primary_key
+        .iter()
+        .map(|column| (*column, table.columns[*column].sql_type.text_order()))
+        .collect();
+    if !parts
+        .iter()
+        .any(|(_, order)| crate::collations::is_applications(*order))
+    {
+        return Ok(None);
+    }
+    row_equal_by_function(reader, table, &parts, row, own_row_key)
+}
+
+/// The first row but its own that is equal to `row` in these columns, each compared in its
+/// order. Every row is read: only the application's function knows which texts are equal.
+fn row_equal_by_function(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    parts: &[OwnOrderPart],
+    row: &[Value],
+    own_row_key: &[u8],
+) -> SqlResult<Option<Vec<u8>>> {
+    if crate::native_functions::reads_a_schema() {
+        return Ok(None);
+    }
+    let equal = |column: usize, order: Option<crate::collations::TextOrder>, other: &Value| {
+        let own = &row[column];
+        match (order, own.character_text(), other.character_text()) {
+            (Some(order), Some(left), Some(right)) => {
+                let collation = crate::collations::Collation::of_order(order);
+                crate::collations::compare(left, right, collation).is_eq()
+            }
+            _ => {
+                let key = |value: &Value| {
+                    let mut key = Vec::new();
+                    encode_column_key(&mut key, value, SqlType::DYNAMIC);
+                    key
+                };
+                key(own) == key(other)
+            }
+        }
+    };
+    let prefix = crate::encoding::rows_prefix(table.id);
+    let mut found = None;
+    reader.scan(
+        &prefix,
+        &prefix_end(&prefix),
+        ScanDirection::Forward,
+        &mut |key, bytes| {
+            if key == own_row_key {
+                return Ok(true);
+            }
+            let other = decode_row(bytes, &table.columns)?;
+            if parts
+                .iter()
+                .all(|(column, order)| equal(*column, *order, &other[*column]))
+            {
+                found = Some(key.to_vec());
+            }
+            Ok(found.is_none())
+        },
+    )?;
+    Ok(found)
+}
+
 pub(crate) fn unique_conflict(
     reader: &dyn KeyValueRead,
     table: &TableDefinition,
@@ -278,6 +364,18 @@ pub(crate) fn unique_conflict(
     };
     if !index.nulls_not_distinct && values.has_null() {
         return Ok(None);
+    }
+    let parts: Vec<OwnOrderPart> = index
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(position, column)| (*column, index_order(table, index, position)))
+        .collect();
+    if parts
+        .iter()
+        .any(|(_, order)| crate::collations::is_applications(*order))
+    {
+        return row_equal_by_function(reader, table, &parts, row, own_row_key);
     }
     let Some(start) = labelled_prefix(table, index, &values, &mut |ordered, value| {
         ordered.equal(reader, value)

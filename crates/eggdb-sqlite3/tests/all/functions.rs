@@ -108,6 +108,56 @@ fn a_collating_sequence_is_asked_for_and_orders() {
     );
 }
 
+unsafe extern "C" fn folded(
+    _data: *mut c_void,
+    left_length: c_int,
+    left: *const c_void,
+    right_length: c_int,
+    right: *const c_void,
+) -> c_int {
+    let lower = |text: *const c_void, length: c_int| {
+        // SAFETY: the library passes as many bytes as it says.
+        unsafe { std::slice::from_raw_parts(text.cast::<u8>(), length as usize) }
+            .to_ascii_lowercase()
+    };
+    lower(left, left_length).cmp(&lower(right, right_length)) as c_int
+}
+
+#[test]
+fn a_column_and_its_index_go_by_the_program_s_collating_sequence() {
+    let directory = crate::common::directory("own-collation");
+    let path = directory.join("words.db");
+    let path = path.to_str().unwrap();
+    let define = |db: &Db| {
+        c!(sqlite3_create_collation(
+            db.0,
+            c"folded".as_ptr(),
+            SQLITE_UTF8,
+            ptr::null_mut(),
+            Some(folded)
+        ))
+    };
+    let db = Db::open(path);
+    assert_eq!(define(&db), SQLITE_OK);
+    db.exec(
+        "CREATE TABLE w (v TEXT COLLATE folded UNIQUE); INSERT INTO w VALUES ('b'), ('A'), ('c')",
+    );
+    assert_eq!(db.rows("SELECT v FROM w WHERE v = 'a'"), ["A"]);
+    assert_eq!(db.rows("SELECT v FROM w ORDER BY v"), ["A", "b", "c"]);
+    assert_eq!(db.try_exec("INSERT INTO w VALUES ('B')"), SQLITE_CONSTRAINT);
+    drop(db);
+    let later = Db::open(path);
+    assert_eq!(later.rows("SELECT count(*) FROM w"), ["3"]);
+    assert_eq!(later.try_exec("SELECT v FROM w ORDER BY v"), SQLITE_ERROR);
+    assert!(
+        later
+            .message()
+            .contains("no such collation sequence: folded")
+    );
+    assert_eq!(define(&later), SQLITE_OK);
+    assert_eq!(later.rows("SELECT v FROM w WHERE v > 'B'"), ["c"]);
+}
+
 unsafe extern "C" fn cached(
     context: *mut Sqlite3Context,
     _count: c_int,

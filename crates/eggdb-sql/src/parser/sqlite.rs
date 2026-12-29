@@ -1212,17 +1212,17 @@ impl<'t> Parser<'t> {
             "binary" => return Ok(sql_type),
             "nocase" => TextOrder::NoCase,
             "rtrim" => TextOrder::Rtrim,
-            other if crate::native_functions::collation_place(other).is_some() => {
-                return Err(self.not_supported("a column kept by an application's collation"));
-            }
-            _ => {
-                return Err(SqlError::new(
-                    SqlState::UNDEFINED_OBJECT,
-                    format!("no such collation sequence: {collation}"),
-                )
-                .with_sqlite_code(1)
-                .at(self.position()));
-            }
+            other => match crate::native_functions::collation_place(other) {
+                Some(number) => TextOrder::Application(number),
+                None => {
+                    return Err(SqlError::new(
+                        SqlState::UNDEFINED_OBJECT,
+                        format!("no such collation sequence: {collation}"),
+                    )
+                    .with_sqlite_code(1)
+                    .at(self.position()));
+                }
+            },
         };
         Ok(match sql_type {
             SqlType::Dynamic(affinity) => SqlType::Dynamic(affinity.ordered_by(order)),

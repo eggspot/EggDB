@@ -2,10 +2,10 @@ use crate::ast::{Expr, ExprKind, Literal};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::native_tables::{NativeModule, NativeTable};
 use crate::types::Value;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// A scalar function the embedding program supplies: it gets the call's argument values and
 /// answers a value, or a message that fails the statement.
@@ -244,24 +244,118 @@ pub fn with_native_functions<T>(functions: &Arc<NativeFunctions>, body: impl FnO
     body()
 }
 
-fn active_collation(place: u16) -> Option<NativeCollation> {
-    ACTIVE.with(|active| {
-        let active = active.borrow();
-        active.last()?.collations.get(usize::from(place))?.1.clone()
-    })
+static COLLATION_NAMES: RwLock<Vec<&'static str>> = RwLock::new(Vec::new());
+
+thread_local! {
+    static READS_A_SCHEMA: Cell<bool> = const { Cell::new(false) };
+    static MISSING_COLLATION: Cell<Option<u16>> = const { Cell::new(None) };
 }
 
-/// Where the collating sequence `name` (in lower case) stands among those the program defined.
-pub(crate) fn collation_place(name: &str) -> Option<u16> {
-    ACTIVE.with(|active| {
+/// The number this process knows a collating sequence of an application by, the same for every
+/// connection; `None` once there are too many.
+fn collation_number(name: &str) -> Option<u16> {
+    let place = |names: &[&'static str]| names.iter().position(|known| *known == name);
+    let known = place(
+        &COLLATION_NAMES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+    let at = match known {
+        Some(at) => at,
+        None => {
+            let mut names = COLLATION_NAMES
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            place(&names).unwrap_or_else(|| {
+                if names.len() < usize::from(u16::MAX) {
+                    names.push(Box::leak(name.to_owned().into_boxed_str()));
+                }
+                names.len() - 1
+            })
+        }
+    };
+    let number = u16::try_from(at).ok()?;
+    (collation_name(number) == name).then_some(number)
+}
+
+/// The name, in lower case, of the collating sequence with this number.
+pub(crate) fn collation_name(number: u16) -> &'static str {
+    COLLATION_NAMES
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(usize::from(number))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The number of a collating sequence a stored schema names, whether the program has defined it
+/// yet or not.
+pub(crate) fn stored_collation(name: &str) -> Option<u16> {
+    collation_number(name)
+}
+
+/// Whether the tables of a file are being read, whose keys are known to differ.
+pub(crate) fn reads_a_schema() -> bool {
+    READS_A_SCHEMA.get()
+}
+
+/// Runs `body`, which makes and fills the tables of a file, taking the names of collating
+/// sequences the program may define later.
+pub(crate) fn while_reading_a_schema<T>(body: impl FnOnce() -> T) -> T {
+    let before = READS_A_SCHEMA.replace(true);
+    let answer = body();
+    READS_A_SCHEMA.set(before);
+    answer
+}
+
+/// Forgets a collating sequence an earlier statement missed.
+pub(crate) fn forget_missing_collation() {
+    MISSING_COLLATION.set(None);
+}
+
+/// Fails when a comparison needed a collating sequence the program has not defined.
+pub(crate) fn check_missing_collation() -> SqlResult<()> {
+    match MISSING_COLLATION.take() {
+        None => Ok(()),
+        Some(number) => Err(SqlError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("no such collation sequence: {}", collation_name(number)),
+        )
+        .with_sqlite_code(1)),
+    }
+}
+
+fn active_collation(number: u16) -> Option<NativeCollation> {
+    let name = collation_name(number);
+    let found = ACTIVE.with(|active| {
         let active = active.borrow();
-        let place = active
+        active
             .last()?
             .collations
             .iter()
-            .position(|(known, slot)| known == name && slot.is_some())?;
-        u16::try_from(place).ok()
-    })
+            .find(|(known, _)| known == name)?
+            .1
+            .clone()
+    });
+    if found.is_none() {
+        MISSING_COLLATION.set(Some(number));
+    }
+    found
+}
+
+/// The number of the collating sequence `name` (in lower case), when the program defined it.
+pub(crate) fn collation_place(name: &str) -> Option<u16> {
+    let is_defined = ACTIVE.with(|active| {
+        active.borrow().last().is_some_and(|functions| {
+            functions
+                .collations
+                .iter()
+                .any(|(known, slot)| known == name && slot.is_some())
+        })
+    });
+    (is_defined || READS_A_SCHEMA.get())
+        .then(|| collation_number(name))
+        .flatten()
 }
 
 /// Whether the program defined a module of its own called `name` (in lower case).

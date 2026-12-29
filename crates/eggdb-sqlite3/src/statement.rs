@@ -191,6 +191,14 @@ fn missing_collation(message: &str) -> Option<&str> {
 }
 
 impl Sqlite3 {
+    /// Asks the program for the collating sequence the last failure misses; `false` when it
+    /// misses none, or nobody answers.
+    fn defines_missing_collation(&self) -> bool {
+        let message = self.message().to_string_lossy().into_owned();
+        missing_collation(&message)
+            .is_some_and(|name| crate::functions::ask_for_collation(self, name))
+    }
+
     fn list_statements_for(&self, sql: &str) {
         if sql.to_ascii_lowercase().contains("sqlite_stmt") {
             crate::vtab::define_statement_table(self);
@@ -343,10 +351,12 @@ impl Sqlite3Stmt {
             .map(|binding| binding.datum.to_parameter())
             .collect();
         let sql = self.sql.borrow().clone();
-        let result = connection
-            .run(&sql, &parameters, &self.terms)?
-            .into_iter()
-            .next_back();
+        let run = || connection.run(&sql, &parameters, &self.terms);
+        let ran = match run() {
+            Err(_) if connection.defines_missing_collation() => run(),
+            ran => ran,
+        };
+        let result = ran?.into_iter().next_back();
         let (columns, rows) =
             result.map_or((None, Vec::new()), |result| (result.columns, result.rows));
         if let Some(columns) = columns {

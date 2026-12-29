@@ -418,9 +418,10 @@ pub(crate) enum CollationSource {
 }
 
 /// Asks the program to define the collating sequence `name`, when it said it would.
-pub(crate) fn ask_for_collation(connection: &Sqlite3, name: &str) {
+/// Asks the program to define the collating sequence `name`; whether it is there now.
+pub(crate) fn ask_for_collation(connection: &Sqlite3, name: &str) -> bool {
     let Some((source, argument)) = connection.collation_source.get() else {
-        return;
+        return false;
     };
     let db = connection.as_pointer();
     match source {
@@ -433,6 +434,10 @@ pub(crate) fn ask_for_collation(connection: &Sqlite3, name: &str) {
             call!(function, argument, db, SQLITE_UTF16, name.as_ptr().cast());
         }
     }
+    let functions = connection.functions.borrow();
+    functions
+        .collation_names()
+        .any(|known| known.eq_ignore_ascii_case(name))
 }
 
 fn answer(context: *mut Sqlite3Context, datum: Datum) {

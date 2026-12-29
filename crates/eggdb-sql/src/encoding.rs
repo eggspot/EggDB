@@ -441,7 +441,14 @@ fn put_type(out: &mut Vec<u8>, sql_type: SqlType) {
             out.push(defined_kind_code(defined.kind));
             out.extend_from_slice(&defined.oid.to_le_bytes());
         }
-        SqlType::Dynamic(affinity) if affinity != TypeAffinity::Blob => out.push(affinity.code()),
+        SqlType::Dynamic(affinity) if affinity != TypeAffinity::Blob => {
+            out.push(affinity.code());
+            if let TypeAffinity::TextOwn(number) | TypeAffinity::BlobOwn(number) = affinity {
+                let name = crate::native_functions::collation_name(number);
+                put_varint(out, name.len() as u64);
+                out.extend_from_slice(name.as_bytes());
+            }
+        }
         _ => {}
     }
 }
@@ -3608,11 +3615,20 @@ impl<'b> Reader<'b> {
                 SqlType::Defined(DefinedType { kind, oid })
             }
             24 if defined_allowed => SqlType::DYNAMIC,
-            25 if affinities_allowed => SqlType::Dynamic(
-                TypeAffinity::of_code(self.byte()?)
-                    .filter(|&affinity| affinity != TypeAffinity::Blob)
-                    .ok_or_else(|| self.damaged())?,
-            ),
+            25 if affinities_allowed => {
+                let code = self.byte()?;
+                let affinity = if code >= TypeAffinity::TEXT_OWN_CODE {
+                    crate::native_functions::stored_collation(&self.text()?)
+                        .and_then(|number| TypeAffinity::own(code, number))
+                } else {
+                    TypeAffinity::of_code(code)
+                };
+                SqlType::Dynamic(
+                    affinity
+                        .filter(|&affinity| affinity != TypeAffinity::Blob)
+                        .ok_or_else(|| self.damaged())?,
+                )
+            }
             _ => return Err(self.damaged()),
         })
     }

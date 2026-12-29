@@ -164,6 +164,11 @@ fn agreed(left: Option<Collation>, right: Option<Collation>) -> Option<Option<Co
 
 /// The value of `expr` when a key of `column` kept by `collation` can be searched for it.
 fn collated_constant(expr: &Expr, column: &Column, collation: Option<Collation>) -> Option<Value> {
+    if crate::collations::is_applications(column.sql_type.text_order())
+        || crate::collations::is_applications(collation.map(|collation| collation.order))
+    {
+        return None;
+    }
     let value = constant(expr, column)?;
     let is_text = matches!(value, Value::Text(_));
     let takes_any = collation.is_some_and(|collation| {
@@ -317,9 +322,10 @@ fn predicates(expr: &Expr, table: &TableDefinition, scope: Scope<'_>, out: &mut 
 }
 
 /// Whether the keys of values of `sql_type` stand in the order the values compare in. A `jsonb`
-/// key is the document's text, which finds an equal document but orders none.
+/// key is the document's text, which finds an equal document but orders none, and an application's
+/// collating sequence orders text by its own function.
 fn keys_follow_value_order(sql_type: SqlType) -> bool {
-    sql_type != SqlType::Jsonb
+    sql_type != SqlType::Jsonb && !crate::collations::is_applications(sql_type.text_order())
 }
 
 fn bounds_of_comparison(
