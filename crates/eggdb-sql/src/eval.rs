@@ -2146,6 +2146,9 @@ impl Evaluator<'_> {
         if let Some(result) = crate::mysql_strings::function(name, &values) {
             return result;
         }
+        if let Some(result) = crate::mysql_encryption::function(name, &values) {
+            return result;
+        }
         if let Some(result) = crate::mysql_json::function(name, &values) {
             return result;
         }

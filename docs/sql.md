@@ -3048,6 +3048,17 @@ These are Oracle's statements and every dialect takes them, for a superuser. Ope
 server until it is closed or the server stops. `SET KEY` renews the root key and seals every key again.
 `V$ENCRYPTION_WALLET` shows the store's state.
 
+### MySQL's encryption functions
+
+In MySQL's dialect, `AES_ENCRYPT(text, key [, iv [, kdf [, salt [, info or iterations]]]])` and `AES_DECRYPT` work in the
+mode `block_encryption_mode` names: `aes-128-ecb` (the default), or 128, 192 or 256 bits with `ecb`, `cbc`, `cfb1`,
+`cfb8`, `cfb128` or `ofb`. The key derivation functions are `hkdf` and `pbkdf2_hmac`, with SHA-512 as in MySQL.
+`RANDOM_BYTES`, `COMPRESS`, `UNCOMPRESS`, `UNCOMPRESSED_LENGTH` and `VALIDATE_PASSWORD_STRENGTH` are there too.
+
+`keyring_key_generate`, `keyring_key_store`, `keyring_key_fetch`, `keyring_key_length_fetch`, `keyring_key_type_fetch`
+and `keyring_key_remove` keep keys in the database's key store, for a superuser and members of a role named
+`eggdb_keyring_user`. A stored key is there for the next statement, not for the one that stores it.
+
 ### Encrypting the database's file
 
 Each product's own statements encrypt the whole file while the database stays open. The server needs a place outside

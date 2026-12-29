@@ -625,6 +625,7 @@ pub struct Session<'s> {
     ddl_command_text: Option<String>,
     explain_plan_displays: bool,
     scan_stats: bool,
+    key_ring: Option<Arc<crate::key_ring::KeyRing>>,
     creating_plan_table: bool,
     table_variables: crate::table_variables::TableVariables,
     extra_results: Vec<QueryResult>,
@@ -729,6 +730,7 @@ impl<'s> Session<'s> {
             ddl_command_text: None,
             explain_plan_displays: false,
             scan_stats: false,
+            key_ring: None,
             creating_plan_table: false,
             table_variables: crate::table_variables::TableVariables::default(),
             extra_results: Vec::new(),
@@ -2350,6 +2352,7 @@ impl<'s> Session<'s> {
         }
         let _workload_slot = self.admit_workload()?;
         let _file_encryption = self.enter_file_encryption(text)?;
+        let _key_ring = self.enter_key_ring()?;
         self.prepare_writer_snapshot(text)?;
         self.prepare_database_links(text)?;
         let federated = self.prepare_federated_names(text)?;

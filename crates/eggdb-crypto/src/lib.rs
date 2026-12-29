@@ -96,7 +96,7 @@ pub use p256::{
     P256_UNCOMPRESSED_POINT_BYTES, P256Error, P256PrivateKey, P256PublicKey, ecdsa_p256_sign,
     ecdsa_p256_verify, p256_shared_secret,
 };
-pub use pbkdf2::pbkdf2_hmac_sha256;
+pub use pbkdf2::{pbkdf2_hmac_sha256, pbkdf2_hmac_sha512};
 pub use poly1305::{POLY1305_KEY_BYTES, POLY1305_TAG_BYTES, Poly1305, poly1305};
 pub use psi::{
     PSI_ELEMENT_BYTES, PSI_MAX_KEY_BYTES, PSI_MIN_KEY_BYTES, PsiError, psi_blind, psi_reblind,

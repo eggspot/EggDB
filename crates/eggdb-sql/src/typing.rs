@@ -575,6 +575,7 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     }
     if crate::constraints::current_dialect() == crate::Dialect::MySql
         && let Some(sql_type) = crate::mysql_strings::result_type(name)
+            .or_else(|| crate::mysql_encryption::result_type(name))
     {
         return Some(sql_type);
     }

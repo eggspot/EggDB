@@ -68,6 +68,10 @@ const SYSTEM_VARIABLES: &[(&str, Default)] = &[
     ("auto_increment_increment", Default::Number(1)),
     ("auto_increment_offset", Default::Number(1)),
     ("autocommit", Default::Number(1)),
+    (
+        crate::mysql_encryption::MODE_VARIABLE,
+        Default::Text(crate::mysql_encryption::DEFAULT_MODE),
+    ),
     ("character_set_client", Default::Text("utf8mb4")),
     ("character_set_connection", Default::Text("utf8mb4")),
     ("character_set_database", Default::Text("utf8mb4")),
@@ -157,10 +161,16 @@ const CHARACTER_SETS_OF_WIDE_UNITS: [&str; 4] = ["ucs2", "utf16", "utf16le", "ut
 fn client_character_set(variable: &str, value: Value) -> Result<Value, SetRefused> {
     let set = match &value {
         Value::Null if variable == "character_set_results" => return Ok(Value::Null),
-        Value::Text(name) if CHARACTER_SETS_OF_WIDE_UNITS.iter().any(|wide| name.eq_ignore_ascii_case(wide)) => {
+        Value::Text(name)
+            if CHARACTER_SETS_OF_WIDE_UNITS
+                .iter()
+                .any(|wide| name.eq_ignore_ascii_case(wide)) =>
+        {
             return Err(SetRefused::WrongValue);
         }
-        Value::Text(name) => MySqlCharacterSet::named(name).ok_or(SetRefused::UnknownCharacterSet)?,
+        Value::Text(name) => {
+            MySqlCharacterSet::named(name).ok_or(SetRefused::UnknownCharacterSet)?
+        }
         number => number
             .as_integer()
             .and_then(|number| u8::try_from(number).ok())
@@ -268,8 +278,18 @@ impl MySqlVariables {
         };
         let value = if CLIENT_CHARACTER_SETS.contains(&name.as_str()) {
             client_character_set(&name, value)?
+        } else if name == crate::mysql_encryption::MODE_VARIABLE {
+            let mode = value.to_text().unwrap_or_default().to_ascii_lowercase();
+            if !crate::mysql_encryption::is_mode(&mode) {
+                return Err(SetRefused::WrongValue);
+            }
+            Value::Text(mode)
         } else if name == "event_scheduler" {
-            Value::Text(event_scheduler_state(&value).ok_or(SetRefused::WrongValue)?.to_owned())
+            Value::Text(
+                event_scheduler_state(&value)
+                    .ok_or(SetRefused::WrongValue)?
+                    .to_owned(),
+            )
         } else {
             value
         };
@@ -292,6 +312,13 @@ impl MySqlVariables {
 
     pub(crate) fn set_user(&mut self, name: &str, value: Value) {
         self.user.insert(name.to_lowercase(), value);
+    }
+
+    pub(crate) fn block_encryption_mode(&self) -> String {
+        self.system
+            .get(crate::mysql_encryption::MODE_VARIABLE)
+            .and_then(Value::to_text)
+            .unwrap_or_else(|| crate::mysql_encryption::DEFAULT_MODE.to_owned())
     }
 
     pub(crate) fn default_week_format(&self) -> i64 {

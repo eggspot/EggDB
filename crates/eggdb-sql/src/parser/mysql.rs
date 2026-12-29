@@ -1270,6 +1270,8 @@ impl<'t> Parser<'t> {
             "greatest" => "mysql_greatest",
             "least" => "mysql_least",
             "sqrt" => crate::square_root::MYSQL,
+            "aes_encrypt" => crate::mysql_encryption::ENCRYPT,
+            "aes_decrypt" => crate::mysql_encryption::DECRYPT,
             other if crate::mysql_named_locks::internal_name(other).is_some() => {
                 crate::mysql_named_locks::internal_name(other).map_or("", |(internal, _)| internal)
             }
@@ -1301,6 +1303,13 @@ impl<'t> Parser<'t> {
             }
             _ => None,
         };
+        if matches!(
+            renamed,
+            crate::mysql_encryption::ENCRYPT | crate::mysql_encryption::DECRYPT
+        ) {
+            let mode = self.settings_or_default(|settings| settings.mysql.block_encryption_mode());
+            arguments.insert(0, text_value(mode, position));
+        }
         if let Some(mode) = defaulted_mode {
             arguments.push(value_expr(Value::BigInt(mode), position));
         }

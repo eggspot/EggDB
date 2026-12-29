@@ -483,7 +483,6 @@ fn sql_encrypts_the_file_and_rotates_its_key_in_each_dialect() {
                         .map(|value| value.to_text().unwrap_or_default())
                         .collect()
                 }));
-                true
             })
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
         rows

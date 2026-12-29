@@ -15,6 +15,7 @@ const HEADER: u8 = 0;
 const COLUMN_KEYS: u8 = 1;
 const TENANT_KEYS: u8 = 2;
 const NAMED_SECRETS: u8 = 3;
+const SECRETS_CHANGE: u8 = 5;
 const RECORD_VERSION: u8 = 1;
 const ROOT_STORED: u8 = 1;
 const ROOT_UNDER_PASSWORD: u8 = 2;
@@ -708,6 +709,22 @@ pub(crate) fn secret(
             .ok_or_else(damaged),
         _ => Err(damaged()),
     }
+}
+
+/// The mark [`mark_secrets_changed`] left last; 0 when no named secret was ever kept.
+pub(crate) fn secrets_change(reader: &dyn KeyValueRead) -> SqlResult<u64> {
+    match reader.get(&space(SECRETS_CHANGE))? {
+        Some(mark) => mark
+            .as_slice()
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| damaged()),
+        None => Ok(0),
+    }
+}
+
+pub(crate) fn mark_secrets_changed(writer: &mut dyn KeyValueWrite) -> SqlResult<()> {
+    writer.put(&space(SECRETS_CHANGE), &random_number()?.to_be_bytes())
 }
 
 pub(crate) fn forget_secret(
