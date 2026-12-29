@@ -191,6 +191,12 @@ fn missing_collation(message: &str) -> Option<&str> {
 }
 
 impl Sqlite3 {
+    fn list_statements_for(&self, sql: &str) {
+        if sql.to_ascii_lowercase().contains("sqlite_stmt") {
+            crate::vtab::define_statement_table(self);
+        }
+    }
+
     fn describe_once(&self, sql: &str) -> Result<Vec<OutputColumn>, eggdb::sql::SqlError> {
         self.with_session(|session| session.describe(sql, &[]))
             .map(|description| description.columns.unwrap_or_default())
@@ -200,6 +206,7 @@ impl Sqlite3 {
         if sql.to_ascii_lowercase().contains("carray") {
             crate::vtab::define_carray(self);
         }
+        self.list_statements_for(sql);
         let mut outcome = self.describe_once(sql);
         if let Err(error) = &outcome
             && let Some(name) = missing_collation(error.message())
@@ -359,6 +366,7 @@ impl Sqlite3Stmt {
     pub(crate) fn step(&self, connection: &Sqlite3) -> c_int {
         if self.state.get() != State::OnRow {
             self.end_row();
+            connection.list_statements_for(&self.sql.borrow());
             if let Err(code) = self.run(connection) {
                 self.state.set(State::Ready);
                 self.last.set(code);

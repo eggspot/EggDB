@@ -1119,6 +1119,106 @@ impl NativeTable for CarrayTable {
     }
 }
 
+/// `sqlite_stmt`: the statements prepared on the connection, as they were when the module was
+/// defined.
+struct StatementTable(Vec<Vec<eggdb::sql::Value>>);
+
+const STATEMENT_COUNTERS: [(&str, c_int); 7] = [
+    ("nscan", 1),
+    ("nsort", 2),
+    ("naidx", 3),
+    ("nstep", 4),
+    ("reprep", 5),
+    ("run", 6),
+    ("mem", 99),
+];
+
+struct StatementModule(Arc<StatementTable>);
+
+impl NativeModule for StatementModule {
+    fn open(
+        &self,
+        _name: &str,
+        _arguments: &[String],
+        _creates: bool,
+    ) -> Result<Arc<dyn NativeTable>, String> {
+        Ok(Arc::clone(&self.0) as Arc<dyn NativeTable>)
+    }
+
+    fn is_eponymous(&self) -> bool {
+        true
+    }
+
+    fn only_eponymous(&self) -> bool {
+        true
+    }
+}
+
+impl NativeTable for StatementTable {
+    fn columns(&self) -> Vec<NativeColumn> {
+        ["sql", "ncol", "ro", "busy"]
+            .into_iter()
+            .chain(STATEMENT_COUNTERS.iter().map(|(name, _)| *name))
+            .map(|name| NativeColumn {
+                name: name.to_owned(),
+                declared_type: String::new(),
+                hidden: false,
+            })
+            .collect()
+    }
+
+    fn rows(&self, _: &[NativeConstraint], sink: &mut NativeRowSink<'_>) -> Result<(), String> {
+        for (at, row) in self.0.iter().enumerate() {
+            if !sink(at as i64 + 1, row.clone()) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn asked(
+    statement: *mut Sqlite3Stmt,
+    question: unsafe extern "C" fn(*mut Sqlite3Stmt) -> c_int,
+) -> c_int {
+    // SAFETY: the connection lists only statements that are not finalized.
+    unsafe { question(statement) }
+}
+
+fn counted(statement: *mut Sqlite3Stmt, kind: c_int) -> c_int {
+    // SAFETY: the connection lists only statements that are not finalized.
+    unsafe { crate::sqlite3_stmt_status(statement, kind, 0) }
+}
+
+/// Lists the connection's statements in `sqlite_stmt` for the statement about to run.
+pub(crate) fn define_statement_table(connection: &Sqlite3) {
+    use eggdb::sql::Value;
+    let statements = connection.statements.borrow().clone();
+    let rows = statements
+        .into_iter()
+        .map(|statement| {
+            let number = |value: c_int| Value::BigInt(i64::from(value));
+            let mut row = vec![
+                live!(statement).map_or(Value::Null, |held| {
+                    Value::Text(held.sql_text().to_string_lossy().into_owned())
+                }),
+                number(asked(statement, crate::sqlite3_column_count)),
+                number(asked(statement, crate::sqlite3_stmt_readonly)),
+                number(asked(statement, crate::sqlite3_stmt_busy)),
+            ];
+            row.extend(
+                STATEMENT_COUNTERS
+                    .iter()
+                    .map(|(_, kind)| number(counted(statement, *kind))),
+            );
+            row
+        })
+        .collect();
+    let module = StatementModule(Arc::new(StatementTable(rows)));
+    connection.define(|functions| functions.define_module("sqlite_stmt", Arc::new(module)));
+    connection.forget_native_table("sqlite_stmt");
+}
+
 /// Defines `carray` on the connection, once.
 pub(crate) fn define_carray(connection: &Sqlite3) {
     if !connection.tables.has_carray.replace(true) {

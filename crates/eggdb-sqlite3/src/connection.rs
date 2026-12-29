@@ -343,6 +343,11 @@ impl Sqlite3 {
         change(Arc::make_mut(&mut functions));
     }
 
+    /// Makes the next statement that reads the module's own table `name` open it anew.
+    pub(crate) fn forget_native_table(&self, name: &str) {
+        self.functions.borrow().forget_open_table(name);
+    }
+
     /// Tells the session which hooks to call.
     pub(crate) fn watch(&self) {
         let engine = self.engine();

@@ -535,16 +535,15 @@ impl Walker<'_> {
             }
             Statement::With(with) => self.statement(&with.body)?,
             Statement::CreateTable(create) => {
-                let is_virtual = create
-                    .sqlite_text
-                    .as_deref()
-                    .is_some_and(crate::sqlite_virtual_tables::is_virtual);
-                let code = match (is_virtual, create.temporary.is_some()) {
-                    (true, _) => CREATE_VTABLE,
-                    (false, true) => CREATE_TEMP_TABLE,
-                    (false, false) => CREATE_TABLE,
+                let code = if create.temporary.is_some() {
+                    CREATE_TEMP_TABLE
+                } else {
+                    CREATE_TABLE
                 };
                 self.catalog_change(code, &create.name.text, None);
+            }
+            Statement::CreateVirtualTable { name, .. } => {
+                self.catalog_change(CREATE_VTABLE, &name.text, None);
             }
             Statement::CreateTableAs(create) => {
                 self.catalog_change(CREATE_TABLE, &create.name.text, None);

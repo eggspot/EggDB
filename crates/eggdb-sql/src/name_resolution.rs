@@ -1171,7 +1171,7 @@ impl<'a> Resolver<'a> {
             }
             return Ok(self.opaque_item(reference));
         }
-        crate::native_tables::narrow(reference, filter)?;
+        crate::native_tables::narrow(reference, self.reader, filter)?;
         if let Some(generated) = &mut reference.generated {
             self.populate_row_type(generated)?;
             if self.walk_expressions || self.columns.has_unreadable() {

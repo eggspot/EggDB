@@ -184,6 +184,21 @@ pub trait NativeTable: Send + Sync {
     }
 }
 
+/// The text of a `CREATE VIRTUAL TABLE` with the table's name replaced.
+pub(crate) fn renamed_text(text: &str, name: &str) -> Option<String> {
+    let tokens = tokenize_in(text, Dialect::Sqlite).ok()?;
+    let using = tokens.iter().position(
+        |token| matches!(&token.kind, TokenKind::Word(word) if word.eq_ignore_ascii_case("using")),
+    )?;
+    let old = tokens.get(using.checked_sub(1)?)?;
+    Some(format!(
+        "{}\"{}\"{}",
+        &text[..old.start],
+        name.replace('"', "\"\""),
+        &text[old.end..]
+    ))
+}
+
 /// Makes and opens tables of one kind.
 pub trait NativeModule: Send + Sync {
     /// Makes the table `name` when `creates`, or opens one made before, from the arguments of
@@ -405,9 +420,64 @@ pub(crate) fn read_through(
     })));
 }
 
+/// A call of the table `name` in `FROM`, whose columns are not known before the database is read.
+pub(crate) fn unresolved_call(
+    name: &Name,
+    alias: Option<String>,
+    arguments: Vec<Expr>,
+) -> TableReference {
+    let mut call = vec![
+        literal(Literal::String(name.text.clone())),
+        literal(Literal::Integer(arguments.len() as i64)),
+    ];
+    call.extend(arguments);
+    let mut reference = TableReference::named(name.clone(), alias);
+    reference.generated = Some(Box::new(GeneratedTable::Function(TableFunction {
+        name: FUNCTION.to_owned(),
+        arguments: call,
+        ordinality: false,
+        column_names: Vec::new(),
+        column_types: Vec::new(),
+        together: Vec::new(),
+        position: name.position,
+    })));
+    reference
+}
+
+fn resolve_call(
+    reference: &mut TableReference,
+    reader: &dyn KeyValueRead,
+    filter: Option<&Expr>,
+) -> SqlResult<bool> {
+    let Some(GeneratedTable::Function(function)) = reference.generated.as_deref_mut() else {
+        return Ok(false);
+    };
+    if function.name != FUNCTION || !function.column_names.is_empty() {
+        return Ok(false);
+    }
+    let arguments = function.arguments.split_off(2);
+    let name = reference.name.text.clone();
+    let Some(table) = opened(Some(reader), &name)? else {
+        return Err(
+            SqlError::new(SqlState::UNDEFINED_TABLE, format!("no such table: {name}"))
+                .with_sqlite_code(1)
+                .at(reference.name.position),
+        );
+    };
+    read_through(reference, &name, table.as_ref(), arguments, filter);
+    Ok(true)
+}
+
 /// Tells a read of a program's table made by [`read_through`] without the query's `WHERE` what
 /// that `WHERE` asks of its columns.
-pub(crate) fn narrow(reference: &mut TableReference, filter: Option<&Expr>) -> SqlResult<()> {
+pub(crate) fn narrow(
+    reference: &mut TableReference,
+    reader: &dyn KeyValueRead,
+    filter: Option<&Expr>,
+) -> SqlResult<()> {
+    if resolve_call(reference, reader, filter)? {
+        return Ok(());
+    }
     let label = reference.alias.clone().unwrap_or_default();
     let (Some(filter), Some(GeneratedTable::Function(function))) =
         (filter, reference.generated.as_deref_mut())
@@ -434,7 +504,7 @@ pub(crate) fn narrow(reference: &mut TableReference, filter: Option<&Expr>) -> S
         return Ok(());
     };
     if function.arguments.len() as i64 == count + 2
-        && let Some(table) = opened(None, &name)?
+        && let Some(table) = opened(Some(reader), &name)?
     {
         add_constraints(filter, &label, &table.columns(), &mut function.arguments);
     }
@@ -521,12 +591,24 @@ fn add_constraints(filter: &Expr, label: &str, columns: &[NativeColumn], call: &
                 add(column, NativeOperator::Like, pattern);
             }
         }
-        ExprKind::Function { name, arguments } if name == crate::sqlite_fts::MATCH_FUNCTION => {
+        ExprKind::Function { name, arguments } if name == crate::stored_modules::MATCH_FUNCTION => {
             if let [column, pattern] = arguments.as_slice()
                 && let Some(at) = place(column).or_else(|| is_label(column, label).then_some(0))
                 && is_constant(pattern)
             {
                 add(at, NativeOperator::Match, pattern);
+            }
+        }
+        ExprKind::SqliteFunction { name, arguments }
+            if crate::stored_modules::NARROWING_FUNCTIONS.contains(name) =>
+        {
+            if let [shape, asked] = arguments.as_slice() {
+                let sides = [(shape, asked), (asked, shape)];
+                for (column, value) in sides {
+                    if let Some(at) = place(column).filter(|_| is_constant(value)) {
+                        add(at, NativeOperator::Match, value);
+                    }
+                }
             }
         }
         _ => {}
@@ -537,19 +619,99 @@ fn is_label(expr: &Expr, label: &str) -> bool {
     matches!(&expr.kind, ExprKind::Column { qualifier: None, name } if name == label)
 }
 
+const MOST_LOADED: usize = 8;
+
+struct LoadedRows {
+    call: Vec<Value>,
+    rows: std::rc::Rc<Vec<Vec<Value>>>,
+}
+
+thread_local! {
+    static LOADED: std::cell::RefCell<Vec<LoadedRows>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reads the rows of a call of [`FUNCTION`] on a table whose content the database keeps.
+pub(crate) fn load(values: &[Value], reader: &dyn KeyValueRead) -> SqlResult<()> {
+    let Some(Value::Text(name)) = values.first() else {
+        return Ok(());
+    };
+    let Some(table) = crate::stored_modules::opened(reader, name)? else {
+        return Ok(());
+    };
+    let columns = table.columns();
+    let mut rows = Vec::new();
+    collect(
+        name,
+        &columns,
+        values,
+        &mut |constraints, sink| table.rows(reader, constraints, sink),
+        &mut |row| {
+            rows.push(row);
+            Ok(())
+        },
+    )?;
+    LOADED.with(|loaded| {
+        let mut loaded = loaded.borrow_mut();
+        loaded.retain(|kept| kept.call != values);
+        if loaded.len() >= MOST_LOADED {
+            loaded.remove(0);
+        }
+        loaded.push(LoadedRows {
+            call: values.to_vec(),
+            rows: std::rc::Rc::new(rows),
+        });
+    });
+    Ok(())
+}
+
+fn loaded_rows(values: &[Value]) -> Option<std::rc::Rc<Vec<Vec<Value>>>> {
+    LOADED.with(|loaded| {
+        let loaded = loaded.borrow();
+        let kept = loaded.iter().find(|kept| kept.call == values)?;
+        Some(std::rc::Rc::clone(&kept.rows))
+    })
+}
+
 /// The rows a call of [`FUNCTION`] answers.
 pub(crate) fn rows(
     values: &[Value],
     sink: &mut dyn FnMut(Vec<Value>) -> SqlResult<()>,
 ) -> SqlResult<()> {
-    let malformed = || failed("a malformed read of a virtual table".to_owned());
-    let (Some(Value::Text(name)), Some(count)) =
-        (values.first(), values.get(1).and_then(Value::as_integer))
-    else {
-        return Err(malformed());
+    if let Some(rows) = loaded_rows(values) {
+        return rows.iter().cloned().try_for_each(sink);
+    }
+    let Some(Value::Text(name)) = values.first() else {
+        return Err(malformed_read());
     };
     let table = opened(None, name)?.ok_or_else(|| no_such_module(name))?;
-    let columns = table.columns();
+    collect(
+        name,
+        &table.columns(),
+        values,
+        &mut |constraints, sink| table.rows(constraints, sink).map_err(failed),
+        sink,
+    )
+}
+
+fn malformed_read() -> SqlError {
+    failed("a malformed read of a virtual table".to_owned())
+}
+
+type RowSource<'t> = dyn FnMut(&[NativeConstraint], &mut NativeRowSink<'_>) -> SqlResult<()> + 't;
+
+/// Reads the constraints of a call and sends the rows `read` answers for them, whole, to `sink`.
+fn collect(
+    name: &str,
+    columns: &[NativeColumn],
+    values: &[Value],
+    read: &mut RowSource<'_>,
+    sink: &mut dyn FnMut(Vec<Value>) -> SqlResult<()>,
+) -> SqlResult<()> {
+    let malformed = malformed_read;
+    let count = values
+        .get(1)
+        .and_then(Value::as_integer)
+        .ok_or_else(malformed)?;
     let hidden = columns
         .iter()
         .enumerate()
@@ -590,25 +752,23 @@ pub(crate) fn rows(
         .take(count)
         .filter_map(|constraint| Some((constraint.column?, constraint.value.clone())))
         .collect();
-    table
-        .rows(&constraints, &mut |rowid, mut row| {
-            row.resize(width, Value::Null);
-            for (column, value) in &given {
-                if row[*column].is_null() {
-                    row[*column] = value.clone();
-                }
+    read(&constraints, &mut |rowid, mut row| {
+        row.resize(width, Value::Null);
+        for (column, value) in &given {
+            if row[*column].is_null() {
+                row[*column] = value.clone();
             }
-            row.push(Value::BigInt(rowid));
-            let kept = crate::cancel::check().and_then(|()| sink(row));
-            match kept {
-                Ok(()) => true,
-                Err(error) => {
-                    failure = Some(error);
-                    false
-                }
+        }
+        row.push(Value::BigInt(rowid));
+        let kept = crate::cancel::check().and_then(|()| sink(row));
+        match kept {
+            Ok(()) => true,
+            Err(error) => {
+                failure = Some(error);
+                false
             }
-        })
-        .map_err(failed)?;
+        }
+    })?;
     failure.map_or(Ok(()), Err)
 }
 
@@ -715,9 +875,14 @@ impl NativeTable for SeriesTable {
 
 /// The modules every connection has.
 pub(crate) fn built_in(name: &str) -> Option<Arc<dyn NativeModule>> {
+    use crate::stored_modules::{CsvModule, PageModule, PageTable, TokenizerTable};
     match name {
         "generate_series" => Some(Arc::new(Series)),
-        _ => None,
+        "csv" => Some(Arc::new(CsvModule)),
+        "dbstat" => Some(Arc::new(PageModule(PageTable::Uses))),
+        "sqlite_dbpage" => Some(Arc::new(PageModule(PageTable::Bytes))),
+        "fts3tokenize" => Some(Arc::new(TokenizerTable)),
+        _ => crate::stored_modules::module(name),
     }
 }
 

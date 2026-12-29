@@ -5121,7 +5121,7 @@ impl<'t> Parser<'t> {
                     let position = left.position;
                     return Ok(Expr {
                         kind: ExprKind::Function {
-                            name: crate::sqlite_fts::MATCH_FUNCTION.to_owned(),
+                            name: crate::stored_modules::MATCH_FUNCTION.to_owned(),
                             arguments: vec![left, right],
                         },
                         position,

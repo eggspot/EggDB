@@ -1077,8 +1077,27 @@ impl<'t> Parser<'t> {
         crate::native_functions::module(&name).map(|_| name)
     }
 
+    /// The name of a table called with arguments that is no function the engine knows: a
+    /// full-text table with a query, `FROM notes('egg')`.
+    fn called_table(&self) -> Option<Name> {
+        if self.peek_kind_at(1) != &TokenKind::LeftParen {
+            return None;
+        }
+        let text = match self.peek_kind() {
+            TokenKind::Word(word) if !super::is_reserved(word) => word.to_ascii_lowercase(),
+            TokenKind::QuotedIdentifier(name) => name.to_lowercase(),
+            _ => return None,
+        };
+        Some(Name {
+            text,
+            position: self.position(),
+        })
+    }
+
     pub(super) fn at_sqlite_table_function(&self) -> bool {
-        self.sqlite_table_function_name().is_some() || self.native_table_function_name().is_some()
+        self.sqlite_table_function_name().is_some()
+            || self.native_table_function_name().is_some()
+            || self.called_table().is_some()
     }
 
     fn native_table_function(&mut self, name: &str) -> SqlResult<TableReference> {
@@ -1109,6 +1128,20 @@ impl<'t> Parser<'t> {
     pub(super) fn sqlite_table_function(&mut self) -> SqlResult<TableReference> {
         if let Some(name) = self.native_table_function_name() {
             return self.native_table_function(&name);
+        }
+        if self.sqlite_table_function_name().is_none()
+            && let Some(name) = self.called_table()
+        {
+            self.at += 1;
+            let arguments = self.call_arguments()?;
+            let alias = if self.take_word("as") || self.at_bare_alias() {
+                Some(self.name()?.text)
+            } else {
+                None
+            };
+            return Ok(crate::native_tables::unresolved_call(
+                &name, alias, arguments,
+            ));
         }
         if self.peek_kind_at(1) == &TokenKind::LeftParen {
             return self.table_function();
@@ -1267,6 +1300,7 @@ impl<'t> Parser<'t> {
             "sqrt" => ("sqlite_sqrt", &[1]),
             other => match crate::sqlite_math::named(other)
                 .or_else(|| crate::sqlite_json::named(other))
+                .or_else(|| crate::stored_modules::named(other))
             {
                 Some(found) => found,
                 None => return Ok(None),
@@ -1403,10 +1437,8 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// SQLite's `CREATE VIRTUAL TABLE [IF NOT EXISTS] name USING fts5(columns and options)`:
-    /// an ordinary table of text columns that `MATCH`, `bm25()`, `highlight()` and `snippet()`
-    /// search (D800). Column options (`UNINDEXED`) and table options (`tokenize = ...`,
-    /// `prefix = ...`, `content = ...`) are accepted and the columns all searched.
+    /// SQLite's `CREATE VIRTUAL TABLE [IF NOT EXISTS] name USING module(arguments)`, whose
+    /// arguments the module reads.
     pub(super) fn create_virtual_table(&mut self, statement_start: usize) -> SqlResult<Statement> {
         self.at += 2;
         let if_not_exists = if self.is_word("if") && self.is_word_at(1, "not") {
@@ -1419,90 +1451,20 @@ impl Parser<'_> {
         let name = self.table_name()?;
         self.expect_word("using")?;
         let module = self.name()?;
-        if !module.text.eq_ignore_ascii_case("fts5") {
-            if crate::native_functions::module(&module.text.to_ascii_lowercase()).is_some() {
-                self.skip_module_arguments()?;
-                let written = self.slice(statement_start, self.previous_end());
-                return Ok(Statement::CreateVirtualTable {
-                    name,
-                    text: written.to_owned(),
-                    if_not_exists,
-                });
-            }
-            return Err(SqlError::new(
-                SqlState::UNDEFINED_OBJECT,
-                format!("no such module: {}", module.text),
-            )
-            .with_sqlite_code(1)
-            .at(module.position));
+        if crate::native_functions::module(&module.text.to_ascii_lowercase()).is_some() {
+            self.skip_module_arguments()?;
+            let written = self.slice(statement_start, self.previous_end());
+            return Ok(Statement::CreateVirtualTable {
+                name,
+                text: written.to_owned(),
+                if_not_exists,
+            });
         }
-        self.expect(&TokenKind::LeftParen)?;
-        let mut columns = Vec::new();
-        loop {
-            let column = self.name()?;
-            if self.take_operator("=") {
-                match self.peek_kind() {
-                    TokenKind::String(_)
-                    | TokenKind::Word(_)
-                    | TokenKind::QuotedIdentifier(_)
-                    | TokenKind::Integer(_) => self.at += 1,
-                    _ => return Err(self.unexpected()),
-                }
-            } else {
-                self.take_word("unindexed");
-                columns.push(ColumnDefinition {
-                    name: column,
-                    sql_type: SqlType::Text,
-                    not_null: false,
-                    primary_key: false,
-                    default: None,
-                    default_dialect: crate::dialect::Dialect::Sqlite,
-                    auto_increment: false,
-                    serial: false,
-                    identity_seed: None,
-                    generated_always: false,
-                    identity_on_null: false,
-                    sequence_identity: None,
-                    on_update_current_timestamp: false,
-                    unique: None,
-                    unique_nulls_not_distinct: false,
-                    constraints: Vec::new(),
-                    comment: None,
-                    generated: None,
-                });
-            }
-            if !self.take(&TokenKind::Comma) {
-                break;
-            }
-        }
-        self.expect(&TokenKind::RightParen)?;
-        if columns.is_empty() {
-            return Err(
-                SqlError::new(SqlState::INVALID_TABLE_DEFINITION, "fts5: no columns")
-                    .with_sqlite_code(1),
-            );
-        }
-        let text = self.slice(statement_start, self.previous_end()).to_owned();
-        Ok(Statement::CreateTable(crate::ast::CreateTable {
-            name,
-            temporary: None,
-            if_not_exists,
-            columns,
-            primary_key: None,
-            primary_key_name: None,
-            indexes: Vec::new(),
-            constraints: Vec::new(),
-            comment: None,
-            partition_by: None,
-            inherits: Vec::new(),
-            partition_of: None,
-            sqlite_text: Some(text),
-            system_versioning: None,
-            of_type: None,
-            likes: Vec::new(),
-            unlogged: false,
-            rowversion_column: None,
-            lsm_storage: false,
-        }))
+        Err(SqlError::new(
+            SqlState::UNDEFINED_OBJECT,
+            format!("no such module: {}", module.text),
+        )
+        .with_sqlite_code(1)
+        .at(module.position))
     }
 }

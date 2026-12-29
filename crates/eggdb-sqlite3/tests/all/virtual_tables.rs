@@ -261,6 +261,16 @@ fn a_module_of_the_program_is_read_and_changed_as_a_table() {
 }
 
 #[test]
+fn the_statements_of_the_connection_are_a_table() {
+    let db = Db::memory();
+    let kept = db.prepare("SELECT 1, 2");
+    let query = "SELECT sql, ncol, ro, busy, run FROM sqlite_stmt WHERE sql = 'SELECT 1, 2'";
+    assert_eq!(db.rows(query), ["SELECT 1, 2|2|1|0|0"]);
+    assert_eq!(kept.rows(), ["1|2"]);
+    assert_eq!(db.rows(query), ["SELECT 1, 2|2|1|0|1"]);
+}
+
+#[test]
 fn an_array_of_the_program_is_a_table() {
     let db = Db::memory();
     db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1), (2), (3), (4)");

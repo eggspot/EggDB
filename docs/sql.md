@@ -6551,6 +6551,35 @@ These differ:
   columns stay `text`, their `BOOLEAN` columns `bigint`, and their `REAL`, `NUMERIC` and `DECIMAL`
   columns `double precision`.
 
+### SQLite's virtual tables
+`CREATE VIRTUAL TABLE` makes tables of SQLite's own modules. Each keeps its content in shadow tables in
+SQLite's formats, so a file SQLite wrote works here and one written here works in SQLite.
+
+- `fts5`: every option of its documentation but `locale` and the integer columns of
+  `contentless_unindexed`: tokenizers `unicode61`, `ascii`, `porter` and `trigram`, `prefix`,
+  `content` with another table, a view or none, `contentless_delete`, `columnsize` and `detail`. `MATCH`,
+  `docs('query')`, the hidden `rank` column, `bm25()` with weights, `highlight()` and `snippet()`, and
+  the commands `rebuild`, `optimize`, `integrity-check`, `delete`, `delete-all` and the settings.
+- `fts4` and `fts3`, with `tokenize`, `prefix`, `content`, `order`, `languageid`, `matchinfo` and
+  `notindexed`, the enhanced query syntax with `NEAR/n`, `snippet()`, `offsets()` and `matchinfo()`.
+  `compress` and `uncompress` are refused.
+- `fts5vocab`, `fts4aux` and `fts3tokenize` show the terms and tokens.
+- `rtree` and `rtree_i32` with auxiliary columns, `rtreenode()` and `rtreedepth()`; `geopoly` with its
+  functions but the aggregate `geopoly_group_bbox()`.
+- `dbstat` and `sqlite_dbpage` (read only) show the file's pages, of a database of EggDB's own those of the
+  SQLite file it would make. `csv(filename=…)` reads a file in embedded use, `csv(data=…)` a text.
+  `generate_series(start, stop, step)` counts, and `sqlite_stmt` lists a connection's statements through
+  `libsqlite3`.
+
+A statement writes its changes to an index as one segment, and segments merge when four (FTS5) or
+sixteen (FTS4) of a level are there. A program's own tokenizers and auxiliary functions are not read.
+
+```sql
+CREATE VIRTUAL TABLE notes USING fts5(title, body, tokenize = 'porter unicode61');
+INSERT INTO notes VALUES ('Eggs', 'Boil the eggs for nine minutes');
+SELECT title, snippet(notes, 1, '[', ']', '…', 5) FROM notes('boiling egg*') ORDER BY rank;
+```
+
 ## Known differences from Oracle
 The Oracle suite (`crates/eggdb-sql/correctness/oracle.test`, 773 cases from Oracle's SQL
 Language Reference and PL/SQL Language Reference, never Oracle's software) marks these as differing until they are fixed:

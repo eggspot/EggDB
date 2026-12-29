@@ -79,14 +79,7 @@ fn listed_objects(described: &crate::session::DescribedSchema) -> Vec<Vec<Value>
         ]);
     };
     for table in &described.tables {
-        let has_root = !crate::sqlite_virtual_tables::is_virtual(&table.sql);
-        row(
-            "table",
-            &table.name,
-            &table.name,
-            has_root,
-            Some(&table.sql),
-        );
+        row("table", &table.name, &table.name, true, Some(&table.sql));
         for index in &table.indexes {
             row("index", &index.name, &table.name, true, index.sql.as_ref());
         }
@@ -144,16 +137,19 @@ const FROM_THE_SCHEMA: [&str; 12] = [
     "user_version",
 ];
 
-const MODULES: [&str; 11] = [
+const MODULES: [&str; 14] = [
     "fts3",
+    "fts3tokenize",
     "fts4",
+    "fts4aux",
+    "sqlite_dbpage",
+    "sqlite_stmt",
     "fts5",
     "fts5vocab",
     "rtree",
     "rtree_i32",
     "geopoly",
     "dbstat",
-    "sqlite_stmt",
     "csv",
     "generate_series",
 ];
@@ -396,13 +392,43 @@ fn column_rows(table: &DescribedTable, extended: bool) -> Vec<Vec<Value>> {
     rows
 }
 
+fn virtual_table_rows(
+    reader: &dyn KeyValueRead,
+    name: &str,
+    extended: bool,
+) -> SqlResult<Vec<Vec<Value>>> {
+    let Some(table) = crate::native_tables::opened(Some(reader), &name.to_lowercase())? else {
+        return Ok(Vec::new());
+    };
+    Ok(table
+        .columns()
+        .into_iter()
+        .filter(|column| extended || !column.hidden)
+        .enumerate()
+        .map(|(at, column)| {
+            let mut row = vec![
+                number(at),
+                text(column.name),
+                text(column.declared_type),
+                Value::BigInt(0),
+                Value::Null,
+                Value::BigInt(0),
+            ];
+            if extended {
+                row.push(Value::BigInt(i64::from(column.hidden)));
+            }
+            row
+        })
+        .collect())
+}
+
 fn view_rows(reader: &dyn KeyValueRead, name: &str, extended: bool) -> SqlResult<Vec<Vec<Value>>> {
     let views = crate::schema::read_views(reader)?;
     let Some(view) = views
         .into_iter()
         .find(|view| view.name.eq_ignore_ascii_case(name))
     else {
-        return Ok(Vec::new());
+        return virtual_table_rows(reader, name, extended);
     };
     Ok(view
         .columns
@@ -426,12 +452,15 @@ fn view_rows(reader: &dyn KeyValueRead, name: &str, extended: bool) -> SqlResult
         .collect())
 }
 
-fn table_type(table: &DescribedTable) -> &'static str {
-    if crate::sqlite_virtual_tables::is_virtual(&table.sql) {
-        "virtual"
-    } else {
-        "table"
-    }
+fn table_type(table: &DescribedTable, virtual_tables: &[(String, String)]) -> &'static str {
+    let is_shadow = virtual_tables.iter().any(|(owner, _)| {
+        table
+            .name
+            .to_lowercase()
+            .strip_prefix(owner.as_str())
+            .is_some_and(|rest| rest.starts_with('_'))
+    });
+    if is_shadow { "shadow" } else { "table" }
 }
 
 fn is_strict(sql: &str) -> bool {
@@ -600,19 +629,27 @@ fn table_list(
             Value::BigInt(i64::from(strict)),
         ]
     };
+    let virtual_tables = crate::native_tables::every(reader)?;
     let mut rows: Vec<Vec<Value>> = tables
         .iter()
         .map(|table| {
             row(
                 "main",
                 &table.name,
-                table_type(table),
+                table_type(table, &virtual_tables),
                 table.definition.columns.len(),
                 table.without_rowid,
                 is_strict(&table.sql),
             )
         })
         .collect();
+    for (name, _) in &virtual_tables {
+        let columns = crate::native_tables::opened(Some(reader), name)
+            .ok()
+            .flatten()
+            .map_or(0, |table| table.columns().len());
+        rows.push(row("main", name, "virtual", columns, false, false));
+    }
     for view in crate::schema::read_views(reader)? {
         rows.push(row(
             "main",

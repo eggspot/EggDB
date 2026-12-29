@@ -224,6 +224,7 @@ impl Session<'_> {
             return Ok(());
         }
         pragmas::forget_kept();
+        self.prepare_page_tables(text)?;
         for name in pragmas::session_pragmas_in(text) {
             let function = format!("pragma_{name}");
             let answered = self.run_pragma(&Pragma {
@@ -232,6 +233,29 @@ impl Session<'_> {
                 assigned: false,
             })?;
             pragmas::keep(function, answered.rows);
+        }
+        Ok(())
+    }
+
+    /// Reads the pages of the SQLite file, or of one made of these tables, for a statement that
+    /// names `dbstat` or `sqlite_dbpage`.
+    fn prepare_page_tables(&mut self, text: &str) -> SqlResult<()> {
+        crate::stored_modules::forget_pages();
+        for table in crate::stored_modules::PageTable::named_in(text) {
+            if let Some(control) = self.store.erased_sqlite_file() {
+                control.with_file(&mut |file| table.read(file).map_err(sqlite_file_error))?;
+                continue;
+            }
+            let path = std::path::Path::new(":memory:");
+            let files =
+                eggdb_sqlite_format::MemoryFiles::with_file(path, self.sqlite_file_bytes()?);
+            let settings = eggdb_sqlite_format::OpenSettings {
+                read_only: true,
+                durable: false,
+            };
+            SqliteDatabase::open_in(Arc::new(files), path, settings)
+                .and_then(|mut file| table.read(&mut file))
+                .map_err(sqlite_file_error)?;
         }
         Ok(())
     }

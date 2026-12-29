@@ -215,44 +215,37 @@ pub fn read_sqlite_file<S: KeyValueStore>(
         }
         failed.is_none()
     };
-    let is_shadow = |entry: &SchemaEntry| {
-        schema.iter().any(|owner| {
-            crate::sqlite_virtual_tables::module_of(owner).is_some_and(|module| {
-                crate::sqlite_virtual_tables::is_shadow(module, &owner.name, &entry.name)
-            })
-        })
-    };
     let mut tables = Vec::new();
     for entry in &schema {
         if entry.kind == "table"
             && !is_internal(&entry.name)
-            && !is_shadow(entry)
+            && entry.root_page != 0
             && let Some(sql) = &entry.sql
             && run(sql, &mut warnings)
         {
             tables.push(entry);
         }
     }
-    tables.sort_by_key(|entry| entry.root_page == 0);
     for entry in tables {
         let name = entry.name.to_lowercase();
-        if entry.root_page == 0 {
-            crate::sqlite_virtual_tables::read_table(store, file, entry, &schema, &mut warnings)?;
-        } else {
-            read_rows(store, file, &name, entry, &mut warnings)?;
+        read_rows(store, file, &name, entry, &mut warnings)?;
+    }
+    let mut writer = store.begin_write()?;
+    for entry in schema
+        .iter()
+        .filter(|entry| entry.kind == "table" && entry.root_page == 0)
+    {
+        if let Some(sql) = &entry.sql {
+            crate::native_tables::record(&mut writer, &entry.name.to_lowercase(), sql)?;
         }
     }
+    writer.commit()?;
     for kind in ["index", "view", "trigger"] {
         for entry in schema
             .iter()
             .filter(|entry| entry.kind == kind && !is_internal(&entry.name))
         {
-            if let Some(sql) = &entry.sql
-                && !is_shadow(&SchemaEntry {
-                    name: entry.table.clone(),
-                    ..entry.clone()
-                })
-            {
+            if let Some(sql) = &entry.sql {
                 run(sql, &mut warnings);
             }
         }
@@ -474,23 +467,12 @@ impl Mirror<'_> {
         for entry in others {
             wanted.insert(object_key(entry), entry.sql.as_deref().unwrap_or_default());
         }
-        let shadowed: Vec<String> = tables
-            .iter()
-            .filter(|table| crate::sqlite_virtual_tables::is_virtual(&table.sql))
-            .map(|table| table.name.clone())
-            .collect();
         let mut gone: Vec<(String, String)> = self
             .objects
             .iter()
             .filter(|(key, object)| {
                 let sql = object.entry.sql.as_deref().unwrap_or_default();
-                let belongs_to_a_kept_table = shadowed.iter().any(|table| {
-                    key.1
-                        .strip_prefix(table.as_str())
-                        .is_some_and(|rest| rest.starts_with('_'))
-                });
-                !belongs_to_a_kept_table
-                    && key.1 != SEQUENCE_TABLE
+                key.1 != SEQUENCE_TABLE
                     && !(key.0 == "table" && key.1.starts_with("sqlite_stat"))
                     && wanted.get(*key).is_none_or(|wanted| *wanted != sql)
             })
@@ -516,9 +498,6 @@ impl Mirror<'_> {
         }
         let mut written = Vec::new();
         for table in tables {
-            if crate::sqlite_virtual_tables::is_virtual(&table.sql) {
-                continue;
-            }
             let mut rows = None;
             if self.root("table", &table.name).is_none() {
                 let kind = if table.without_rowid {
@@ -736,7 +715,7 @@ pub fn write_sqlite_file(
         else {
             continue;
         };
-        if written.contains(&table.name) || crate::sqlite_virtual_tables::is_virtual(&table.sql) {
+        if written.contains(&table.name) {
             continue;
         }
         let after = reader.get(key)?;
@@ -765,7 +744,6 @@ pub fn write_sqlite_file(
             mirror.follow_row(reader, table, change, &mut next_rowid)?;
         }
     }
-    crate::sqlite_virtual_tables::write_tables(changed, &described.tables, mirror.file)?;
     mirror.follow_sequences(reader, &described.tables)?;
     let header = crate::sqlite_values::header_values(reader)?;
     if in_file(file.user_version())? != header.user_version {
@@ -785,13 +763,6 @@ pub(crate) fn rewrite_sqlite_file(
     auto_vacuum: eggdb_sqlite_format::AutoVacuum,
 ) -> SqlResult<()> {
     let described = described_schema(reader, &mut TableCache::default())?;
-    if described
-        .tables
-        .iter()
-        .any(|table| crate::sqlite_virtual_tables::is_virtual(&table.sql))
-    {
-        return Ok(());
-    }
     in_file(file.empty(auto_vacuum))?;
     let mut mirror = Mirror::open(file)?;
     mirror.follow_schema(reader, &described.tables, &described.others)?;

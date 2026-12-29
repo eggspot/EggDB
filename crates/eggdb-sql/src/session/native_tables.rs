@@ -66,7 +66,7 @@ fn plain_select(items: Vec<Expr>, table: TableReference, filter: Option<Expr>) -
 impl Session<'_> {
     /// The program's table a statement changes, when it changes one.
     pub(super) fn native_target(&mut self, name: &str) -> SqlResult<Option<Arc<dyn NativeTable>>> {
-        if !self.sqlite() || !crate::native_functions::has_modules() {
+        if !self.sqlite() {
             return Ok(None);
         }
         let is_stored = self.read(|reader, cache| Ok(cache.relation(reader, name)?.is_some()))?;
@@ -76,11 +76,31 @@ impl Session<'_> {
         self.read(|reader, _| opened(Some(reader), name))
     }
 
+    /// Changes a table whose content the database keeps, in the statement's own transaction.
+    fn change_stored(
+        &mut self,
+        name: &str,
+        changes: Vec<NativeChange>,
+    ) -> SqlResult<(usize, Option<i64>)> {
+        let mut outcome = (0, None);
+        self.write("INSERT", |writer, _| {
+            let table =
+                crate::stored_modules::opened(writer, name)?.ok_or_else(|| no_such_module(name))?;
+            outcome = table.change(writer, changes)?;
+            Ok(QueryResult::command("INSERT"))
+        })?;
+        Ok(outcome)
+    }
+
     fn change_native(
         &mut self,
+        name: &str,
         table: &Arc<dyn NativeTable>,
-        changes: &[NativeChange],
+        changes: Vec<NativeChange>,
     ) -> SqlResult<(usize, Option<i64>)> {
+        if self.is_stored_module(name)? {
+            return self.change_stored(name, changes);
+        }
         let outside = !self.in_block();
         if outside || self.note_native_table(table) {
             table
@@ -89,7 +109,7 @@ impl Session<'_> {
         }
         let mut last = None;
         let mut count = 0;
-        for change in changes {
+        for change in &changes {
             match table.change(change) {
                 Ok(rowid) => {
                     count += 1;
@@ -192,7 +212,7 @@ impl Session<'_> {
                 on_conflict,
             });
         }
-        let (count, last) = self.change_native(table, &changes)?;
+        let (count, last) = self.change_native(&insert.table.name.text, table, changes)?;
         let mut result = QueryResult::command(format!("INSERT 0 {count}"));
         result.last_insert_rowid = last;
         Ok(result)
@@ -227,7 +247,7 @@ impl Session<'_> {
             .iter()
             .filter_map(|row| row.first()?.as_integer().map(NativeChange::Delete))
             .collect();
-        let (count, _) = self.change_native(table, &changes)?;
+        let (count, _) = self.change_native(&delete.table.name.text, table, changes)?;
         Ok(QueryResult::command(format!("DELETE {count}")))
     }
 
@@ -276,7 +296,7 @@ impl Session<'_> {
                 });
             }
         }
-        let (count, _) = self.change_native(table, &changes)?;
+        let (count, _) = self.change_native(&update.table.name.text, table, changes)?;
         Ok(QueryResult::command(format!("UPDATE {count}")))
     }
 
@@ -308,6 +328,9 @@ impl Session<'_> {
             .filter(|module| !module.only_eponymous())
             .ok_or_else(|| no_such_module(&module_name))?;
         let table = module.open(&name.text, &arguments, true).map_err(failed)?;
+        if crate::stored_modules::is_stored(&module_name) {
+            return self.create_stored(&name.text, text);
+        }
         self.write("CREATE TABLE", |writer, _| {
             record(writer, &name.text, text)?;
             Ok(QueryResult::command("CREATE TABLE"))
@@ -316,14 +339,93 @@ impl Session<'_> {
         Ok(QueryResult::command("CREATE TABLE"))
     }
 
+    fn is_stored_module(&mut self, name: &str) -> SqlResult<bool> {
+        self.read(|reader, _| Ok(crate::stored_modules::opened(reader, name)?.is_some()))
+    }
+
+    /// Makes a table of SQLite's own modules with the shadow tables it keeps its content in.
+    fn create_stored(&mut self, name: &str, text: &str) -> SqlResult<QueryResult> {
+        self.write("CREATE TABLE", |writer, tables| {
+            record(writer, name, text)?;
+            let table =
+                crate::stored_modules::opened(writer, name)?.ok_or_else(|| no_such_module(name))?;
+            for (end, sql) in table.shadows() {
+                let shadow = format!("{name}_{end}");
+                if tables.relation(writer, &shadow)?.is_some() {
+                    return Err(SqlError::new(
+                        SqlState::DUPLICATE_TABLE,
+                        format!("table {shadow} already exists"),
+                    )
+                    .with_sqlite_code(1));
+                }
+                let create = crate::stored_modules::shadow_statement(&sql)?;
+                crate::sqlite_schema_text::create_table(
+                    writer,
+                    tables,
+                    &create,
+                    crate::Dialect::Sqlite,
+                )?;
+            }
+            table.created(writer)?;
+            Ok(QueryResult::command("CREATE TABLE"))
+        })
+    }
+
+    /// `ALTER TABLE name RENAME TO to` of a virtual table; `false` when `name` is none.
+    fn rename_native(&mut self, name: &str, to: &Name) -> SqlResult<bool> {
+        let Some(text) = self.read(|reader, _| text_of(reader, name))? else {
+            return Ok(false);
+        };
+        let is_stored = self.is_stored_module(name)?;
+        if !is_stored && let Some(table) = self.read(|reader, _| opened(Some(reader), name))? {
+            table.renamed(&to.text).map_err(failed)?;
+        }
+        let renamed = crate::native_tables::renamed_text(&text, &to.text)
+            .ok_or_else(|| SqlError::syntax("a malformed CREATE VIRTUAL TABLE", to.position))?;
+        self.write("ALTER TABLE", |writer, tables| {
+            if tables.relation(writer, &to.text)?.is_some() || text_of(writer, &to.text)?.is_some()
+            {
+                return Err(SqlError::new(
+                    SqlState::DUPLICATE_TABLE,
+                    format!(
+                        "there is already another table or index with this name: {}",
+                        to.text
+                    ),
+                )
+                .with_sqlite_code(1));
+            }
+            let shadows = crate::stored_modules::opened(writer, name)?
+                .map(|table| table.shadows())
+                .unwrap_or_default();
+            for (end, _) in shadows {
+                let place = |text: String| Name {
+                    text,
+                    position: to.position,
+                };
+                let alter = crate::ast::AlterTable {
+                    name: place(format!("{name}_{end}")),
+                    only: false,
+                    if_exists: false,
+                    actions: vec![crate::ast::AlterAction::RenameTable(place(format!(
+                        "{}_{end}",
+                        to.text
+                    )))],
+                };
+                crate::alter::alter_table(writer, tables, &alter, crate::Dialect::Sqlite)?;
+            }
+            writer.delete(&key_of(name))?;
+            record(writer, &to.text, &renamed)?;
+            Ok(QueryResult::command("ALTER TABLE"))
+        })?;
+        crate::native_functions::forget_table(name);
+        Ok(true)
+    }
+
     /// Runs `statement` when it changes, makes or drops a table the program supplies.
     pub(super) fn run_on_native_table(
         &mut self,
         statement: &mut Statement,
     ) -> SqlResult<Option<QueryResult>> {
-        if !crate::native_functions::has_modules() {
-            return Ok(None);
-        }
         let target = match statement {
             Statement::Insert(insert) => &insert.table.name.text,
             Statement::Update(update) => &update.table.name.text,
@@ -334,6 +436,14 @@ impl Session<'_> {
                 if_not_exists,
             } => {
                 return self.create_native(name, text, *if_not_exists).map(Some);
+            }
+            Statement::AlterTable(alter) => {
+                let [crate::ast::AlterAction::RenameTable(to)] = alter.actions.as_slice() else {
+                    return Ok(None);
+                };
+                return Ok(self
+                    .rename_native(&alter.name.text, to)?
+                    .then(|| QueryResult::command("ALTER TABLE")));
             }
             Statement::DropTable { names, .. } => {
                 let mut left = Vec::new();
@@ -401,10 +511,30 @@ impl Session<'_> {
         if self.read(|reader, _| text_of(reader, name))?.is_none() {
             return Ok(false);
         }
-        if let Some(table) = self.read(|reader, _| opened(Some(reader), name))? {
+        if !self.is_stored_module(name)?
+            && let Some(table) = self.read(|reader, _| opened(Some(reader), name))?
+        {
             table.dropped().map_err(failed)?;
         }
-        self.write("DROP TABLE", |writer, _| {
+        self.write("DROP TABLE", |writer, tables| {
+            if let Some(table) = crate::stored_modules::opened(writer, name)? {
+                let shadows: Vec<Name> = table
+                    .shadows()
+                    .into_iter()
+                    .map(|(end, _)| Name {
+                        text: format!("{name}_{end}"),
+                        position: 0,
+                    })
+                    .collect();
+                crate::execute::drop_tables(
+                    writer,
+                    tables,
+                    &shadows,
+                    true,
+                    false,
+                    crate::Dialect::Sqlite,
+                )?;
+            }
             writer.delete(&key_of(name))?;
             Ok(QueryResult::command("DROP TABLE"))
         })?;

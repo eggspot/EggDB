@@ -174,6 +174,14 @@ impl NativeFunctions {
         self.modules.remove(&name.to_ascii_lowercase()).is_some()
     }
 
+    /// Closes the table `name`, so its next use opens it again.
+    pub fn forget_open_table(&self, name: &str) {
+        self.tables
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(name);
+    }
+
     /// The names of the modules.
     pub fn module_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.modules.keys().cloned().collect();
@@ -256,13 +264,13 @@ pub(crate) fn collation_place(name: &str) -> Option<u16> {
     })
 }
 
-/// Whether the program supplies tables for the running statement.
-pub(crate) fn has_modules() -> bool {
+/// Whether the program defined a module of its own called `name` (in lower case).
+pub(crate) fn replaces_module(name: &str) -> bool {
     ACTIVE.with(|active| {
         active
             .borrow()
             .last()
-            .is_some_and(|functions| !functions.modules.is_empty())
+            .is_some_and(|functions| functions.modules.contains_key(name))
     })
 }
 

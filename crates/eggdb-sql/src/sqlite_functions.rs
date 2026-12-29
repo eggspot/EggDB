@@ -84,6 +84,8 @@ const LISTED: [(&str, &[i64], &str); 74] = [
     ("percentile_cont", &[2], "w"),
     ("percentile_disc", &[2], "w"),
     ("printf", &[-1], "s"),
+    ("matchinfo", &[1, 2], "s"),
+    ("offsets", &[1], "s"),
     ("quote", &[1], "s"),
     ("random", &[0], "s"),
     ("rank", &[0], "w"),
@@ -119,14 +121,16 @@ pub(crate) fn function_names() -> Vec<(&'static str, i64, &'static str)> {
         .iter()
         .flat_map(|(name, counts, kind)| counts.iter().map(|count| (*name, *count, *kind)))
         .collect();
-    for (name, _, counts) in crate::sqlite_math::FUNCTIONS
+    let more = crate::sqlite_math::FUNCTIONS
         .iter()
         .chain(&crate::sqlite_json::FUNCTIONS)
-    {
+        .map(|(name, _, counts)| (*name, *counts))
+        .chain(crate::stored_modules::listed_functions());
+    for (name, counts) in more {
         if counts.is_empty() {
             names.push((name, -1, "s"));
         }
-        names.extend(counts.iter().map(|count| (*name, *count as i64, "s")));
+        names.extend(counts.iter().map(|count| (name, *count as i64, "s")));
     }
     names.sort_unstable();
     names
@@ -344,8 +348,11 @@ pub(crate) fn truth(value: &Value) -> Value {
     }
 }
 
-const COMPILE_OPTIONS: [&str; 5] = [
+const COMPILE_OPTIONS: [&str; 8] = [
+    "ENABLE_FTS3",
+    "ENABLE_FTS4",
     "ENABLE_FTS5",
+    "ENABLE_RTREE",
     "ENABLE_JSON1",
     "ENABLE_MATH_FUNCTIONS",
     "SOUNDEX",
@@ -359,7 +366,9 @@ pub(crate) fn call(name: &str, values: &[Value]) -> SqlResult<Value> {
     if let Some(value) = crate::sqlite_math::call(name, values) {
         return Ok(value);
     }
-    if let Some(result) = crate::sqlite_json::call(name, values) {
+    if let Some(result) =
+        crate::sqlite_json::call(name, values).or_else(|| crate::stored_modules::call(name, values))
+    {
         return result;
     }
     let text = |index: usize| values.get(index).and_then(text_of);

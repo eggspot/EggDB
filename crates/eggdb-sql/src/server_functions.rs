@@ -538,6 +538,9 @@ pub(crate) fn value_rows(
 
 /// Reads what a declared function needs from the store before its rows are made.
 pub(crate) fn prepare(name: &str, values: &[Value], reader: &dyn KeyValueRead) -> SqlResult<()> {
+    if name == crate::native_tables::FUNCTION {
+        return crate::native_tables::load(values, reader);
+    }
     match named(name) {
         Some(function) if crate::constraints::current_dialect() == Dialect::Sqlite => {
             match function.arguments(values)? {

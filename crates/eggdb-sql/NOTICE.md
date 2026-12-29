@@ -17,3 +17,11 @@ The parameters in `src/postgresql_settings.txt` carry the names, types, units, r
 defaults PostgreSQL 18 gives its settings (`src/backend/utils/misc/guc_tables.c`, PostgreSQL
 License), so that `SET`, `SHOW` and `pg_settings` answer as it does. Its descriptions were not
 copied. The code is our own.
+
+`src/stored_modules` keeps SQLite's virtual tables in the formats SQLite's documentation gives
+(<https://sqlite.org/fts5.html>, <https://sqlite.org/fts3.html>, <https://sqlite.org/rtree.html>,
+<https://sqlite.org/geopoly.html>). The layout of FTS5's `%_data` table, which the documentation
+leaves out, was learned from the comments in SQLite's `fts5_index.c` (public domain) and checked
+against tables SQLite 3.51 wrote. The stemmer follows M. F. Porter's paper "An algorithm for suffix
+stripping" (1980), and the split of an R*Tree node the R*-tree paper of N. Beckmann, H.-P. Kriegel,
+R. Schneider and B. Seeger (1990). The code is our own.

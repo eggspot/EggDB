@@ -245,3 +245,34 @@ fn a_read_only_file_is_read_and_never_written() {
     drop(db);
     assert_eq!(std::fs::read(path.path()).unwrap(), before);
 }
+
+#[test]
+fn virtual_tables_live_in_the_file_with_their_shadow_tables() {
+    let path = TempPath::new("sqlite-virtual");
+    let db = new_file(
+        &path,
+        "CREATE VIRTUAL TABLE notes USING fts5(body);
+         INSERT INTO notes VALUES ('one egg'), ('two eggs');
+         CREATE VIRTUAL TABLE boxes USING rtree(id, x0, x1);
+         INSERT INTO boxes VALUES (1, 2, 3)",
+    );
+    db.close().unwrap();
+    assert_eq!(file_rows(&path, "notes_content").len(), 2);
+    assert_eq!(file_rows(&path, "boxes_node").len(), 1);
+    let entry = SqliteFile::open(path.path())
+        .unwrap()
+        .schema()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.name == "notes")
+        .unwrap();
+    assert_eq!((entry.kind.as_str(), entry.root_page), ("table", 0));
+    let db = Database::open(path.path()).unwrap();
+    assert_eq!(
+        run(&db, "SELECT body FROM notes('egg')"),
+        vec![vec![Value::Text("one egg".to_owned())]]
+    );
+    assert_eq!(run(&db, "SELECT id FROM boxes WHERE x1 > 2").len(), 1);
+    run(&db, "VACUUM; INSERT INTO notes VALUES ('egg again')");
+    assert_eq!(run(&db, "SELECT rowid FROM notes('egg')").len(), 2);
+}
