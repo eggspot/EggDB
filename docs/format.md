@@ -14,8 +14,8 @@ v0.2.0 ships, because no file has been released before it. After that, changes f
 ## Conventions
 - Every integer is little-endian and unsigned unless stated otherwise.
 - **Checksums detect accidental damage, not tampering.** A file crafted on purpose can pass
-  them. Such a file must still only ever produce errors, never a crash or a hang (D9). Tamper
-  detection comes later, with encryption at rest (D23), behind a feature flag.
+  them. Such a file must still only ever produce errors, never a crash or a hang (D9). Encrypted
+  files detect tampering with their pages too (see "Encrypted pages").
 - **Checksums** are CRC-32C (Castagnoli, the reflected polynomial `0x82F63B78`), as RFC 3720
   defines it. That means an initial value of `0xFFFFFFFF` and a final XOR of `0xFFFFFFFF`. The
   check value of `"123456789"` is `0xE3069283`. Processors with CRC instructions compute it
@@ -56,7 +56,7 @@ slot 1. A superblock found in the other slot is refused.
 | 8 | 4 | `checksum` | CRC-32C of bytes 0–7 followed by bytes 12–511 |
 | 12 | 2 | `format_version` | 1. A reader refuses 0 and anything newer than it knows. |
 | 14 | 1 | `page_size_log2` | 12 to 16 |
-| 15 | 1 | `page_reserved_tail` | bytes reserved at the end of every page for later encryption tags. 0 in version 1, and a reader refuses anything else. |
+| 15 | 1 | `page_reserved_tail` | bytes reserved at the end of every page for its encryption tag: 16 in a file with `SEALED_PAGES`, 0 in every other. A reader refuses anything else. |
 | 16 | 8 | `generation` | raised by one on every header update |
 | 24 | 8 | `features_compatible` | see "Feature flags" |
 | 32 | 8 | `features_read_only_compatible` | see "Feature flags" |
@@ -76,7 +76,8 @@ slot 1. A superblock found in the other slot is refused.
 | 192 | 8 | `log_sequence_reserved` | the highest log segment sequence number a writer may have used (see "Segment sequences") |
 | 200 | 32 | reserved; the consensus hard state lives under the engine's `raft` keys instead (D1036) | written as zero |
 | 232 | 16 | `page_key_check` | for a file with `ENCRYPTED_PAGES`, the first 16 bytes of HMAC-SHA256(derived key, "EggDB page key check"); zero otherwise (D187) |
-| 248 | 264 | reserved | written as zero |
+| 248 | 64 | `wrapped_page_key` | for a file with `SEALED_PAGES`, its page key encrypted with the user's key: a 12-byte nonce, the 32-byte key and a 16-byte tag, then 4 zero bytes (see "Encrypted pages"); zero otherwise |
+| 312 | 200 | reserved | written as zero |
 
 Every page pointer (`free_list_head`, `catalog_root`, `log_head_page` and the recycled
 segments) must be 0 or lie between `first_data_page` and `page_count − 1`. A log segment
@@ -129,7 +130,27 @@ other than 0, compression and encryption. The bits defined so far:
 | read-only compatible | 1 | `COLLECTION_COUNTS` | the first commit that writes a collection's kept count (D320), which every new collection has. A release without kept counts would write a collection's keys without changing its count, so it may only read the file. The bit stays set. |
 | incompatible | 0 | `COMPRESSED_VALUES` | the first commit that writes a value compressed on overflow pages of layout 2 (D171). A release without them would refuse those pages as damaged, so it refuses the file at open instead. The bit stays set. |
 | incompatible | 1 | `ENCRYPTED_PAGES` | the data pages are encrypted with AES-256-CTR under a key derived from the user's (D187); the file opens only with that key, checked against `page_key_check` |
+| incompatible | 5 | `SEALED_PAGES` | an encrypted file whose pages end in a tag and whose page key is its own (see "Encrypted pages"). A release without it would read the tag as page contents. Set when the file is encrypted, always with `ENCRYPTED_PAGES`. |
 | incompatible | 2 | `ZSTD_VALUES` | the first commit that writes a value compressed with Zstandard on overflow pages of layout 3 (D357). The bit stays set. |
+
+## Encrypted pages
+An encrypted file has a random 32-byte page key, drawn when the file is made; a copy, a compaction and
+a backup draw their own. The header holds it as AES-256-GCM(HKDF-SHA256(user's key, salt "EggDB page
+encryption", info "AES-256-GCM page key wrapping")) with the file's `file_id` as associated data, so
+changing the user's key writes the two header slots and nothing else.
+
+From the page key, HKDF-SHA256 with the same salt derives the key of AES-256-CTR (info "AES-256-CTR page
+key") and the key of the tags (info "HMAC-SHA-256 page tag key"). The bytes between a page's header and
+its tag are encrypted; the counter block is the page's `lsn`, its number and the block's index, so no two
+page images share a keystream. The tag, a page's last 16 bytes, is HMAC-SHA-256 cut to 16 bytes over the
+page's number (8 bytes, little-endian), its type, layout, flags and `lsn`, and the encrypted bytes. A page
+whose tag does not fit is refused before it is decrypted, and so is a page without `PAGE_ENCRYPTED` other
+than a free-list page, which holds page numbers only. The checksum covers the encrypted page and its tag,
+so damage is found without the key. An old image of the same page, put back in its place, still fits: the
+tags do not detect a rollback.
+
+In a file with `ENCRYPTED_PAGES` alone, which releases before `SEALED_PAGES` wrote, the user's key takes the
+page key's place and pages have no tag. Such a file opens as before; a key change or a compaction rewrites it.
 
 ## Pages
 Every page except the header slots starts with a 16-byte header:

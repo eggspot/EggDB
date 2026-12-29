@@ -1,10 +1,10 @@
 use crate::bytes::{read_u16, read_u64, write_u16, write_u64};
 use crate::error::FormatError;
 use crate::format::{PAGE_HEADER_SIZE, PageHeader, PageSize, PageType};
-use crate::tree_page::{Shape, StoredValue};
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use crate::tree_page::{Shape, StoredValue};
 
 const TYPE_AT: usize = 4;
 const LAYOUT_AT: usize = 5;
@@ -82,6 +82,7 @@ impl PageInspection {
         write_u16(&mut bytes, FLAGS_AT, header.flags);
         write_u64(&mut bytes, LSN_AT, header.lsn);
         bytes.extend_from_slice(body);
+        bytes.resize(bytes.len().next_power_of_two(), 0);
         let tree = match header.page_type {
             PageType::BTreeInner | PageType::BTreeLeaf => {
                 Some(TreePageInspection::of(page, header, body)?)
@@ -110,10 +111,11 @@ impl PageInspection {
                 actual: bytes.len(),
             });
         }
-        let page_type = PageType::from_byte(bytes[TYPE_AT]).ok_or(FormatError::UnknownPageType {
-            page,
-            found: bytes[TYPE_AT],
-        })?;
+        let page_type =
+            PageType::from_byte(bytes[TYPE_AT]).ok_or(FormatError::UnknownPageType {
+                page,
+                found: bytes[TYPE_AT],
+            })?;
         let header = PageHeader {
             page_type,
             layout: bytes[LAYOUT_AT],

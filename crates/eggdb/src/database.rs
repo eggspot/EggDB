@@ -79,7 +79,7 @@ pub struct Database {
     store: Store<DatabaseFile>,
     tree: OnceLock<BTree>,
     moved_tree: RwLock<Option<BTree>>,
-    file_options: Option<Options>,
+    file_options: Option<std::sync::Mutex<Options>>,
     writer: WriterSlot,
     path: PathBuf,
     page_size: PageSize,
@@ -90,7 +90,7 @@ pub struct Database {
     lsm_tables: AtomicBool,
     collection_drops: AtomicU8,
     change_archive: Option<crate::change_archive::ChangeArchive>,
-    encrypted: bool,
+    encrypted: AtomicBool,
     primary: OnceLock<Arc<crate::replication::ReplicationPrimary>>,
     fence: std::sync::Mutex<Option<String>>,
     row_capture: OnceLock<fn(&[u8]) -> bool>,
@@ -353,7 +353,7 @@ impl Database {
         options.check_cache_holds(new_file_page_size)?;
         let file = open_waiting_while_busy(path, options, new_file_page_size)?;
         let mut database = Self::with_page_file(file, path, options)?;
-        database.file_options = Some(options.clone());
+        database.file_options = Some(std::sync::Mutex::new(options.clone()));
         Ok(database)
     }
 
@@ -608,7 +608,7 @@ impl Database {
             lsm_tables: AtomicBool::new(lsm_tables),
             collection_drops: AtomicU8::new(crate::collection::DROPS_UNKNOWN),
             change_archive,
-            encrypted: options.encryption_key.is_some(),
+            encrypted: AtomicBool::new(options.encryption_key.is_some()),
             primary: OnceLock::new(),
             fence: std::sync::Mutex::new(None),
             row_capture: OnceLock::new(),
@@ -1166,7 +1166,7 @@ impl Database {
     /// of its own from that commit on.
     pub fn clone_to(&self, path: impl AsRef<Path>) -> Result<CloneReport> {
         let path = path.as_ref();
-        if !self.encrypted && !self.is_in_memory() {
+        if !self.is_encrypted() && !self.is_in_memory() {
             let turn = if self.read_only {
                 None
             } else {
@@ -1430,6 +1430,12 @@ impl Database {
     /// again with `key` afterwards.
     pub fn compact_with_key(self, key: [u8; 32]) -> Result<CompactReport> {
         self.compact_under(CopyKey::Use(key))
+    }
+
+    /// Compacts the file as [`Database::compact`] does, writing the rewritten file without
+    /// encryption: it opens without a key afterwards.
+    pub fn compact_without_key(self) -> Result<CompactReport> {
+        self.compact_under(CopyKey::None)
     }
 
     fn compact_under(self, key: CopyKey) -> Result<CompactReport> {

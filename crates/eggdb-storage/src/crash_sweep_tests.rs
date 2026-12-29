@@ -102,7 +102,7 @@ fn value(rng: &mut TestRng, key: &[u8]) -> Vec<u8> {
     let len = match rng.below(12) {
         0 => inline,
         1..=3 => (200 + rng.below(400)).min(inline),
-        4 => inline + 1 + rng.below(3 * overflow::data_bytes_per_page(PageSize::DEFAULT)),
+        4 => inline + 1 + rng.below(3 * overflow::data_bytes_per_page(PageSize::DEFAULT.bytes())),
         _ => rng.below(60),
     };
     rng.bytes(len)

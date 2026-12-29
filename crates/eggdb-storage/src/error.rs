@@ -1,8 +1,8 @@
-pub use eggdb_format::FormatError;
-use core::fmt;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::fmt;
+pub use eggdb_format::FormatError;
 
 /// Why a storage operation failed.
 #[derive(Debug)]
@@ -124,6 +124,15 @@ pub enum StorageError {
     NeedsKey,
     /// The key given does not open this file, or is not [`crate::PAGE_KEY_BYTES`] long.
     WrongKey,
+    /// A page of an encrypted file does not carry the tag its contents and place should have: it
+    /// was changed, moved or forged outside EggDB.
+    PageNotAuthentic {
+        /// The page.
+        page: u64,
+    },
+    /// The file was encrypted with the user's key itself, by a release before page keys were
+    /// wrapped, so its key changes only by writing the file again.
+    KeyNotWrapped,
     /// A key was given for a file whose pages are not encrypted.
     NotEncrypted,
     /// A copy of a snapshot, checked after it was written, does not hold what the snapshot
@@ -241,6 +250,13 @@ impl fmt::Display for StorageError {
                 "the database is encrypted; open it with its key (--key-file, or Options::encryption_key)",
             ),
             Self::WrongKey => f.write_str("the key does not open this database"),
+            Self::PageNotAuthentic { page } => write!(
+                f,
+                "page {page} of the encrypted database does not match its authentication tag: the file was changed outside EggDB. Restore it from a backup."
+            ),
+            Self::KeyNotWrapped => f.write_str(
+                "this database was encrypted by an earlier release with the key itself; change its key once by rewriting it (eggdb compact --new-key-file)",
+            ),
             Self::NotEncrypted => f.write_str(
                 "the database was created without encryption; a key cannot be added to it yet",
             ),

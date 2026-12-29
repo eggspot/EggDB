@@ -1,24 +1,25 @@
 use crate::bytes::{read_u32, read_u64, write_u32, write_u64};
 use crate::error::{FormatError, StorageError};
 use crate::format::{
-    Access, Features, FileId, HEADER_SLOT_SIZE, NO_PAGE, PAGE_COMPRESSED, PAGE_ENCRYPTED, PAGE_HEADER_SIZE,
-    PAGE_VOLUME_MASK, PageChecksum, PageHeader, PageSize, PageType, RECYCLED_SEGMENTS, Superblock,
+    Access, Features, FileId, HEADER_SLOT_SIZE, NO_PAGE, PAGE_COMPRESSED, PAGE_ENCRYPTED,
+    PAGE_HEADER_SIZE, PAGE_VOLUME_MASK, PageChecksum, PageHeader, PageSize, PageType,
+    RECYCLED_SEGMENTS, Superblock,
 };
 use crate::log::{
     self, COMMIT_PAYLOAD, CommitFields, DEFAULT_AUTO_CHECKPOINT_BYTES, Durability, LOG_BLOCK,
     LogGeometry, LogStats, LogWriter, RecycledSegments, SEQUENCE_RESERVATION, Segment, WriterStart,
 };
 use crate::page_set::PageSet;
-use eggdb_platform_core::{ErrorKind, File, FileLock};
-#[cfg(feature = "std")]
-use eggdb_platform::{FileSystem, OpenMode};
-use alloc::collections::{BTreeMap, BTreeSet};
-use core::ops::Range;
-#[cfg(feature = "std")]
-use std::path::Path;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use alloc::collections::{BTreeMap, BTreeSet};
+use core::ops::Range;
+#[cfg(feature = "std")]
+use eggdb_platform::{FileSystem, OpenMode};
+use eggdb_platform_core::{ErrorKind, File, FileLock};
+#[cfg(feature = "std")]
+use std::path::Path;
 
 const FREE_LIST_LAYOUT: u8 = 1;
 const FREE_LIST_NEXT_AT: usize = PAGE_HEADER_SIZE;
@@ -90,6 +91,7 @@ pub struct PageFile<F: File> {
     freed: BTreeSet<u64>,
     free_list_pages: BTreeSet<u64>,
     cipher: Option<crate::page_cipher::PageCipher>,
+    key: Option<crate::page_cipher::PageKey>,
     compress_pages: bool,
     staged: BTreeMap<u64, (PageHeader, Vec<u8>)>,
     log: Option<LogWriter>,
@@ -144,6 +146,7 @@ impl<F: File> PageFile<F> {
             recycled_segments: [NO_PAGE; RECYCLED_SEGMENTS],
             log_sequence_reserved: 0,
             page_key_check: [0; 16],
+            wrapped_page_key: [0; crate::format::WRAPPED_PAGE_KEY_BYTES],
         };
         let file_bytes = superblock.page_count * page_size.bytes() as u64;
         file.set_size(file_bytes)?;
@@ -251,6 +254,7 @@ impl<F: File> PageFile<F> {
             log_stats: LogStats::default(),
             scratch: Vec::new(),
             cipher: None,
+            key: None,
             compress_pages: false,
             page_count_before_commit: None,
             damaged_header_slot: None,
@@ -265,44 +269,99 @@ impl<F: File> PageFile<F> {
         self.superblock.features.incompatible & Features::ENCRYPTED_PAGES != 0
     }
 
-    /// Opens an encrypted file with its key, or makes a new, empty file encrypted with `key`
-    /// (one commit records it). Refuses a wrong key with [`StorageError::WrongKey`], and a file
-    /// that already holds data without encryption with [`StorageError::NotEncrypted`].
+    /// Whether the file's pages carry authentication tags and its page key is its own.
+    pub fn has_sealed_pages(&self) -> bool {
+        self.superblock.page_reserved_tail() != 0
+    }
+
+    /// How many bytes of a page its header and contents may take: all of them but the tag's.
+    pub fn content_bytes(&self) -> usize {
+        self.page_size().bytes() - self.superblock.page_reserved_tail()
+    }
+
+    /// Opens an encrypted file with its key, or makes a new, empty file encrypted with a page key
+    /// of its own that `key` wraps. Refuses a wrong key with [`StorageError::WrongKey`], and a
+    /// file that already holds data without encryption with [`StorageError::NotEncrypted`].
     pub fn use_page_key(&mut self, key: &[u8]) -> Result<(), StorageError> {
-        let cipher = crate::page_cipher::PageCipher::new(key)?;
-        if self.is_encrypted() {
-            if !cipher.matches(&self.superblock.page_key_check) {
-                return Err(StorageError::WrongKey);
-            }
-            self.cipher = Some(cipher);
-            return Ok(());
-        }
-        if self.superblock.catalog_root != NO_PAGE {
-            return Err(StorageError::NotEncrypted);
-        }
-        self.adopt_cipher(cipher)
+        self.use_key(crate::page_cipher::PageKey::new(key)?)
     }
 
-    /// Encrypts this new, empty file with the same key as `cipher`, for a copy of an encrypted
-    /// file.
-    pub fn adopt_cipher(
-        &mut self,
-        cipher: crate::page_cipher::PageCipher,
-    ) -> Result<(), StorageError> {
-        if self.superblock.catalog_root != NO_PAGE && !self.is_encrypted() {
-            return Err(StorageError::NotEncrypted);
+    /// Opens or encrypts the file with `key`, as [`PageFile::use_page_key`] does.
+    pub fn use_key(&mut self, key: crate::page_cipher::PageKey) -> Result<(), StorageError> {
+        if !self.is_encrypted() {
+            return self.encrypt_with(key);
         }
-        let key_check = cipher.key_check();
+        let cipher = match self.has_sealed_pages() {
+            true => key
+                .unwrap(&self.superblock.wrapped_page_key, self.superblock.file_id)?
+                .cipher()?,
+            false => key.cipher()?,
+        };
+        if !cipher.matches(&self.superblock.page_key_check) {
+            return Err(StorageError::WrongKey);
+        }
         self.cipher = Some(cipher);
-        self.commit(|superblock| {
-            superblock.features.incompatible |= Features::ENCRYPTED_PAGES;
-            superblock.page_key_check = key_check;
-        })
+        self.key = Some(key);
+        Ok(())
     }
 
-    /// The cipher the file's pages are encrypted with, once its key was given.
-    pub fn page_cipher(&self) -> Option<&crate::page_cipher::PageCipher> {
-        self.cipher.as_ref()
+    fn encrypt_with(&mut self, key: crate::page_cipher::PageKey) -> Result<(), StorageError> {
+        if self.superblock.catalog_root != NO_PAGE || self.has_uncommitted_changes() {
+            return Err(StorageError::NotEncrypted);
+        }
+        let page_key = crate::page_cipher::PageKey::random()?;
+        let cipher = page_key.cipher()?;
+        let wrapped = key.wrap(&page_key, self.superblock.file_id)?;
+        let key_check = cipher.key_check();
+        self.write_key_fields(|superblock| {
+            superblock.features.incompatible |= Features::ENCRYPTED_PAGES | Features::SEALED_PAGES;
+            superblock.page_key_check = key_check;
+            superblock.wrapped_page_key = wrapped;
+        })?;
+        self.cipher = Some(cipher);
+        self.key = Some(key);
+        Ok(())
+    }
+
+    /// Makes `key` the key the file opens with, without writing its pages again: only the wrapped
+    /// page key in the header changes. Fails with [`StorageError::NotEncrypted`] on a file
+    /// without encryption, and with [`StorageError::KeyNotWrapped`] on one an earlier release
+    /// encrypted with the user's key itself, which has to be rewritten once.
+    pub fn change_key(&mut self, key: crate::page_cipher::PageKey) -> Result<(), StorageError> {
+        self.check_writable()?;
+        if !self.is_encrypted() {
+            return Err(StorageError::NotEncrypted);
+        }
+        if !self.has_sealed_pages() {
+            return Err(StorageError::KeyNotWrapped);
+        }
+        let current = self.key.as_ref().ok_or(StorageError::NeedsKey)?;
+        let file_id = self.superblock.file_id;
+        let page_key = current.unwrap(&self.superblock.wrapped_page_key, file_id)?;
+        let wrapped = key.wrap(&page_key, file_id)?;
+        self.write_key_fields(|superblock| superblock.wrapped_page_key = wrapped)?;
+        self.key = Some(key);
+        Ok(())
+    }
+
+    /// Writes what `change` makes of the key's fields to both header slots, one after the other,
+    /// so the file opens at every moment and the old key opens neither slot afterwards. The key
+    /// is in the header before the first page encrypted with it is in the log.
+    fn write_key_fields(&mut self, change: impl Fn(&mut Superblock)) -> Result<(), StorageError> {
+        for _ in 0..2 {
+            let mut next = self.header;
+            next.generation = self.next_generation()?;
+            change(&mut next);
+            let written = self.write_header(next);
+            self.fail_on_error(written)?;
+        }
+        change(&mut self.superblock);
+        Ok(())
+    }
+
+    /// The key the file was opened with, for a copy that is encrypted with the same.
+    pub fn page_key(&self) -> Option<&crate::page_cipher::PageKey> {
+        self.key.as_ref()
     }
 
     /// The superblock as of the last commit: the header the file opened with, updated by every
@@ -653,11 +712,21 @@ impl<F: File> PageFile<F> {
             expand_page(page, page_id)?;
             header.flags &= !PAGE_COMPRESSED;
         }
+        let tail = self.superblock.page_reserved_tail();
         if header.flags & PAGE_ENCRYPTED == 0 {
+            if tail != 0 && header.page_type != PageType::FreeList {
+                return Err(StorageError::PageNotAuthentic { page: page_id });
+            }
             return Ok(header);
         }
         let cipher = self.cipher.as_ref().ok_or(StorageError::NeedsKey)?;
-        cipher.apply(&mut page[PAGE_HEADER_SIZE..], page_id, header.lsn);
+        let (contents, tag) = page.split_at_mut(page.len() - tail);
+        let contents = &mut contents[PAGE_HEADER_SIZE..];
+        if tail != 0 && !cipher.is_authentic(page_id, &header, contents, tag) {
+            return Err(StorageError::PageNotAuthentic { page: page_id });
+        }
+        cipher.apply(contents, page_id, header.lsn);
+        tag.fill(0);
         page[6..8].fill(0);
         Ok(PageHeader { flags: 0, ..header })
     }
@@ -844,12 +913,14 @@ impl<F: File> PageFile<F> {
     ) -> Result<u64, StorageError> {
         self.check_page_in_use(page_id)?;
         self.check_length(page)?;
-        let compressed = (self.compress_pages && self.cipher.is_none() && header.page_type == PageType::BTreeLeaf)
+        let compressed = (self.compress_pages
+            && self.cipher.is_none()
+            && header.page_type == PageType::BTreeLeaf)
             .then(|| compressed_form(page))
             .flatten();
-        let logged_bytes = compressed
-            .as_ref()
-            .map_or(page.len(), |stored| PAGE_HEADER_SIZE + 4 + read_u32(stored, PAGE_HEADER_SIZE) as usize);
+        let logged_bytes = compressed.as_ref().map_or(page.len(), |stored| {
+            PAGE_HEADER_SIZE + 4 + read_u32(stored, PAGE_HEADER_SIZE) as usize
+        });
         let log = self.log.as_mut().ok_or(StorageError::NeedsReopen)?;
         if log.buffered_bytes() >= WRITE_AHEAD_BYTES {
             log.write_ahead(&self.file)?;
@@ -870,12 +941,18 @@ impl<F: File> PageFile<F> {
         match &self.cipher {
             None => log.put_image(page_id, page),
             Some(cipher) => {
+                let tail = self.superblock.page_reserved_tail();
                 let mut sealed = page.to_vec();
-                cipher.apply(&mut sealed[PAGE_HEADER_SIZE..], page_id, lsn);
                 let encrypted = PageHeader {
                     flags: PAGE_ENCRYPTED,
                     ..header
                 };
+                let (contents, tag) = sealed.split_at_mut(page.len() - tail);
+                let contents = &mut contents[PAGE_HEADER_SIZE..];
+                cipher.apply(contents, page_id, lsn);
+                if tail != 0 {
+                    tag.copy_from_slice(&cipher.tag(page_id, &encrypted, contents));
+                }
                 self.checksums.write(&mut sealed, page_id, &encrypted)?;
                 log.put_image(page_id, &sealed);
             }
@@ -965,7 +1042,8 @@ impl<F: File> PageFile<F> {
         }
         log.write(&self.file)?;
         for image in log.written_ahead() {
-            self.unwritten.insert(image.page_id, (image.file_offset, image.length));
+            self.unwritten
+                .insert(image.page_id, (image.file_offset, image.length));
         }
         match self.durability {
             Durability::Full => {
@@ -986,12 +1064,14 @@ impl<F: File> PageFile<F> {
                     let lsn = log.lsn();
                     log.sync_to(&self.file, lsn)?;
                     for image in log.images() {
-                        self.unwritten.insert(image.page_id, (image.file_offset, image.length));
+                        self.unwritten
+                            .insert(image.page_id, (image.file_offset, image.length));
                     }
                     return self.drain_unwritten();
                 }
                 for image in log.images() {
-                    self.unwritten.insert(image.page_id, (image.file_offset, image.length));
+                    self.unwritten
+                        .insert(image.page_id, (image.file_offset, image.length));
                 }
                 Ok(())
             }
@@ -1025,7 +1105,9 @@ impl<F: File> PageFile<F> {
             let used = PAGE_HEADER_SIZE + 4 + read_u32(page, PAGE_HEADER_SIZE) as usize;
             let kept = used.next_multiple_of(HOLE_BLOCK).min(page.len());
             if kept < page.len() {
-                let _ = self.file.punch_hole(offset + kept as u64, (page.len() - kept) as u64);
+                let _ = self
+                    .file
+                    .punch_hole(offset + kept as u64, (page.len() - kept) as u64);
             }
         }
         Ok(())
@@ -1297,7 +1379,8 @@ impl<F: File> PageFile<F> {
             {
                 return Err(self.corrupt_log_at(image.file_offset));
             }
-            self.unwritten.insert(image.page_id, (image.file_offset, image.length));
+            self.unwritten
+                .insert(image.page_id, (image.file_offset, image.length));
         }
         self.superblock = state;
         self.page_count = state.page_count;
@@ -1447,7 +1530,7 @@ impl<F: File> PageFile<F> {
     }
 
     fn free_list_capacity(&self) -> usize {
-        (self.page_size().bytes() - FREE_LIST_ENTRIES_AT) / 8
+        (self.content_bytes() - FREE_LIST_ENTRIES_AT) / 8
     }
 
     fn offset(&self, page_id: u64) -> u64 {
@@ -1608,7 +1691,9 @@ impl<F: File> PageFile<F> {
             let offset = log.next_write_offset();
             let mut filled = 0;
             while filled < next.len() {
-                let got = self.file.read_at(&mut next[filled..], offset + filled as u64)?;
+                let got = self
+                    .file
+                    .read_at(&mut next[filled..], offset + filled as u64)?;
                 if got == 0 {
                     break;
                 }
@@ -1751,7 +1836,8 @@ fn expand_page(page: &mut [u8], page_id: u64) -> Result<(), StorageError> {
     let packed = page
         .get(PAGE_HEADER_SIZE + 4..PAGE_HEADER_SIZE + 4 + length)
         .ok_or_else(damaged)?;
-    let body = crate::compression::lz4::decompress(packed, page.len() - PAGE_HEADER_SIZE).map_err(|_| damaged())?;
+    let body = crate::compression::lz4::decompress(packed, page.len() - PAGE_HEADER_SIZE)
+        .map_err(|_| damaged())?;
     if body.len() != page.len() - PAGE_HEADER_SIZE {
         return Err(damaged());
     }

@@ -3,9 +3,9 @@ use super::{Access, Session};
 use crate::cli::args::Format;
 use crate::cli::failure::{Exit, Failure};
 use crate::cli::reports::{self, Copied};
+use eggdb_platform::time::Instant;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use eggdb_platform::time::Instant;
 
 const COMPACTION_STAGING_SUFFIX: &str = ".compacting";
 
@@ -25,12 +25,17 @@ impl Session<'_> {
             ));
         }
         let started = Instant::now();
+        if let (true, Some(key)) = (self.request.key_only, &self.request.new_key) {
+            let key = key.0;
+            return self.change_key(key, started);
+        }
         let db = self
             .open_database(Access::ReadOnly, None)
             .map_err(|error| self.open_failure(&error, Access::ReadOnly))?;
         let page_size = db.page_size();
         let report = match &self.request.new_key {
             Some(key) => db.compact_with_key(key.0),
+            None if self.request.remove_encryption => db.compact_without_key(),
             None => db.compact(),
         }
         .map_err(|error| engine_failure(&error))?;
@@ -54,6 +59,26 @@ impl Session<'_> {
                 };
                 reports::compact_text(&mut self.out, &compacted, &report);
             }
+        }
+        Ok(Exit::Done)
+    }
+
+    fn change_key(&mut self, key: [u8; 32], started: Instant) -> Result<Exit, Failure> {
+        let access = Access::Write { create: false };
+        let db = self
+            .open_database(access, None)
+            .map_err(|error| self.open_failure(&error, access))?;
+        db.change_key(key).map_err(|error| engine_failure(&error))?;
+        db.close().map_err(|error| engine_failure(&error))?;
+        let elapsed = started.elapsed();
+        match self.format {
+            Format::Json => {
+                self.out
+                    .text(&reports::changed_key_json(&self.file_display, elapsed));
+            }
+            _ => self
+                .out
+                .text(&format!("{} opens with the new key.\n", self.file)),
         }
         Ok(Exit::Done)
     }

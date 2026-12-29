@@ -85,33 +85,34 @@ mod page_set;
 mod page_table;
 #[cfg(feature = "std")]
 mod snapshot_copy;
-mod spill;
 #[cfg(test)]
 mod snapshot_copy_tests;
+mod spill;
 mod store;
-mod sync;
 #[cfg(test)]
 mod store_tests;
 #[cfg(test)]
 mod stream_tests;
+mod sync;
 #[cfg(test)]
 mod test_rng;
 mod tree_page;
 
 pub use btree::{BTree, TreeReport};
 pub use compression::{
-    ValueCompression, compress_lz4_frame, compress_zstd, decompress_lz4_block, decompress_lz4_frame,
-    decompress_zstd,
+    ValueCompression, compress_lz4_frame, compress_zstd, decompress_lz4_block,
+    decompress_lz4_frame, decompress_zstd,
 };
 pub use cursor::{Cursor, ScanOrder};
 pub use eggdb_format::crc32c::{self, crc32c, crc32c_append};
+pub use eggdb_format::{Flash, WearError, WearLevelled};
 pub use error::{FormatError, StorageError};
 pub use flash_file::FlashFile;
-pub use eggdb_format::{Flash, WearError, WearLevelled};
 pub use format::{
     Access, FORMAT_VERSION, Features, FileId, HEADER_SLOT_SIZE, HeaderChoice, MAGIC,
-    MAX_LOG_SEGMENT_BYTES, NO_PAGE, PAGE_COMPRESSED, PAGE_ENCRYPTED, PAGE_HEADER_SIZE, PAGE_VOLUME_MASK,
-    PageChecksum, PageHeader, PageSize, PageType, RECYCLED_SEGMENTS, SUPERBLOCK_SIZE, Superblock,
+    MAX_LOG_SEGMENT_BYTES, NO_PAGE, PAGE_COMPRESSED, PAGE_ENCRYPTED, PAGE_HEADER_SIZE,
+    PAGE_TAG_BYTES, PAGE_VOLUME_MASK, PageChecksum, PageHeader, PageSize, PageType,
+    RECYCLED_SEGMENTS, SUPERBLOCK_SIZE, Superblock, WRAPPED_PAGE_KEY_BYTES,
 };
 pub use hybrid_clock::CommitStamp;
 pub use inspect::{PageInspection, PageItem, PageItemContent, TreePageInspection};
@@ -120,9 +121,9 @@ pub use lsm::{LsmCursor, LsmReport, LsmTree};
 pub use page_cache::{
     CacheSize, CacheStats, PageCache, PageLookups, PageMut, PageRef, thread_page_lookups,
 };
-pub use page_cipher::{PAGE_KEY_BYTES, PageCipher};
+pub use page_cipher::{PAGE_KEY_BYTES, PageCipher, PageKey};
 pub use page_file::{CreateOptions, PageFile};
-pub use spill::SpillOpener;
 #[cfg(feature = "std")]
 pub use snapshot_copy::{CopyDestination, CopyFailure, CopyKey, CopyProgress, CopyReport};
+pub use spill::SpillOpener;
 pub use store::{FileReport, ReadTransaction, SnapshotToken, Store, ValueReader, WriteTransaction};

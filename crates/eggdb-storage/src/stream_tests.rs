@@ -61,7 +61,7 @@ fn read_in_pieces(reader: &mut impl Read, piece: usize) -> Vec<u8> {
 #[test]
 fn streamed_values_read_back_whole_and_in_pieces_of_any_size() {
     let (store, tree) = created();
-    let per_page = overflow::data_bytes_per_page(PageSize::DEFAULT);
+    let per_page = overflow::data_bytes_per_page(PageSize::DEFAULT.bytes());
     let lengths = [
         0,
         1,

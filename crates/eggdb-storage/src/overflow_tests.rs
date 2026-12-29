@@ -68,7 +68,7 @@ pub(crate) fn opened_store(
 }
 
 pub(crate) fn per_page(page_size: PageSize) -> usize {
-    overflow::data_bytes_per_page(page_size)
+    overflow::data_bytes_per_page(page_size.bytes())
 }
 
 pub(crate) fn patterned(len: usize, seed: u64) -> Vec<u8> {
@@ -150,7 +150,7 @@ pub(crate) fn assert_holds(store: &Store<SimFile>, tree: &BTree, model: &Model) 
         tree_report.overflow_pages,
         spilled
             .iter()
-            .map(|value| overflow::pages_for(value.len() as u64, page_size))
+            .map(|value| overflow::pages_for(value.len() as u64, page_size.bytes()))
             .sum::<u64>()
     );
     assert_eq!(report.leaked_pages, 0, "{report:?}");
@@ -1087,7 +1087,7 @@ fn stepping_keys_and_value_lengths_never_reads_a_large_value() {
     let overflow_pages: u64 = model
         .iter()
         .filter(|(key, value)| spills(page_size, key, value))
-        .map(|(_, value)| overflow::pages_for(value.len() as u64, page_size))
+        .map(|(_, value)| overflow::pages_for(value.len() as u64, page_size.bytes()))
         .sum();
     assert!(overflow_pages > 1200, "{overflow_pages}");
     let read = store.begin_read().unwrap();

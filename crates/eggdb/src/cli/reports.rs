@@ -370,6 +370,15 @@ pub(crate) fn compact_json(compacted: &Copied<'_>, report: &CompactReport) -> St
         .line()
 }
 
+pub(crate) fn changed_key_json(file: &str, elapsed: Duration) -> String {
+    JsonObject::new()
+        .boolean("ok", true)
+        .string("file", file)
+        .boolean("key_changed", true)
+        .number("elapsed_ms", elapsed_ms(elapsed))
+        .line()
+}
+
 fn pages_reclaimed(report: &CompactReport) -> u64 {
     report
         .free_pages_before

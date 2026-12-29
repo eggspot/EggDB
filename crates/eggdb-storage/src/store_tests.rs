@@ -677,7 +677,7 @@ fn a_change_refused_before_it_starts_leaves_the_transaction_open() {
         Err(StorageError::KeyTooLarge { .. })
     ));
     let value_over_the_cache =
-        vec![0; 32 * crate::overflow::data_bytes_per_page(PageSize::DEFAULT)];
+        vec![0; 32 * crate::overflow::data_bytes_per_page(PageSize::DEFAULT.bytes())];
     assert!(matches!(
         write.put(&tree, b"b", &value_over_the_cache),
         Err(StorageError::ValueExceedsCache { .. })

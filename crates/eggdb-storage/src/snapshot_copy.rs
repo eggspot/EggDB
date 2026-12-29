@@ -2,9 +2,9 @@ use crate::btree::BTree;
 use crate::cursor::ScanOrder;
 use crate::error::StorageError;
 use crate::format::{Access, Features, FileId, NO_PAGE, PageSize};
-use crate::lsm::LsmTree;
 use crate::hybrid_clock::CommitStamp;
 use crate::log::Durability;
+use crate::lsm::LsmTree;
 use crate::overflow;
 use crate::page_cache::{CacheSize, PageCache};
 use crate::page_file::{CreateOptions, PageFile, parent_directory};
@@ -41,12 +41,16 @@ pub struct CopyDestination<'p> {
     pub key: CopyKey,
 }
 
+const KEY_FEATURES: u64 = Features::ENCRYPTED_PAGES | Features::SEALED_PAGES;
+
 /// The key a copy's pages are encrypted with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CopyKey {
     /// The source's key, or none when the source is not encrypted: what a backup and a plain
-    /// compaction keep.
+    /// compaction keep. The copy's pages are encrypted with a page key of their own all the same.
     Same,
+    /// No key: the copy's pages are not encrypted.
+    None,
     /// This key, [`PAGE_KEY_BYTES`](crate::PAGE_KEY_BYTES) long: encrypting a file that was
     /// not, or rotating its key.
     Use([u8; crate::page_cipher::PAGE_KEY_BYTES]),
@@ -56,6 +60,7 @@ impl std::fmt::Debug for CopyKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Same => f.write_str("Same"),
+            Self::None => f.write_str("None"),
             Self::Use(_) => f.write_str("Use(..)"),
         }
     }
@@ -237,22 +242,36 @@ impl<F: File> ReadTransaction<'_, F> {
                 let _ = fs.remove_file(destination.staging);
             }
         })?;
-        let cipher = match destination.key {
-            CopyKey::Same => self.page_cipher()?,
-            CopyKey::Use(key) => Some(crate::page_cipher::PageCipher::new(&key).inspect_err(|_| {
-                let _ = fs.remove_file(destination.staging);
-            })?),
+        let key = match destination.key {
+            CopyKey::Same => self.page_key()?,
+            CopyKey::None => None,
+            CopyKey::Use(key) => {
+                Some(crate::page_cipher::PageKey::new(&key).inspect_err(|_| {
+                    let _ = fs.remove_file(destination.staging);
+                })?)
+            }
         };
-        if let Some(cipher) = cipher {
-            file.adopt_cipher(cipher).inspect_err(|_| {
+        if let Some(key) = key {
+            file.use_key(key).inspect_err(|_| {
                 let _ = fs.remove_file(destination.staging);
             })?;
         }
         let skipped = destination.lsm_roots;
-        self.fill(file, memory, clock, source, survey, Folding { skipped, trees: &folded }, progress)
-            .inspect_err(|_| {
-                let _ = fs.remove_file(destination.staging);
-            })
+        self.fill(
+            file,
+            memory,
+            clock,
+            source,
+            survey,
+            Folding {
+                skipped,
+                trees: &folded,
+            },
+            progress,
+        )
+        .inspect_err(|_| {
+            let _ = fs.remove_file(destination.staging);
+        })
     }
 
     fn folded_lsm_trees(
@@ -261,7 +280,11 @@ impl<F: File> ReadTransaction<'_, F> {
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<LsmTree>, StorageError> {
-        let mut cursor = tree.scan(Bound::Included(start), Bound::Excluded(end), ScanOrder::Ascending);
+        let mut cursor = tree.scan(
+            Bound::Included(start),
+            Bound::Excluded(end),
+            ScanOrder::Ascending,
+        );
         let mut roots = Vec::new();
         while let Some((_, value)) = self.next(&mut cursor)? {
             let bytes: [u8; 8] = value.try_into().map_err(|_| {
@@ -271,7 +294,10 @@ impl<F: File> ReadTransaction<'_, F> {
             })?;
             roots.push(u64::from_be_bytes(bytes));
         }
-        roots.into_iter().map(|root| self.open_lsm_tree(root)).collect()
+        roots
+            .into_iter()
+            .map(|root| self.open_lsm_tree(root))
+            .collect()
     }
 
     fn survey(
@@ -290,7 +316,12 @@ impl<F: File> ReadTransaction<'_, F> {
             survey.largest_value_bytes = survey.largest_value_bytes.max(value_bytes);
         }
         for lsm in folded {
-            let mut cursor = self.lsm_scan(lsm, Bound::Unbounded, Bound::Unbounded, ScanOrder::Ascending)?;
+            let mut cursor = self.lsm_scan(
+                lsm,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                ScanOrder::Ascending,
+            )?;
             while let Some((_, value)) = self.lsm_next(&mut cursor)? {
                 survey.entries += 1;
                 survey.largest_value_bytes = survey.largest_value_bytes.max(value.len() as u64);
@@ -311,7 +342,7 @@ impl<F: File> ReadTransaction<'_, F> {
         progress: &mut dyn FnMut(CopyProgress),
     ) -> Result<CopyReport, StorageError> {
         let page_size = file.page_size();
-        let frames = copy_cache_frames(page_size, survey.largest_value_bytes);
+        let frames = copy_cache_frames(page_size, file.content_bytes(), survey.largest_value_bytes);
         let mut cache = PageCache::new(file, memory, CacheSize::Pages(frames))?;
         cache.set_durability(Durability::Normal)?;
         let target = match source {
@@ -320,13 +351,15 @@ impl<F: File> ReadTransaction<'_, F> {
         };
         let catalog_root = target.map_or(NO_PAGE, |tree| tree.root());
         let mut features = self.features();
-        features.incompatible &= !(Features::COMPRESSED_VALUES | Features::ZSTD_VALUES);
+        features.incompatible &=
+            !(Features::COMPRESSED_VALUES | Features::ZSTD_VALUES | KEY_FEATURES);
         if folding.skipped.is_some() {
             features.incompatible &= !Features::LSM_TABLES;
         }
         let high_water = self.stamp().bits();
         cache.commit(|superblock| {
             superblock.catalog_root = catalog_root;
+            features.incompatible |= superblock.features.incompatible & KEY_FEATURES;
             superblock.features = features;
             superblock.clock_high_water = high_water;
         })?;
@@ -338,7 +371,16 @@ impl<F: File> ReadTransaction<'_, F> {
         if let (Some(source), Some(target)) = (source, target) {
             let batch_bytes =
                 (frames as u64).saturating_mul(page_size.bytes() as u64) / BATCH_SHARE_OF_CACHE;
-            self.copy_entries(&source, &store, &target, batch_bytes, &mut report, survey.entries, folding, progress)?;
+            self.copy_entries(
+                &source,
+                &store,
+                &target,
+                batch_bytes,
+                &mut report,
+                survey.entries,
+                folding,
+                progress,
+            )?;
         }
         store.checkpoint()?;
         store.sync()?;
@@ -375,20 +417,31 @@ impl<F: File> ReadTransaction<'_, F> {
             limit: batch_bytes,
         };
         while let Some((key, value)) = self.next(&mut cursor)? {
-            if folding.skipped.is_some_and(|(start, end)| key >= start && key < end) {
+            if folding
+                .skipped
+                .is_some_and(|(start, end)| key >= start && key < end)
+            {
                 continue;
             }
             batch.put(store, target, key, value, report, total, progress)?;
         }
         for lsm in folding.trees {
-            let mut lsm_cursor = self.lsm_scan(lsm, Bound::Unbounded, Bound::Unbounded, ScanOrder::Ascending)?;
+            let mut lsm_cursor = self.lsm_scan(
+                lsm,
+                Bound::Unbounded,
+                Bound::Unbounded,
+                ScanOrder::Ascending,
+            )?;
             while let Some((key, value)) = self.lsm_next(&mut lsm_cursor)? {
                 batch.put(store, target, key, value, report, total, progress)?;
             }
         }
         let transaction = batch.transaction;
         transaction.commit()?;
-        progress(CopyProgress { entries: report.entries, total_entries: total });
+        progress(CopyProgress {
+            entries: report.entries,
+            total_entries: total,
+        });
         Ok(())
     }
 }
@@ -421,7 +474,10 @@ impl<'s, G: File> Batch<'s, G> {
         if self.bytes > 0 && self.bytes.saturating_add(entry_bytes) > self.limit {
             let finished = core::mem::replace(&mut self.transaction, store.begin_write()?);
             finished.commit()?;
-            progress(CopyProgress { entries: report.entries, total_entries: total });
+            progress(CopyProgress {
+                entries: report.entries,
+                total_entries: total,
+            });
             self.bytes = 0;
         }
         self.transaction.put(target, key, value)?;
@@ -433,10 +489,10 @@ impl<'s, G: File> Batch<'s, G> {
     }
 }
 
-fn copy_cache_frames(page_size: PageSize, largest_value_bytes: u64) -> usize {
+fn copy_cache_frames(page_size: PageSize, content_bytes: usize, largest_value_bytes: u64) -> usize {
     let base = CacheSize::Bytes(COPY_CACHE_BYTES).pages(page_size) as u64;
-    let for_largest_value =
-        overflow::pages_for(largest_value_bytes, page_size).saturating_add(COPY_CACHE_MARGIN_PAGES);
+    let for_largest_value = overflow::pages_for(largest_value_bytes, content_bytes)
+        .saturating_add(COPY_CACHE_MARGIN_PAGES);
     usize::try_from(base.max(for_largest_value)).unwrap_or(usize::MAX)
 }
 

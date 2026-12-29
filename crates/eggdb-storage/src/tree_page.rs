@@ -2,10 +2,10 @@ use crate::bytes::{read_u16, read_u32, read_u64, write_u16, write_u32, write_u64
 use crate::error::FormatError;
 use crate::format::{NO_PAGE, PAGE_HEADER_SIZE, PageHeader, PageType};
 use crate::overflow::{OverflowReference, REFERENCE_BYTES};
-use core::cmp::Ordering;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use core::cmp::Ordering;
 
 pub(crate) const LAYOUT: u8 = 1;
 pub(crate) const MAX_HEIGHT: u8 = 48;
@@ -33,7 +33,7 @@ const OVERFLOW_FLAG: u16 = 0x8000;
 const OVERFLOW_LENGTH_FIELD: u16 = OVERFLOW_FLAG | REFERENCE_BYTES as u16;
 
 pub(crate) fn max_key_bytes(page_size: usize) -> usize {
-    page_size / 8
+    page_size.next_power_of_two() / 8
 }
 
 pub(crate) fn max_inline_entry_bytes(page_size: usize) -> usize {

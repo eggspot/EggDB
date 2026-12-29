@@ -344,8 +344,11 @@ impl Options {
     /// Encrypts the database's pages with `key` (D187): a new file is created encrypted, and an
     /// encrypted file opens only with the key it was created with. Every page that holds keys
     /// or values, in place and in the write-ahead log, is encrypted with AES-256 in counter
-    /// mode under a key derived from this one. A file created without a key cannot take one
-    /// yet. Keep the key safe: without it the data cannot be read.
+    /// mode under a random key of the file's own, which the file holds encrypted with this one,
+    /// and ends in a tag that shows a page changed, moved or forged by someone without the key.
+    /// [`Database::encrypt_in_place`] encrypts a file created without a key,
+    /// [`Database::change_key`] changes the key and [`Database::decrypt_in_place`] removes it.
+    /// Keep the key safe: without it the data cannot be read.
     pub fn encryption_key(mut self, key: [u8; 32]) -> Self {
         self.encryption_key = Some(EncryptionKey(key));
         self

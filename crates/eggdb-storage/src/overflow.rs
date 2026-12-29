@@ -3,10 +3,10 @@ use crate::error::{FormatError, StorageError};
 use crate::format::{NO_PAGE, PAGE_HEADER_SIZE, PageHeader, PageSize, PageType};
 use crate::page_cache::{PageCache, PageSource, TreePage};
 use crate::page_set::PageSet;
-use eggdb_platform_core::{Error, ErrorKind, File};
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use eggdb_platform_core::{Error, ErrorKind, File};
 
 pub(crate) const LAYOUT: u8 = 1;
 pub(crate) const COMPRESSED_LAYOUT: u8 = 2;
@@ -58,12 +58,12 @@ fn compressed_form(value: &[u8], compress: fn(&[u8]) -> Vec<u8>) -> Option<Vec<u
     Some(out)
 }
 
-pub(crate) fn data_bytes_per_page(page_size: PageSize) -> usize {
-    page_size.bytes() - PAGE_HEADER_SIZE - DATA
+pub(crate) fn data_bytes_per_page(content_bytes: usize) -> usize {
+    content_bytes - PAGE_HEADER_SIZE - DATA
 }
 
-pub(crate) fn pages_for(value_bytes: u64, page_size: PageSize) -> u64 {
-    value_bytes.div_ceil(data_bytes_per_page(page_size) as u64)
+pub(crate) fn pages_for(value_bytes: u64, content_bytes: usize) -> u64 {
+    value_bytes.div_ceil(data_bytes_per_page(content_bytes) as u64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,9 +114,8 @@ pub(crate) fn write_value<F: File>(
             })
         }
         crate::compression::ValueCompression::Zstd => {
-            compressed_form(value, crate::compression::zstd::compress).map(|stored| {
-                (stored, ZSTD_HEADER, crate::format::Features::ZSTD_VALUES)
-            })
+            compressed_form(value, crate::compression::zstd::compress)
+                .map(|stored| (stored, ZSTD_HEADER, crate::format::Features::ZSTD_VALUES))
         }
         crate::compression::ValueCompression::Off => None,
     };
@@ -127,7 +126,7 @@ pub(crate) fn write_value<F: File>(
         }
         None => (value, HEADER),
     };
-    let mut chunks = value.chunks(data_bytes_per_page(cache.page_size()));
+    let mut chunks = value.chunks(data_bytes_per_page(cache.content_bytes()));
     let first_chunk = chunks.next().unwrap_or_default();
     let mut page = cache.allocate(header)?;
     let first_page = page.page_id();
@@ -242,7 +241,7 @@ pub(crate) fn value_pages(
     reference: &OverflowReference,
 ) -> Result<Vec<u64>, StorageError> {
     checked_length(pages, reference)?;
-    let count = pages_for(reference.value_bytes, pages.page_size()) as usize;
+    let count = pages_for(reference.value_bytes, pages.content_bytes()) as usize;
     let mut found = Vec::new();
     found
         .try_reserve_exact(count)
@@ -299,7 +298,7 @@ pub(crate) fn checked_length(
     pages: &impl PageSource,
     reference: &OverflowReference,
 ) -> Result<usize, StorageError> {
-    let page_count = pages_for(reference.value_bytes, pages.page_size());
+    let page_count = pages_for(reference.value_bytes, pages.content_bytes());
     if reference.value_bytes > MAX_VALUE_BYTES as u64 || page_count > pages.page_count() {
         return Err(corrupt(
             reference.first_page,
@@ -314,8 +313,8 @@ fn walk(
     reference: &OverflowReference,
     mut visit: impl FnMut(u64, &[u8]) -> Result<(), StorageError>,
 ) -> Result<(), StorageError> {
-    let per_page = data_bytes_per_page(pages.page_size()) as u64;
-    let page_count = pages_for(reference.value_bytes, pages.page_size());
+    let per_page = data_bytes_per_page(pages.content_bytes()) as u64;
+    let page_count = pages_for(reference.value_bytes, pages.content_bytes());
     let layout = chain_layout(pages, reference)?;
     let mut page_id = reference.first_page;
     let mut remaining = reference.value_bytes;
@@ -429,8 +428,8 @@ impl ChainReader {
         pages: &impl PageSource,
         out: &mut [u8],
     ) -> Result<usize, StorageError> {
-        let per_page = data_bytes_per_page(pages.page_size()) as u64;
-        let page_count = pages_for(self.reference.value_bytes, pages.page_size());
+        let per_page = data_bytes_per_page(pages.content_bytes()) as u64;
+        let page_count = pages_for(self.reference.value_bytes, pages.content_bytes());
         let mut copied = 0;
         while copied < out.len() && self.remaining > 0 {
             let page = pages.page(self.page_id).map_err(|error| match error {
@@ -475,7 +474,7 @@ impl ChainWriter {
         key: &[u8],
         value_bytes: u64,
     ) -> Result<Self, StorageError> {
-        let page_count = pages_for(value_bytes, cache.page_size());
+        let page_count = pages_for(value_bytes, cache.content_bytes());
         let mut pages = Vec::new();
         pages
             .try_reserve_exact(page_count as usize)
@@ -506,7 +505,7 @@ impl ChainWriter {
         if bytes.len() as u64 > self.value_bytes - self.written {
             return Err(StorageError::Io(Error::new(ErrorKind::InvalidInput)));
         }
-        let per_page = data_bytes_per_page(cache.page_size());
+        let per_page = data_bytes_per_page(cache.content_bytes());
         let mut rest = bytes;
         while !rest.is_empty() {
             if self.filled == per_page {

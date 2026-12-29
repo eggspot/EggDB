@@ -316,7 +316,7 @@ fn keys_and_values_over_the_limits_are_refused_before_any_change() {
             tree.put(&cache, &vec![1; max_key + 1], b""),
             Err(StorageError::KeyTooLarge { bytes, max }) if bytes == max_key + 1 && max == max_key
         ));
-        let too_many_pages = 64 * crate::overflow::data_bytes_per_page(page_size);
+        let too_many_pages = 64 * crate::overflow::data_bytes_per_page(page_size.bytes());
         assert!(matches!(
             tree.put(&cache, &vec![1; max_key], &vec![2; too_many_pages]),
             Err(StorageError::ValueExceedsCache {

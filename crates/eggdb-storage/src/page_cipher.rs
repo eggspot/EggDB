@@ -1,5 +1,8 @@
 use crate::error::StorageError;
-use eggdb_crypto::{Aes, Sha256, constant_time_eq, hkdf_expand, hkdf_extract, hmac_sha256};
+use crate::format::{FileId, PAGE_TAG_BYTES, PageHeader, WRAPPED_PAGE_KEY_BYTES};
+use eggdb_crypto::{
+    Aes, AesGcm, Hmac, Sha256, constant_time_eq, hkdf_expand, hkdf_extract, hmac_sha256,
+};
 use std::fmt;
 
 /// The length of the key a database is encrypted with.
@@ -7,6 +10,97 @@ pub const PAGE_KEY_BYTES: usize = 32;
 /// The length of the value that tells a file's key from others, kept in the superblock.
 pub const PAGE_KEY_CHECK_BYTES: usize = 16;
 const BLOCK: usize = 16;
+const NONCE_BYTES: usize = 12;
+const WRAPPED_END: usize = NONCE_BYTES + PAGE_KEY_BYTES + PAGE_TAG_BYTES;
+
+/// The key a user opens an encrypted file with. A file with sealed pages is encrypted with a key
+/// of its own, drawn when the file is made and kept in it encrypted with this one, so changing
+/// the user's key rewrites the header only, and no two files share a page key.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PageKey([u8; PAGE_KEY_BYTES]);
+
+impl fmt::Debug for PageKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PageKey(..)")
+    }
+}
+
+impl PageKey {
+    /// The key in `bytes`, which must be [`PAGE_KEY_BYTES`] long.
+    pub fn new(bytes: &[u8]) -> Result<Self, StorageError> {
+        bytes
+            .try_into()
+            .map(Self)
+            .map_err(|_| StorageError::WrongKey)
+    }
+
+    /// A new key from the operating system's randomness.
+    pub fn random() -> Result<Self, StorageError> {
+        let mut bytes = [0u8; PAGE_KEY_BYTES];
+        fill_random(&mut bytes)?;
+        Ok(Self(bytes))
+    }
+
+    /// The cipher of pages encrypted with this key itself.
+    pub fn cipher(&self) -> Result<PageCipher, StorageError> {
+        PageCipher::new(&self.0)
+    }
+
+    fn wrapping_cipher(&self) -> Result<AesGcm, StorageError> {
+        let pseudorandom = hkdf_extract::<Sha256>(b"EggDB page encryption", &self.0);
+        let mut wrapping = [0u8; PAGE_KEY_BYTES];
+        hkdf_expand::<Sha256>(
+            &pseudorandom,
+            b"AES-256-GCM page key wrapping",
+            &mut wrapping,
+        )
+        .map_err(|_| StorageError::WrongKey)?;
+        AesGcm::new(&wrapping).map_err(|_| StorageError::WrongKey)
+    }
+
+    /// `page_key` encrypted with this key for the file `file_id`, as its superblock keeps it.
+    pub fn wrap(
+        &self,
+        page_key: &Self,
+        file_id: FileId,
+    ) -> Result<[u8; WRAPPED_PAGE_KEY_BYTES], StorageError> {
+        let mut nonce = [0u8; NONCE_BYTES];
+        fill_random(&mut nonce)?;
+        let mut sealed = page_key.0;
+        let tag = self
+            .wrapping_cipher()?
+            .seal_in_place(&nonce, &file_id.0, &mut sealed);
+        let mut wrapped = [0u8; WRAPPED_PAGE_KEY_BYTES];
+        wrapped[..NONCE_BYTES].copy_from_slice(&nonce);
+        wrapped[NONCE_BYTES..NONCE_BYTES + PAGE_KEY_BYTES].copy_from_slice(&sealed);
+        wrapped[NONCE_BYTES + PAGE_KEY_BYTES..WRAPPED_END].copy_from_slice(&tag);
+        Ok(wrapped)
+    }
+
+    /// The page key [`PageKey::wrap`] wrapped for the file `file_id`; fails with
+    /// [`StorageError::WrongKey`] when this is not the key it was wrapped with.
+    pub fn unwrap(
+        &self,
+        wrapped: &[u8; WRAPPED_PAGE_KEY_BYTES],
+        file_id: FileId,
+    ) -> Result<Self, StorageError> {
+        let mut nonce = [0u8; NONCE_BYTES];
+        nonce.copy_from_slice(&wrapped[..NONCE_BYTES]);
+        let mut key = [0u8; PAGE_KEY_BYTES];
+        key.copy_from_slice(&wrapped[NONCE_BYTES..NONCE_BYTES + PAGE_KEY_BYTES]);
+        let mut tag = [0u8; PAGE_TAG_BYTES];
+        tag.copy_from_slice(&wrapped[NONCE_BYTES + PAGE_KEY_BYTES..WRAPPED_END]);
+        self.wrapping_cipher()?
+            .open_in_place(&nonce, &file_id.0, &mut key, &tag)
+            .map_err(|_| StorageError::WrongKey)?;
+        Ok(Self(key))
+    }
+}
+
+fn fill_random(bytes: &mut [u8]) -> Result<(), StorageError> {
+    eggdb_platform::secure_random::fill(bytes)
+        .map_err(|_| StorageError::Io(eggdb_platform::Error::new(eggdb_platform::ErrorKind::Other)))
+}
 
 /// Encrypts and decrypts page bodies with AES-256 in counter mode (NIST SP 800-38A), keyed by
 /// HKDF-SHA256 (RFC 5869) from the database key. Each counter block is the page's LSN and its
@@ -14,6 +108,7 @@ const BLOCK: usize = 16;
 #[derive(Clone)]
 pub struct PageCipher {
     aes: Aes,
+    tag_key: [u8; 32],
     key_check: [u8; PAGE_KEY_CHECK_BYTES],
 }
 
@@ -34,11 +129,45 @@ impl PageCipher {
         hkdf_expand::<Sha256>(&pseudorandom, b"AES-256-CTR page key", &mut page_key)
             .map_err(|_| StorageError::WrongKey)?;
         let aes = Aes::new(&page_key).map_err(|_| StorageError::WrongKey)?;
+        let mut tag_key = [0u8; 32];
+        hkdf_expand::<Sha256>(&pseudorandom, b"HMAC-SHA-256 page tag key", &mut tag_key)
+            .map_err(|_| StorageError::WrongKey)?;
         let mut key_check = [0u8; PAGE_KEY_CHECK_BYTES];
         key_check.copy_from_slice(
             &hmac_sha256(&pseudorandom, b"EggDB page key check")[..PAGE_KEY_CHECK_BYTES],
         );
-        Ok(Self { aes, key_check })
+        Ok(Self {
+            aes,
+            tag_key,
+            key_check,
+        })
+    }
+
+    /// The tag of an encrypted page: HMAC-SHA-256, cut to [`PAGE_TAG_BYTES`], over the page's
+    /// number, its header and its encrypted contents. It ties the contents to their place in the
+    /// file and to the commit that wrote them, so a changed, moved or forged page is found
+    /// before it is decrypted.
+    pub fn tag(&self, page_id: u64, header: &PageHeader, contents: &[u8]) -> [u8; PAGE_TAG_BYTES] {
+        let mut mac = Hmac::<Sha256>::new(&self.tag_key);
+        mac.update(&page_id.to_le_bytes());
+        mac.update(&[header.page_type.to_byte(), header.layout]);
+        mac.update(&header.flags.to_le_bytes());
+        mac.update(&header.lsn.to_le_bytes());
+        mac.update(contents);
+        let mut tag = [0u8; PAGE_TAG_BYTES];
+        tag.copy_from_slice(&mac.finish()[..PAGE_TAG_BYTES]);
+        tag
+    }
+
+    /// Whether `tag` is the page's, compared in constant time.
+    pub fn is_authentic(
+        &self,
+        page_id: u64,
+        header: &PageHeader,
+        contents: &[u8],
+        tag: &[u8],
+    ) -> bool {
+        constant_time_eq(&self.tag(page_id, header, contents), tag)
     }
 
     /// The value the superblock keeps to tell this key from others.
@@ -73,6 +202,44 @@ impl PageCipher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::PageType;
+
+    #[test]
+    fn a_page_key_opens_only_with_the_key_and_the_file_it_was_wrapped_for() {
+        let (user, other) = (PageKey([5; 32]), PageKey([6; 32]));
+        let page_key = PageKey::random().unwrap();
+        let file = FileId([1; 16]);
+        let wrapped = user.wrap(&page_key, file).unwrap();
+        assert!(user.unwrap(&wrapped, file).unwrap() == page_key);
+        assert!(other.unwrap(&wrapped, file).is_err());
+        assert!(user.unwrap(&wrapped, FileId([2; 16])).is_err());
+        assert_ne!(wrapped, user.wrap(&page_key, file).unwrap());
+        assert_eq!(format!("{user:?}"), "PageKey(..)");
+    }
+
+    #[test]
+    fn a_tag_covers_the_contents_the_header_and_the_place() {
+        let cipher = PageCipher::new(&[7; 32]).unwrap();
+        let header = PageHeader {
+            page_type: PageType::BTreeLeaf,
+            layout: 1,
+            flags: crate::format::PAGE_ENCRYPTED,
+            lsn: 4096,
+        };
+        let contents = [3u8; 100];
+        let tag = cipher.tag(9, &header, &contents);
+        assert!(cipher.is_authentic(9, &header, &contents, &tag));
+        assert!(!cipher.is_authentic(10, &header, &contents, &tag));
+        let later = PageHeader {
+            lsn: 8192,
+            ..header
+        };
+        assert!(!cipher.is_authentic(9, &later, &contents, &tag));
+        let mut changed = contents;
+        changed[99] ^= 1;
+        assert!(!cipher.is_authentic(9, &header, &changed, &tag));
+        assert!(!cipher.is_authentic(9, &header, &contents, &tag[..15]));
+    }
 
     #[test]
     fn a_body_round_trips_and_every_input_changes_the_keystream() {

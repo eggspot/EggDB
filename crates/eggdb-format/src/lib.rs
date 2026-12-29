@@ -24,18 +24,19 @@ pub mod bytes;
 pub mod crc32c;
 mod error;
 mod flash;
-mod wear;
 /// The file header, the superblock and page headers of EggDB's file format.
 pub mod format;
 #[cfg(test)]
 mod test_rng;
+mod wear;
 
 pub use crc32c::{crc32c, crc32c_append};
 pub use error::FormatError;
 pub use flash::{Flash, FlashPageError, FlashPages};
-pub use wear::{WearError, WearLevelled, WearStats};
 pub use format::{
     Access, FORMAT_VERSION, Features, FileId, HEADER_SLOT_SIZE, HeaderChoice, MAGIC,
-    MAX_LOG_SEGMENT_BYTES, NO_PAGE, PAGE_COMPRESSED, PAGE_ENCRYPTED, PAGE_HEADER_SIZE, PAGE_VOLUME_MASK,
-    PageChecksum, PageHeader, PageSize, PageType, RECYCLED_SEGMENTS, SUPERBLOCK_SIZE, Superblock,
+    MAX_LOG_SEGMENT_BYTES, NO_PAGE, PAGE_COMPRESSED, PAGE_ENCRYPTED, PAGE_HEADER_SIZE,
+    PAGE_TAG_BYTES, PAGE_VOLUME_MASK, PageChecksum, PageHeader, PageSize, PageType,
+    RECYCLED_SEGMENTS, SUPERBLOCK_SIZE, Superblock, WRAPPED_PAGE_KEY_BYTES,
 };
+pub use wear::{WearError, WearLevelled, WearStats};

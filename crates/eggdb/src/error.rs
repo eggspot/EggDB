@@ -185,6 +185,7 @@ fn kind_of(error: &StorageError) -> ErrorKind {
         | StorageError::PageOutOfRange { .. }
         | StorageError::PageNotInUse { .. }
         | StorageError::DoubleFree { .. }
+        | StorageError::PageNotAuthentic { .. }
         | StorageError::CorruptFreeList { .. } => ErrorKind::Corrupt,
         StorageError::CacheFull { .. } => ErrorKind::CacheFull,
         StorageError::InvalidCacheSize { .. } => ErrorKind::InvalidOption,
@@ -195,7 +196,7 @@ fn kind_of(error: &StorageError) -> ErrorKind {
         StorageError::TransactionFailed => ErrorKind::TransactionFailed,
         StorageError::SnapshotTooOld => ErrorKind::SnapshotTooOld,
         StorageError::NeedsKey | StorageError::WrongKey => ErrorKind::PermissionDenied,
-        StorageError::NotEncrypted => ErrorKind::InvalidOption,
+        StorageError::NotEncrypted | StorageError::KeyNotWrapped => ErrorKind::InvalidOption,
         _ => ErrorKind::Other,
     }
 }

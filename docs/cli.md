@@ -1806,24 +1806,36 @@ digits from a file; `--key-source <source>` reads the same key from somewhere el
 |--------|--------------------|
 | `file:<path>` | a file, as `--key-file` |
 | `env:<NAME>` | an environment variable |
-| `command:<command line>` | what a program prints (run by `sh -c`, or `cmd /C` on Windows), such as an HSM vendor's tool or `pkcs11-tool`, or any secret manager's CLI |
+| `command:<command line>` | what a program prints (run by `sh -c`, or `cmd /C` on Windows), such as an HSM vendor's tool, or any secret manager's CLI |
 | `vault:<URL>#<field>` | a field of a HashiCorp Vault key-value secret (`https://vault:8200/v1/secret/data/eggdb#key`), with the token in `VAULT_TOKEN` and an optional `VAULT_NAMESPACE` |
 | `vault-transit:<URL>@<file>` | Vault's Transit engine, which decrypts the wrapped key in the file (`vault:v1:...`) at its decrypt URL (`https://vault:8200/v1/transit/decrypt/eggdb`), so the key never rests unwrapped |
 | `aws-kms:<region>@<file>` | AWS KMS, which decrypts the base64 ciphertext blob in the file (`aws kms encrypt ... --output text --query CiphertextBlob`), signed with `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and an optional `AWS_SESSION_TOKEN`; `AWS_ENDPOINT_URL_KMS` points it elsewhere |
 | `azure-keyvault:<vault>/<secret>` | an Azure Key Vault secret, with the token in `AZURE_ACCESS_TOKEN` or else from the machine's managed identity |
 | `gcp-secret:projects/<p>/secrets/<s>/versions/<v>` | a Google Cloud Secret Manager secret version |
 | `gcp-kms:<key name>@<file>` | Google Cloud KMS, which decrypts the base64 ciphertext in the file with the named key; both Google sources take the token in `GOOGLE_OAUTH_ACCESS_TOKEN` or else from the machine's service account |
+| `pkcs11:<URI>` | a PKCS#11 token (an HSM, a smart card, SoftHSM), named by an RFC 7512 URI: `pkcs11:token=prod;object=eggdb?module-path=/usr/lib/softhsm/libsofthsm2.so&pin-source=file:/etc/eggdb/pin`. The key is derived on the token (NIST SP 800-108 in counter mode) from a secret that never leaves it, an AES key or a generic secret allowed to sign; without `pin-source` the PIN comes from `EGGDB_PKCS11_PIN`. Adding `&x-eggdb-context=2` derives another key from the same secret, to rotate to |
 
 `https://` sources check the server's certificate against `SSL_CERT_FILE` or the system's roots.
 Vault, Vault Transit and `AWS_ENDPOINT_URL_KMS` must be `https://` URLs, unless they name this machine
 (`127.0.0.1`, `::1` or `localhost`, such as a local Vault agent): over `http://` the token and the key would
 cross the network in clear.
 
-To encrypt a file that holds plain data, or to rotate its key, compact it under the new key:
+Every encrypted file is encrypted with a random page key of its own, which its header holds encrypted
+with the key above. So the key can change in no time, without writing the pages again:
+`eggdb compact app.db --key-file old.key --new-key-file new.key --key-only`. Someone who copied the
+file and knew the old key can still open that copy; to renew the page key too, leave out `--key-only`.
+Each page ends in a 16-byte tag, so a page that was changed, moved or put there by someone without the
+key is refused as damaged instead of being read. A file an earlier release encrypted keeps opening, and
+its next compaction or key change writes it in this form.
+
+To encrypt a file that holds plain data, or to renew every page's encryption, compact it under the new key:
 `eggdb compact app.db --new-key-file new.key` (with `--key-file old.key` for a file already
 encrypted). The rewritten file, built beside the old one and renamed over it in one step, holds
 every page under the new key; programs reading the file keep reading the old one until they open
-it again, now with the new key (D1365).
+it again, now with the new key (D1365). `--new-key-source` takes the new key from any source above,
+and `--remove-encryption` writes the file without encryption. The old file's blocks on the disk are free,
+not erased. A program that has the database open does the same with `Database::change_key`,
+`encrypt_in_place` and `decrypt_in_place`, while it goes on serving.
 
 ## Exit codes and errors
 

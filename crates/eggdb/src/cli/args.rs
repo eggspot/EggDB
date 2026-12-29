@@ -301,7 +301,10 @@ impl CommandName {
             | OptionName::KeepDays
             | OptionName::Clone => self == Self::Backup,
             OptionName::BackupKeyFile => matches!(self, Self::Backup | Self::Restore),
-            OptionName::NewKeyFile => self == Self::Compact,
+            OptionName::NewKeyFile
+            | OptionName::NewKeySource
+            | OptionName::KeyOnly
+            | OptionName::RemoveEncryption => self == Self::Compact,
             OptionName::ArchiveChanges => matches!(
                 self,
                 Self::Serve
@@ -771,6 +774,9 @@ enum OptionName {
     KeepDays,
     BackupKeyFile,
     NewKeyFile,
+    NewKeySource,
+    KeyOnly,
+    RemoveEncryption,
     Clone,
     Table,
     Header,
@@ -819,6 +825,9 @@ impl OptionName {
             b"keep-days" => Self::KeepDays,
             b"backup-key-file" => Self::BackupKeyFile,
             b"new-key-file" => Self::NewKeyFile,
+            b"new-key-source" => Self::NewKeySource,
+            b"key-only" => Self::KeyOnly,
+            b"remove-encryption" => Self::RemoveEncryption,
             b"compress" => Self::Compress,
             b"create" => Self::Create,
             b"prefix" => Self::Prefix,
@@ -1056,6 +1065,8 @@ impl OptionName {
                 | Self::IfAbsent
                 | Self::Delete
                 | Self::Differential
+                | Self::KeyOnly
+                | Self::RemoveEncryption
                 | Self::Clone
                 | Self::PgReplication
                 | Self::ClusterSeed
@@ -1168,6 +1179,8 @@ pub(crate) struct Request {
     pub(crate) keep_days: Option<u32>,
     pub(crate) backup_key: Option<EncryptionKey>,
     pub(crate) new_key: Option<EncryptionKey>,
+    pub(crate) key_only: bool,
+    pub(crate) remove_encryption: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1714,6 +1727,8 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
         keep_days: None,
         backup_key: None,
         new_key: None,
+        key_only: false,
+        remove_encryption: false,
     };
     for option in &tokens.options {
         if !command.takes(option.name) {
@@ -1797,6 +1812,17 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                         usage(message.replace("--key-file", "--new-key-file"))
                     })?);
             }
+            OptionName::NewKeySource => {
+                let spec = value
+                    .to_str()
+                    .ok_or_else(|| usage("--new-key-source must be UTF-8 text".to_owned()))?;
+                let key = super::key_sources::read_key(spec).map_err(|message| {
+                    usage(message.replace("--key-source", "--new-key-source"))
+                })?;
+                request.new_key = Some(EncryptionKey(key));
+            }
+            OptionName::KeyOnly => request.key_only = true,
+            OptionName::RemoveEncryption => request.remove_encryption = true,
             OptionName::BackupKeyFile => {
                 request.backup_key = Some(read_key_file(value).map_err(|message| {
                     usage(message.replace("--key-file", "--backup-key-file"))
@@ -3048,6 +3074,18 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
         return Ok(request);
     }
     if command == CommandName::Compact {
+        if request.remove_encryption && (request.new_key.is_some() || request.key_only) {
+            return Err(usage(
+                "--remove-encryption writes the file without a key: leave out the new key and --key-only"
+                    .to_owned(),
+            ));
+        }
+        if request.key_only && request.new_key.is_none() {
+            return Err(usage(
+                "--key-only changes the key of an encrypted file: name the new one with --new-key-file or --new-key-source"
+                    .to_owned(),
+            ));
+        }
         return Ok(request);
     }
     if matches!(command, CommandName::Export | CommandName::Import) {

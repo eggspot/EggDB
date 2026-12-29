@@ -4,14 +4,14 @@ use crate::format::{NO_PAGE, PageSize};
 use crate::overflow::{self, OverflowReference};
 use crate::page_cache::{PageCache, PageMut, PageSource, TreePage};
 use crate::page_set::PageSet;
-use crate::tree_page::{
-    self, CellRef, LeafValue, MAX_HEIGHT, Node, Shape, StoredValue, shortest_separator,
-};
-use eggdb_platform_core::File;
-use core::ops::Bound;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use crate::tree_page::{
+    self, CellRef, LeafValue, MAX_HEIGHT, Node, Shape, StoredValue, shortest_separator,
+};
+use core::ops::Bound;
+use eggdb_platform_core::File;
 
 /// A B+tree of byte-string keys and values in the pages of a [`PageCache`] (D77, format.md
 /// "B+tree pages").
@@ -178,7 +178,7 @@ impl BTree {
         if fits_inline(page_size, key.len(), value_bytes) {
             return Ok(());
         }
-        let pages = overflow::pages_for(value_bytes as u64, page_size) + 1;
+        let pages = overflow::pages_for(value_bytes as u64, cache.content_bytes()) + 1;
         let frames = cache.frame_count();
         if pages > frames as u64 && !cache.can_spill() {
             return Err(StorageError::ValueExceedsCache {
@@ -399,7 +399,7 @@ impl BTree {
         hint: &mut AppendHint,
     ) -> Result<bool, StorageError> {
         let inline = match value {
-            EntryValue::Bytes(bytes) => fits_inline(cache.page_size(), key.len(), bytes.len()),
+            EntryValue::Bytes(bytes) => fits_inline(cache.content_bytes(), key.len(), bytes.len()),
             EntryValue::Written(_) => false,
         };
         if let Some((path, depth)) = hint.take(self.root) {
@@ -616,8 +616,8 @@ fn assembled_value(
     Ok(value)
 }
 
-fn fits_inline(page_size: PageSize, key_bytes: usize, value_bytes: usize) -> bool {
-    key_bytes + value_bytes <= BTree::max_inline_entry_bytes(page_size)
+fn fits_inline(content_bytes: usize, key_bytes: usize, value_bytes: usize) -> bool {
+    key_bytes + value_bytes <= tree_page::max_inline_entry_bytes(content_bytes)
 }
 
 struct Bounds {
@@ -647,7 +647,7 @@ fn rebalance<F: File>(
     parents: &[Step],
     changed: u64,
 ) -> Result<(), StorageError> {
-    let under_filled = cache.page_size().bytes() / UNDER_FILLED_DIVISOR;
+    let under_filled = cache.content_bytes() / UNDER_FILLED_DIVISOR;
     let mut page_id = changed;
     for &step in parents.iter().rev() {
         let mut child = step.child;
@@ -710,7 +710,7 @@ fn merge_children<F: File>(
         let right = shape.child_at(&parent, separator + 1)?;
         (shape.level - 1, key, left, right)
     };
-    let page_size = cache.page_size().bytes();
+    let page_size = cache.content_bytes();
     let fits = {
         let left = cache.read(left_id)?;
         let left_shape = shape_of_ref(&left)?;
@@ -825,7 +825,7 @@ fn store<F: File>(
     inserted: usize,
 ) -> Result<(), StorageError> {
     let page_id = page.page_id();
-    let page_size = cache.page_size().bytes();
+    let page_size = cache.content_bytes();
     if node.size() <= page_size {
         node.encode(page_id, &mut page)?;
         return Ok(());
@@ -931,7 +931,7 @@ fn insert_at<F: File>(
     let Entry { key, value } = entry;
     let suffix = shape.key_suffix(&page, key)?;
     let (inline_bytes, written) = match value {
-        EntryValue::Bytes(bytes) if fits_inline(cache.page_size(), key.len(), bytes.len()) => {
+        EntryValue::Bytes(bytes) if fits_inline(cache.content_bytes(), key.len(), bytes.len()) => {
             (bytes, None)
         }
         EntryValue::Bytes(bytes) => (&[][..], Some(overflow::write_value(cache, key, bytes)?)),

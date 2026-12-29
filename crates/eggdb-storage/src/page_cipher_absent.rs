@@ -3,6 +3,7 @@
 //! file's cipher is always absent and an encrypted file is refused when its key is given.
 
 use crate::error::StorageError;
+use crate::format::{FileId, PAGE_TAG_BYTES, PageHeader, WRAPPED_PAGE_KEY_BYTES};
 use core::convert::Infallible;
 use core::fmt;
 use eggdb_platform_core::{Error, ErrorKind};
@@ -11,6 +12,53 @@ use eggdb_platform_core::{Error, ErrorKind};
 pub const PAGE_KEY_BYTES: usize = 32;
 /// The length of the value that tells a file's key from others, kept in the superblock.
 pub const PAGE_KEY_CHECK_BYTES: usize = 16;
+
+/// The key a user opens an encrypted file with; without `std` it cannot be made.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PageKey {
+    never: Infallible,
+}
+
+impl fmt::Debug for PageKey {
+    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.never {}
+    }
+}
+
+impl PageKey {
+    /// Refuses: pages are not encrypted without `std`.
+    pub fn new(_bytes: &[u8]) -> Result<Self, StorageError> {
+        Err(StorageError::Io(Error::new(ErrorKind::Unsupported)))
+    }
+
+    /// Refuses, as [`PageKey::new`] does.
+    pub fn random() -> Result<Self, StorageError> {
+        Err(StorageError::Io(Error::new(ErrorKind::Unsupported)))
+    }
+
+    /// The cipher of pages encrypted with this key itself.
+    pub fn cipher(&self) -> Result<PageCipher, StorageError> {
+        match self.never {}
+    }
+
+    /// `page_key` encrypted with this key.
+    pub fn wrap(
+        &self,
+        _page_key: &Self,
+        _file_id: FileId,
+    ) -> Result<[u8; WRAPPED_PAGE_KEY_BYTES], StorageError> {
+        match self.never {}
+    }
+
+    /// The page key [`PageKey::wrap`] wrapped.
+    pub fn unwrap(
+        &self,
+        _wrapped: &[u8; WRAPPED_PAGE_KEY_BYTES],
+        _file_id: FileId,
+    ) -> Result<Self, StorageError> {
+        match self.never {}
+    }
+}
 
 /// Encrypts and decrypts page bodies; without `std` it cannot be made.
 #[derive(Clone)]
@@ -37,6 +85,16 @@ impl PageCipher {
 
     /// Whether this is the key whose check value is `stored`.
     pub fn matches(&self, _stored: &[u8; PAGE_KEY_CHECK_BYTES]) -> bool {
+        match self.never {}
+    }
+
+    /// The tag of an encrypted page.
+    pub fn tag(&self, _: u64, _: &PageHeader, _: &[u8]) -> [u8; PAGE_TAG_BYTES] {
+        match self.never {}
+    }
+
+    /// Whether `tag` is the page's.
+    pub fn is_authentic(&self, _: u64, _: &PageHeader, _: &[u8], _: &[u8]) -> bool {
         match self.never {}
     }
 

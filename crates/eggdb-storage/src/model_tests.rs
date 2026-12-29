@@ -150,7 +150,7 @@ impl ModelRun {
     fn transaction_until_the_cache_is_full(&mut self) {
         let context = self.context();
         let tree = self.tree;
-        let value = vec![0xC3; 3 * overflow::data_bytes_per_page(PageSize::DEFAULT)];
+        let value = vec![0xC3; 3 * overflow::data_bytes_per_page(PageSize::DEFAULT.bytes())];
         let store = self.store.take().unwrap();
         let mut write = store.begin_write().unwrap();
         let mut full = None;
@@ -305,7 +305,8 @@ impl ModelRun {
                 self.counts.refused_changes += 1;
             }
             7 if self.rng.below(8) == 0 => {
-                let bytes = (self.frames + 2) * overflow::data_bytes_per_page(PageSize::DEFAULT);
+                let bytes =
+                    (self.frames + 2) * overflow::data_bytes_per_page(PageSize::DEFAULT.bytes());
                 let refused = write.put(tree, b"too large", &vec![7; bytes]);
                 assert!(
                     matches!(refused, Err(StorageError::ValueExceedsCache { .. })),
@@ -347,7 +348,7 @@ impl ModelRun {
 
     fn value(&mut self, key: &[u8]) -> Vec<u8> {
         let inline = BTree::max_inline_entry_bytes(PageSize::DEFAULT).saturating_sub(key.len());
-        let page = overflow::data_bytes_per_page(PageSize::DEFAULT);
+        let page = overflow::data_bytes_per_page(PageSize::DEFAULT.bytes());
         let len = match self.rng.below(16) {
             0 => 0,
             1 => inline,

@@ -7,17 +7,17 @@ use crate::log::{Durability, LogStats};
 use crate::page_file::{NO_STAMP, PageFile, PageUses};
 use crate::page_set::PageSet;
 use crate::page_table::PageTable;
-use crate::spill::{Spill, SpillOpener, SpilledPage};
-use eggdb_platform_core::{ErrorKind, File};
-#[cfg(feature = "std")]
-use eggdb_platform::Memory;
-use core::cell::{Cell, Ref, RefCell};
-use alloc::collections::BTreeMap;
-use core::fmt;
-use core::ops::{Deref, DerefMut};
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use crate::spill::{Spill, SpillOpener, SpilledPage};
+use alloc::collections::BTreeMap;
+use core::cell::{Cell, Ref, RefCell};
+use core::fmt;
+use core::ops::{Deref, DerefMut};
+#[cfg(feature = "std")]
+use eggdb_platform::Memory;
+use eggdb_platform_core::{ErrorKind, File};
 
 pub(crate) const MAX_FRAMES: u32 = u32::MAX;
 
@@ -172,6 +172,7 @@ pub struct CacheStats {
 /// (D86).
 pub struct PageCache<F: File> {
     file: RefCell<PageFile<F>>,
+    content_bytes: usize,
     frames: Frames,
     table: PageTable,
     pages: Box<[Cell<u64>]>,
@@ -211,7 +212,7 @@ impl<F: File> PageCache<F> {
 
     /// Whether changed pages can move to a scratch file when the cache is full.
     pub fn can_spill(&self) -> bool {
-        self.page_cipher().is_none() && self.spill.borrow().can_spill()
+        !self.file.borrow().is_encrypted() && self.spill.borrow().can_spill()
     }
 
     /// How many changed pages of the open transaction wait in the scratch file.
@@ -279,7 +280,10 @@ impl<F: File> PageCache<F> {
     /// the fixed-frame cache of a device without an operating system allocator (D223, D1082),
     /// which never allocates frames again. A buffer too small for one page is refused with
     /// [`StorageError::InvalidCacheSize`].
-    pub fn with_frame_buffer(file: PageFile<F>, buffer: &'static mut [u8]) -> Result<Self, StorageError> {
+    pub fn with_frame_buffer(
+        file: PageFile<F>,
+        buffer: &'static mut [u8],
+    ) -> Result<Self, StorageError> {
         let page_bytes = file.page_size().bytes();
         let frames = buffer.len() / page_bytes;
         if frames == 0 || u32::try_from(frames).is_err() {
@@ -289,13 +293,18 @@ impl<F: File> PageCache<F> {
         Self::with_frames(file, frame_memory, frames)
     }
 
-    fn with_frames(file: PageFile<F>, frame_memory: Frames, frames: usize) -> Result<Self, StorageError> {
+    fn with_frames(
+        file: PageFile<F>,
+        frame_memory: Frames,
+        frames: usize,
+    ) -> Result<Self, StorageError> {
         Ok(Self {
             frames: frame_memory,
             table: PageTable::for_frames(frames)?,
             pages: cells::filled(frames, NO_PAGE)?,
             headers: cells::filled(frames, EMPTY_FRAME_HEADER)?,
             states: cells::filled(frames, 0)?,
+            content_bytes: file.content_bytes(),
             file: RefCell::new(file),
             hand: Cell::new(0),
             dirty_pages: Cell::new(0),
@@ -319,9 +328,20 @@ impl<F: File> PageCache<F> {
         self.file.borrow().page_size()
     }
 
-    /// The cipher the file's pages are encrypted with, once its key was given (D187).
-    pub fn page_cipher(&self) -> Option<crate::page_cipher::PageCipher> {
-        self.file.borrow().page_cipher().cloned()
+    /// How many bytes of a page its header and contents may take, without the tag that ends a
+    /// page of an encrypted file.
+    pub fn content_bytes(&self) -> usize {
+        self.content_bytes
+    }
+
+    /// The key the file was opened with, when its pages are encrypted (D187).
+    pub fn page_key(&self) -> Option<crate::page_cipher::PageKey> {
+        self.file.borrow().page_key().cloned()
+    }
+
+    /// Changes the key the file opens with, as [`PageFile::change_key`] does.
+    pub fn change_key(&mut self, key: crate::page_cipher::PageKey) -> Result<(), StorageError> {
+        self.file.get_mut().change_key(key)
     }
 
     /// The superblock of the last commit.
@@ -400,6 +420,7 @@ impl<F: File> PageCache<F> {
             .ok_or(StorageError::PageBorrowed { page: page_id })?;
         Ok(PageRef {
             bytes,
+            content_bytes: self.content_bytes,
             page_id,
             header: &self.headers[frame],
             state: &self.states[frame],
@@ -442,6 +463,7 @@ impl<F: File> PageCache<F> {
         self.mark_dirty(frame);
         Ok(PageMut {
             bytes,
+            content_bytes: self.content_bytes,
             page_id,
             header: &self.headers[frame],
             state: &self.states[frame],
@@ -460,6 +482,7 @@ impl<F: File> PageCache<F> {
         self.mark_dirty(frame);
         Ok(PageMut {
             bytes,
+            content_bytes: self.content_bytes,
             page_id,
             header: &self.headers[frame],
             state: &self.states[frame],
@@ -686,7 +709,11 @@ impl<F: File> PageCache<F> {
             .map_err(|_| StorageError::PageBorrowed { page: page_id })?;
         images.check_live(version)?;
         match Ref::filter_map(images, |images| images.image_for(page_id, version)) {
-            Ok(image) => Ok(SnapshotPage::Image { page_id, image }),
+            Ok(image) => Ok(SnapshotPage::Image {
+                page_id,
+                image,
+                content_bytes: self.content_bytes,
+            }),
             Err(_) => self.read(page_id).map(SnapshotPage::Current),
         }
     }
@@ -768,8 +795,9 @@ impl<F: File> PageCache<F> {
         }
         let page_bytes = self.page_size().bytes();
         let mut page = Vec::new();
-        page.try_reserve_exact(page_bytes)
-            .map_err(|_| StorageError::Io(eggdb_platform_core::Error::new(ErrorKind::OutOfMemory)))?;
+        page.try_reserve_exact(page_bytes).map_err(|_| {
+            StorageError::Io(eggdb_platform_core::Error::new(ErrorKind::OutOfMemory))
+        })?;
         page.resize(page_bytes, 0);
         let header = self.file.borrow().read_page(page_id, &mut page)?;
         images.keep_pending(page_id, header, false, &page)
@@ -807,11 +835,13 @@ impl<F: File> PageCache<F> {
         update: impl FnOnce(&mut Superblock),
     ) -> Result<(), StorageError> {
         self.check_frames_writable(order, spilled)?;
-        let prepared = self
-            .file
-            .get_mut()
-            .prepare_commit(stamp, order.len() + spilled.len(), update)?;
-        let logged = self.log_frames(order).and_then(|()| self.log_spilled(spilled));
+        let prepared =
+            self.file
+                .get_mut()
+                .prepare_commit(stamp, order.len() + spilled.len(), update)?;
+        let logged = self
+            .log_frames(order)
+            .and_then(|()| self.log_spilled(spilled));
         if let Err(error) = logged {
             self.file.get_mut().abort_commit();
             return Err(error);
@@ -819,7 +849,11 @@ impl<F: File> PageCache<F> {
         self.file.get_mut().finish_commit(prepared)
     }
 
-    fn check_frames_writable(&self, order: &[usize], spilled: &[(u64, SpilledPage)]) -> Result<(), StorageError> {
+    fn check_frames_writable(
+        &self,
+        order: &[usize],
+        spilled: &[(u64, SpilledPage)],
+    ) -> Result<(), StorageError> {
         let file = self.file.borrow();
         for &frame in order {
             let page_id = self.pages[frame].get();
@@ -840,7 +874,9 @@ impl<F: File> PageCache<F> {
         }
         let mut page = Vec::new();
         page.try_reserve_exact(self.page_size().bytes())
-            .map_err(|_| StorageError::Io(eggdb_platform_core::Error::new(ErrorKind::OutOfMemory)))?;
+            .map_err(|_| {
+                StorageError::Io(eggdb_platform_core::Error::new(ErrorKind::OutOfMemory))
+            })?;
         page.resize(self.page_size().bytes(), 0);
         let spill = self.spill.get_mut();
         let file = self.file.get_mut();
@@ -930,7 +966,8 @@ impl<F: File> PageCache<F> {
         let count = self.frames.count();
         for _ in 0..count {
             let frame = self.hand.get();
-            self.hand.set(if frame + 1 == count { 0 } else { frame + 1 });
+            self.hand
+                .set(if frame + 1 == count { 0 } else { frame + 1 });
             if !self.is_dirty(frame) || self.frames.is_latched(frame) {
                 continue;
             }
@@ -1060,6 +1097,8 @@ pub(crate) trait PageSource {
 
     fn page_size(&self) -> PageSize;
 
+    fn content_bytes(&self) -> usize;
+
     fn page_count(&self) -> u64;
 
     /// The learned models of sealed LSM runs the page cache keeps (D1336), shared by the
@@ -1083,6 +1122,10 @@ impl<F: File> PageSource for PageCache<F> {
 
     fn page_size(&self) -> PageSize {
         PageCache::page_size(self)
+    }
+
+    fn content_bytes(&self) -> usize {
+        PageCache::content_bytes(self)
     }
 
     fn page_count(&self) -> u64 {
@@ -1113,6 +1156,10 @@ impl<F: File> PageSource for Snapshot<'_, F> {
         self.cache.page_size()
     }
 
+    fn content_bytes(&self) -> usize {
+        self.cache.content_bytes()
+    }
+
     fn page_count(&self) -> u64 {
         PageSource::page_count(self.cache)
     }
@@ -1127,6 +1174,7 @@ pub(crate) enum SnapshotPage<'a> {
     Image {
         page_id: u64,
         image: Ref<'a, PageImage>,
+        content_bytes: usize,
     },
 }
 
@@ -1136,7 +1184,11 @@ impl Deref for SnapshotPage<'_> {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Current(page) => page,
-            Self::Image { image, .. } => &image.bytes[PAGE_HEADER_SIZE..],
+            Self::Image {
+                image,
+                content_bytes,
+                ..
+            } => &image.bytes[PAGE_HEADER_SIZE..*content_bytes],
         }
     }
 }
@@ -1205,6 +1257,7 @@ fn check_header(header: &PageHeader) -> Result<(), StorageError> {
 #[derive(Debug)]
 pub struct PageRef<'a> {
     bytes: FrameRef<'a>,
+    content_bytes: usize,
     page_id: u64,
     header: &'a Cell<PageHeader>,
     state: &'a Cell<u8>,
@@ -1238,7 +1291,7 @@ impl Deref for PageRef<'_> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.bytes[PAGE_HEADER_SIZE..]
+        &self.bytes[PAGE_HEADER_SIZE..self.content_bytes]
     }
 }
 
@@ -1248,6 +1301,7 @@ impl Deref for PageRef<'_> {
 #[derive(Debug)]
 pub struct PageMut<'a> {
     bytes: FrameMut<'a>,
+    content_bytes: usize,
     page_id: u64,
     header: &'a Cell<PageHeader>,
     state: &'a Cell<u8>,
@@ -1288,13 +1342,13 @@ impl Deref for PageMut<'_> {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.bytes[PAGE_HEADER_SIZE..]
+        &self.bytes[PAGE_HEADER_SIZE..self.content_bytes]
     }
 }
 
 impl DerefMut for PageMut<'_> {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes[PAGE_HEADER_SIZE..]
+        &mut self.bytes[PAGE_HEADER_SIZE..self.content_bytes]
     }
 }
 
@@ -1376,7 +1430,9 @@ mod tests {
     fn a_transaction_larger_than_the_cache_spills_and_commits() {
         let fs = SimFileSystem::new();
         let mut cache = spilling(&fs, 4);
-        let pages: Vec<u64> = (0..12).map(|fill| allocate_filled(&cache, fill as u8)).collect();
+        let pages: Vec<u64> = (0..12)
+            .map(|fill| allocate_filled(&cache, fill as u8))
+            .collect();
         assert!(cache.spilled_pages() > 0);
         for (fill, &page) in pages.iter().enumerate() {
             assert_eq!(fill_of(&cache, page), fill as u8);
@@ -1423,7 +1479,9 @@ mod tests {
     fn a_commit_larger_than_the_log_buffer_writes_ahead_and_survives_a_reopen() {
         let fs = SimFileSystem::new();
         let mut cache = spilling(&fs, 8);
-        let pages: Vec<u64> = (0..1_500).map(|index| allocate_filled(&cache, (index % 251) as u8)).collect();
+        let pages: Vec<u64> = (0..1_500)
+            .map(|index| allocate_filled(&cache, (index % 251) as u8))
+            .collect();
         cache.commit(|_| {}).unwrap();
         drop(cache);
         let cache = open(&fs, Access::ReadOnly, 8);
@@ -1451,12 +1509,18 @@ mod tests {
             pages.push(page.page_id());
         }
         cache.commit(|_| {}).unwrap();
-        assert_ne!(cache.superblock().features.incompatible & Features::COMPRESSED_PAGES, 0);
+        assert_ne!(
+            cache.superblock().features.incompatible & Features::COMPRESSED_PAGES,
+            0
+        );
         drop(cache);
         let raw = fs.open(Path::new(DB), OpenMode::Read).unwrap();
         let mut stored = vec![0; 1 << 14];
         raw.read_exact_at(&mut stored, pages[0] << 14).unwrap();
-        assert_eq!(u16::from_le_bytes([stored[6], stored[7]]) & crate::format::PAGE_COMPRESSED, crate::format::PAGE_COMPRESSED);
+        assert_eq!(
+            u16::from_le_bytes([stored[6], stored[7]]) & crate::format::PAGE_COMPRESSED,
+            crate::format::PAGE_COMPRESSED
+        );
         let file = PageFile::open(&fs, Path::new(DB), Access::ReadOnly).unwrap();
         let cache = PageCache::new(file, &SimMemory::new(), CacheSize::Pages(8)).unwrap();
         for (fill, &page_id) in pages.iter().enumerate() {
@@ -1492,7 +1556,12 @@ mod tests {
         let cache = PageCache::new(file, &SimMemory::new(), CacheSize::Pages(8)).unwrap();
         let page = cache.read(page_id).unwrap();
         assert_eq!(page[100], 42);
-        assert!(page[16..100].iter().chain(&page[101..]).all(|&byte| byte == 0));
+        assert!(
+            page[16..100]
+                .iter()
+                .chain(&page[101..])
+                .all(|&byte| byte == 0)
+        );
     }
 
     #[test]
@@ -1501,7 +1570,10 @@ mod tests {
         let cache = create(&fs, 2);
         allocate_filled(&cache, 1);
         allocate_filled(&cache, 2);
-        assert!(matches!(cache.allocate(leaf()), Err(StorageError::CacheFull { .. })));
+        assert!(matches!(
+            cache.allocate(leaf()),
+            Err(StorageError::CacheFull { .. })
+        ));
     }
 
     #[test]

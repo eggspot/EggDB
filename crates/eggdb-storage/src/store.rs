@@ -9,14 +9,14 @@ use crate::lsm::{LsmCursor, LsmReport, LsmTree};
 use crate::overflow::{ChainReader, ChainWriter};
 use crate::page_cache::{CacheSize, CacheStats, PageCache, PageSource, Snapshot, TreePage};
 use crate::page_set::PageSet;
-use crate::tree_page::StoredValue;
-use eggdb_platform_core::{Clock, File};
-use core::fmt;
-use crate::sync::{Mutex, MutexGuard};
-use alloc::sync::Arc;
 #[cfg(not(feature = "std"))]
 #[allow(unused_imports)]
 use crate::prelude::*;
+use crate::sync::{Mutex, MutexGuard};
+use crate::tree_page::StoredValue;
+use alloc::sync::Arc;
+use core::fmt;
+use eggdb_platform_core::{Clock, File};
 
 /// A database file's pages with transactions over them (D86): one write transaction at a time,
 /// any number of read transactions, each reading a snapshot of the last commit before it
@@ -109,7 +109,10 @@ impl<F: File> Store<F> {
     /// Begins a read transaction that sees exactly what the read transaction `token` came from
     /// sees, while some read transaction of that snapshot is still open; otherwise it fails
     /// with [`StorageError::SnapshotTooOld`].
-    pub fn begin_read_from(&self, token: SnapshotToken) -> Result<ReadTransaction<'_, F>, StorageError> {
+    pub fn begin_read_from(
+        &self,
+        token: SnapshotToken,
+    ) -> Result<ReadTransaction<'_, F>, StorageError> {
         let mut state = self.lock()?;
         state.cache.check_not_suspended()?;
         state.cache.join_snapshot(token.version)?;
@@ -169,6 +172,12 @@ impl<F: File> Store<F> {
     /// The size of the file's pages.
     pub fn page_size(&self) -> Result<PageSize, StorageError> {
         Ok(self.lock()?.cache.page_size())
+    }
+
+    /// Changes the key an encrypted file opens with while it is open, by writing its header
+    /// again: the pages keep the key they are encrypted with, which the file holds wrapped.
+    pub fn change_key(&self, key: crate::page_cipher::PageKey) -> Result<(), StorageError> {
+        self.lock()?.cache.change_key(key)
     }
 
     /// Sets how much memory the before-images of read transactions' snapshots may take; the
@@ -246,7 +255,10 @@ impl<F: File> Store<F> {
     /// `make` only once nothing reads or writes the present cache, and holding the store until
     /// it returns: what must happen together with the change, such as renaming a compacted file
     /// over the present one (#317), belongs in it. When it fails, the store keeps its cache.
-    pub fn replace_cache_with(&self, make: impl FnOnce() -> Result<PageCache<F>, StorageError>) -> Result<(), StorageError> {
+    pub fn replace_cache_with(
+        &self,
+        make: impl FnOnce() -> Result<PageCache<F>, StorageError>,
+    ) -> Result<(), StorageError> {
         let mut state = self.lock()?;
         if state.writer_active {
             return Err(StorageError::WriterActive);
@@ -317,7 +329,8 @@ fn check_committed<F: File>(
             let report = catalog.check_marking(&snapshot, &mut reachable)?;
             if let Some((start, end)) = roots_between {
                 for lsm_root in lsm_roots(&snapshot, &catalog, start, end)? {
-                    LsmTree::open_in(&snapshot, lsm_root)?.check_marking(&snapshot, &mut reachable)?;
+                    LsmTree::open_in(&snapshot, lsm_root)?
+                        .check_marking(&snapshot, &mut reachable)?;
                 }
             }
             Some(report)
@@ -348,11 +361,11 @@ fn lsm_roots(
     );
     let mut roots = Vec::new();
     while let Some((_, value)) = cursor.next_in(snapshot)? {
-        let bytes: [u8; 8] = value
-            .try_into()
-            .map_err(|_| StorageError::from(crate::error::FormatError::CorruptLsm {
+        let bytes: [u8; 8] = value.try_into().map_err(|_| {
+            StorageError::from(crate::error::FormatError::CorruptLsm {
                 problem: "an LSM table's root is not 8 bytes",
-            }))?;
+            })
+        })?;
         roots.push(u64::from_be_bytes(bytes));
     }
     Ok(roots)
@@ -426,10 +439,10 @@ impl<'s, F: File> ReadTransaction<'s, F> {
         self.page_size
     }
 
-    /// The cipher the file's pages are encrypted with, which a copy of an encrypted file
-    /// keeps (D187).
-    pub fn page_cipher(&self) -> Result<Option<crate::page_cipher::PageCipher>, StorageError> {
-        Ok(self.store.lock()?.cache.page_cipher())
+    /// The key the file was opened with, which a copy of an encrypted file opens with too
+    /// (D187).
+    pub fn page_key(&self) -> Result<Option<crate::page_cipher::PageKey>, StorageError> {
+        Ok(self.store.lock()?.cache.page_key())
     }
 
     /// What page `page` holds as of the snapshot, or `None` when the file has no such data
@@ -771,13 +784,14 @@ impl<'s, F: File> WriteTransaction<'s, F> {
         source: &mut dyn std::io::Read,
     ) -> Result<(), StorageError> {
         self.check_open()?;
-        let page_size = {
+        let content_bytes = {
             let state = self.store.lock()?;
             let length = usize::try_from(value_bytes).unwrap_or(usize::MAX);
             BTree::check_fits_len(&state.cache, key, length)?;
-            state.cache.page_size()
+            state.cache.content_bytes()
         };
-        if value_bytes as usize + key.len() <= BTree::max_inline_entry_bytes(page_size) {
+        let inline = crate::tree_page::max_inline_entry_bytes(content_bytes);
+        if value_bytes as usize + key.len() <= inline {
             let mut value = vec![0; value_bytes as usize];
             let read = read_exactly(source, &mut value).and_then(|()| source_ended(source));
             if let Err(error) = read {
@@ -786,7 +800,7 @@ impl<'s, F: File> WriteTransaction<'s, F> {
             return self.put(tree, key, &value);
         }
         let mut writer = self.change(|cache| ChainWriter::start(cache, key, value_bytes))?;
-        let mut buffer = vec![0; crate::overflow::data_bytes_per_page(page_size)];
+        let mut buffer = vec![0; crate::overflow::data_bytes_per_page(content_bytes)];
         while writer.written() < value_bytes {
             let wanted = (value_bytes - writer.written()).min(buffer.len() as u64) as usize;
             if let Err(error) = read_exactly(source, &mut buffer[..wanted]) {

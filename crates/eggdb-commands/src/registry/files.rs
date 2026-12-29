@@ -24,6 +24,7 @@ const COMPACT_FIELDS: &[FieldDefinition] = &[
     field("file_bytes_before", FieldType::Integer),
     field("pages_after", FieldType::Integer),
     field("file_bytes_after", FieldType::Integer),
+    field("key_changed", FieldType::Boolean),
     field("free_pages_before", FieldType::Integer),
     field("leaked_pages_before", FieldType::Integer),
     field("pages_reclaimed", FieldType::Integer),
@@ -160,7 +161,7 @@ pub(super) const COMPACT: CommandDefinition = CommandDefinition {
     synopsis: "<file>",
     summary: "rewrite the file without free or leaked pages, in place",
     description: "Rewrites the file without its free and leaked pages and renames the result over it in one step, so a crash leaves either the old file or the new one. The data stays the same.",
-    usage: "eggdb compact <file> [--new-key-file <file>]",
+    usage: "eggdb compact <file> [--new-key-file <file> | --new-key-source <source>] [--key-only]\n       eggdb compact <file> --remove-encryption",
     help: "\
 Rewrites the file without its free and leaked pages and swaps the result in. The new file is
 built entry by entry as <file>.compacting, synced, its entries counted again, and then renamed
@@ -174,17 +175,34 @@ pipe the report is one JSON line.
       --new-key-file <file>   write the new file encrypted under this key (64 hexadecimal digits):
                               encrypts a file that was not, or rotates the key of one that was,
                               opened with --key-file; open it with the new key afterwards
+      --new-key-source <source>   read the new key from <source>, in the forms --key-source takes
+      --key-only              only change the key an encrypted file opens with: its header is written
+                              again and its pages stay as they are, so it takes no time
+      --remove-encryption     write the new file without encryption
 
 Examples:
   eggdb compact app.db
   eggdb check app.db && eggdb compact app.db --format json
   eggdb compact app.db --key-file old.key --new-key-file new.key
+  eggdb compact app.db --key-file old.key --new-key-file new.key --key-only
 ",
-    options: &[valued(
-        "new-key-file",
-        "file",
-        "write the new file encrypted under this key: encrypts a plain file or rotates its key",
-    )],
+    options: &[
+        valued(
+            "new-key-file",
+            "file",
+            "write the new file encrypted under this key: encrypts a plain file or rotates its key",
+        ),
+        valued(
+            "new-key-source",
+            "source",
+            "read the new key from this source, in the forms --key-source takes",
+        ),
+        flag(
+            "key-only",
+            "only change the key an encrypted file opens with, without writing its pages again",
+        ),
+        flag("remove-encryption", "write the new file without encryption"),
+    ],
     operands: &[FILE],
     outputs: &object_outputs(COMPACT_FIELDS),
     max_effect: Effect::Change,

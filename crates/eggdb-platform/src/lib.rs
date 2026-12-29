@@ -131,6 +131,7 @@ mod os_terminal_windows;
     )
 ))]
 mod os_wait_status;
+pub mod pkcs11;
 mod power;
 pub mod process;
 pub mod range_lock;

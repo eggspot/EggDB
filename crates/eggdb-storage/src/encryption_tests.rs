@@ -1,7 +1,11 @@
 use crate::btree::BTree;
 use crate::error::StorageError;
-use crate::format::{Access, Features, FileId, NO_PAGE, PageSize};
+use crate::format::{
+    Access, Features, FileId, HEADER_SLOT_SIZE, NO_PAGE, PAGE_ENCRYPTED, PageChecksum, PageHeader,
+    PageSize, PageType,
+};
 use crate::page_cache::{CacheSize, PageCache};
+use crate::page_cipher::PageKey;
 use crate::page_file::{CreateOptions, PageFile};
 use crate::snapshot_copy::{CopyDestination, CopyKey};
 use crate::store::Store;
@@ -142,7 +146,7 @@ fn a_copy_of_an_encrypted_file_stays_encrypted_with_the_same_key() {
             path: Path::new("copy"),
             staging: Path::new("copy.backing-up"),
             replaces: false,
-        lsm_roots: None,
+            lsm_roots: None,
             key: CopyKey::Same,
         },
     )
@@ -160,7 +164,13 @@ fn a_copy_of_an_encrypted_file_stays_encrypted_with_the_same_key() {
 
 const NEW_KEY: [u8; 32] = [0xa5; 32];
 
-fn copied_under(store: &Store<SimFile>, fs: &SimFileSystem, path: &'static str, staging: &'static str, key: CopyKey) {
+fn copied_under(
+    store: &Store<SimFile>,
+    fs: &SimFileSystem,
+    path: &'static str,
+    staging: &'static str,
+    key: CopyKey,
+) {
     let read = store.begin_read().unwrap();
     read.copy_to(
         fs,
@@ -182,13 +192,22 @@ fn a_copy_under_a_new_key_rotates_the_key_and_encrypts_a_plain_file() {
     let fs = SimFileSystem::new();
     encrypted_database(&fs);
     let store = reopened(&fs, "db", Some(&KEY)).unwrap();
-    copied_under(&store, &fs, "rotated", "rotated.compacting", CopyKey::Use(NEW_KEY));
+    copied_under(
+        &store,
+        &fs,
+        "rotated",
+        "rotated.compacting",
+        CopyKey::Use(NEW_KEY),
+    );
     drop(store);
     assert!(!holds(&raw_contents(&fs, "rotated"), SECRET));
     let rotated = reopened(&fs, "rotated", Some(&NEW_KEY)).unwrap();
     assert!(read_secret(&rotated).unwrap().starts_with(SECRET));
     drop(rotated);
-    assert!(matches!(reopened(&fs, "rotated", Some(&KEY)), Err(StorageError::WrongKey)));
+    assert!(matches!(
+        reopened(&fs, "rotated", Some(&KEY)),
+        Err(StorageError::WrongKey)
+    ));
 
     let options = CreateOptions {
         page_size: PageSize::DEFAULT,
@@ -202,9 +221,146 @@ fn a_copy_under_a_new_key_rotates_the_key_and_encrypts_a_plain_file() {
     write.commit().unwrap();
     plain.sync().unwrap();
     assert!(holds(&raw_contents(&fs, "plain"), SECRET));
-    copied_under(&plain, &fs, "sealed", "sealed.compacting", CopyKey::Use(KEY));
+    copied_under(
+        &plain,
+        &fs,
+        "sealed",
+        "sealed.compacting",
+        CopyKey::Use(KEY),
+    );
     drop(plain);
     assert!(!holds(&raw_contents(&fs, "sealed"), SECRET));
     let sealed = reopened(&fs, "sealed", Some(&KEY)).unwrap();
     assert!(read_secret(&sealed).unwrap().starts_with(SECRET));
+}
+
+fn file_checksums() -> PageChecksum {
+    PageChecksum::new(FileId(*b"encrypted-file!!"), PageSize::DEFAULT)
+}
+
+fn encrypted_pages(bytes: &[u8]) -> Vec<usize> {
+    let checksums = file_checksums();
+    bytes
+        .chunks_exact(PageSize::DEFAULT.bytes())
+        .enumerate()
+        .filter(|(page, image)| {
+            checksums
+                .verify(image, *page as u64)
+                .is_ok_and(|header| header.flags & PAGE_ENCRYPTED != 0)
+        })
+        .map(|(page, _)| page)
+        .collect()
+}
+
+fn forged(fs: &SimFileSystem, page: usize, mut image: Vec<u8>) {
+    let header = PageHeader {
+        page_type: PageType::from_byte(image[4]).unwrap(),
+        layout: image[5],
+        flags: u16::from_le_bytes([image[6], image[7]]),
+        lsn: u64::from_le_bytes(image[8..16].try_into().unwrap()),
+    };
+    file_checksums()
+        .write(&mut image, page as u64, &header)
+        .unwrap();
+    let file = fs.open(Path::new("db"), OpenMode::ReadWrite).unwrap();
+    file.write_all_at(&image, (page * image.len()) as u64)
+        .unwrap();
+    file.sync_all().unwrap();
+}
+
+fn everything_read(fs: &SimFileSystem) -> Result<(), StorageError> {
+    let store = reopened(fs, "db", Some(&KEY))?;
+    let read = store.begin_read()?;
+    let tree = read.open_tree(read.catalog_root())?;
+    for index in 0..200u32 {
+        read.get(&tree, &index.to_be_bytes())?;
+    }
+    read.get(&tree, b"large").map(|_| ())
+}
+
+#[test]
+fn a_changed_moved_or_unsealed_page_is_refused_even_with_a_right_checksum() {
+    let page_bytes = PageSize::DEFAULT.bytes();
+    let whole = SimFileSystem::new();
+    encrypted_database(&whole);
+    assert!(everything_read(&whole).is_ok());
+    let bytes = raw_contents(&whole, "db");
+    let sealed = encrypted_pages(&bytes);
+    assert!(
+        sealed.len() > 4,
+        "only {} pages are encrypted",
+        sealed.len()
+    );
+    let image = |page: usize| bytes[page * page_bytes..][..page_bytes].to_vec();
+    let mut refused = [0usize; 3];
+    for (index, &page) in sealed.iter().enumerate() {
+        let mut changed = image(page);
+        changed[page_bytes / 2] ^= 1;
+        let moved = image(sealed[(index + 1) % sealed.len()]);
+        let mut unsealed = image(page);
+        unsealed[6..8].fill(0);
+        for (count, wrong) in refused.iter_mut().zip([changed, moved, unsealed]) {
+            let fs = SimFileSystem::new();
+            encrypted_database_from(&fs, &bytes);
+            forged(&fs, page, wrong);
+            match everything_read(&fs) {
+                Err(StorageError::PageNotAuthentic { page: found }) => {
+                    assert_eq!(found, page as u64);
+                    *count += 1;
+                }
+                Ok(()) => {}
+                Err(error) => panic!("page {page}: {error}"),
+            }
+        }
+    }
+    assert!(refused.iter().all(|count| *count > 2), "{refused:?}");
+}
+
+fn encrypted_database_from(fs: &SimFileSystem, bytes: &[u8]) {
+    let file = fs.open(Path::new("db"), OpenMode::CreateNew).unwrap();
+    file.set_size(bytes.len() as u64).unwrap();
+    file.write_all_at(bytes, 0).unwrap();
+    file.sync_all().unwrap();
+}
+
+#[test]
+fn a_new_key_opens_the_file_and_no_page_is_written_again() {
+    let fs = SimFileSystem::new();
+    encrypted_database(&fs);
+    let store = reopened(&fs, "db", Some(&KEY)).unwrap();
+    let before = raw_contents(&fs, "db");
+    store.change_key(PageKey::new(&NEW_KEY).unwrap()).unwrap();
+    let after = raw_contents(&fs, "db");
+    let headers = 2 * HEADER_SLOT_SIZE;
+    assert_ne!(before[..headers], after[..headers]);
+    assert_eq!(before[headers..], after[headers..]);
+    assert!(read_secret(&store).unwrap().starts_with(SECRET));
+    drop(store);
+    assert!(matches!(
+        reopened(&fs, "db", Some(&KEY)),
+        Err(StorageError::WrongKey)
+    ));
+    let store = reopened(&fs, "db", Some(&NEW_KEY)).unwrap();
+    assert!(read_secret(&store).unwrap().starts_with(SECRET));
+}
+
+#[test]
+fn a_copy_can_leave_the_encryption_behind_and_copies_draw_their_own_page_keys() {
+    let fs = SimFileSystem::new();
+    encrypted_database(&fs);
+    let store = reopened(&fs, "db", Some(&KEY)).unwrap();
+    copied_under(&store, &fs, "first", "first.compacting", CopyKey::Same);
+    copied_under(&store, &fs, "second", "second.compacting", CopyKey::Same);
+    copied_under(&store, &fs, "clear", "clear.compacting", CopyKey::None);
+    drop(store);
+    let wrapped = |path: &str| {
+        let file = PageFile::open(&fs, Path::new(path), Access::ReadOnly).unwrap();
+        (file.is_encrypted(), file.superblock().page_key_check)
+    };
+    assert!(wrapped("first").0 && wrapped("second").0);
+    assert_ne!(wrapped("first").1, wrapped("second").1);
+    assert_eq!(wrapped("clear"), (false, [0; 16]));
+    assert!(holds(&raw_contents(&fs, "clear"), SECRET));
+    let clear = reopened(&fs, "clear", None).unwrap();
+    assert!(read_secret(&clear).unwrap().starts_with(SECRET));
 }

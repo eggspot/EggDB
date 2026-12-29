@@ -38,6 +38,13 @@ pub const PAGE_ENCRYPTED: u16 = 1;
 pub const PAGE_COMPRESSED: u16 = 2;
 const KNOWN_PAGE_FLAGS: u16 = PAGE_ENCRYPTED | PAGE_COMPRESSED;
 const PAGE_KEY_CHECK_AT: usize = 232;
+const WRAPPED_PAGE_KEY_AT: usize = 248;
+/// The length of the wrapped page key a superblock holds: a 12-byte nonce, the encrypted 32-byte
+/// key, its 16-byte tag and 4 zero bytes.
+pub const WRAPPED_PAGE_KEY_BYTES: usize = 64;
+/// The length of the tag at the end of every page of a file with [`Features::SEALED_PAGES`].
+pub const PAGE_TAG_BYTES: usize = 16;
+const PAGE_RESERVED_TAIL_AT: usize = 15;
 
 /// The longest a log segment may be, in bytes: 64 MiB.
 pub const MAX_LOG_SEGMENT_BYTES: u64 = 64 << 20;
@@ -210,14 +217,19 @@ impl Features {
     /// The incompatible bit of a file that may hold pages stored compressed (D1334): a
     /// release that does not know it would refuse their flag.
     pub const COMPRESSED_PAGES: u64 = 1 << 4;
+    /// The incompatible bit of an encrypted file whose pages end with an authentication tag and
+    /// whose page key is its own, wrapped with the user's: a release that does not know it would
+    /// read the tags as page contents.
+    pub const SEALED_PAGES: u64 = 1 << 5;
     /// The incompatible features this release knows: [`Features::COMPRESSED_VALUES`],
-    /// [`Features::ENCRYPTED_PAGES`], [`Features::ZSTD_VALUES`], [`Features::LSM_TABLES`] and
-    /// [`Features::COMPRESSED_PAGES`].
+    /// [`Features::ENCRYPTED_PAGES`], [`Features::ZSTD_VALUES`], [`Features::LSM_TABLES`],
+    /// [`Features::COMPRESSED_PAGES`] and [`Features::SEALED_PAGES`].
     pub const KNOWN_INCOMPATIBLE: u64 = Self::COMPRESSED_VALUES
         | Self::ENCRYPTED_PAGES
         | Self::ZSTD_VALUES
         | Self::LSM_TABLES
-        | Self::COMPRESSED_PAGES;
+        | Self::COMPRESSED_PAGES
+        | Self::SEALED_PAGES;
 
     /// The incompatible features release `major.minor` knows (D1121): what a copy made for
     /// that release may carry. Releases before 0.2 knew none; 0.2 to 0.5 knew
@@ -332,12 +344,24 @@ pub struct Superblock {
     pub log_sequence_reserved: u64,
     /// The check value of the key an encrypted file's pages are encrypted with, zero otherwise.
     pub page_key_check: [u8; 16],
+    /// The key the pages of a file with [`Features::SEALED_PAGES`] are encrypted with, itself
+    /// encrypted with the user's key; zero otherwise.
+    pub wrapped_page_key: [u8; WRAPPED_PAGE_KEY_BYTES],
 }
 
 impl Superblock {
     /// The slot, 0 or 1, this superblock is written to.
     pub fn slot(&self) -> usize {
         (self.generation & 1) as usize
+    }
+
+    /// The bytes at the end of every page that its contents leave free: those of the tag in a
+    /// file with [`Features::SEALED_PAGES`], and none otherwise.
+    pub fn page_reserved_tail(&self) -> usize {
+        match self.features.incompatible & Features::SEALED_PAGES != 0 {
+            true => PAGE_TAG_BYTES,
+            false => 0,
+        }
     }
 
     /// Whether `other_slot` already holds this superblock, as written to the other slot.
@@ -363,6 +387,7 @@ impl Superblock {
         slot[..8].copy_from_slice(&MAGIC);
         write_u16(&mut slot, 12, FORMAT_VERSION);
         slot[14] = self.page_size.log2();
+        slot[PAGE_RESERVED_TAIL_AT] = self.page_reserved_tail() as u8;
         write_u64(&mut slot, 16, self.generation);
         write_u64(&mut slot, 24, self.features.compatible);
         write_u64(&mut slot, 32, self.features.read_only_compatible);
@@ -386,6 +411,8 @@ impl Superblock {
             self.log_sequence_reserved,
         );
         slot[PAGE_KEY_CHECK_AT..PAGE_KEY_CHECK_AT + 16].copy_from_slice(&self.page_key_check);
+        slot[WRAPPED_PAGE_KEY_AT..WRAPPED_PAGE_KEY_AT + WRAPPED_PAGE_KEY_BYTES]
+            .copy_from_slice(&self.wrapped_page_key);
         let checksum = superblock_checksum(&slot);
         write_u32(&mut slot, SUPERBLOCK_CHECKSUM_AT, checksum);
         slot
@@ -401,11 +428,6 @@ impl Superblock {
             return Err(FormatError::UnsupportedVersion { major });
         }
         let page_size = PageSize::from_log2(slot[14])?;
-        if slot[15] != 0 {
-            return Err(FormatError::InvalidField {
-                field: "page_reserved_tail",
-            });
-        }
         let mut recycled_segments = [NO_PAGE; RECYCLED_SEGMENTS];
         for (index, page) in recycled_segments.iter_mut().enumerate() {
             *page = read_u64(slot, 136 + 8 * index);
@@ -433,7 +455,16 @@ impl Superblock {
             page_key_check: slot[PAGE_KEY_CHECK_AT..PAGE_KEY_CHECK_AT + 16]
                 .try_into()
                 .unwrap_or_default(),
+            wrapped_page_key: slot
+                [WRAPPED_PAGE_KEY_AT..WRAPPED_PAGE_KEY_AT + WRAPPED_PAGE_KEY_BYTES]
+                .try_into()
+                .unwrap_or([0; WRAPPED_PAGE_KEY_BYTES]),
         };
+        if usize::from(slot[PAGE_RESERVED_TAIL_AT]) != superblock.page_reserved_tail() {
+            return Err(FormatError::InvalidField {
+                field: "page_reserved_tail",
+            });
+        }
         if superblock.slot() != slot_index {
             return Err(FormatError::InvalidField {
                 field: "generation",
@@ -747,6 +778,7 @@ mod tests {
             recycled_segments: [40, NO_PAGE, NO_PAGE, NO_PAGE, NO_PAGE, NO_PAGE, NO_PAGE],
             log_sequence_reserved: generation + 9,
             page_key_check: [0; 16],
+            wrapped_page_key: [0; super::WRAPPED_PAGE_KEY_BYTES],
         }
     }
 
