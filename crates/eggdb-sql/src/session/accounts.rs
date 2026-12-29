@@ -185,6 +185,36 @@ mod tests {
     }
 
     #[test]
+    fn mysql_s_password_variables_rule_every_account() {
+        let store = MemoryStore::default();
+        let mut admin = Session::with_dialect(&store, Dialect::MySql);
+        run(
+            &mut admin,
+            "INSTALL COMPONENT 'file://component_validate_password'",
+        );
+        run(&mut admin, "SET GLOBAL validate_password.length = 10");
+        for weak in ["short&A1", "nodigits&Here", "app"] {
+            let refused = try_run(
+                &mut admin,
+                &format!("CREATE USER app IDENTIFIED BY '{weak}'"),
+            )
+            .unwrap_err();
+            assert_eq!(refused.vendor_code(), Some(1819), "{weak}");
+        }
+        run(&mut admin, "CREATE USER app IDENTIFIED BY 'Long&Enough1'");
+        assert_eq!(
+            run(&mut admin, "SHOW VARIABLES LIKE 'validate_password.length'"),
+            "Variable_name|Value\nvalidate_password.length|10\nSELECT 1"
+        );
+        assert!(try_run(&mut admin, "SET GLOBAL validate_password.policy = 'fierce'").is_err());
+        run(
+            &mut admin,
+            "UNINSTALL COMPONENT 'file://component_validate_password'",
+        );
+        run(&mut admin, "CREATE USER other IDENTIFIED BY 'weak'");
+    }
+
+    #[test]
     fn a_profile_rules_the_accounts_that_follow_it() {
         let store = MemoryStore::default();
         let mut admin = Session::with_dialect(&store, Dialect::Oracle);

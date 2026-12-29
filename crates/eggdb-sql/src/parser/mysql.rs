@@ -183,6 +183,9 @@ impl<'t> Parser<'t> {
             "create" if self.creates_mysql_event() => self.mysql_create_event()?,
             "alter" if self.alters_mysql_event() => self.mysql_alter_event()?,
             "drop" if self.is_word_at(1, "event") => self.mysql_drop_event()?,
+            "install" | "uninstall" if self.is_word_at(1, "component") => {
+                self.password_component()?
+            }
             "create" if self.creates_mysql_routine() => self.mysql_create_routine()?,
             "drop" if self.is_word_at(1, "procedure") || self.is_word_at(1, "function") => {
                 self.mysql_drop_routine()?
@@ -514,6 +517,26 @@ impl<'t> Parser<'t> {
                     VariableTarget::System(name)
                 }
             };
+            if let VariableTarget::System(name) = &target {
+                let mut name = name.to_ascii_lowercase();
+                if name == "validate_password" && self.take(&TokenKind::Dot) {
+                    name = format!(
+                        "{name}.{}",
+                        self.word_text().ok_or_else(|| self.unexpected())?
+                    );
+                    self.at += 1;
+                }
+                if crate::roles::accounts::is_password_variable(&name) {
+                    if !global {
+                        return Err(SqlError::new(
+                            SqlState::MYSQL_GENERAL,
+                            format!("Variable '{name}' is a GLOBAL variable and should be set with SET GLOBAL"),
+                        )
+                        .with_vendor_code(1229));
+                    }
+                    return self.password_variable(&name);
+                }
+            }
             if global {
                 return Err(self.not_supported("SET GLOBAL"));
             }
@@ -527,6 +550,63 @@ impl<'t> Parser<'t> {
             }
         }
         Ok(Statement::MySql(MySqlStatement::Set(assignments)))
+    }
+
+    fn password_rules(policy: crate::roles::accounts::PasswordPolicy) -> Statement {
+        Statement::Role(crate::roles::RoleStatement::ChangeProfile {
+            name: crate::roles::accounts::DEFAULT_PROFILE.to_owned(),
+            creating: false,
+            policy,
+        })
+    }
+
+    /// `= value` of `SET GLOBAL` with one of the variables that rule passwords.
+    fn password_variable(&mut self, name: &str) -> SqlResult<Statement> {
+        if !self.take_operator("=") && !self.take_operator(":=") {
+            return Err(self.unexpected());
+        }
+        let value = match self.peek_kind() {
+            TokenKind::Integer(number) => (*number).to_owned(),
+            TokenKind::String(text) | TokenKind::Word(text) => text.to_string(),
+            _ => return Err(self.unexpected()),
+        };
+        let position = self.position();
+        self.at += 1;
+        crate::roles::accounts::rules_of_variable(name, &value)
+            .map(Self::password_rules)
+            .ok_or_else(|| {
+                SqlError::new(
+                    SqlState::MYSQL_SYNTAX_OR_ACCESS,
+                    format!("Variable '{name}' can't be set to the value of '{value}'"),
+                )
+                .with_vendor_code(1231)
+                .at(position)
+            })
+    }
+
+    /// `INSTALL COMPONENT 'file://component_validate_password'`, which starts to check passwords,
+    /// and `UNINSTALL COMPONENT`, which ends it.
+    fn password_component(&mut self) -> SqlResult<Statement> {
+        let installs = self.is_word("install");
+        self.at += 2;
+        let position = self.position();
+        let name = self.take_text().ok_or_else(|| self.unexpected())?;
+        if name != "file://component_validate_password" {
+            return Err(SqlError::not_supported(format!("the component '{name}'")).at(position));
+        }
+        let mut policy = crate::roles::accounts::VALIDATED_PASSWORDS;
+        if !installs {
+            for rule in [
+                &mut policy.least_length,
+                &mut policy.least_mixed_case,
+                &mut policy.least_digits,
+                &mut policy.least_special,
+                &mut policy.differs_from_name,
+            ] {
+                *rule = Some(0);
+            }
+        }
+        Ok(Self::password_rules(policy))
     }
 
     fn assigned_value(&mut self, target: &VariableTarget) -> SqlResult<AssignedValue> {

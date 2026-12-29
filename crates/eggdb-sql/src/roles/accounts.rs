@@ -515,6 +515,124 @@ pub(crate) fn policy_of(
     Ok(account.policy.or(&own).or(&fallback))
 }
 
+/// MySQL's server variables for passwords, each a rule of the profile `default`.
+const PASSWORD_VARIABLES: [&str; 9] = [
+    "validate_password.length",
+    "validate_password.mixed_case_count",
+    "validate_password.number_count",
+    "validate_password.special_char_count",
+    "validate_password.check_user_name",
+    "validate_password.policy",
+    "password_history",
+    "password_reuse_interval",
+    "default_password_lifetime",
+];
+
+pub(crate) fn is_password_variable(name: &str) -> bool {
+    PASSWORD_VARIABLES.contains(&name)
+}
+
+/// What the component `validate_password` asks for as it is installed: its `MEDIUM` policy.
+pub(crate) const VALIDATED_PASSWORDS: PasswordPolicy = PasswordPolicy {
+    least_length: Some(8),
+    least_mixed_case: Some(1),
+    least_digits: Some(1),
+    least_special: Some(1),
+    differs_from_name: Some(1),
+    windows_rules: None,
+    lifetime_days: None,
+    grace_days: None,
+    reuse_times: None,
+    reuse_days: None,
+    failed_attempts: None,
+    lock_seconds: None,
+};
+
+/// The rules that `SET GLOBAL name = value` changes; `None` for a value the variable does not take.
+pub(crate) fn rules_of_variable(name: &str, value: &str) -> Option<PasswordPolicy> {
+    let mut rules = PasswordPolicy::default();
+    let number = || {
+        value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|number| *number != u32::MAX)
+    };
+    match name {
+        "validate_password.length" => rules.least_length = Some(number()?),
+        "validate_password.mixed_case_count" => rules.least_mixed_case = Some(number()?),
+        "validate_password.number_count" => rules.least_digits = Some(number()?),
+        "validate_password.special_char_count" => rules.least_special = Some(number()?),
+        "password_history" => rules.reuse_times = Some(number()?),
+        "password_reuse_interval" => rules.reuse_days = Some(number()?),
+        "default_password_lifetime" => rules.lifetime_days = Some(number()?),
+        "validate_password.check_user_name" => {
+            rules.differs_from_name = Some(match value.trim().to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" => 1,
+                "off" | "0" | "false" => 0,
+                _ => return None,
+            });
+        }
+        _ => {
+            let characters = match value.trim().to_ascii_lowercase().as_str() {
+                "low" | "0" => 0,
+                "medium" | "1" | "strong" | "2" => 1,
+                _ => return None,
+            };
+            rules.least_mixed_case = Some(characters);
+            rules.least_digits = Some(characters);
+            rules.least_special = Some(characters);
+        }
+    }
+    Some(rules)
+}
+
+/// The password variables and their values, for `SHOW VARIABLES`.
+pub(crate) fn variables(reader: &dyn KeyValueRead) -> SqlResult<Vec<(&'static str, String)>> {
+    let rules = profile(reader, DEFAULT_PROFILE)?.unwrap_or_default();
+    let number = |rule: Option<u32>| rule.unwrap_or(0).to_string();
+    let mut found = vec![
+        ("default_password_lifetime", number(rules.lifetime_days)),
+        ("password_history", number(rules.reuse_times)),
+        ("password_reuse_interval", number(rules.reuse_days)),
+    ];
+    if rules.least_length.is_some() {
+        let is_low = [
+            rules.least_mixed_case,
+            rules.least_digits,
+            rules.least_special,
+        ]
+        .iter()
+        .all(|rule| rule.unwrap_or(0) == 0);
+        found.extend([
+            (
+                "validate_password.check_user_name",
+                if rules.differs_from_name.unwrap_or(0) > 0 {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .to_owned(),
+            ),
+            ("validate_password.length", number(rules.least_length)),
+            (
+                "validate_password.mixed_case_count",
+                number(rules.least_mixed_case),
+            ),
+            ("validate_password.number_count", number(rules.least_digits)),
+            (
+                "validate_password.policy",
+                if is_low { "LOW" } else { "MEDIUM" }.to_owned(),
+            ),
+            (
+                "validate_password.special_char_count",
+                number(rules.least_special),
+            ),
+        ]);
+    }
+    Ok(found)
+}
+
 fn weak(message: impl Into<String>) -> SqlError {
     SqlError::new(SqlState::INVALID_PASSWORD, message)
 }

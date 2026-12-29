@@ -2965,12 +2965,13 @@ underneath, checked at every sign-in over every protocol:
 | No old password again | | `PASSWORD HISTORY n`, `PASSWORD REUSE INTERVAL n DAY` | `PASSWORD_REUSE_MAX`, `PASSWORD_REUSE_TIME` | |
 | Lock after failures | | `FAILED_LOGIN_ATTEMPTS n PASSWORD_LOCK_TIME {n \| UNBOUNDED}` | `FAILED_LOGIN_ATTEMPTS`, `PASSWORD_LOCK_TIME` | |
 | Lock and unlock | | `ACCOUNT LOCK`, `ACCOUNT UNLOCK` | the same | `DISABLE`, `ENABLE`, `UNLOCK` |
-| Length and characters | the `passwordcheck` library | | `PASSWORD_VERIFY_FUNCTION ORA12C_VERIFY_FUNCTION` or `ORA12C_STRONG_VERIFY_FUNCTION` | `CHECK_POLICY = ON` |
+| Length and characters | the `passwordcheck` library | `INSTALL COMPONENT 'file://component_validate_password'`, `SET GLOBAL validate_password.length = n` and its other variables | `PASSWORD_VERIFY_FUNCTION ORA12C_VERIFY_FUNCTION` or `ORA12C_STRONG_VERIFY_FUNCTION` | `CHECK_POLICY = ON` |
 | Two passwords at once | | `IDENTIFIED BY 'new' RETAIN CURRENT PASSWORD`, `DISCARD OLD PASSWORD` | | |
 
 - **Profiles** are Oracle's: `CREATE PROFILE p LIMIT ...`, `ALTER PROFILE`, `DROP PROFILE [CASCADE]`, listed in `DBA_PROFILES`.
   An account without a rule of its own follows its profile, then the profile `DEFAULT`, whose limits
-  `ALTER PROFILE DEFAULT LIMIT ...` sets for every account in every dialect. Limits on resources are not there.
+  `ALTER PROFILE DEFAULT LIMIT ...` sets for every account in every dialect, and so do MySQL's `SET GLOBAL` of
+  `validate_password.*`, `password_history`, `password_reuse_interval` and `default_password_lifetime`. Limits on resources are not there.
 - **An expired password** still signs in, but every statement is refused until the password is changed.
 - **A locked, expired or ended account** is refused as a wrong password is, so nobody learns which it was.
 - Anyone may change their own password. A role with `CREATEROLE` makes, changes and drops roles that are no superusers,

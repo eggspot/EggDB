@@ -118,7 +118,11 @@ fn constraint_lines(table: &TableDefinition) -> Vec<String> {
             "  CONSTRAINT {} CHECK ({}){}",
             backticked(&check.name),
             check.expression,
-            if table.is_enforced(&check.name) { "" } else { " /*!80016 NOT ENFORCED */" }
+            if table.is_enforced(&check.name) {
+                ""
+            } else {
+                " /*!80016 NOT ENFORCED */"
+            }
         ));
     }
     lines
@@ -160,7 +164,11 @@ fn create_statement(table: &TableSchema, constraints: &[String]) -> String {
             .collect();
         lines.push(format!(
             "  {}KEY {} ({})",
-            if index.unique && index.predicate.is_none() { "UNIQUE " } else { "" },
+            if index.unique && index.predicate.is_none() {
+                "UNIQUE "
+            } else {
+                ""
+            },
             backticked(&index.name),
             columns.join(",")
         ));
@@ -359,7 +367,9 @@ impl<'s> Session<'s> {
                     }
                     Ok(crate::sequences::every_sequence(reader)?
                         .into_iter()
-                        .find(|(stored, _)| crate::schemas::base_name(stored).to_lowercase() == wanted)
+                        .find(|(stored, _)| {
+                            crate::schemas::base_name(stored).to_lowercase() == wanted
+                        })
                         .map(|(_, definition)| definition))
                 })?;
                 let Some(definition) = found else {
@@ -394,7 +404,8 @@ impl<'s> Session<'s> {
                     .flat_map(|named| named.routines.iter())
                     .find(|routine| {
                         routine.kind == *kind
-                            && crate::schemas::base_name(&routine.name).eq_ignore_ascii_case(&wanted)
+                            && crate::schemas::base_name(&routine.name)
+                                .eq_ignore_ascii_case(&wanted)
                     })
                     .cloned();
                 let Some(routine) = found else {
@@ -440,7 +451,12 @@ impl<'s> Session<'s> {
                         Value::Null,
                         Value::Null,
                         Value::Text(
-                            if routine.security_definer { "DEFINER" } else { "INVOKER" }.into(),
+                            if routine.security_definer {
+                                "DEFINER"
+                            } else {
+                                "INVOKER"
+                            }
+                            .into(),
                         ),
                         Value::Text(String::new()),
                         Value::Text("utf8mb4".into()),
@@ -451,8 +467,12 @@ impl<'s> Session<'s> {
                 rows.sort_by(|left, right| {
                     let key = |row: &Vec<Value>| {
                         (
-                            row.first().and_then(Value::character_text).map(str::to_owned),
-                            row.get(1).and_then(Value::character_text).map(str::to_owned),
+                            row.first()
+                                .and_then(Value::character_text)
+                                .map(str::to_owned),
+                            row.get(1)
+                                .and_then(Value::character_text)
+                                .map(str::to_owned),
                         )
                     };
                     key(left).cmp(&key(right))
@@ -572,6 +592,11 @@ impl<'s> Session<'s> {
                     if matches_pattern(&name, like.as_deref())? {
                         let shown = Dialect::MySql.value_text(&value).unwrap_or_default();
                         rows.push(vec![Value::Text(name), Value::Text(shown)]);
+                    }
+                }
+                for (name, value) in self.with_block_reader(crate::roles::accounts::variables)? {
+                    if matches_pattern(name, like.as_deref())? {
+                        rows.push(vec![Value::Text(name.to_owned()), Value::Text(value)]);
                     }
                 }
                 Ok(rows_result(
@@ -817,7 +842,8 @@ fn column_key(table: &TableSchema, column: &str) -> &'static str {
     let leading = |unique: bool| {
         table.indexes.iter().any(|index| {
             index.columns.first().is_some_and(|first| first == column)
-                && (!unique || index.unique && index.predicate.is_none() && index.columns.len() == 1)
+                && (!unique
+                    || index.unique && index.predicate.is_none() && index.columns.len() == 1)
         })
     };
     if leading(true) {
@@ -893,7 +919,11 @@ fn index_rows(table: &TableSchema) -> Vec<Vec<Value>> {
                 Value::BigInt(i64::from(!unique)),
                 text(name),
                 Value::BigInt(position as i64 + 1),
-                if expression.is_some() { Value::Null } else { text(column) },
+                if expression.is_some() {
+                    Value::Null
+                } else {
+                    text(column)
+                },
                 text(if descending { "D" } else { "A" }),
                 Value::Null,
                 Value::Null,
