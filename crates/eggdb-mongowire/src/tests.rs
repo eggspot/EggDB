@@ -35,6 +35,7 @@ fn shared<'s>(store: &'s Store<'s>, config: &'s ServerConfig) -> Shared<'s> {
     Shared {
         store,
         config,
+        logins: None,
         cursors: Mutex::new(Cursors::new(7, &config.memory_budget)),
         started: Instant::now(),
     }
@@ -559,21 +560,39 @@ fn aggregation_writes_its_results_with_out_and_merge() {
             (
                 "documents",
                 Bson::Array(vec![
-                    sub(vec![("_id", Bson::Int32(1)), ("region", text("north")), ("amount", Bson::Int32(5))]),
-                    sub(vec![("_id", Bson::Int32(2)), ("region", text("north")), ("amount", Bson::Int32(7))]),
-                    sub(vec![("_id", Bson::Int32(3)), ("region", text("south")), ("amount", Bson::Int32(4))]),
+                    sub(vec![
+                        ("_id", Bson::Int32(1)),
+                        ("region", text("north")),
+                        ("amount", Bson::Int32(5))
+                    ]),
+                    sub(vec![
+                        ("_id", Bson::Int32(2)),
+                        ("region", text("north")),
+                        ("amount", Bson::Int32(7))
+                    ]),
+                    sub(vec![
+                        ("_id", Bson::Int32(3)),
+                        ("region", text("south")),
+                        ("amount", Bson::Int32(4))
+                    ]),
                 ]),
             ),
         ]))));
         let totals = || {
             sub(vec![(
                 "$group",
-                sub(vec![("_id", text("$region")), ("total", sub(vec![("$sum", text("$amount"))]))]),
+                sub(vec![
+                    ("_id", text("$region")),
+                    ("total", sub(vec![("$sum", text("$amount"))])),
+                ]),
             )])
         };
         let out = harness.run(doc(vec![
             ("aggregate", text("sales")),
-            ("pipeline", Bson::Array(vec![totals(), sub(vec![("$out", text("totals"))])])),
+            (
+                "pipeline",
+                Bson::Array(vec![totals(), sub(vec![("$out", text("totals"))])]),
+            ),
             ("cursor", sub(vec![])),
         ]));
         assert!(ok(&out));
@@ -583,7 +602,9 @@ fn aggregation_writes_its_results_with_out_and_merge() {
             ("filter", sub(vec![("_id", text("north"))])),
         ]));
         assert_eq!(
-            batch(&found, "firstBatch")[0].as_document().and_then(|row| row.get("total")),
+            batch(&found, "firstBatch")[0]
+                .as_document()
+                .and_then(|row| row.get("total")),
             Some(&Bson::Int32(12))
         );
         let merged = harness.run(doc(vec![
@@ -595,7 +616,10 @@ fn aggregation_writes_its_results_with_out_and_merge() {
                     totals(),
                     sub(vec![(
                         "$merge",
-                        sub(vec![("into", text("totals")), ("whenMatched", text("fail"))]),
+                        sub(vec![
+                            ("into", text("totals")),
+                            ("whenMatched", text("fail")),
+                        ]),
                     )]),
                 ]),
             ),
@@ -619,19 +643,34 @@ fn collections_are_renamed_through_the_admin_database() {
     with_harness(|harness| {
         assert!(ok(&harness.run(doc(vec![
             ("insert", text("drafts")),
-            ("documents", Bson::Array(vec![sub(vec![("_id", Bson::Int32(1))])])),
+            (
+                "documents",
+                Bson::Array(vec![sub(vec![("_id", Bson::Int32(1))])])
+            ),
         ]))));
         let renamed = harness.run_in(
             "admin",
-            doc(vec![("renameCollection", text("app.drafts")), ("to", text("app.posts"))]),
+            doc(vec![
+                ("renameCollection", text("app.drafts")),
+                ("to", text("app.posts")),
+            ]),
         );
         assert!(ok(&renamed));
         let found = harness.run(doc(vec![("find", text("posts"))]));
         assert_eq!(batch(&found, "firstBatch").len(), 1);
-        assert!(batch(&harness.run(doc(vec![("find", text("drafts"))])), "firstBatch").is_empty());
+        assert!(
+            batch(
+                &harness.run(doc(vec![("find", text("drafts"))])),
+                "firstBatch"
+            )
+            .is_empty()
+        );
         let missing = harness.run_in(
             "admin",
-            doc(vec![("renameCollection", text("app.drafts")), ("to", text("app.posts"))]),
+            doc(vec![
+                ("renameCollection", text("app.drafts")),
+                ("to", text("app.posts")),
+            ]),
         );
         assert_eq!(missing.get("code"), Some(&Bson::Int32(26)));
     });
@@ -653,22 +692,36 @@ fn explain_reports_a_collection_scan_or_an_id_lookup() {
         let scanned = harness.run(doc(vec![
             (
                 "explain",
-                sub(vec![("find", text("logs")), ("filter", sub(vec![("level", text("warn"))]))]),
+                sub(vec![
+                    ("find", text("logs")),
+                    ("filter", sub(vec![("level", text("warn"))])),
+                ]),
             ),
             ("verbosity", text("executionStats")),
         ]));
         assert!(ok(&scanned));
-        let planner = scanned.get_document("queryPlanner").cloned().unwrap_or_default();
+        let planner = scanned
+            .get_document("queryPlanner")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(
-            planner.get_document("winningPlan").and_then(|plan| plan.get_str("stage")),
+            planner
+                .get_document("winningPlan")
+                .and_then(|plan| plan.get_str("stage")),
             Some("COLLSCAN")
         );
-        let statistics = scanned.get_document("executionStats").cloned().unwrap_or_default();
+        let statistics = scanned
+            .get_document("executionStats")
+            .cloned()
+            .unwrap_or_default();
         assert_eq!(statistics.get("nReturned"), Some(&Bson::Int64(1)));
         assert_eq!(statistics.get("totalDocsExamined"), Some(&Bson::Int64(2)));
         let by_id = harness.run(doc(vec![(
             "explain",
-            sub(vec![("find", text("logs")), ("filter", sub(vec![("_id", Bson::Int32(2))]))]),
+            sub(vec![
+                ("find", text("logs")),
+                ("filter", sub(vec![("_id", Bson::Int32(2))])),
+            ]),
         )]));
         assert_eq!(
             by_id
@@ -1337,7 +1390,10 @@ fn compressed_replies_restore_to_the_same_message() {
     let reply = crate::message::message_reply(
         7,
         3,
-        &doc(vec![("ok", Bson::Double(1.0)), ("note", text(&"x".repeat(70_000)))]),
+        &doc(vec![
+            ("ok", Bson::Double(1.0)),
+            ("note", text(&"x".repeat(70_000))),
+        ]),
     );
     for compressor in [Compressor::Noop, Compressor::Snappy, Compressor::Zlib] {
         let compressed = compress_reply(&reply, compressor);
@@ -1359,7 +1415,12 @@ fn a_transaction_stages_its_writes_until_commit_on_a_replica_set() {
     };
     let shared = shared(&store, &config);
     let mut session = session(true);
-    let hello = run(&shared, &mut session, "admin", &doc(vec![("hello", Bson::Int32(1))]));
+    let hello = run(
+        &shared,
+        &mut session,
+        "admin",
+        &doc(vec![("hello", Bson::Int32(1))]),
+    );
     assert_eq!(hello.get_str("setName"), Some("rs0"));
     let lsid = sub(vec![("id", text("session-1"))]);
     let in_transaction = |entries: Vec<(&str, Bson)>, start: bool| {
@@ -1380,7 +1441,10 @@ fn a_transaction_stages_its_writes_until_commit_on_a_replica_set() {
         &in_transaction(
             vec![
                 ("insert", text("orders")),
-                ("documents", Bson::Array(vec![sub(vec![("_id", Bson::Int32(1))])])),
+                (
+                    "documents",
+                    Bson::Array(vec![sub(vec![("_id", Bson::Int32(1))])]),
+                ),
             ],
             true,
         ),
@@ -1391,7 +1455,10 @@ fn a_transaction_stages_its_writes_until_commit_on_a_replica_set() {
         batch(&reply, "firstBatch").len()
     };
     assert_eq!(
-        count(&mut session, in_transaction(vec![("find", text("orders"))], false)),
+        count(
+            &mut session,
+            in_transaction(vec![("find", text("orders"))], false)
+        ),
         1,
         "the transaction reads its own write"
     );
@@ -1447,22 +1514,40 @@ fn a_change_stream_sees_inserts_updates_and_deletes_after_it_opens() {
     with_harness(|harness| {
         harness.run(doc(vec![
             ("insert", text("orders")),
-            ("documents", Bson::Array(vec![sub(vec![("_id", Bson::Int32(1)), ("state", text("new"))])])),
+            (
+                "documents",
+                Bson::Array(vec![sub(vec![
+                    ("_id", Bson::Int32(1)),
+                    ("state", text("new")),
+                ])]),
+            ),
         ]));
         let opened = harness.run(doc(vec![
             ("aggregate", text("orders")),
-            ("pipeline", Bson::Array(vec![sub(vec![("$changeStream", sub(vec![]))])])),
+            (
+                "pipeline",
+                Bson::Array(vec![sub(vec![("$changeStream", sub(vec![]))])]),
+            ),
             ("cursor", sub(vec![])),
         ]));
         assert!(ok(&opened), "{opened:?}");
-        assert!(batch(&opened, "firstBatch").is_empty(), "earlier writes are not replayed");
+        assert!(
+            batch(&opened, "firstBatch").is_empty(),
+            "earlier writes are not replayed"
+        );
         let id = opened
             .get_document("cursor")
             .and_then(|cursor| cursor.get_i64("id"))
             .expect("a cursor id");
         harness.run(doc(vec![
             ("insert", text("orders")),
-            ("documents", Bson::Array(vec![sub(vec![("_id", Bson::Int32(2)), ("state", text("new"))])])),
+            (
+                "documents",
+                Bson::Array(vec![sub(vec![
+                    ("_id", Bson::Int32(2)),
+                    ("state", text("new")),
+                ])]),
+            ),
         ]));
         harness.run(doc(vec![
             ("update", text("orders")),
@@ -1478,7 +1563,10 @@ fn a_change_stream_sees_inserts_updates_and_deletes_after_it_opens() {
             ("delete", text("orders")),
             (
                 "deletes",
-                Bson::Array(vec![sub(vec![("q", sub(vec![("_id", Bson::Int32(1))])), ("limit", Bson::Int32(1))])]),
+                Bson::Array(vec![sub(vec![
+                    ("q", sub(vec![("_id", Bson::Int32(1))])),
+                    ("limit", Bson::Int32(1)),
+                ])]),
             ),
         ]));
         let more = harness.run(doc(vec![
@@ -1509,7 +1597,13 @@ fn a_tailable_cursor_follows_inserts_into_a_capped_collection() {
         assert!(ok(&created), "{created:?}");
         harness.run(doc(vec![
             ("insert", text("log")),
-            ("documents", Bson::Array(vec![sub(vec![("_id", Bson::Int32(1)), ("level", text("info"))])])),
+            (
+                "documents",
+                Bson::Array(vec![sub(vec![
+                    ("_id", Bson::Int32(1)),
+                    ("level", text("info")),
+                ])]),
+            ),
         ]));
         let opened = harness.run(doc(vec![
             ("find", text("log")),
@@ -1541,16 +1635,65 @@ fn a_tailable_cursor_follows_inserts_into_a_capped_collection() {
         ]));
         let found = batch(&more, "nextBatch");
         assert_eq!(found.len(), 1, "{more:?}");
-        assert!(matches!(&found[0], Bson::Document(found) if found.get("_id") == Some(&Bson::Int32(3))));
+        assert!(
+            matches!(&found[0], Bson::Document(found) if found.get("_id") == Some(&Bson::Int32(3)))
+        );
         let idle = harness.run(doc(vec![
             ("getMore", Bson::Int64(id)),
             ("collection", text("log")),
             ("maxTimeMS", Bson::Int32(10)),
         ]));
         assert!(batch(&idle, "nextBatch").is_empty());
-        assert_eq!(idle.get_document("cursor").and_then(|cursor| cursor.get_i64("id")), Some(id));
+        assert_eq!(
+            idle.get_document("cursor")
+                .and_then(|cursor| cursor.get_i64("id")),
+            Some(id)
+        );
         harness.run(doc(vec![("create", text("plain"))]));
-        let refused = harness.run(doc(vec![("find", text("plain")), ("tailable", Bson::Boolean(true))]));
+        let refused = harness.run(doc(vec![
+            ("find", text("plain")),
+            ("tailable", Bson::Boolean(true)),
+        ]));
         assert!(!ok(&refused), "{refused:?}");
     });
+}
+
+struct OneRole;
+
+impl crate::RoleLogins for OneRole {
+    fn login(&self, user: &str) -> Option<crate::RoleLogin> {
+        (user == "analyst").then(|| crate::RoleLogin {
+            verifier: ScramVerifier::derive(b"their own", b"fedcba9876543210", 4096),
+            roles: vec![("readAnyDatabase", "admin")],
+        })
+    }
+}
+
+#[test]
+fn a_stored_role_signs_in_and_does_what_its_rights_allow() {
+    let keyspace = MemoryKeyspace::default();
+    let store = Store::new(&keyspace, [1; 8]);
+    let config = config();
+    let shared = Shared {
+        logins: Some(&OneRole),
+        ..shared(&store, &config)
+    };
+    let found = crate::users::stored_user(&shared, "admin", "analyst").expect("the role");
+    assert!(found.sha1.is_none());
+    assert!(
+        found
+            .sha256
+            .expect("a verifier")
+            .matches_password(b"their own")
+    );
+    assert!(crate::users::stored_user(&shared, "admin", "nobody").is_none());
+    let mut analyst = session(false);
+    analyst.authenticated_user = Some("analyst".to_owned());
+    let mut may = |command: &str| {
+        let body = doc(vec![(command, text("orders"))]);
+        crate::users::allowed(&shared, &mut analyst, command, "shop", &body)
+    };
+    assert!(may("find"));
+    assert!(!may("insert"));
+    assert!(!may("createUser"));
 }

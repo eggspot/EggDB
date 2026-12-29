@@ -22,6 +22,7 @@ const MAX_WRITE_BATCH: usize = 100_000;
 pub(crate) struct Shared<'s> {
     pub(crate) store: &'s Store<'s>,
     pub(crate) config: &'s ServerConfig,
+    pub(crate) logins: Option<&'s dyn crate::server::RoleLogins>,
     pub(crate) cursors: Mutex<Cursors<'s>>,
     pub(crate) started: Instant,
 }
@@ -119,11 +120,15 @@ fn projection_of(body: &Document, name: &str) -> Result<Option<Projection>, Docu
     }
 }
 
-pub(crate) fn collation_of(body: &Document) -> Result<Option<eggdb_documents::Collation>, DocumentError> {
+pub(crate) fn collation_of(
+    body: &Document,
+) -> Result<Option<eggdb_documents::Collation>, DocumentError> {
     match body.get("collation") {
         None | Some(Bson::Null) => Ok(None),
         Some(Bson::Document(given)) => eggdb_documents::Collation::parse(given),
-        Some(_) => Err(DocumentError::type_mismatch("BSON field 'collation' needs an object")),
+        Some(_) => Err(DocumentError::type_mismatch(
+            "BSON field 'collation' needs an object",
+        )),
     }
 }
 
@@ -167,7 +172,13 @@ fn found_with(
     sort: &SortSpec,
 ) -> Result<Vec<Document>, DocumentError> {
     match collation_of(body)? {
-        Some(collation) => collation.find(shared.store, database, collection, &raw_filter(body, filter_field), sort),
+        Some(collation) => collation.find(
+            shared.store,
+            database,
+            collection,
+            &raw_filter(body, filter_field),
+            sort,
+        ),
         None => shared.store.find(database, collection, filter, sort),
     }
 }
@@ -333,7 +344,12 @@ fn payload_reply(done: bool, payload: Vec<u8>) -> Document {
     ]))
 }
 
-fn sasl_start(shared: &Shared<'_>, session: &mut Session, body: &Document, database: &str) -> Document {
+fn sasl_start(
+    shared: &Shared<'_>,
+    session: &mut Session,
+    body: &Document,
+    database: &str,
+) -> Document {
     let mechanism = body.get_str("mechanism").unwrap_or_default();
     let wants_sha1 = mechanism == SCRAM_SHA_1;
     if mechanism != eggdb_auth::scram::SCRAM_SHA_256 && !wants_sha1 {
@@ -352,7 +368,11 @@ fn sasl_start(shared: &Shared<'_>, session: &mut Session, body: &Document, datab
         return command_failure(1, "InternalError", "could not generate a random nonce");
     }
     let known = user == shared.config.user;
-    let stored = if known { None } else { crate::users::stored_user(shared, database, &user) };
+    let stored = if known {
+        None
+    } else {
+        crate::users::stored_user(shared, database, &user)
+    };
     let sha1_offered = match &stored {
         Some(stored) => stored.sha1.is_some(),
         None => shared.config.sha1_verifier.is_some(),
@@ -364,14 +384,24 @@ fn sasl_start(shared: &Shared<'_>, session: &mut Session, body: &Document, datab
             format!("Received authentication for mechanism {mechanism} which is not enabled"),
         );
     }
-    let iterations_sha1 = shared.config.sha1_verifier.as_ref().map_or(10_000, ScramSha1Verifier::iterations);
+    let iterations_sha1 = shared
+        .config
+        .sha1_verifier
+        .as_ref()
+        .map_or(10_000, ScramSha1Verifier::iterations);
     let mut exchange = if wants_sha1 {
         let verifier = match (&stored, &shared.config.sha1_verifier) {
             (Some(stored), _) => stored.sha1.clone(),
             (None, Some(configured)) if known => Some(configured.clone()),
             _ => None,
         }
-        .unwrap_or_else(|| ScramSha1Verifier::for_unknown_user(&shared.config.unknown_user_secret, &user, iterations_sha1));
+        .unwrap_or_else(|| {
+            ScramSha1Verifier::for_unknown_user(
+                &shared.config.unknown_user_secret,
+                &user,
+                iterations_sha1,
+            )
+        });
         crate::server::Exchange::Sha1(ScramSha1Exchange::new(verifier, &nonce))
     } else {
         let verifier = match &stored {
@@ -380,7 +410,11 @@ fn sasl_start(shared: &Shared<'_>, session: &mut Session, body: &Document, datab
             None => None,
         }
         .unwrap_or_else(|| {
-            ScramVerifier::for_unknown_user(&shared.config.unknown_user_secret, &user, shared.config.verifier.iterations())
+            ScramVerifier::for_unknown_user(
+                &shared.config.unknown_user_secret,
+                &user,
+                shared.config.verifier.iterations(),
+            )
         });
         crate::server::Exchange::Sha256(ScramExchange::new(verifier, &nonce))
     };
@@ -528,7 +562,9 @@ pub(crate) fn run(
                 .collect();
             let roles: Vec<Bson> = crate::users::session_roles(shared, session)
                 .into_iter()
-                .map(|(role, db)| Bson::Document(document(vec![("role", text(&role)), ("db", text(&db))])))
+                .map(|(role, db)| {
+                    Bson::Document(document(vec![("role", text(&role)), ("db", text(&db))]))
+                })
                 .collect();
             Ok(ok(document(vec![(
                 "authInfo",
@@ -681,7 +717,11 @@ fn list_collections(
     let mut listed = VecDeque::new();
     for (name, info) in shared.store.collections_of(database)? {
         let options = eggdb_documents::Store::collection_options_document(&info);
-        let kind = if options.get_document("timeseries").is_some() { "timeseries" } else { "collection" };
+        let kind = if options.get_document("timeseries").is_some() {
+            "timeseries"
+        } else {
+            "collection"
+        };
         let mut entry = document(vec![("name", text(&name)), ("type", text(kind))]);
         if !name_only {
             entry.insert("options", Bson::Document(options));
@@ -828,7 +868,11 @@ fn find(shared: &Shared<'_>, database: &str, body: &Document) -> Result<Document
             "error processing query: ns={database}.{collection} tailable cursor requested on non capped collection"
         )));
     }
-    let tail_from = if tailable { Some(shared.store.change_position()?) } else { None };
+    let tail_from = if tailable {
+        Some(shared.store.change_position()?)
+    } else {
+        None
+    };
     let found = found_with(shared, database, collection, body, "filter", &filter, &sort)?;
     let mut remaining: VecDeque<Document> = found
         .into_iter()
@@ -858,9 +902,18 @@ fn find(shared: &Shared<'_>, database: &str, body: &Document) -> Result<Document
             projection,
             await_data: body.get_bool("awaitData") == Some(true),
             returned_until: shared.store.change_position()?,
-            returned_ids: remaining.iter().filter_map(|document| document.get("_id").cloned()).collect(),
+            returned_ids: remaining
+                .iter()
+                .filter_map(|document| document.get("_id").cloned())
+                .collect(),
         };
-        return Ok(tailable_reply(shared, format!("{database}.{collection}"), remaining, first, tail));
+        return Ok(tailable_reply(
+            shared,
+            format!("{database}.{collection}"),
+            remaining,
+            first,
+            tail,
+        ));
     }
     Ok(cursor_reply(
         shared,
@@ -1038,7 +1091,16 @@ fn update_statement(
         multi: statement.get_bool("multi") == Some(true),
         upsert: statement.get_bool("upsert") == Some(true),
     };
-    let filter = collated_write_filter(shared, database, collection, statement, "q", None, !options.multi)?.unwrap_or(filter);
+    let filter = collated_write_filter(
+        shared,
+        database,
+        collection,
+        statement,
+        "q",
+        None,
+        !options.multi,
+    )?
+    .unwrap_or(filter);
     shared
         .store
         .update(database, collection, &filter, &update, options)
@@ -1105,7 +1167,9 @@ fn delete(shared: &Shared<'_>, database: &str, body: &Document) -> Result<Docume
                 }
             };
             match collation_of(statement)? {
-                Some(_) => match collated_write_filter(shared, database, collection, statement, "q", None, only_one)? {
+                Some(_) => match collated_write_filter(
+                    shared, database, collection, statement, "q", None, only_one,
+                )? {
                     Some(filter) => shared.store.delete(database, collection, &filter, only_one),
                     None => Ok(0),
                 },
@@ -1159,7 +1223,16 @@ fn find_and_modify(
             ));
         }
     };
-    let filter = collated_write_filter(shared, database, collection, body, "query", Some(&sort), true)?.unwrap_or(filter);
+    let filter = collated_write_filter(
+        shared,
+        database,
+        collection,
+        body,
+        "query",
+        Some(&sort),
+        true,
+    )?
+    .unwrap_or(filter);
     let (found, outcome) =
         shared
             .store
@@ -1175,11 +1248,9 @@ fn find_and_modify(
         last.insert("upserted", id);
     }
     let value = match found {
-        Some(found) => {
-            Bson::Document(projection.map_or(found.clone(), |projection| {
-                projection.apply_matching(&found, &filter)
-            }))
-        }
+        Some(found) => Bson::Document(projection.map_or(found.clone(), |projection| {
+            projection.apply_matching(&found, &filter)
+        })),
         None => Bson::Null,
     };
     Ok(ok(document(vec![
@@ -1193,7 +1264,16 @@ fn count(shared: &Shared<'_>, database: &str, body: &Document) -> Result<Documen
     let filter = filter_of(body, "query")?;
     let skip = count_of(body, "skip")?.unwrap_or(0).max(0) as usize;
     let limit = count_of(body, "limit")?.unwrap_or(0).unsigned_abs() as usize;
-    let found = found_with(shared, database, collection, body, "query", &filter, &SortSpec::default())?.len();
+    let found = found_with(
+        shared,
+        database,
+        collection,
+        body,
+        "query",
+        &filter,
+        &SortSpec::default(),
+    )?
+    .len();
     let mut n = found.saturating_sub(skip);
     if limit > 0 {
         n = n.min(limit);
@@ -1219,7 +1299,15 @@ fn distinct(
         Some(collation) => compare(&collation.collated(left), &collation.collated(right)),
         None => compare(left, right),
     };
-    for found in found_with(shared, database, collection, body, "query", &filter, &SortSpec::default())? {
+    for found in found_with(
+        shared,
+        database,
+        collection,
+        body,
+        "query",
+        &filter,
+        &SortSpec::default(),
+    )? {
         let mut add = |value: &Bson| {
             if !values
                 .iter()

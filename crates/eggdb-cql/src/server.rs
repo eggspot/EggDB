@@ -25,6 +25,7 @@ const SERVER_ERROR: i32 = 0x0000;
 const PROTOCOL_ERROR: i32 = 0x000a;
 const OVERLOADED: i32 = 0x1001;
 const BAD_CREDENTIALS: i32 = 0x0100;
+const UNAUTHORIZED: i32 = 0x2100;
 const SYNTAX_ERROR: i32 = 0x2000;
 const INVALID: i32 = 0x2200;
 const ALREADY_EXISTS: i32 = 0x2400;
@@ -33,7 +34,8 @@ const UNPREPARED: i32 = 0x2500;
 /// How the CQL server runs.
 #[derive(Clone)]
 pub struct ServerConfig {
-    /// The user clients log in as with Cassandra's password authenticator.
+    /// The server's own user, which clients log in as with Cassandra's password authenticator.
+    /// Stored roles that may log in do so with their own passwords.
     pub user: String,
     /// The SHA-256 of that user's password.
     pub password_sha256: [u8; 32],
@@ -84,6 +86,7 @@ fn invalid(message: String) -> Failure {
 fn from_sql(error: &SqlError, keyspace: &str, table: &str) -> Failure {
     match error.state().code() {
         "42601" => failure(SYNTAX_ERROR, error.message()),
+        "42501" => failure(UNAUTHORIZED, error.message()),
         "42P06" | "42P07" => {
             let mut extra = Out::default();
             extra
@@ -213,7 +216,9 @@ static PREPARED: std::sync::Mutex<BTreeMap<Vec<u8>, Prepared>> =
     std::sync::Mutex::new(BTreeMap::new());
 
 fn prepared_statements() -> std::sync::MutexGuard<'static, BTreeMap<Vec<u8>, Prepared>> {
-    PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    PREPARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct Connection<'c, 's> {
@@ -356,7 +361,9 @@ fn read_values(body: &mut Body<'_>) -> Result<Vec<Cell>, String> {
     (0..count).map(|_| body.bytes()).collect()
 }
 
-fn query_parameters(body: &mut Body<'_>) -> Result<(Vec<Cell>, crate::paging::PageRequest), String> {
+fn query_parameters(
+    body: &mut Body<'_>,
+) -> Result<(Vec<Cell>, crate::paging::PageRequest), String> {
     body.short()?;
     let flags = body.byte()?;
     if flags & 0x40 != 0 {
@@ -440,11 +447,18 @@ impl<'s> Connection<'_, 's> {
                     parts.next().unwrap_or_default(),
                     parts.next().unwrap_or_default(),
                 );
-                let authorized = eggdb_crypto::constant_time_eq(user, self.config.user.as_bytes())
-                    && eggdb_crypto::constant_time_eq(
+                let is_server_user =
+                    eggdb_crypto::constant_time_eq(user, self.config.user.as_bytes());
+                let authorized = if is_server_user {
+                    self.session
+                        .identify(&self.config.user, &self.config.database);
+                    eggdb_crypto::constant_time_eq(
                         &eggdb_crypto::sha256(password),
                         &self.config.password_sha256,
-                    );
+                    )
+                } else {
+                    self.signs_in_role(user, password)
+                };
                 if !authorized {
                     return Err(failure(
                         BAD_CREDENTIALS,
@@ -463,6 +477,86 @@ impl<'s> Connection<'_, 's> {
         }
     }
 
+    /// Signs in a stored role with its password, so that its own privileges are checked from then
+    /// on.
+    fn signs_in_role(&mut self, user: &[u8], password: &[u8]) -> bool {
+        let Ok(user) = std::str::from_utf8(user) else {
+            return false;
+        };
+        self.session
+            .role_password_matches(user, password)
+            .unwrap_or(false)
+            && self
+                .session
+                .identify_role(user, &self.config.database)
+                .is_ok()
+    }
+
+    fn run_role_statement(
+        &mut self,
+        statement: &crate::roles::RoleStatement,
+        current: Option<&str>,
+    ) -> Result<Vec<u8>, Failure> {
+        let Some(query) = statement.query(current).map_err(invalid)? else {
+            let statements = statement
+                .sql(current, &self.config.database)
+                .map_err(invalid)?;
+            run_sql(&mut self.session, &statements.join("; "))
+                .map_err(|error| from_sql(&error, "", ""))?;
+            return Ok(1i32.to_be_bytes().to_vec());
+        };
+        let found = text_rows(&mut self.session, &query).map_err(invalid)?;
+        let simple = |name: &str, cql: CqlType| (name.to_owned(), ColumnKind::Simple(cql));
+        let text = |value: &str| Some(value.as_bytes().to_vec());
+        let truth = |value: &str| Some(vec![u8::from(matches!(value, "t" | "true"))]);
+        let (columns, rows): TableRows = match statement {
+            crate::roles::RoleStatement::ListRoles { .. } => (
+                vec![
+                    simple("role", CqlType::Varchar),
+                    simple("super", CqlType::Boolean),
+                    simple("login", CqlType::Boolean),
+                    (
+                        "options".to_owned(),
+                        ColumnKind::Map(CqlType::Varchar, CqlType::Varchar),
+                    ),
+                ],
+                found
+                    .iter()
+                    .filter_map(|row| match row.as_slice() {
+                        [role, superuser, login] => Some(vec![
+                            text(role),
+                            truth(superuser),
+                            truth(login),
+                            Some(0i32.to_be_bytes().to_vec()),
+                        ]),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => (
+                vec![
+                    simple("role", CqlType::Varchar),
+                    simple("username", CqlType::Varchar),
+                    simple("resource", CqlType::Varchar),
+                    simple("permission", CqlType::Varchar),
+                ],
+                found
+                    .iter()
+                    .filter_map(|row| match row.as_slice() {
+                        [role, resource, permission] => Some(vec![
+                            text(role),
+                            text(role),
+                            text(resource),
+                            text(permission),
+                        ]),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+        };
+        Ok(rows_result("system_auth", "roles", &columns, &rows))
+    }
+
     fn answer(&mut self, request: &Request) -> Result<(u8, Vec<u8>), Failure> {
         if !self.authenticated || matches!(request.opcode, OPTIONS | STARTUP | AUTH_RESPONSE) {
             return self.handshake(request);
@@ -477,7 +571,10 @@ impl<'s> Connection<'_, 's> {
                 let current = self.keyspace.clone();
                 let result = self.run_text(&text, current.as_deref(), &values)?;
                 let fingerprint = crate::paging::fingerprint(&text, &values);
-                Ok((RESULT, crate::paging::page(result, &paging, fingerprint).map_err(protocol)?))
+                Ok((
+                    RESULT,
+                    crate::paging::page(result, &paging, fingerprint).map_err(protocol)?,
+                ))
             }
             PREPARE => {
                 let text = body.long_string().map_err(protocol)?;
@@ -489,7 +586,10 @@ impl<'s> Connection<'_, 's> {
                 let (text, keyspace) = self.prepared_text(&id)?;
                 let result = self.run_text(&text, keyspace.as_deref(), &values)?;
                 let fingerprint = crate::paging::fingerprint(&text, &values);
-                Ok((RESULT, crate::paging::page(result, &paging, fingerprint).map_err(protocol)?))
+                Ok((
+                    RESULT,
+                    crate::paging::page(result, &paging, fingerprint).map_err(protocol)?,
+                ))
             }
             BATCH => Ok((RESULT, self.batch(&mut body)?)),
             other => Err(failure(
@@ -638,6 +738,9 @@ impl<'s> Connection<'_, 's> {
         if let Some((keyspace, table)) = system_target(statement, current) {
             return self.system(&keyspace, &table, statement, values);
         }
+        if let Statement::Role(role) = statement {
+            return self.run_role_statement(role, current);
+        }
         if let Statement::Use(keyspace) = statement {
             let known = SYSTEM_KEYSPACES.contains(&keyspace.as_str())
                 || !text_rows(
@@ -729,9 +832,9 @@ impl<'s> Connection<'_, 's> {
                         {
                             (CqlType::BigInt, false)
                         } else {
-                            let cql = info
-                                .column_type(&column.name)
-                                .unwrap_or_else(|| CqlType::from_sql_type(column.sql_type.as_ref()));
+                            let cql = info.column_type(&column.name).unwrap_or_else(|| {
+                                CqlType::from_sql_type(column.sql_type.as_ref())
+                            });
                             (cql, false)
                         }
                     })
@@ -817,7 +920,10 @@ impl<'s> Connection<'_, 's> {
                 let mut positions = Vec::new();
                 for selector in chosen {
                     if selector.field.is_some() {
-                        return Err(invalid("field selection reads user-type columns of user tables only".to_owned()));
+                        return Err(invalid(
+                            "field selection reads user-type columns of user tables only"
+                                .to_owned(),
+                        ));
                     }
                     let (name, alias) = (&selector.column, &selector.alias);
                     let at = columns
@@ -991,10 +1097,20 @@ impl<'s> Connection<'_, 's> {
                     let Some(CqlType::Udt(user_type)) = CqlType::parse(definition) else {
                         continue;
                     };
-                    let names: Vec<&[u8]> = user_type.fields.iter().map(|(field, _)| field.as_bytes()).collect();
-                    let types: Vec<String> = user_type.fields.iter().map(|(_, cql)| cql.name()).collect();
+                    let names: Vec<&[u8]> = user_type
+                        .fields
+                        .iter()
+                        .map(|(field, _)| field.as_bytes())
+                        .collect();
+                    let types: Vec<String> =
+                        user_type.fields.iter().map(|(_, cql)| cql.name()).collect();
                     let type_bytes: Vec<&[u8]> = types.iter().map(String::as_bytes).collect();
-                    rows.push(vec![text(keyspace), text(name), collection(&names), collection(&type_bytes)]);
+                    rows.push(vec![
+                        text(keyspace),
+                        text(name),
+                        collection(&names),
+                        collection(&type_bytes),
+                    ]);
                 }
                 let text_list = crate::types::interned(CqlType::Varchar)
                     .map(CqlType::List)

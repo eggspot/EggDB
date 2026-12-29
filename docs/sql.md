@@ -2836,6 +2836,7 @@ ROUTINES | TYPES | SCHEMAS} TO x` grants on what those roles create later, liste
 member of `pg_read_all_data` reads, and one of `pg_write_all_data` writes, every table. `GRANT` on a
 language, a foreign server or a large object is accepted with a `WARNING` and changes nothing.
 
+`GRANT ... ON EVERY TABLE IN {SCHEMA s | DATABASE}`, EggDB's own form, covers the tables made later too.
 MySQL's `GRANT ... ON shop.*`, `ON *.*` and `ON PROCEDURE shop.p`, SQL Server's `GRANT ... ON
 SCHEMA::shop`, `GRANT SELECT TO x` (the whole database), `GRANT EXECUTE ON p` and `DENY ... ON SCHEMA::shop`
 and Oracle's `GRANT EXECUTE ON p` and `GRANT CREATE TABLE TO x` work as there: a grant on a whole schema or

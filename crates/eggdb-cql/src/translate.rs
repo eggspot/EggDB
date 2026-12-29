@@ -41,14 +41,31 @@ pub(crate) trait Catalog {
 const MOST_RESOLVE_DEPTH: usize = 16;
 
 /// `cql` with every user-defined type it names looked up in `keyspace`.
-fn resolve(cql: CqlType, keyspace: &str, catalog: &mut dyn Catalog, depth: usize) -> Result<CqlType, String> {
+fn resolve(
+    cql: CqlType,
+    keyspace: &str,
+    catalog: &mut dyn Catalog,
+    depth: usize,
+) -> Result<CqlType, String> {
     if depth > MOST_RESOLVE_DEPTH {
         return Err("types are nested too deeply".to_owned());
     }
     Ok(match cql {
-        CqlType::Udt(user_type) if !user_type.is_resolved() => catalog.user_type(keyspace, &user_type.name)?,
-        CqlType::List(element) => CqlType::List(crate::types::interned(resolve(*element, keyspace, catalog, depth + 1)?)?),
-        CqlType::Set(element) => CqlType::Set(crate::types::interned(resolve(*element, keyspace, catalog, depth + 1)?)?),
+        CqlType::Udt(user_type) if !user_type.is_resolved() => {
+            catalog.user_type(keyspace, &user_type.name)?
+        }
+        CqlType::List(element) => CqlType::List(crate::types::interned(resolve(
+            *element,
+            keyspace,
+            catalog,
+            depth + 1,
+        )?)?),
+        CqlType::Set(element) => CqlType::Set(crate::types::interned(resolve(
+            *element,
+            keyspace,
+            catalog,
+            depth + 1,
+        )?)?),
         CqlType::Map(key, value) => CqlType::Map(
             crate::types::interned(resolve(*key, keyspace, catalog, depth + 1)?)?,
             crate::types::interned(resolve(*value, keyspace, catalog, depth + 1)?)?,
@@ -64,7 +81,11 @@ fn resolve(cql: CqlType, keyspace: &str, catalog: &mut dyn Catalog, depth: usize
     })
 }
 
-fn resolved_columns(columns: &[ColumnDefinition], keyspace: &str, catalog: &mut dyn Catalog) -> Result<Vec<ColumnDefinition>, String> {
+fn resolved_columns(
+    columns: &[ColumnDefinition],
+    keyspace: &str,
+    catalog: &mut dyn Catalog,
+) -> Result<Vec<ColumnDefinition>, String> {
     columns
         .iter()
         .map(|definition| {
@@ -175,9 +196,15 @@ impl Builder {
     }
 
     fn term(&mut self, term: &Term, name: &str, cql: CqlType) -> Result<(), String> {
-        if matches!(term, Term::List(_) | Term::Set(_) | Term::Map(_) | Term::Tuple(_) | Term::Fields(_)) {
+        if matches!(
+            term,
+            Term::List(_) | Term::Set(_) | Term::Map(_) | Term::Tuple(_) | Term::Fields(_)
+        ) {
             if !cql.is_collection() {
-                return Err(format!("a collection value cannot go in the {} column {name}", cql.name()));
+                return Err(format!(
+                    "a collection value cannot go in the {} column {name}",
+                    cql.name()
+                ));
             }
             let json = term_json(term, cql, 0)?;
             let bytes = crate::types::encode_text(&json, cql)?;
@@ -229,16 +256,25 @@ fn term_json(term: &Term, cql: CqlType, depth: usize) -> Result<String, String> 
         return Err("collection values are nested too deeply".to_owned());
     }
     let items = |terms: &[Term], element: CqlType| -> Result<String, String> {
-        let parts: Result<Vec<String>, String> = terms.iter().map(|item| term_json(item, element, depth + 1)).collect();
+        let parts: Result<Vec<String>, String> = terms
+            .iter()
+            .map(|item| term_json(item, element, depth + 1))
+            .collect();
         Ok(format!("[{}]", parts?.join(",")))
     };
     match (term, cql) {
-        (Term::List(terms), CqlType::List(element)) | (Term::Set(terms), CqlType::Set(element)) => items(terms, *element),
+        (Term::List(terms), CqlType::List(element)) | (Term::Set(terms), CqlType::Set(element)) => {
+            items(terms, *element)
+        }
         (Term::Set(terms), CqlType::Map(..)) if terms.is_empty() => Ok("[]".to_owned()),
         (Term::Map(entries), CqlType::Map(key, value)) => {
             let mut parts = Vec::with_capacity(entries.len());
             for (entry_key, entry_value) in entries {
-                parts.push(format!("[{},{}]", term_json(entry_key, *key, depth + 1)?, term_json(entry_value, *value, depth + 1)?));
+                parts.push(format!(
+                    "[{},{}]",
+                    term_json(entry_key, *key, depth + 1)?,
+                    term_json(entry_value, *value, depth + 1)?
+                ));
             }
             Ok(format!("[{}]", parts.join(",")))
         }
@@ -258,19 +294,30 @@ fn term_json(term: &Term, cql: CqlType, depth: usize) -> Result<String, String> 
         (Term::Fields(fields), CqlType::Udt(user_type)) => {
             for (field, _) in fields {
                 if !user_type.fields.iter().any(|(known, _)| known == field) {
-                    return Err(format!("Unknown field {field} in value of user defined type {}", user_type.name));
+                    return Err(format!(
+                        "Unknown field {field} in value of user defined type {}",
+                        user_type.name
+                    ));
                 }
             }
             let mut parts = Vec::with_capacity(user_type.fields.len());
             for (field, field_type) in &user_type.fields {
-                parts.push(match fields.iter().find(|(given, _)| given == field).map(|(_, term)| term) {
-                    None | Some(Term::Null) => "null".to_owned(),
-                    Some(term) => term_json(term, *field_type, depth + 1)?,
-                });
+                parts.push(
+                    match fields
+                        .iter()
+                        .find(|(given, _)| given == field)
+                        .map(|(_, term)| term)
+                    {
+                        None | Some(Term::Null) => "null".to_owned(),
+                        Some(term) => term_json(term, *field_type, depth + 1)?,
+                    },
+                );
             }
             Ok(format!("[{}]", parts.join(",")))
         }
-        (Term::Marker(_), _) => Err("bind markers inside collection values are not supported yet".to_owned()),
+        (Term::Marker(_), _) => {
+            Err("bind markers inside collection values are not supported yet".to_owned())
+        }
         (Term::Null, _) => Err("a collection cannot hold null".to_owned()),
         (Term::Text(text) | Term::Uuid(text), _) => Ok(crate::types::quote_json(text)),
         (Term::Blob(hex), _) => Ok(crate::types::quote_json(&format!("\\x{hex}"))),
@@ -282,7 +329,10 @@ fn term_json(term: &Term, cql: CqlType, depth: usize) -> Result<String, String> 
                 Ok(crate::types::quote_json(number))
             }
         }
-        (_, _) => Err(format!("the value does not fit the CQL type {}", cql.name())),
+        (_, _) => Err(format!(
+            "the value does not fit the CQL type {}",
+            cql.name()
+        )),
     }
 }
 
@@ -312,7 +362,10 @@ fn relations_after(
     for (index, relation) in relations.iter().enumerate() {
         builder.sql(if index == 0 { first } else { " AND " });
         let cql = column(info, &relation.column)?;
-        if matches!(relation.operator, Operator::Contains | Operator::ContainsKey) {
+        if matches!(
+            relation.operator,
+            Operator::Contains | Operator::ContainsKey
+        ) {
             contains(builder, relation, cql)?;
             continue;
         }
@@ -338,7 +391,9 @@ fn relations_after(
             Operator::LessOrEqual => " <= ",
             Operator::Greater => " > ",
             Operator::GreaterOrEqual => " >= ",
-            Operator::NotEqual | Operator::In | Operator::Contains | Operator::ContainsKey => " <> ",
+            Operator::NotEqual | Operator::In | Operator::Contains | Operator::ContainsKey => {
+                " <> "
+            }
         });
         let term = relation.terms.first().ok_or("a relation has no value")?;
         builder.term(term, &relation.column, cql)?;
@@ -346,7 +401,12 @@ fn relations_after(
     Ok(())
 }
 
-fn deleted_element(builder: &mut Builder, name: &str, cql: CqlType, element: &Term) -> Result<(), String> {
+fn deleted_element(
+    builder: &mut Builder,
+    name: &str,
+    cql: CqlType,
+    element: &Term,
+) -> Result<(), String> {
     let column = identifier(name);
     let current = format!("COALESCE({column}, '[]')::jsonb");
     match cql {
@@ -363,7 +423,10 @@ fn deleted_element(builder: &mut Builder, name: &str, cql: CqlType, element: &Te
             builder.sql(")::text])::text");
         }
         other => {
-            return Err(format!("Invalid element deletion from the non-list, non-map {} column {name}", other.name()));
+            return Err(format!(
+                "Invalid element deletion from the non-list, non-map {} column {name}",
+                other.name()
+            ));
         }
     }
     Ok(())
@@ -378,8 +441,13 @@ fn contains(builder: &mut Builder, relation: &Relation, cql: CqlType) -> Result<
             builder.term(term, &relation.column, *element)?;
             builder.sql("))");
         }
-        (Operator::Contains, CqlType::Map(_, item)) | (Operator::ContainsKey, CqlType::Map(item, _)) => {
-            let side = if relation.operator == Operator::ContainsKey { 0 } else { 1 };
+        (Operator::Contains, CqlType::Map(_, item))
+        | (Operator::ContainsKey, CqlType::Map(item, _)) => {
+            let side = if relation.operator == Operator::ContainsKey {
+                0
+            } else {
+                1
+            };
             builder.sql(&format!(
                 "EXISTS (SELECT 1 FROM jsonb_array_elements({column}::jsonb) AS entry WHERE entry.value -> {side} = to_jsonb("
             ));
@@ -387,9 +455,17 @@ fn contains(builder: &mut Builder, relation: &Relation, cql: CqlType) -> Result<
             builder.sql("))");
         }
         (Operator::ContainsKey, _) => {
-            return Err(format!("Cannot use CONTAINS KEY on non-map column {}", relation.column));
+            return Err(format!(
+                "Cannot use CONTAINS KEY on non-map column {}",
+                relation.column
+            ));
         }
-        _ => return Err(format!("Cannot use CONTAINS on non-collection column {}", relation.column)),
+        _ => {
+            return Err(format!(
+                "Cannot use CONTAINS on non-collection column {}",
+                relation.column
+            ));
+        }
     }
     Ok(())
 }
@@ -483,7 +559,10 @@ fn field_positions<'a>(
     fields: &'a [(String, Term)],
 ) -> Result<(&'static UserType, Vec<Option<&'a Term>>), String> {
     let CqlType::Udt(user_type) = cql else {
-        return Err(format!("Invalid field selection: {name} of type {} is not a user type", cql.name()));
+        return Err(format!(
+            "Invalid field selection: {name} of type {} is not a user type",
+            cql.name()
+        ));
     };
     let mut assigned = vec![None; user_type.fields.len()];
     for (field, term) in fields {
@@ -510,7 +589,12 @@ fn field_json(builder: &mut Builder, name: &str, cql: CqlType, term: &Term) -> R
     Ok(())
 }
 
-fn inserted_value(builder: &mut Builder, name: &str, cql: CqlType, assignment: &Assignment) -> Result<(), String> {
+fn inserted_value(
+    builder: &mut Builder,
+    name: &str,
+    cql: CqlType,
+    assignment: &Assignment,
+) -> Result<(), String> {
     match (assignment, cql) {
         (Assignment::Fields(fields), _) => {
             let (user_type, assigned) = field_positions(name, cql, fields)?;
@@ -527,7 +611,9 @@ fn inserted_value(builder: &mut Builder, name: &str, cql: CqlType, assignment: &
             builder.sql(")::text");
             Ok(())
         }
-        (Assignment::Set(term) | Assignment::Add(term) | Assignment::Prepend(term), _) => builder.term(term, name, cql),
+        (Assignment::Set(term) | Assignment::Add(term) | Assignment::Prepend(term), _) => {
+            builder.term(term, name, cql)
+        }
         (Assignment::Remove(term), cql) if !cql.is_collection() => {
             builder.sql("-(");
             builder.term(term, name, cql)?;
@@ -546,7 +632,13 @@ fn inserted_value(builder: &mut Builder, name: &str, cql: CqlType, assignment: &
     }
 }
 
-fn new_json(builder: &mut Builder, name: &str, cql: CqlType, assignment: &Assignment, excluded: bool) -> Result<(), String> {
+fn new_json(
+    builder: &mut Builder,
+    name: &str,
+    cql: CqlType,
+    assignment: &Assignment,
+    excluded: bool,
+) -> Result<(), String> {
     if excluded {
         builder.sql(&format!("EXCLUDED.{}::jsonb", identifier(name)));
         return Ok(());
@@ -564,7 +656,12 @@ fn new_json(builder: &mut Builder, name: &str, cql: CqlType, assignment: &Assign
             builder.term(term, name, cql)?;
             builder.sql(")::jsonb");
         }
-        _ => return Err(format!("this update of the {} column {name} carries no value", cql.name())),
+        _ => {
+            return Err(format!(
+                "this update of the {} column {name} carries no value",
+                cql.name()
+            ));
+        }
     }
     Ok(())
 }
@@ -588,9 +685,13 @@ fn assigned_value(
                     builder.sql(", ");
                 }
                 match term {
-                    Some(_) if excluded => builder.sql(&format!("(EXCLUDED.{})::jsonb -> {at}", identifier(name))),
+                    Some(_) if excluded => {
+                        builder.sql(&format!("(EXCLUDED.{})::jsonb -> {at}", identifier(name)))
+                    }
                     Some(term) => field_json(builder, name, user_type.fields[at].1, term)?,
-                    None => builder.sql(&format!("COALESCE(({column})::jsonb -> {at}, 'null'::jsonb)")),
+                    None => builder.sql(&format!(
+                        "COALESCE(({column})::jsonb -> {at}, 'null'::jsonb)"
+                    )),
                 }
             }
             builder.sql(")::text");
@@ -661,7 +762,12 @@ fn assigned_value(
             builder.sql(&format!("COALESCE({column}, 0) - "));
             builder.term(term, name, cql)?;
         }
-        (_, cql) => return Err(format!("this update of the {} column {name} is not supported", cql.name())),
+        (_, cql) => {
+            return Err(format!(
+                "this update of the {} column {name} is not supported",
+                cql.name()
+            ));
+        }
     }
     Ok(())
 }
@@ -745,7 +851,12 @@ fn select(
             for selector in columns {
                 let cql = column(info, &selector.column)?;
                 let (expression, cql, json_element, selected_name) = match &selector.field {
-                    None => (identifier(&selector.column), cql, false, selector.column.clone()),
+                    None => (
+                        identifier(&selector.column),
+                        cql,
+                        false,
+                        selector.column.clone(),
+                    ),
                     Some(field) => {
                         let CqlType::Udt(user_type) = cql else {
                             return Err(format!(
@@ -758,7 +869,9 @@ fn select(
                             .fields
                             .iter()
                             .position(|(name, _)| name == field)
-                            .ok_or_else(|| format!("Type {} has no field {field}", user_type.name))?;
+                            .ok_or_else(|| {
+                                format!("Type {} has no field {field}", user_type.name)
+                            })?;
                         (
                             format!("(({})::jsonb -> {at})", identifier(&selector.column)),
                             user_type.fields[at].1,
@@ -833,6 +946,9 @@ fn statement(
     catalog: &mut dyn Catalog,
 ) -> Result<(Outcome, String, String), String> {
     Ok(match statement {
+        Statement::Role(_) => {
+            return Err("role statements cannot be prepared".to_owned());
+        }
         Statement::Use(keyspace) => (
             Outcome::SetKeyspace(keyspace.clone()),
             keyspace.clone(),
@@ -914,7 +1030,10 @@ fn statement(
             let mut info = catalog.table(&keyspace, &table.table)?;
             let target = qualified(&keyspace, &table.table);
             let in_key = |info: &TableInfo, name: &str| {
-                info.partition.iter().chain(&info.clustering).any(|key| key == name)
+                info.partition
+                    .iter()
+                    .chain(&info.clustering)
+                    .any(|key| key == name)
             };
             let mut sql = Vec::new();
             match change {
@@ -940,18 +1059,22 @@ fn statement(
                             return Err(format!("Cannot drop PRIMARY KEY column {name}"));
                         }
                         if !info.columns.iter().any(|(known, _)| known == name) {
-                            return Err(format!("Column {name} was not found in table {}", table.table));
+                            return Err(format!(
+                                "Column {name} was not found in table {}",
+                                table.table
+                            ));
                         }
-                        sql.push(format!("ALTER TABLE {target} DROP COLUMN {}", identifier(name)));
+                        sql.push(format!(
+                            "ALTER TABLE {target} DROP COLUMN {}",
+                            identifier(name)
+                        ));
                         info.columns.retain(|(known, _)| known != name);
                     }
                 }
                 crate::cql::AlterChange::Rename(pairs) => {
                     for (from, to) in pairs {
                         if !in_key(&info, from) {
-                            return Err(format!(
-                                "Cannot rename non PRIMARY KEY column {from}"
-                            ));
+                            return Err(format!("Cannot rename non PRIMARY KEY column {from}"));
                         }
                         if info.columns.iter().any(|(known, _)| known == to) {
                             return Err(format!(
@@ -1045,14 +1168,21 @@ fn statement(
             let user_type = crate::types::interned_user_type(crate::types::UserType {
                 keyspace: keyspace.clone(),
                 name: name.table.clone(),
-                fields: fields.into_iter().map(|field| (field.name, field.cql)).collect(),
+                fields: fields
+                    .into_iter()
+                    .map(|field| (field.name, field.cql))
+                    .collect(),
             })?;
             builder.sql(&format!(
                 "{METADATA_DDL}; INSERT INTO eggdb_cql.types VALUES ({}, {}, {}){}",
                 literal(&keyspace),
                 literal(&name.table),
                 literal(&CqlType::Udt(user_type).stored_name()),
-                if *if_not_exists { " ON CONFLICT (keyspace_name, type_name) DO NOTHING" } else { "" }
+                if *if_not_exists {
+                    " ON CONFLICT (keyspace_name, type_name) DO NOTHING"
+                } else {
+                    ""
+                }
             ));
             (
                 Outcome::SchemaChange {
@@ -1074,17 +1204,29 @@ fn statement(
             match change {
                 crate::cql::TypeChange::Add(field) => {
                     if fields.iter().any(|(known, _)| *known == field.name) {
-                        return Err(format!("Cannot add new field {} to type {}: a field of the same name already exists", field.name, name.table));
+                        return Err(format!(
+                            "Cannot add new field {} to type {}: a field of the same name already exists",
+                            field.name, name.table
+                        ));
                     }
-                    fields.push((field.name.clone(), resolve(field.cql, &keyspace, catalog, 0)?));
+                    fields.push((
+                        field.name.clone(),
+                        resolve(field.cql, &keyspace, catalog, 0)?,
+                    ));
                 }
                 crate::cql::TypeChange::Rename(renames) => {
                     for (from, to) in renames {
                         if fields.iter().any(|(known, _)| known == to) {
-                            return Err(format!("Duplicate field name {to} in type {}", name.table));
+                            return Err(format!(
+                                "Duplicate field name {to} in type {}",
+                                name.table
+                            ));
                         }
                         let Some(found) = fields.iter_mut().find(|(known, _)| known == from) else {
-                            return Err(format!("Unknown field {from} in user type {}", name.table));
+                            return Err(format!(
+                                "Unknown field {from} in user type {}",
+                                name.table
+                            ));
                         };
                         found.0 = to.clone();
                     }
@@ -1095,7 +1237,10 @@ fn statement(
                 name: name.table.clone(),
                 fields,
             })?;
-            let (old_text, new_text) = (CqlType::Udt(before).stored_name(), CqlType::Udt(after).stored_name());
+            let (old_text, new_text) = (
+                CqlType::Udt(before).stored_name(),
+                CqlType::Udt(after).stored_name(),
+            );
             builder.sql(&format!(
                 "{METADATA_DDL}; UPDATE eggdb_cql.types SET definition = {} WHERE keyspace_name = {} AND type_name = {}; UPDATE eggdb_cql.tables SET column_types = replace(column_types, {}, {}) WHERE keyspace_name = {}",
                 literal(&new_text),
@@ -1206,18 +1351,16 @@ fn statement(
             let target = qualified(&keyspace, &table.table);
             if *if_not_exists {
                 let mut entries: Vec<(&str, &Term)> = keys.clone();
-                entries.extend(
-                    assignments
-                        .iter()
-                        .filter_map(|(name, assignment)| match assignment {
-                            Assignment::Set(term)
-                            | Assignment::Add(term)
-                            | Assignment::Prepend(term)
-                            | Assignment::Remove(term)
-                            | Assignment::Element(_, term) => Some((name.as_str(), term)),
-                            Assignment::Fields(_) => None,
-                        }),
-                );
+                entries.extend(assignments.iter().filter_map(
+                    |(name, assignment)| match assignment {
+                        Assignment::Set(term)
+                        | Assignment::Add(term)
+                        | Assignment::Prepend(term)
+                        | Assignment::Remove(term)
+                        | Assignment::Element(_, term) => Some((name.as_str(), term)),
+                        Assignment::Fields(_) => None,
+                    },
+                ));
                 let names: Vec<String> = entries.iter().map(|(name, _)| identifier(name)).collect();
                 builder.sql(&format!(
                     "INSERT INTO {target} ({}) VALUES (",
@@ -1346,7 +1489,11 @@ fn statement(
             let keyspace = keyspace_of(table, current)?;
             let info = catalog.table(&keyspace, &table.table)?;
             let result = select(builder, &info, selection, conditions, order, limit.as_ref())?;
-            (Outcome::Rows(Box::new(info), result), keyspace, table.table.clone())
+            (
+                Outcome::Rows(Box::new(info), result),
+                keyspace,
+                table.table.clone(),
+            )
         }
         Statement::Batch(statements) => {
             builder.sql("BEGIN; ");

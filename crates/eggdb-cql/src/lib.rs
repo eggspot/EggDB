@@ -9,6 +9,7 @@
 mod cql;
 mod frame;
 mod paging;
+mod roles;
 mod server;
 mod translate;
 mod types;

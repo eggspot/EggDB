@@ -679,6 +679,21 @@ impl Parser<'_> {
             if self.take_word("all") {
                 self.expect_word("tables")?;
                 reach.existing_in = self.schemas_after_in()?;
+            } else if self.postgresql()
+                && self.is_word("every")
+                && self.is_word_at(1, "table")
+                && self.is_word_at(2, "in")
+            {
+                self.at += 3;
+                if self.take_word("database") {
+                    reach.whole.push(String::new());
+                } else {
+                    self.expect_word("schema")?;
+                    reach.whole.push(self.name()?.text);
+                    while self.take(&TokenKind::Comma) {
+                        reach.whole.push(self.name()?.text);
+                    }
+                }
             } else if let Some(schema) = self.whole_schema()? {
                 reach.whole.push(schema);
             } else {

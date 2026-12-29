@@ -70,7 +70,10 @@ pub(crate) fn run_command(
     if session.authenticated_user.is_none() {
         return run(shared, session, database, &without_generic_fields(body));
     }
-    let command = body.first().map(|(name, _)| name.clone()).unwrap_or_default();
+    let command = body
+        .first()
+        .map(|(name, _)| name.clone())
+        .unwrap_or_default();
     let number = number_of(body.get("txnNumber"));
     let in_transaction = body.get("autocommit") == Some(&Bson::Boolean(false));
     match (command.as_str(), number) {
@@ -95,9 +98,7 @@ pub(crate) fn run_command(
             let Some(transaction) = session.transaction.take() else {
                 return no_such_transaction(number);
             };
-            if transaction.number != number
-                || transaction.session.as_ref() != body.get("lsid")
-            {
+            if transaction.number != number || transaction.session.as_ref() != body.get("lsid") {
                 session.transaction = Some(transaction);
                 return no_such_transaction(number);
             }
@@ -107,6 +108,7 @@ pub(crate) fn run_command(
                 let inside = Shared {
                     store: &store,
                     config: shared.config,
+                    logins: shared.logins,
                     cursors: Mutex::new(Cursors::new(
                         TRANSACTION_CURSOR_SEED ^ number as u64,
                         &shared.config.memory_budget,

@@ -1650,6 +1650,7 @@ impl Session<'_> {
             None => &resp_database,
         };
         let resp_logins = super::serve_resp::RoleLogins { db: &db };
+        let mongo_logins = super::serve_resp::RoleLogins { db: &db };
         let resp_sql = super::serve_resp::RespSqlSessions {
             store: eggdb::sql::Store(&db),
             user: config.user.clone(),
@@ -2478,10 +2479,11 @@ impl Session<'_> {
                 None => Ok(()),
             });
             let mongo_server = scope.spawn(|| match (&mongo_listener, &mongo_config) {
-                (Some(listener), Some(mongo_config)) => eggdb_mongowire::serve(
+                (Some(listener), Some(mongo_config)) => eggdb_mongowire::serve_with_roles(
                     &mongo_store,
                     listener,
                     mongo_config,
+                    Some(&mongo_logins),
                     &stop_signals::requested,
                 ),
                 _ => Ok(()),

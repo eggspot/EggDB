@@ -52,6 +52,22 @@ impl std::fmt::Debug for ServerConfig {
     }
 }
 
+/// A stored role of the database that signs in to the MongoDB listener.
+#[derive(Clone)]
+pub struct RoleLogin {
+    /// The role's SCRAM-SHA-256 verifier. It has none for SCRAM-SHA-1, which MongoDB derives from
+    /// another form of the password.
+    pub verifier: ScramVerifier,
+    /// MongoDB's built-in roles its rights stand for, each with the database it is held on.
+    pub roles: Vec<(&'static str, &'static str)>,
+}
+
+/// The stored roles that may sign in beside the users `createUser` makes.
+pub trait RoleLogins: Sync {
+    /// The role `user`, when it may log in and has a password.
+    fn login(&self, user: &str) -> Option<RoleLogin>;
+}
+
 pub(crate) enum Exchange {
     Sha256(ScramExchange),
     Sha1(ScramSha1Exchange),
@@ -274,12 +290,24 @@ pub fn serve(
     config: &ServerConfig,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> io::Result<()> {
+    serve_with_roles(store, listener, config, None, stop)
+}
+
+/// Serves like [`serve`], and lets the database's stored roles sign in with their own passwords.
+pub fn serve_with_roles(
+    store: &Store<'_>,
+    listener: &TcpListener,
+    config: &ServerConfig,
+    logins: Option<&dyn RoleLogins>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> io::Result<()> {
     listener.set_nonblocking(true)?;
     let mut seed = [0u8; 8];
     (config.random)(&mut seed)?;
     let shared = Shared {
         store,
         config,
+        logins,
         cursors: Mutex::new(Cursors::new(
             u64::from_le_bytes(seed),
             &config.memory_budget,

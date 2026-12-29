@@ -6,8 +6,8 @@
 //! protocol. No MongoDB code is used or read.
 
 mod aggregate;
-pub mod client;
 mod change_streams;
+pub mod client;
 mod commands;
 mod compression;
 mod cursors;
@@ -20,7 +20,7 @@ mod transactions;
 mod users;
 
 pub use message::MAX_MESSAGE_BYTES;
-pub use server::{ServerConfig, serve};
+pub use server::{RoleLogin, RoleLogins, ServerConfig, serve, serve_with_roles};
 
 #[cfg(test)]
 mod tests;

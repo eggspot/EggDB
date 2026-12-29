@@ -1,4 +1,10 @@
-pub(super) use eggdb::keyspace::{DatabaseKeyspace, RESP_COLLECTIONS, MEMCACHED_COLLECTIONS, ES_COLLECTIONS, MONGO_COLLECTIONS, GRAPH_COLLECTIONS, RDF_COLLECTIONS, MAIL_COLLECTIONS, DAV_COLLECTIONS, KAFKA_COLLECTIONS, QUEUE_COLLECTIONS, MQTT_COLLECTIONS, NATS_COLLECTIONS, ZOOKEEPER_COLLECTIONS, ETCD_COLLECTIONS, CONNECT_COLLECTIONS, OBJECT_COLLECTIONS, DYNAMODB_COLLECTIONS};
+pub(super) use eggdb::keyspace::{
+    CONNECT_COLLECTIONS, DAV_COLLECTIONS, DYNAMODB_COLLECTIONS, DatabaseKeyspace, ES_COLLECTIONS,
+    ETCD_COLLECTIONS, GRAPH_COLLECTIONS, KAFKA_COLLECTIONS, MAIL_COLLECTIONS,
+    MEMCACHED_COLLECTIONS, MONGO_COLLECTIONS, MQTT_COLLECTIONS, NATS_COLLECTIONS,
+    OBJECT_COLLECTIONS, QUEUE_COLLECTIONS, RDF_COLLECTIONS, RESP_COLLECTIONS,
+    ZOOKEEPER_COLLECTIONS,
+};
 
 /// The database's stored roles as RESP users (D1364): a role that may log in and has a
 /// password logs in with `AUTH <role> <password>`, reaching what `eggdb_sql::protocol_access`
@@ -11,7 +17,9 @@ impl RoleLogins<'_> {
     fn access(&self, user: &str, password: &[u8]) -> Option<eggdb_sql::ProtocolAccess> {
         let store = eggdb::sql::Store(self.db);
         let reader = eggdb_sql::KeyValueStore::begin_read(&store).ok()?;
-        let verifier = eggdb_pgwire::ScramVerifier::from_stored(&eggdb_sql::login_verifier(&reader, user).ok()??)?;
+        let verifier = eggdb_pgwire::ScramVerifier::from_stored(
+            &eggdb_sql::login_verifier(&reader, user).ok()??,
+        )?;
         if !verifier.matches_password(password) {
             return None;
         }
@@ -34,6 +42,29 @@ impl eggdb_esrest::RoleLogins for RoleLogins<'_> {
             eggdb_sql::ProtocolAccess::Read => Some(eggdb_esrest::RoleAccess::Read),
             eggdb_sql::ProtocolAccess::ReadWrite => Some(eggdb_esrest::RoleAccess::ReadWrite),
         }
+    }
+}
+
+impl eggdb_mongowire::RoleLogins for RoleLogins<'_> {
+    fn login(&self, user: &str) -> Option<eggdb_mongowire::RoleLogin> {
+        const ADMIN: &str = "admin";
+        let store = eggdb::sql::Store(self.db);
+        let reader = eggdb_sql::KeyValueStore::begin_read(&store).ok()?;
+        let verifier = eggdb_pgwire::ScramVerifier::from_stored(
+            &eggdb_sql::login_verifier(&reader, user).ok()??,
+        )?;
+        let superuser = eggdb_sql::stored_role(&reader, user).ok()??.superuser;
+        let roles = match eggdb_sql::protocol_access(&reader, user).ok()?? {
+            _ if superuser => vec![("root", ADMIN)],
+            eggdb_sql::ProtocolAccess::Read => vec![("readAnyDatabase", ADMIN)],
+            eggdb_sql::ProtocolAccess::ReadWrite => {
+                vec![
+                    ("readWriteAnyDatabase", ADMIN),
+                    ("dbAdminAnyDatabase", ADMIN),
+                ]
+            }
+        };
+        Some(eggdb_mongowire::RoleLogin { verifier, roles })
     }
 }
 
@@ -111,7 +142,9 @@ impl eggdb_resp::SqlSession for RespSqlSession<'_> {
                     collection: &collection,
                     past_every_key,
                 };
-                body(&mut keys).map_err(|reason| eggdb_sql::SqlError::new(eggdb_sql::SqlState::DATA_EXCEPTION, reason))
+                body(&mut keys).map_err(|reason| {
+                    eggdb_sql::SqlError::new(eggdb_sql::SqlState::DATA_EXCEPTION, reason)
+                })
             })
             .map_err(|error| error.message().to_owned())
     }
@@ -158,7 +191,9 @@ impl BlockKeys<'_> {
 
 impl eggdb_resp::KeysRead for BlockKeys<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        self.writer.collection_get(self.collection, key).map_err(sql_failed)
+        self.writer
+            .collection_get(self.collection, key)
+            .map_err(sql_failed)
     }
 
     fn keys(&self) -> Result<Vec<Vec<u8>>, String> {
@@ -170,7 +205,10 @@ impl eggdb_resp::KeysRead for BlockKeys<'_> {
         Ok(keys)
     }
 
-    fn visit_keys(&self, visit: &mut dyn FnMut(Vec<u8>) -> Result<bool, String>) -> Result<(), String> {
+    fn visit_keys(
+        &self,
+        visit: &mut dyn FnMut(Vec<u8>) -> Result<bool, String>,
+    ) -> Result<(), String> {
         self.visit_between(b"", self.past_every_key, &mut |key, _| visit(key.to_vec()))
     }
 
@@ -183,7 +221,11 @@ impl eggdb_resp::KeysRead for BlockKeys<'_> {
         Ok(found)
     }
 
-    fn visit_prefix(&self, prefix: &[u8], visit: &mut eggdb_resp::EntryVisitor<'_>) -> Result<(), String> {
+    fn visit_prefix(
+        &self,
+        prefix: &[u8],
+        visit: &mut eggdb_resp::EntryVisitor<'_>,
+    ) -> Result<(), String> {
         let end = eggdb_keyspace::keys_after_prefix(prefix);
         self.visit_between(prefix, end.as_deref().unwrap_or(self.past_every_key), visit)
     }
@@ -207,7 +249,9 @@ impl eggdb_resp::KeysWrite for BlockKeys<'_> {
         {
             return Ok(());
         }
-        self.writer.create_collection(self.collection).map_err(sql_failed)?;
+        self.writer
+            .create_collection(self.collection)
+            .map_err(sql_failed)?;
         self.writer
             .collection_put(self.collection, key, value, None)
             .map_err(sql_failed)

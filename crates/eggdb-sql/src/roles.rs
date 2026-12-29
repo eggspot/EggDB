@@ -19,7 +19,7 @@ const LOGIN: u8 = 1;
 const SUPERUSER: u8 = 2;
 const CREATE_DATABASE: u8 = 4;
 const BYPASS_ROW_SECURITY: u8 = 8;
-const SCRAM_ITERATIONS: u32 = 4096;
+pub(crate) const SCRAM_ITERATIONS: u32 = 4096;
 const SCRAM_SALT_BYTES: usize = 16;
 const MAX_MEMBERSHIP_DEPTH: usize = 32;
 const MAX_NAME_BYTES: usize = 63;
@@ -190,8 +190,8 @@ pub(crate) enum RoleStatement {
 pub(crate) struct SchemaReach {
     /// `ON ALL TABLES IN SCHEMA`: those the schemas hold now.
     pub(crate) existing_in: Vec<String>,
-    /// MySQL's `ON shop.*` and `*.*` and SQL Server's `ON SCHEMA::shop`: every one of the schema,
-    /// now and later; an empty name is every schema.
+    /// `ON EVERY TABLE IN {SCHEMA s | DATABASE}`, MySQL's `ON shop.*` and `*.*` and SQL Server's
+    /// `ON SCHEMA::shop`: every one of the schema, now and later; an empty name is every schema.
     pub(crate) whole: Vec<String>,
     /// Whether the privileges on whole schemas include creating objects there.
     pub(crate) creates: bool,

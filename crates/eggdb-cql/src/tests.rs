@@ -625,13 +625,19 @@ fn frames_and_results_past_the_memory_budget_get_overloaded_and_other_sessions_g
 #[test]
 fn alter_table_adds_drops_and_renames_and_keeps_the_cql_types() {
     let added = sql("ALTER TABLE t ADD (note text, seen timestamp)", &[]);
-    assert!(added.contains("ALTER TABLE \"ks\".\"t\" ADD COLUMN \"note\""), "{added}");
+    assert!(
+        added.contains("ALTER TABLE \"ks\".\"t\" ADD COLUMN \"note\""),
+        "{added}"
+    );
     assert!(added.contains("UPDATE eggdb_cql.tables"), "{added}");
     assert!(added.contains("note\ttext"), "{added}");
     let dropped = sql("ALTER TABLE t DROP v", &[]);
     assert!(dropped.contains("DROP COLUMN \"v\""), "{dropped}");
     let renamed = sql("ALTER TABLE t RENAME c TO position", &[]);
-    assert!(renamed.contains("RENAME COLUMN \"c\" TO \"position\""), "{renamed}");
+    assert!(
+        renamed.contains("RENAME COLUMN \"c\" TO \"position\""),
+        "{renamed}"
+    );
     assert_eq!(sql("ALTER TABLE t WITH comment = 'x'", &[]), "");
     let refused = |cql: &str| {
         let (statement, markers) = parse(cql).unwrap();
@@ -645,8 +651,14 @@ fn alter_table_adds_drops_and_renames_and_keeps_the_cql_types() {
 #[test]
 fn secondary_indexes_become_sql_indexes() {
     let created = sql("CREATE INDEX IF NOT EXISTS ON t (v)", &[]);
-    assert!(created.contains("CREATE INDEX IF NOT EXISTS \"t_v_idx\" ON \"ks\".\"t\" (\"v\")"), "{created}");
-    let named = sql("CREATE CUSTOM INDEX by_c ON ks.t (c) USING 'StorageAttachedIndex'", &[]);
+    assert!(
+        created.contains("CREATE INDEX IF NOT EXISTS \"t_v_idx\" ON \"ks\".\"t\" (\"v\")"),
+        "{created}"
+    );
+    let named = sql(
+        "CREATE CUSTOM INDEX by_c ON ks.t (c) USING 'StorageAttachedIndex'",
+        &[],
+    );
     assert!(named.contains("\"by_c\""), "{named}");
     assert!(sql("DROP INDEX IF EXISTS by_c", &[]).contains("DROP INDEX IF EXISTS \"ks\".\"by_c\""));
     let (statement, markers) = parse("CREATE INDEX ON t (missing)").unwrap();
@@ -655,13 +667,22 @@ fn secondary_indexes_become_sql_indexes() {
 
 #[test]
 fn conditional_updates_and_deletes_report_whether_they_applied() {
-    let updated = sql("UPDATE t SET v = v + 1 WHERE k = 'a' AND c = 1 IF EXISTS", &[]);
-    assert!(updated.starts_with("UPDATE \"ks\".\"t\" SET \"v\" = COALESCE(\"v\", 0) + "), "{updated}");
+    let updated = sql(
+        "UPDATE t SET v = v + 1 WHERE k = 'a' AND c = 1 IF EXISTS",
+        &[],
+    );
+    assert!(
+        updated.starts_with("UPDATE \"ks\".\"t\" SET \"v\" = COALESCE(\"v\", 0) + "),
+        "{updated}"
+    );
     assert!(updated.ends_with(" RETURNING 1"), "{updated}");
     let checked = sql("UPDATE t SET v = 5 WHERE k = 'a' AND c = 1 IF v = 4", &[]);
     assert!(checked.contains(" AND \"v\" = "), "{checked}");
     let deleted = sql("DELETE FROM t WHERE k = 'a' AND c = 1 IF EXISTS", &[]);
-    assert!(deleted.starts_with("DELETE FROM") && deleted.ends_with(" RETURNING 1"), "{deleted}");
+    assert!(
+        deleted.starts_with("DELETE FROM") && deleted.ends_with(" RETURNING 1"),
+        "{deleted}"
+    );
     let (statement, markers) = parse("UPDATE t SET v = 1 WHERE k = 'a' IF EXISTS").unwrap();
     assert!(translate(&statement, markers, Some("ks"), &mut FixedCatalog).is_err());
 }
@@ -692,18 +713,31 @@ impl Catalog for CollectionCatalog {
 fn collection_sql(cql: &str, values: &[Option<&str>]) -> Result<String, String> {
     let (statement, markers) = parse(cql)?;
     let translation = translate(&statement, markers, Some("ks"), &mut CollectionCatalog)?;
-    Ok(translation.render(&values.iter().map(|value| value.map(str::to_owned)).collect::<Vec<_>>()))
+    Ok(translation.render(
+        &values
+            .iter()
+            .map(|value| value.map(str::to_owned))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 #[test]
 fn collection_updates_parse_into_their_assignments() {
-    let (statement, _) = parse("UPDATE t SET tags = tags - {'a'}, items = [0] + items, scores['x'] = 3 WHERE k = 'a'").unwrap();
+    let (statement, _) = parse(
+        "UPDATE t SET tags = tags - {'a'}, items = [0] + items, scores['x'] = 3 WHERE k = 'a'",
+    )
+    .unwrap();
     let Statement::Update { assignments, .. } = statement else {
         panic!("an update");
     };
     assert!(matches!(&assignments[0].1, Assignment::Remove(Term::Set(items)) if items.len() == 1));
-    assert!(matches!(&assignments[1].1, Assignment::Prepend(Term::List(_))));
-    assert!(matches!(&assignments[2].1, Assignment::Element(Term::Text(key), Term::Number(value)) if key == "x" && value == "3"));
+    assert!(matches!(
+        &assignments[1].1,
+        Assignment::Prepend(Term::List(_))
+    ));
+    assert!(
+        matches!(&assignments[2].1, Assignment::Element(Term::Text(key), Term::Number(value)) if key == "x" && value == "3")
+    );
 }
 
 #[test]
@@ -712,40 +746,97 @@ fn collection_updates_merge_with_the_stored_value() {
     assert!(added.contains("SELECT DISTINCT item.value FROM jsonb_array_elements(COALESCE(\"t\".\"tags\", '[]')::jsonb || EXCLUDED.\"tags\"::jsonb)"), "{added}");
     let removed = collection_sql("UPDATE t SET tags = tags - {'a'} WHERE k = 'a'", &[]).unwrap();
     assert!(removed.contains("VALUES ('a'::text, NULL)"), "{removed}");
-    assert!(removed.contains("@> jsonb_build_array(item.value)"), "{removed}");
-    let put = collection_sql("UPDATE t SET scores[?] = ? WHERE k = 'a'", &[Some("x"), Some("3")]).unwrap();
+    assert!(
+        removed.contains("@> jsonb_build_array(item.value)"),
+        "{removed}"
+    );
+    let put = collection_sql(
+        "UPDATE t SET scores[?] = ? WHERE k = 'a'",
+        &[Some("x"), Some("3")],
+    )
+    .unwrap();
     assert!(put.contains("jsonb_build_array(jsonb_build_array(to_jsonb('x'::text), to_jsonb('3'::integer)))::text"), "{put}");
-    let dropped = collection_sql("UPDATE t SET scores = scores - {'x'} WHERE k = 'a'", &[]).unwrap();
-    assert!(dropped.contains("@> jsonb_build_array(item.value -> 0)"), "{dropped}");
+    let dropped =
+        collection_sql("UPDATE t SET scores = scores - {'x'} WHERE k = 'a'", &[]).unwrap();
+    assert!(
+        dropped.contains("@> jsonb_build_array(item.value -> 0)"),
+        "{dropped}"
+    );
     let indexed = collection_sql("UPDATE t SET items[1] = 9 WHERE k = 'a'", &[]).unwrap();
     assert!(indexed.contains("jsonb_set(COALESCE(\"t\".\"items\", '[]')::jsonb, ARRAY[(1::integer)::text], to_jsonb(9::integer))"), "{indexed}");
     let prepended = collection_sql("UPDATE t SET items = [1] + items WHERE k = 'a'", &[]).unwrap();
-    assert!(prepended.contains("(EXCLUDED.\"items\"::jsonb || COALESCE(\"t\".\"items\", '[]')::jsonb)::text"), "{prepended}");
+    assert!(
+        prepended.contains(
+            "(EXCLUDED.\"items\"::jsonb || COALESCE(\"t\".\"items\", '[]')::jsonb)::text"
+        ),
+        "{prepended}"
+    );
     let counted = collection_sql("UPDATE t SET hits = hits - 2 WHERE k = 'a'", &[]).unwrap();
     assert!(counted.contains("-(2::"), "{counted}");
-    assert!(counted.contains("COALESCE(\"t\".\"hits\", 0) - 2::"), "{counted}");
+    assert!(
+        counted.contains("COALESCE(\"t\".\"hits\", 0) - 2::"),
+        "{counted}"
+    );
     assert!(collection_sql("UPDATE t SET tags[0] = 'x' WHERE k = 'a'", &[]).is_err());
 }
 
 #[test]
 fn contains_and_contains_key_filter_collections() {
-    let tagged = collection_sql("SELECT k FROM t WHERE tags CONTAINS 'a' ALLOW FILTERING", &[]).unwrap();
-    assert!(tagged.contains("\"tags\"::jsonb @> jsonb_build_array(to_jsonb('a'::text))"), "{tagged}");
-    let keyed = collection_sql("SELECT k FROM t WHERE scores CONTAINS KEY ? ALLOW FILTERING", &[Some("x")]).unwrap();
-    assert!(keyed.contains("entry.value -> 0 = to_jsonb('x'::text)"), "{keyed}");
-    let valued = collection_sql("SELECT k FROM t WHERE scores CONTAINS 3 ALLOW FILTERING", &[]).unwrap();
-    assert!(valued.contains("entry.value -> 1 = to_jsonb(3::integer)"), "{valued}");
-    assert!(collection_sql("SELECT k FROM t WHERE tags CONTAINS KEY 'a' ALLOW FILTERING", &[]).is_err());
+    let tagged = collection_sql(
+        "SELECT k FROM t WHERE tags CONTAINS 'a' ALLOW FILTERING",
+        &[],
+    )
+    .unwrap();
+    assert!(
+        tagged.contains("\"tags\"::jsonb @> jsonb_build_array(to_jsonb('a'::text))"),
+        "{tagged}"
+    );
+    let keyed = collection_sql(
+        "SELECT k FROM t WHERE scores CONTAINS KEY ? ALLOW FILTERING",
+        &[Some("x")],
+    )
+    .unwrap();
+    assert!(
+        keyed.contains("entry.value -> 0 = to_jsonb('x'::text)"),
+        "{keyed}"
+    );
+    let valued = collection_sql(
+        "SELECT k FROM t WHERE scores CONTAINS 3 ALLOW FILTERING",
+        &[],
+    )
+    .unwrap();
+    assert!(
+        valued.contains("entry.value -> 1 = to_jsonb(3::integer)"),
+        "{valued}"
+    );
+    assert!(
+        collection_sql(
+            "SELECT k FROM t WHERE tags CONTAINS KEY 'a' ALLOW FILTERING",
+            &[]
+        )
+        .is_err()
+    );
     assert!(collection_sql("SELECT k FROM t WHERE k CONTAINS 'a' ALLOW FILTERING", &[]).is_err());
 }
 
 #[test]
 fn single_map_entries_and_list_items_are_deleted() {
     let entry = collection_sql("DELETE scores['x'], tags FROM t WHERE k = 'a'", &[]).unwrap();
-    assert!(entry.starts_with("UPDATE \"ks\".\"t\" SET \"tags\" = NULL, \"scores\" = (SELECT"), "{entry}");
-    assert!(entry.contains("item.value -> 0 <> to_jsonb('x'::text)"), "{entry}");
+    assert!(
+        entry.starts_with("UPDATE \"ks\".\"t\" SET \"tags\" = NULL, \"scores\" = (SELECT"),
+        "{entry}"
+    );
+    assert!(
+        entry.contains("item.value -> 0 <> to_jsonb('x'::text)"),
+        "{entry}"
+    );
     let item = collection_sql("DELETE items[?] FROM t WHERE k = 'a'", &[Some("2")]).unwrap();
-    assert!(item.contains("\"items\" = (COALESCE(\"items\", '[]')::jsonb #- ARRAY[('2'::integer)::text])::text"), "{item}");
+    assert!(
+        item.contains(
+            "\"items\" = (COALESCE(\"items\", '[]')::jsonb #- ARRAY[('2'::integer)::text])::text"
+        ),
+        "{item}"
+    );
     assert!(collection_sql("DELETE tags['a'] FROM t WHERE k = 'a'", &[]).is_err());
 }
 
@@ -770,11 +861,16 @@ impl Catalog for TypedCatalog {
         if name != "address" {
             return Err(format!("Unknown type {keyspace}.{name}"));
         }
-        Ok(CqlType::Udt(crate::types::interned_user_type(crate::types::UserType {
-            keyspace: keyspace.to_owned(),
-            name: name.to_owned(),
-            fields: vec![("street".to_owned(), CqlType::Varchar), ("number".to_owned(), CqlType::Int)],
-        })?))
+        Ok(CqlType::Udt(crate::types::interned_user_type(
+            crate::types::UserType {
+                keyspace: keyspace.to_owned(),
+                name: name.to_owned(),
+                fields: vec![
+                    ("street".to_owned(), CqlType::Varchar),
+                    ("number".to_owned(), CqlType::Int),
+                ],
+            },
+        )?))
     }
 }
 
@@ -785,19 +881,32 @@ fn typed_sql(cql: &str) -> Result<String, String> {
 
 #[test]
 fn user_defined_types_are_created_stored_and_used_in_tables() {
-    let created = typed_sql("CREATE TYPE IF NOT EXISTS ks.point (x int, y int, tags list<text>)").unwrap();
+    let created =
+        typed_sql("CREATE TYPE IF NOT EXISTS ks.point (x int, y int, tags list<text>)").unwrap();
     assert!(created.contains("INSERT INTO eggdb_cql.types VALUES ('ks', 'point', 'udt<ks.point, x int, y int, tags list<text>>') ON CONFLICT"), "{created}");
     assert!(parse("CREATE TYPE point (x int, x int)").is_err());
     let table = typed_sql("CREATE TABLE people (k text PRIMARY KEY, home frozen<address>, past list<frozen<address>>)").unwrap();
-    assert!(table.contains("home\tudt<ks.address, street text, number int>"), "{table}");
-    assert!(table.contains("past\tlist<udt<ks.address, street text, number int>>"), "{table}");
+    assert!(
+        table.contains("home\tudt<ks.address, street text, number int>"),
+        "{table}"
+    );
+    assert!(
+        table.contains("past\tlist<udt<ks.address, street text, number int>>"),
+        "{table}"
+    );
     assert!(typed_sql("CREATE TABLE people (k text PRIMARY KEY, home missing)").is_err());
-    let inserted = typed_sql("INSERT INTO people (k, home) VALUES ('a', {street: 'Main', number: 5})").unwrap();
+    let inserted =
+        typed_sql("INSERT INTO people (k, home) VALUES ('a', {street: 'Main', number: 5})")
+            .unwrap();
     assert!(inserted.contains("'[\"Main\",5]'::text"), "{inserted}");
     let partial = typed_sql("UPDATE people SET home = {number: 7} WHERE k = 'a'").unwrap();
     assert!(partial.contains("'[null,7]'::text"), "{partial}");
     assert!(typed_sql("UPDATE people SET home = {floor: 2} WHERE k = 'a'").is_err());
-    assert!(typed_sql("DROP TYPE address").unwrap().contains("DELETE FROM eggdb_cql.types"));
+    assert!(
+        typed_sql("DROP TYPE address")
+            .unwrap()
+            .contains("DELETE FROM eggdb_cql.types")
+    );
     assert!(typed_sql("DROP TYPE missing").is_err());
     assert!(typed_sql("DROP TYPE IF EXISTS missing").is_ok());
 }
@@ -805,10 +914,17 @@ fn user_defined_types_are_created_stored_and_used_in_tables() {
 #[test]
 fn alter_type_adds_and_renames_fields_in_place() {
     let added = typed_sql("ALTER TYPE address ADD zip text").unwrap();
-    assert!(added.contains("SET definition = 'udt<ks.address, street text, number int, zip text>'"), "{added}");
+    assert!(
+        added.contains("SET definition = 'udt<ks.address, street text, number int, zip text>'"),
+        "{added}"
+    );
     assert!(added.contains("replace(column_types, 'udt<ks.address, street text, number int>', 'udt<ks.address, street text, number int, zip text>')"), "{added}");
-    let renamed = typed_sql("ALTER TYPE address RENAME street TO road AND number TO house").unwrap();
-    assert!(renamed.contains("'udt<ks.address, road text, house int>'"), "{renamed}");
+    let renamed =
+        typed_sql("ALTER TYPE address RENAME street TO road AND number TO house").unwrap();
+    assert!(
+        renamed.contains("'udt<ks.address, road text, house int>'"),
+        "{renamed}"
+    );
     assert!(typed_sql("ALTER TYPE address ADD street text").is_err());
     assert!(typed_sql("ALTER TYPE address RENAME floor TO level").is_err());
     assert!(typed_sql("ALTER TYPE missing ADD x int").is_err());
@@ -825,12 +941,16 @@ fn stored_user_types_read_back_without_a_lookup() {
     };
     assert_eq!(element.id(), 0x0030);
     let bytes = crate::types::encode_text("[\"Main\",null]", *element).unwrap();
-    assert_eq!(parameter_text(Some(&bytes), *element).unwrap().as_deref(), Some("[\"Main\",null]"));
+    assert_eq!(
+        parameter_text(Some(&bytes), *element).unwrap().as_deref(),
+        Some("[\"Main\",null]")
+    );
 }
 
 #[test]
 fn user_type_fields_are_selected_by_name() {
-    let selected = typed_sql("SELECT k, home.street, home.number AS n FROM people WHERE k = 'a'").unwrap();
+    let selected =
+        typed_sql("SELECT k, home.street, home.number AS n FROM people WHERE k = 'a'").unwrap();
     assert!(
         selected.starts_with("SELECT \"k\", ((\"home\")::jsonb -> 0) AS \"home.street\", ((\"home\")::jsonb -> 1) AS \"n\" FROM"),
         "{selected}"
@@ -845,19 +965,27 @@ fn user_type_fields_are_selected_by_name() {
     assert_eq!(columns[0].name, "n");
     assert_eq!(columns[0].cql, CqlType::Int);
     assert!(columns[0].json_element);
-    let number = crate::types::encode_json_element(&eggdb_sql::Value::Text("5".to_owned()), CqlType::Int).unwrap();
+    let number =
+        crate::types::encode_json_element(&eggdb_sql::Value::Text("5".to_owned()), CqlType::Int)
+            .unwrap();
     assert_eq!(number, Some(5i32.to_be_bytes().to_vec()));
-    let street = crate::types::encode_json_element(&eggdb_sql::Value::Text("\"Main\"".to_owned()), CqlType::Varchar).unwrap();
+    let street = crate::types::encode_json_element(
+        &eggdb_sql::Value::Text("\"Main\"".to_owned()),
+        CqlType::Varchar,
+    )
+    .unwrap();
     assert_eq!(street, Some(b"Main".to_vec()));
     assert_eq!(
-        crate::types::encode_json_element(&eggdb_sql::Value::Text("null".to_owned()), CqlType::Int).unwrap(),
+        crate::types::encode_json_element(&eggdb_sql::Value::Text("null".to_owned()), CqlType::Int)
+            .unwrap(),
         None
     );
 }
 
 #[test]
 fn single_user_type_fields_are_updated_in_place() {
-    let updated = typed_sql("UPDATE people SET home.number = 9, home.street = 'Elm' WHERE k = 'a'").unwrap();
+    let updated =
+        typed_sql("UPDATE people SET home.number = 9, home.street = 'Elm' WHERE k = 'a'").unwrap();
     assert!(
         updated.contains("jsonb_build_array(to_jsonb('Elm'::text), to_jsonb(9::integer))::text"),
         "{updated}"
@@ -867,8 +995,70 @@ fn single_user_type_fields_are_updated_in_place() {
         "{updated}"
     );
     let one = typed_sql("UPDATE people SET home.number = 9 WHERE k = 'a'").unwrap();
-    assert!(one.contains("COALESCE((\"people\".\"home\")::jsonb -> 0, 'null'::jsonb)"), "{one}");
+    assert!(
+        one.contains("COALESCE((\"people\".\"home\")::jsonb -> 0, 'null'::jsonb)"),
+        "{one}"
+    );
     assert!(typed_sql("UPDATE people SET home.floor = 2 WHERE k = 'a'").is_err());
     assert!(typed_sql("UPDATE people SET k.x = 2 WHERE k = 'a'").is_err());
-    assert!(parse("UPDATE people SET home = {number: 1}, home.street = 'x' WHERE k = 'a'").is_err());
+    assert!(
+        parse("UPDATE people SET home = {number: 1}, home.street = 'x' WHERE k = 'a'").is_err()
+    );
+}
+
+fn login_as(user: &str, password: &str) -> Vec<u8> {
+    let mut startup = Out::default();
+    startup.short(1).string("CQL_VERSION").string("3.0.0");
+    let mut input = frame(1, STARTUP, &startup.bytes);
+    let token = format!("\0{user}\0{password}").into_bytes();
+    let mut auth = Out::default();
+    auth.bytes(Some(&token));
+    input.extend(frame(2, AUTH_RESPONSE, &auth.bytes));
+    input
+}
+
+#[test]
+fn a_stored_role_signs_in_with_its_own_password_and_rights() {
+    let store = MemoryStore::default();
+    let mut admin = login("secret");
+    for (stream, text) in [
+        (
+            3,
+            "CREATE KEYSPACE shop WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1}",
+        ),
+        (
+            4,
+            "CREATE TABLE shop.orders (id int PRIMARY KEY, total int)",
+        ),
+        (5, "INSERT INTO shop.orders (id, total) VALUES (1, 9)"),
+        (
+            6,
+            "CREATE ROLE app WITH PASSWORD = 'pass phrase' AND LOGIN = true",
+        ),
+        (7, "GRANT SELECT ON KEYSPACE shop TO app"),
+        (8, "LIST ROLES"),
+    ] {
+        admin.extend(query(stream, text));
+    }
+    let replies = converse(&store, &admin);
+    assert!(
+        replies.iter().all(|(_, opcode, _)| *opcode != ERROR),
+        "{replies:?}"
+    );
+    let mut app = login_as("app", "pass phrase");
+    app.extend(query(3, "SELECT total FROM shop.orders WHERE id = 1"));
+    app.extend(query(
+        4,
+        "INSERT INTO shop.orders (id, total) VALUES (2, 1)",
+    ));
+    app.extend(query(5, "CREATE ROLE other"));
+    let opcodes: Vec<u8> = converse(&store, &app)
+        .into_iter()
+        .map(|(_, opcode, _)| opcode)
+        .collect();
+    assert_eq!(opcodes, [AUTHENTICATE, AUTH_SUCCESS, RESULT, ERROR, ERROR]);
+    for (user, password) in [("app", "wrong"), ("nobody", "pass phrase"), ("app", "")] {
+        let replies = converse(&store, &login_as(user, password));
+        assert_eq!(replies[1].1, ERROR, "{user}");
+    }
 }

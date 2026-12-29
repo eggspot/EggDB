@@ -1270,6 +1270,29 @@ impl<'s> Session<'s> {
         result
     }
 
+    /// Whether `password` is the stored role `user`'s, for the protocols whose clients send it.
+    /// A role that is missing, may not log in or has no password takes as long to refuse as a
+    /// wrong password does.
+    pub fn role_password_matches(&mut self, user: &str, password: &[u8]) -> SqlResult<bool> {
+        let stored = self
+            .read(|reader, _| crate::roles::login_verifier(reader, user))?
+            .and_then(|text| eggdb_auth::scram::ScramVerifier::from_stored(&text));
+        match stored {
+            Some(verifier) => Ok(verifier.matches_password(password)),
+            None => {
+                let mut secret = [0u8; 32];
+                crate::random::fill(&mut secret)?;
+                let unknown = eggdb_auth::scram::ScramVerifier::for_unknown_user(
+                    &secret,
+                    user,
+                    crate::roles::SCRAM_ITERATIONS,
+                );
+                unknown.matches_password(password);
+                Ok(false)
+            }
+        }
+    }
+
     /// Names a stored role this session runs as, like [`Session::identify`], and checks its
     /// privileges from now on unless it is a superuser. Fails with `28000` when the role does not
     /// exist or may not log in.

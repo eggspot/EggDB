@@ -1,3 +1,4 @@
+use crate::roles::{Resource, RoleOptions, RoleStatement};
 use crate::types::CqlType;
 
 const MAX_TOKENS: usize = 100_000;
@@ -15,7 +16,8 @@ enum Token {
 }
 
 const SYMBOLS: [&str; 19] = [
-    "<=", ">=", "!=", "(", ")", ",", ";", ".", "=", "<", ">", "*", "{", "}", "[", "]", ":", "+", "-",
+    "<=", ">=", "!=", "(", ")", ",", ";", ".", "=", "<", ">", "*", "{", "}", "[", "]", ":", "+",
+    "-",
 ];
 
 fn is_uuid(bytes: &[u8]) -> bool {
@@ -254,6 +256,7 @@ pub(crate) enum AlterChange {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Statement {
+    Role(crate::roles::RoleStatement),
     Use(String),
     CreateKeyspace {
         name: String,
@@ -497,7 +500,10 @@ impl Parser {
 
     fn starts_field(&self) -> bool {
         let named = match self.peek() {
-            Some(Token::Word(word)) => !matches!(word.as_str(), "true" | "false" | "null" | "nan" | "infinity"),
+            Some(Token::Word(word)) => !matches!(
+                word.as_str(),
+                "true" | "false" | "null" | "nan" | "infinity"
+            ),
             Some(Token::Quoted(_)) => true,
             _ => false,
         };
@@ -544,7 +550,11 @@ impl Parser {
             if let Some(cql) = CqlType::from_name(&name) {
                 return Ok(cql);
             }
-            let name = if self.eat_symbol(".") { self.identifier()? } else { name };
+            let name = if self.eat_symbol(".") {
+                self.identifier()?
+            } else {
+                name
+            };
             return crate::types::unresolved_user_type(&name);
         }
         self.expect_symbol("<")?;
@@ -557,8 +567,13 @@ impl Parser {
             ("frozen", [inner]) => Ok(*inner),
             ("list", [element]) => Ok(CqlType::List(crate::types::interned(*element)?)),
             ("set", [element]) => Ok(CqlType::Set(crate::types::interned(*element)?)),
-            ("map", [key, value]) => Ok(CqlType::Map(crate::types::interned(*key)?, crate::types::interned(*value)?)),
-            ("tuple", items) => Ok(CqlType::Tuple(crate::types::interned_tuple(items.to_vec())?)),
+            ("map", [key, value]) => Ok(CqlType::Map(
+                crate::types::interned(*key)?,
+                crate::types::interned(*value)?,
+            )),
+            ("tuple", items) => Ok(CqlType::Tuple(crate::types::interned_tuple(
+                items.to_vec(),
+            )?)),
             _ => Err(format!("wrong number of type arguments for {name}")),
         }
     }
@@ -674,7 +689,10 @@ impl Parser {
             loop {
                 let field = self.identifier()?;
                 if fields.iter().any(|existing| existing.name == field) {
-                    return Err(format!("Duplicate field name {field} in type {}", name.table));
+                    return Err(format!(
+                        "Duplicate field name {field} in type {}",
+                        name.table
+                    ));
                 }
                 let cql = self.cql_type()?;
                 fields.push(ColumnDefinition { name: field, cql });
@@ -702,13 +720,17 @@ impl Parser {
             let table = self.table_name()?;
             self.expect_symbol("(")?;
             let column = self.identifier()?;
-            if matches!(column.as_str(), "keys" | "values" | "entries" | "full") && self.eat_symbol("(") {
+            if matches!(column.as_str(), "keys" | "values" | "entries" | "full")
+                && self.eat_symbol("(")
+            {
                 return Err(unsupported("indexes on collections"));
             }
             self.expect_symbol(")")?;
             if self.eat_word("using") {
                 if !matches!(self.next(), Some(Token::Quoted(_))) {
-                    return Err("line 1: mismatched input, expecting a quoted index class".to_owned());
+                    return Err(
+                        "line 1: mismatched input, expecting a quoted index class".to_owned()
+                    );
                 }
                 if self.eat_word("with") {
                     self.skip_options();
@@ -882,7 +904,9 @@ impl Parser {
                 let term = self.term()?;
                 match assignments.iter_mut().find(|(name, _)| *name == column) {
                     Some((_, Assignment::Fields(fields))) => fields.push((field, term)),
-                    Some(_) => return Err(format!("Multiple incompatible setting of column {column}")),
+                    Some(_) => {
+                        return Err(format!("Multiple incompatible setting of column {column}"));
+                    }
                     None => assignments.push((column, Assignment::Fields(vec![(field, term)]))),
                 }
                 if !self.eat_symbol(",") {
@@ -901,15 +925,21 @@ impl Parser {
             let names_column = |token: Option<&Token>| matches!(token, Some(Token::Word(word) | Token::Quoted(word)) if *word == column);
             let assignment = if let Some(index) = element {
                 Assignment::Element(index, self.term()?)
-            } else if names_column(self.peek()) && matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("+"))) {
+            } else if names_column(self.peek())
+                && matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("+")))
+            {
                 self.at += 2;
                 Assignment::Add(self.term()?)
-            } else if names_column(self.peek()) && matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("-"))) {
+            } else if names_column(self.peek())
+                && matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("-")))
+            {
                 self.at += 2;
                 Assignment::Remove(self.term()?)
             } else {
                 let term = self.term()?;
-                if matches!(self.peek(), Some(Token::Symbol("+"))) && names_column(self.tokens.get(self.at + 1)) {
+                if matches!(self.peek(), Some(Token::Symbol("+")))
+                    && names_column(self.tokens.get(self.at + 1))
+                {
                     self.at += 2;
                     Assignment::Prepend(term)
                 } else {
@@ -1010,7 +1040,11 @@ impl Parser {
                 } else {
                     None
                 };
-                columns.push(Selector { column, field, alias });
+                columns.push(Selector {
+                    column,
+                    field,
+                    alias,
+                });
                 if !self.eat_symbol(",") {
                     break;
                 }
@@ -1086,6 +1120,120 @@ impl Parser {
         }
     }
 
+    fn role_name(&mut self) -> Result<String, String> {
+        match self.next() {
+            Some(Token::Word(name) | Token::Quoted(name) | Token::Text(name)) => Ok(name),
+            _ => Err("line 1: mismatched input, expecting a role name".to_owned()),
+        }
+    }
+
+    fn boolean(&mut self) -> Result<bool, String> {
+        if self.eat_word("true") {
+            return Ok(true);
+        }
+        self.expect_word("false")?;
+        Ok(false)
+    }
+
+    /// `WITH PASSWORD = '...' AND LOGIN = true`, or a `CREATE USER`'s `WITH PASSWORD '...'
+    /// SUPERUSER`.
+    fn role_options(&mut self, user: bool) -> Result<RoleOptions, String> {
+        let mut options = RoleOptions::default();
+        if self.eat_word("with") {
+            loop {
+                let Some(Token::Word(option)) = self.next() else {
+                    return Err("line 1: mismatched input, expecting a role option".to_owned());
+                };
+                let has_equals = self.eat_symbol("=");
+                match option.as_str() {
+                    "password" if has_equals || user => match self.next() {
+                        Some(Token::Text(password)) => options.password = Some(password),
+                        _ => return Err("Password must be a string".to_owned()),
+                    },
+                    "login" if has_equals => options.login = Some(self.boolean()?),
+                    "superuser" if has_equals => options.superuser = Some(self.boolean()?),
+                    other => {
+                        return Err(format!(
+                            "role option {} is not supported",
+                            other.to_ascii_uppercase()
+                        ));
+                    }
+                }
+                if !self.eat_word("and") {
+                    break;
+                }
+            }
+        }
+        if user && self.eat_word("superuser") {
+            options.superuser = Some(true);
+        } else if user && self.eat_word("nosuperuser") {
+            options.superuser = Some(false);
+        }
+        Ok(options)
+    }
+
+    fn resource(&mut self) -> Result<Resource, String> {
+        if self.eat_word("all") {
+            self.expect_word("keyspaces")?;
+            return Ok(Resource::AllKeyspaces);
+        }
+        if self.eat_word("keyspace") {
+            return Ok(Resource::Keyspace(self.identifier()?));
+        }
+        self.eat_word("table");
+        Ok(Resource::Table(self.table_name()?))
+    }
+
+    fn grant_or_revoke(&mut self, granting: bool) -> Result<Statement, String> {
+        let mut permissions = vec![self.role_name()?];
+        while self.eat_symbol(",") {
+            permissions.push(self.role_name()?);
+        }
+        let _ = self.eat_word("permissions") || self.eat_word("permission");
+        let preposition = if granting { "to" } else { "from" };
+        if self.eat_word("on") {
+            let resource = self.resource()?;
+            self.expect_word(preposition)?;
+            return Ok(Statement::Role(RoleStatement::Permissions {
+                granting,
+                permissions,
+                resource,
+                role: self.role_name()?,
+            }));
+        }
+        self.expect_word(preposition)?;
+        let member = self.role_name()?;
+        match <[String; 1]>::try_from(permissions) {
+            Ok([role]) => Ok(Statement::Role(RoleStatement::Membership {
+                granting,
+                role,
+                member,
+            })),
+            Err(_) => Err("line 1: mismatched input, expecting ON".to_owned()),
+        }
+    }
+
+    fn list_access(&mut self) -> Result<Statement, String> {
+        let lists_roles = self.eat_word("roles") || self.eat_word("users");
+        let mut resource = None;
+        if !lists_roles {
+            self.role_name()?;
+            let _ = self.eat_word("permissions") || self.eat_word("permission");
+            if self.eat_word("on") {
+                resource = Some(self.resource()?);
+            }
+        }
+        let of = match self.eat_word("of") {
+            true => Some(self.role_name()?),
+            false => None,
+        };
+        self.eat_word("norecursive");
+        Ok(Statement::Role(match lists_roles {
+            true => RoleStatement::ListRoles { of },
+            false => RoleStatement::ListPermissions { resource, of },
+        }))
+    }
+
     fn statement(&mut self) -> Result<Statement, String> {
         let Some(Token::Word(command)) = self.next() else {
             return Err(
@@ -1095,6 +1243,45 @@ impl Parser {
         };
         match command.as_str() {
             "use" => Ok(Statement::Use(self.identifier()?)),
+            "create" if self.word_is("role") || self.word_is("user") => {
+                let user = self.eat_word("user") || !self.eat_word("role");
+                let if_not_exists = self.eat_word("if");
+                if if_not_exists {
+                    self.expect_word("not")?;
+                    self.expect_word("exists")?;
+                }
+                let name = self.role_name()?;
+                let mut options = self.role_options(user)?;
+                if user {
+                    options.login.get_or_insert(true);
+                }
+                Ok(Statement::Role(RoleStatement::Create {
+                    name,
+                    options,
+                    if_not_exists,
+                }))
+            }
+            "alter" if self.word_is("role") || self.word_is("user") => {
+                let user = self.eat_word("user") || !self.eat_word("role");
+                Ok(Statement::Role(RoleStatement::Alter {
+                    name: self.role_name()?,
+                    options: self.role_options(user)?,
+                }))
+            }
+            "drop" if self.word_is("role") || self.word_is("user") => {
+                let _ = self.eat_word("role") || self.eat_word("user");
+                let if_exists = self.eat_word("if");
+                if if_exists {
+                    self.expect_word("exists")?;
+                }
+                Ok(Statement::Role(RoleStatement::Drop {
+                    name: self.role_name()?,
+                    if_exists,
+                }))
+            }
+            "grant" => self.grant_or_revoke(true),
+            "revoke" => self.grant_or_revoke(false),
+            "list" => self.list_access(),
             "create" => self.create(),
             "drop" => {
                 if self.eat_word("keyspace") || self.eat_word("schema") {
@@ -1153,7 +1340,9 @@ impl Parser {
                     return Ok(Statement::AlterType { name, change });
                 }
                 if !(self.eat_word("table") || self.eat_word("columnfamily")) {
-                    return Err(unsupported("this ALTER statement (only tables and types are)"));
+                    return Err(unsupported(
+                        "this ALTER statement (only tables and types are)",
+                    ));
                 }
                 let table = self.table_name()?;
                 let change = if self.eat_word("add") {
@@ -1204,7 +1393,9 @@ impl Parser {
                     self.skip_options();
                     AlterChange::Options
                 } else {
-                    return Err(unsupported("this ALTER TABLE change (ADD, DROP, RENAME and WITH are)"));
+                    return Err(unsupported(
+                        "this ALTER TABLE change (ADD, DROP, RENAME and WITH are)",
+                    ));
                 };
                 Ok(Statement::AlterTable { table, change })
             }
