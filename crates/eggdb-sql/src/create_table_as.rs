@@ -457,6 +457,7 @@ fn table_definition(
             constraints: Vec::new(),
             comment: None,
             generated: None,
+            encrypted: None,
         });
     }
     let mut definition = empty_table(create);

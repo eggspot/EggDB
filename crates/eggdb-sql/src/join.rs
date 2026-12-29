@@ -780,6 +780,7 @@ fn index_lefts(
         if index.building
             || !index.answers_lookups(table)
             || index.has_collations()
+            || index.has_encrypted_parts(table)
             || index.has_own_order()
             || !index.is_over_columns()
         {

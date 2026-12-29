@@ -198,7 +198,10 @@ fn apply(
             Ok(None)
         }
         AlterAction::EngineColumnOption { column, option } => {
-            set_engine_column_option(writer, tables, name, column, *option).map(|()| None)
+            set_engine_column_option(writer, tables, name, column, option).map(|()| None)
+        }
+        AlterAction::RekeyColumns => {
+            crate::column_encryption::rekey_table(writer, tables, name).map(|()| None)
         }
         AlterAction::RenameTable(to) => {
             let target = Name {
@@ -679,7 +682,8 @@ fn rewrite_in_place(
         for (key, row) in batch {
             let mut mapped = map(row)?;
             settle(&*writer, &mut mapped)?;
-            writer.put(&key, &encode_row(&mapped))?;
+            let encoded = crate::column_encryption::encode_table_row(writer, table, &mapped)?;
+            writer.put(&key, &encoded)?;
         }
         memory.release(charged);
         if !full {
@@ -823,6 +827,10 @@ fn add_column(
     table.set_default_dialect(added, definition.default_dialect);
     table.set_domain(added, domain);
     table.set_on_update_current_timestamp(added, definition.on_update_current_timestamp);
+    if let Some(asked) = &definition.encrypted {
+        crate::column_encryption::define(writer, &mut table, added, asked)
+            .map_err(|error| error.at_if_unplaced(definition.name.position))?;
+    }
     for spec in &definition.constraints {
         if let Some(on) = crate::not_null_constraints::column_of(spec) {
             crate::not_null_constraints::define(&mut table, spec, on, dialect)?;
@@ -1270,6 +1278,11 @@ fn drop_column(
     new.generated = crate::encoding::generated_without_column(&table.generated, index);
     new.domains = table.domains_without_column(index);
     new.on_update_current_timestamp = table.on_update_without_column(index);
+    crate::column_encryption::check_drop(&table, index)?;
+    new.encrypted = table.encrypted_without_column(index);
+    if let Some(encryption) = table.encryption_of(index) {
+        crate::key_vault::forget_key(writer, encryption.key)?;
+    }
     if new.auto_increment_column().is_none() {
         new.identity_seed = None;
     }
@@ -1399,6 +1412,7 @@ fn move_column(
         *column = at(*column);
     }
     new.on_update_current_timestamp.sort_unstable();
+    new.encrypted = table.encrypted_moved(&|column| Some(at(column)));
     if crate::constraints::current_dialect() == Dialect::MySql {
         crate::generated_columns::check_mysql_order(&new)?;
     }
@@ -2317,6 +2331,10 @@ pub(crate) fn rewrite_widened_rows(
     let end = prefix_end(&prefix);
     let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     writer.scan(&start, &end, ScanDirection::Forward, &mut |key, bytes| {
+        if !table.encrypted.is_empty() {
+            batch.push((key.to_vec(), Vec::new()));
+            return Ok(batch.len() < WIDENED_REWRITE_ROWS);
+        }
         let rewritten = encode_row(&decode_row(bytes, &table.columns)?);
         if rewritten != bytes {
             batch.push((key.to_vec(), rewritten));
@@ -3755,12 +3773,33 @@ pub(crate) fn rewrite_column_values(
     )
 }
 
+/// Saves `new` in place of `old`, a definition of the same columns, and writes every row and index
+/// entry again as `new` stores them.
+pub(crate) fn store_rows_again(
+    writer: &mut dyn KeyValueWrite,
+    old: &TableDefinition,
+    new: &TableDefinition,
+) -> SqlResult<()> {
+    let indexed = !new.indexes.is_empty();
+    if indexed {
+        indexes::delete_every_index_entry(writer, old)?;
+    }
+    save(writer, new)?;
+    rewrite_in_place(writer, new, &old.columns, &mut Ok, &|_, _| Ok(()))?;
+    if indexed {
+        for (key, row) in execute::every_row(&*writer, new)? {
+            indexes::put_entries(writer, new, &row, &key)?;
+        }
+    }
+    Ok(())
+}
+
 fn set_engine_column_option(
     writer: &mut dyn KeyValueWrite,
     tables: &mut TableCache,
     name: &str,
     column: &Name,
-    option: crate::ast::EngineColumnOption,
+    option: &crate::ast::EngineColumnOption,
 ) -> SqlResult<()> {
     let mut table = current(writer, tables, name)?;
     let index = table.column_index(&column.text).ok_or_else(|| {
@@ -3774,7 +3813,21 @@ fn set_engine_column_option(
         )
         .at(column.position)
     })?;
-    match option {
+    match *option {
+        crate::ast::EngineColumnOption::Encrypted(ref asked) => {
+            return crate::column_encryption::alter_column(
+                writer,
+                tables,
+                name,
+                column,
+                asked.as_ref(),
+            );
+        }
+        crate::ast::EngineColumnOption::DestroyTenantKey(ref tenant) => {
+            return crate::column_encryption::destroy_tenant_key(
+                writer, tables, name, column, tenant,
+            );
+        }
         crate::ast::EngineColumnOption::StampOnUpdate(stamped) => {
             let sql_type = table.columns[index].sql_type;
             if stamped && !matches!(sql_type, SqlType::Timestamp(_) | SqlType::TimestampTz(_)) {

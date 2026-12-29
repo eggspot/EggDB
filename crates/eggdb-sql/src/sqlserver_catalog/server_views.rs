@@ -26,6 +26,7 @@ const fn column(name: &'static str, sql_type: SqlType) -> CatalogColumn {
 pub(crate) enum ServerView {
     Configurations,
     ExecSessions,
+    DatabaseEncryptionKeys,
     ExecRequests,
     ExecQueryStats,
     ServerPrincipals,
@@ -218,10 +219,69 @@ const TYPE_COLUMNS: &[CatalogColumn] = &[
     column("is_table_type", BIT),
 ];
 
+const DATABASE_ENCRYPTION_KEYS: &[CatalogColumn] = &[
+    column("database_id", INT),
+    column("encryption_state", INT),
+    column("create_date", SqlType::Timestamp(Some(3))),
+    column("regenerate_date", SqlType::Timestamp(Some(3))),
+    column("key_algorithm", SqlType::Varchar(Some(32))),
+    column("key_length", INT),
+    column("encryptor_type", SqlType::Varchar(Some(32))),
+    column("encryptor_name", SYSNAME),
+    column("percent_complete", SqlType::Real),
+    column("encryption_state_desc", SqlType::Varchar(Some(32))),
+    column("encryption_scan_state", INT),
+    column("encryption_scan_state_desc", SqlType::Varchar(Some(32))),
+];
+
+fn database_encryption_key_rows(
+    columns: &'static [CatalogColumn],
+    snapshot: &CatalogSnapshot,
+) -> Vec<Vec<Value>> {
+    let Some(key) = &snapshot.database_key else {
+        return Vec::new();
+    };
+    let encrypted = crate::encryption_commands::current().encrypted;
+    let (algorithm, bits) = key
+        .algorithm
+        .split_once('_')
+        .unwrap_or((&key.algorithm, "256"));
+    let (state, words) = if encrypted {
+        (3, "ENCRYPTED")
+    } else {
+        (1, "UNENCRYPTED")
+    };
+    let kind = if key.protector.asymmetric_key {
+        "ASYMMETRIC KEY"
+    } else {
+        "CERTIFICATE"
+    };
+    vec![
+        CatalogRow::new(columns)
+            .set("database_id", int(DATABASE_ID))
+            .set("encryption_state", int(state))
+            .set("create_date", Value::Timestamp(key.created))
+            .set("regenerate_date", Value::Timestamp(key.regenerated))
+            .set("key_algorithm", text(&algorithm.to_ascii_uppercase()))
+            .set("key_length", int(bits.parse().unwrap_or(192)))
+            .set("encryptor_type", text(kind))
+            .set("encryptor_name", text(&key.protector.name))
+            .set("percent_complete", Value::Real(0.0))
+            .set("encryption_state_desc", text(words))
+            .set("encryption_scan_state", int(if encrypted { 4 } else { 0 }))
+            .set(
+                "encryption_scan_state_desc",
+                text(if encrypted { "COMPLETE" } else { "NONE" }),
+            )
+            .done(),
+    ]
+}
+
 impl ServerView {
-    pub(crate) const ALL: [Self; 24] = [
+    pub(crate) const ALL: [Self; 25] = [
         Self::Configurations,
         Self::ExecSessions,
+        Self::DatabaseEncryptionKeys,
         Self::ExecRequests,
         Self::ExecQueryStats,
         Self::ServerPrincipals,
@@ -250,6 +310,7 @@ impl ServerView {
         match self {
             Self::Configurations => "configurations",
             Self::ExecSessions => "dm_exec_sessions",
+            Self::DatabaseEncryptionKeys => "dm_database_encryption_keys",
             Self::ExecRequests => "dm_exec_requests",
             Self::ExecQueryStats => "dm_exec_query_stats",
             Self::ServerPrincipals => "server_principals",
@@ -285,6 +346,7 @@ impl ServerView {
         match self {
             Self::Configurations => CONFIGURATIONS,
             Self::ExecSessions => EXEC_SESSIONS,
+            Self::DatabaseEncryptionKeys => DATABASE_ENCRYPTION_KEYS,
             Self::ExecRequests => EXEC_REQUESTS,
             Self::ExecQueryStats => EXEC_QUERY_STATS,
             Self::ServerPrincipals | Self::DatabasePrincipals => PRINCIPALS,
@@ -557,7 +619,11 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, view: ServerView) -> Vec<Vec<Valu
                         .set("login_name", text(&session.user))
                         .set(
                             "status",
-                            text(if session.state == "active" { "running" } else { "sleeping" }),
+                            text(if session.state == "active" {
+                                "running"
+                            } else {
+                                "sleeping"
+                            }),
                         )
                         .set("database_id", int(DATABASE_ID))
                         .set("is_user_process", bit(true))
@@ -599,7 +665,8 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, view: ServerView) -> Vec<Vec<Valu
                             .set("database_id", int(DATABASE_ID))
                             .set(
                                 "total_elapsed_time",
-                                int(crate::session_activity::seconds_since(started).saturating_mul(1000)),
+                                int(crate::session_activity::seconds_since(started)
+                                    .saturating_mul(1000)),
                             )
                             .set("statement_text", text(&session.query))
                             .done()
@@ -612,7 +679,10 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, view: ServerView) -> Vec<Vec<Valu
             .map(|statistics| {
                 let micros = |ms: f64| Value::BigInt((ms * 1000.0).round() as i64);
                 CatalogRow::new(columns)
-                    .set("query_hash", Value::Bytea(statistics.query_id.to_be_bytes().to_vec()))
+                    .set(
+                        "query_hash",
+                        Value::Bytea(statistics.query_id.to_be_bytes().to_vec()),
+                    )
                     .set(
                         "execution_count",
                         Value::BigInt(i64::try_from(statistics.calls).unwrap_or(i64::MAX)),
@@ -629,6 +699,7 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, view: ServerView) -> Vec<Vec<Valu
                     .done()
             })
             .collect(),
+        ServerView::DatabaseEncryptionKeys => database_encryption_key_rows(columns, snapshot),
         ServerView::ExecSessions => vec![
             CatalogRow::new(columns)
                 .set("session_id", int(SESSION_ID))

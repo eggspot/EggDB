@@ -1213,7 +1213,10 @@ impl Session<'_> {
                 .file
                 .is_dir()
                 .then(|| self.request.file.clone()),
-            options: self.database_options(Access::Write { create: true }, None),
+            options: self
+                .database_options(Access::Write { create: true }, None)
+                .without_key_store(),
+            key_directory: self.key_directory().map(std::path::Path::to_path_buf),
             read_only,
             others: directory,
             tenants: tenant_files,
@@ -2763,11 +2766,10 @@ impl Session<'_> {
             .into_iter()
             .map(|path| {
                 let name = database_name_of(&path);
+                let options = self.options_beside(&path, self.database_options(access, None));
                 let options = match numa {
-                    Some(placement) => {
-                        placement.options_for(&name, self.database_options(access, None))
-                    }
-                    None => self.database_options(access, None),
+                    Some(placement) => placement.options_for(&name, options),
+                    None => options,
                 };
                 eggdb::Database::open_with(&path, options)
                     .map(|db| (name, db))

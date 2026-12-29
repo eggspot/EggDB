@@ -3005,6 +3005,64 @@ psql "host=db.example.org user=bob dbname=shop sslmode=require oauth_issuer=http
 `user_claim` picks the claim that must equal the role's name (`sub` when not written), and `leeway`
 the seconds of clock difference allowed (60).
 
+### Encrypted columns
+
+A column can be encrypted on its own, whether or not the file is. Its values are sealed with AES-256-GCM in the
+stored row under a key of the column, and opened as the row is read, so queries work as before:
+
+```sql
+ALTER TABLE people ALTER COLUMN ssn SET (eggdb.encrypted = 'on');
+ALTER TABLE people ALTER COLUMN email SET (eggdb.encrypted = 'deterministic');
+ALTER TABLE notes ALTER COLUMN body SET (eggdb.encrypted = 'per tenant_id');
+ALTER TABLE people ALTER COLUMN ssn SET (eggdb.encrypted = 'off');
+```
+
+- `'on'`: equal values look different in the file. No index can be over the column, because it would hold the values.
+- `'deterministic'`: a plain index or a unique constraint may be over the column. It holds a keyed hash of each value,
+  which finds equal values fast and shows only which rows have equal ones. Ranges and sorting read the rows.
+- `'per <column>'`: each value is encrypted under a key of the tenant that the other column names.
+  `SET (eggdb.destroy_key_of = '<tenant>')` destroys one tenant's key: its values read as NULL from then on, in this
+  file and in every later copy, and nothing more can be stored for it. A backup from before still holds the key.
+
+Oracle's dialect writes the same as `salary NUMBER ENCRYPT [USING 'AES256'] [NO SALT]`, `MODIFY (salary ENCRYPT)`,
+`MODIFY (salary DECRYPT)` and `ALTER TABLE ... REKEY`, which gives every encrypted column of the table a new key;
+`USER_ENCRYPTED_COLUMNS` lists them, and `NO SALT` stands for `'deterministic'`. A primary key, a foreign key's
+columns, a generated column's source and a column that numbers rows cannot be encrypted. NULL is stored as NULL, and
+`ANALYZE` keeps no example values of an encrypted column.
+
+The keys are in the database's key store, sealed under one root key. The first encrypted column makes a store that
+opens by itself: the root key is in the file, so on its own it protects a copy of single tables, not of the whole
+file. Encrypt the file too, or give the store a password, after which its keys are readable only while it is open:
+
+```sql
+ADMINISTER KEY MANAGEMENT CREATE KEYSTORE IDENTIFIED BY "a long password";
+ADMINISTER KEY MANAGEMENT SET KEYSTORE CLOSE IDENTIFIED BY "a long password";
+ADMINISTER KEY MANAGEMENT SET KEYSTORE OPEN IDENTIFIED BY "a long password";
+ADMINISTER KEY MANAGEMENT SET KEY IDENTIFIED BY "a long password";
+ADMINISTER KEY MANAGEMENT ALTER KEYSTORE PASSWORD IDENTIFIED BY "a long password" SET "a new one";
+ADMINISTER KEY MANAGEMENT CREATE AUTO_LOGIN KEYSTORE FROM KEYSTORE IDENTIFIED BY "a long password";
+ADMINISTER KEY MANAGEMENT ADD SECRET 'token' FOR CLIENT 'billing' IDENTIFIED BY "a long password";
+```
+
+These are Oracle's statements and every dialect takes them, for a superuser. Opening the store opens it for the whole
+server until it is closed or the server stops. `SET KEY` renews the root key and seals every key again.
+`V$ENCRYPTION_WALLET` shows the store's state.
+
+### Encrypting the database's file
+
+Each product's own statements encrypt the whole file while the database stays open. The server needs a place outside
+the file to keep the key in: `--key-store <file>`, or the `--key-file` or `--key-source` it was started with
+([cli.md](cli.md#where-the-database-key-comes-from---key-source)).
+
+| Dialect | Statements |
+|---------|------------|
+| SQL Server | `CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM = AES_256 ENCRYPTION BY SERVER CERTIFICATE c`, then `ALTER DATABASE db SET ENCRYPTION ON` or `OFF`; `ALTER DATABASE ENCRYPTION KEY REGENERATE WITH ALGORITHM = AES_256` encrypts every page again, `... ENCRYPTION BY SERVER CERTIFICATE c` changes the key outside the file; `sys.dm_database_encryption_keys` shows the state |
+| Oracle | `ALTER TABLESPACE users ENCRYPTION ONLINE USING 'AES256' ENCRYPT`, `REKEY` or `DECRYPT`; `ADMINISTER KEY MANAGEMENT SET KEY` changes the key outside the file too |
+| MySQL | `ENCRYPTION='Y'` on a table or schema encrypts the file when it is not yet (a superuser's statement then); `ALTER INSTANCE ROTATE INNODB MASTER KEY` changes the key outside the file |
+
+A database is one file, so these always encrypt all of it, not one table or tablespace, always with AES-256. Only a
+superuser may run them, outside a transaction block. The file is rewritten beside the old one and swapped in one step.
+
 ## Statistics: `ANALYZE` and approximate counts
 - `ANALYZE [table, ...]` (PostgreSQL and SQLite), `ANALYZE TABLE t, ...` (MySQL, which answers
   with its `Table | Op | Msg_type | Msg_text` rows) and Oracle's `ANALYZE TABLE t COMPUTE

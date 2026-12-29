@@ -59,7 +59,8 @@ const IDENTITY_ANYWHERE_FORMAT_VERSION: u8 = 15;
 const ON_UPDATE_FORMAT_VERSION: u8 = 16;
 const REBUILD_FORMAT_VERSION: u8 = 17;
 const TEXT_ORDER_FORMAT_VERSION: u8 = 18;
-const NEWEST_TABLE_FORMAT_VERSION: u8 = TEXT_ORDER_FORMAT_VERSION;
+const ENCRYPTED_COLUMNS_FORMAT_VERSION: u8 = 19;
+const NEWEST_TABLE_FORMAT_VERSION: u8 = ENCRYPTED_COLUMNS_FORMAT_VERSION;
 pub(crate) const BASE_TYPES_VIEW_FORMAT_VERSION: u8 = 12;
 const _: () = assert!(
     NEWEST_TABLE_FORMAT_VERSION != VIEW_FORMAT_VERSION
@@ -901,6 +902,7 @@ pub(crate) struct TableDefinition {
     pub(crate) constraint_statuses: Vec<ConstraintStatus>,
     pub(crate) generated: Vec<GeneratedColumn>,
     pub(crate) on_update_current_timestamp: Vec<usize>,
+    pub(crate) encrypted: Vec<crate::column_encryption::EncryptedColumn>,
     /// The table as an `ALTER TABLE` running in steps (#357) is making it: its rows are written
     /// under its own table id as every write to this table is mirrored into it, and it replaces
     /// this definition when every row is copied.
@@ -1504,7 +1506,9 @@ impl TableDefinition {
 
     pub(crate) fn encode(&self) -> Vec<u8> {
         let stamped = self.stamped_columns();
-        let version = if self.uses_text_orders() {
+        let version = if !self.encrypted.is_empty() {
+            ENCRYPTED_COLUMNS_FORMAT_VERSION
+        } else if self.uses_text_orders() {
             TEXT_ORDER_FORMAT_VERSION
         } else if self.rebuild.is_some() {
             REBUILD_FORMAT_VERSION
@@ -1608,6 +1612,15 @@ impl TableDefinition {
                 put_varint(&mut out, column as u64);
             }
         }
+        if version >= ENCRYPTED_COLUMNS_FORMAT_VERSION {
+            put_varint(&mut out, self.encrypted.len() as u64);
+            for entry in &self.encrypted {
+                put_varint(&mut out, entry.column as u64);
+                out.extend_from_slice(&entry.key.to_le_bytes());
+                out.push(u8::from(entry.deterministic));
+                put_varint(&mut out, entry.tenant.map_or(0, |tenant| tenant as u64 + 1));
+            }
+        }
         if version >= TEXT_ORDER_FORMAT_VERSION {
             out.push(u8::from(self.rebuild.is_some()));
         }
@@ -1666,7 +1679,8 @@ impl TableDefinition {
             | IDENTITY_ANYWHERE_FORMAT_VERSION
             | ON_UPDATE_FORMAT_VERSION
             | REBUILD_FORMAT_VERSION
-            | TEXT_ORDER_FORMAT_VERSION => true,
+            | TEXT_ORDER_FORMAT_VERSION
+            | ENCRYPTED_COLUMNS_FORMAT_VERSION => true,
             _ => !qualified,
         };
         if !name_fits_version || !crate::schemas::is_well_formed(name) {
@@ -1806,6 +1820,11 @@ impl TableDefinition {
         } else {
             Vec::new()
         };
+        let encrypted = if version >= ENCRYPTED_COLUMNS_FORMAT_VERSION {
+            decode_encrypted(&mut reader, columns.len())?
+        } else {
+            Vec::new()
+        };
         let has_rebuild = version == REBUILD_FORMAT_VERSION
             || (version >= TEXT_ORDER_FORMAT_VERSION
                 && match reader.byte()? {
@@ -1892,8 +1911,14 @@ impl TableDefinition {
             constraint_statuses,
             generated,
             on_update_current_timestamp,
+            encrypted,
             rebuild,
         };
+        if version >= ENCRYPTED_COLUMNS_FORMAT_VERSION
+            && (table.encrypted.is_empty() || !table.encrypted_parts_fit())
+        {
+            return Err(reader.damaged());
+        }
         if version == CONSTRAINTS_FORMAT_VERSION && !table.has_constraints() {
             return Err(reader.damaged());
         }
@@ -1921,6 +1946,34 @@ impl TableDefinition {
         }
         Ok(table)
     }
+}
+
+fn decode_encrypted(
+    reader: &mut Reader<'_>,
+    column_count: usize,
+) -> SqlResult<Vec<crate::column_encryption::EncryptedColumn>> {
+    let count = reader.count()?;
+    if count > column_count {
+        return Err(reader.damaged());
+    }
+    let mut encrypted = Vec::with_capacity(count);
+    for _ in 0..count {
+        let column = usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?;
+        let key = u64::from_le_bytes(reader.array()?);
+        let deterministic = match reader.byte()? {
+            0 => false,
+            1 => true,
+            _ => return Err(reader.damaged()),
+        };
+        let tenant = usize::try_from(reader.varint()?).map_err(|_| reader.damaged())?;
+        encrypted.push(crate::column_encryption::EncryptedColumn {
+            column,
+            key,
+            deterministic,
+            tenant: tenant.checked_sub(1),
+        });
+    }
+    Ok(encrypted)
 }
 
 type DefinedParts = (Vec<ColumnDomain>, Vec<ConstraintStatus>);
@@ -2702,9 +2755,33 @@ pub(crate) fn encode_row(values: &[Value]) -> Vec<u8> {
     out
 }
 
-pub(crate) fn encode_row_into(out: &mut Vec<u8>, values: &[Value]) {
+/// Starts a stored row of `count` values.
+pub(crate) fn start_row(out: &mut Vec<u8>, count: usize) {
     out.push(FORMAT_VERSION);
-    put_varint(out, values.len() as u64);
+    put_varint(out, count as u64);
+}
+
+/// Appends a value of a stored row that is encrypted under the key numbered `key`.
+pub(crate) fn push_sealed_value(out: &mut Vec<u8>, key: u64, sealed: &[u8]) {
+    out.push(SEALED_TAG);
+    out.extend_from_slice(&key.to_le_bytes());
+    put_bytes(out, sealed);
+}
+
+/// The value of `column` that [`encode_row_value`] wrote.
+pub(crate) fn decode_row_value(bytes: &[u8], column: &Column) -> SqlResult<Value> {
+    if bytes.first() == Some(&SEALED_TAG) {
+        return Err(corrupt("encrypted value"));
+    }
+    let mut row = Vec::with_capacity(bytes.len() + 2);
+    start_row(&mut row, 1);
+    row.extend_from_slice(bytes);
+    let mut values = decode_row(&row, std::slice::from_ref(column))?;
+    values.pop().ok_or_else(|| corrupt("encrypted value"))
+}
+
+pub(crate) fn encode_row_into(out: &mut Vec<u8>, values: &[Value]) {
+    start_row(out, values.len());
     for value in values {
         encode_row_value(out, value);
     }
@@ -2732,6 +2809,7 @@ const GEOMETRIC_TAGS: std::ops::RangeInclusive<u8> = 42..=48;
 const MULTIRANGE_TAG: u8 = 49;
 const CONTRIB_TAG: u8 = 50;
 const EXTENSION_TAG: u8 = 51;
+const SEALED_TAG: u8 = 52;
 const HSTORE_NULL_VALUE: u8 = 0;
 const HSTORE_TEXT_VALUE: u8 = 1;
 const RANGE_EMPTY: u8 = 1;
@@ -2864,7 +2942,7 @@ fn double_of_ordered(ordered: u64) -> f64 {
     f64::from_bits(bits)
 }
 
-fn encode_row_value(out: &mut Vec<u8>, value: &Value) {
+pub(crate) fn encode_row_value(out: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Defined(defined) => match defined.as_ref() {
             DefinedValue::Enum(label) => {
@@ -3096,6 +3174,17 @@ pub(crate) fn decode_row_into(
     }
     for (index, column) in columns[..count].iter().enumerate() {
         let tag = reader.byte()?;
+        if tag == SEALED_TAG {
+            let key = u64::from_le_bytes(reader.array()?);
+            let length = reader.count()?;
+            let sealed = reader.take(length)?;
+            let wanted = needed.is_none_or(|needed| needed.get(index).copied().unwrap_or(true));
+            out.push(match wanted {
+                true => crate::column_encryption::open_value(key, sealed, column)?,
+                false => Value::Null,
+            });
+            continue;
+        }
         let widening = tag != 0
             && !column_holds_tag(column.sql_type, tag)
             && widens_from_tag(column.sql_type, tag);

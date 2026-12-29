@@ -142,7 +142,9 @@ fn like_source(
             found
                 .attributes()
                 .iter()
-                .map(|attribute| ColumnDefinition::plain(named(&attribute.name), attribute.sql_type))
+                .map(|attribute| {
+                    ColumnDefinition::plain(named(&attribute.name), attribute.sql_type)
+                })
                 .collect(),
         ));
     }
@@ -169,8 +171,7 @@ fn like_columns(
     };
     let mut columns = Vec::with_capacity(source.columns.len());
     for (index, stored) in source.columns.iter().enumerate() {
-        let mut column =
-            crate::partition_ddl::copied_column(source, index, like.source.position)?;
+        let mut column = crate::partition_ddl::copied_column(source, index, like.source.position)?;
         let identity = source.identity_of(index);
         if identity.is_some() || !included.defaults {
             column.default = None;
@@ -447,6 +448,7 @@ fn commented_column(
         constraints: Vec::new(),
         comment: Some(comment),
         generated: None,
+        encrypted: None,
     }
 }
 

@@ -14,6 +14,9 @@ const VAULT_TOKEN: &str = "VAULT_TOKEN";
 const VAULT_NAMESPACE: &str = "VAULT_NAMESPACE";
 const KMS_ENDPOINT: &str = "AWS_ENDPOINT_URL_KMS";
 const KMS_TARGET: &str = "TrentService.Decrypt";
+const KMS_ENCRYPT_TARGET: &str = "TrentService.Encrypt";
+const KMS_KEY_ID: &str = "EGGDB_KMS_KEY_ID";
+const NEXT_SUFFIX: &str = ".next";
 const KMS_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const AZURE_TOKEN: &str = "AZURE_ACCESS_TOKEN";
 const AZURE_IDENTITY_URL: &str = "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https%3A%2F%2Fvault.azure.net";
@@ -204,12 +207,19 @@ fn from_vault_transit(rest: &str) -> Result<[u8; KEY_BYTES], String> {
     if ciphertext.contains(['"', '\\']) {
         return Err("--key-source vault-transit: the ciphertext file holds quotes".to_owned());
     }
+    let body = format!("{{\"ciphertext\":\"{ciphertext}\"}}");
+    let text = transit_answer(url, &body)?;
+    let plaintext = json_string(&text, "plaintext")
+        .ok_or("--key-source vault-transit: the answer has no plaintext")?;
+    key_from_text(&plaintext).ok_or_else(|| shape_error("vault-transit:"))
+}
+
+fn transit_answer(url: &str, body: &str) -> Result<String, String> {
     let target =
         parse_http_url(url).map_err(|error| format!("--key-source vault-transit: {error}"))?;
     protected(&target, "vault-transit")?;
     let mut headers = vault_headers()?;
     headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
-    let body = format!("{{\"ciphertext\":\"{ciphertext}\"}}");
     let response = request(
         &target,
         "POST",
@@ -231,10 +241,7 @@ fn from_vault_transit(rest: &str) -> Result<[u8; KEY_BYTES], String> {
             response.status
         ));
     }
-    let text = String::from_utf8_lossy(&response.body);
-    let plaintext = json_string(&text, "plaintext")
-        .ok_or("--key-source vault-transit: the answer has no plaintext")?;
-    key_from_text(&plaintext).ok_or_else(|| shape_error("vault-transit:"))
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
 fn now() -> i64 {
@@ -264,6 +271,14 @@ fn from_kms(rest: &str) -> Result<[u8; KEY_BYTES], String> {
     if eggdb_crypto::base64_decode(&blob).is_err() {
         return Err(format!("--key-source aws-kms: {path} does not hold base64"));
     }
+    let body = format!("{{\"CiphertextBlob\":\"{blob}\"}}");
+    let text = kms_answer(region, KMS_TARGET, &body)?;
+    let plaintext = json_string(&text, "Plaintext")
+        .ok_or("--key-source aws-kms: the answer has no Plaintext")?;
+    key_from_text(&plaintext).ok_or_else(|| shape_error("aws-kms:"))
+}
+
+fn kms_answer(region: &str, action: &str, body: &str) -> Result<String, String> {
     let access_key = std::env::var("AWS_ACCESS_KEY_ID").map_err(|_| {
         "--key-source aws-kms: set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".to_owned()
     })?;
@@ -274,12 +289,11 @@ fn from_kms(rest: &str) -> Result<[u8; KEY_BYTES], String> {
         .unwrap_or_else(|_| format!("https://kms.{region}.amazonaws.com/"));
     let target = parse_http_url(&url).map_err(|error| format!("--key-source aws-kms: {error}"))?;
     protected(&target, "aws-kms")?;
-    let body = format!("{{\"CiphertextBlob\":\"{blob}\"}}");
     let mut headers = vec![
         ("host".to_owned(), host_header(&target)),
         ("content-type".to_owned(), KMS_CONTENT_TYPE.to_owned()),
         ("x-amz-date".to_owned(), format_amz_date(now())),
-        ("x-amz-target".to_owned(), KMS_TARGET.to_owned()),
+        ("x-amz-target".to_owned(), action.to_owned()),
         (
             "x-amz-content-sha256".to_owned(),
             hex(&eggdb_crypto::sha256(body.as_bytes())),
@@ -330,10 +344,7 @@ fn from_kms(rest: &str) -> Result<[u8; KEY_BYTES], String> {
             response.status
         ));
     }
-    let text = String::from_utf8_lossy(&response.body);
-    let plaintext = json_string(&text, "Plaintext")
-        .ok_or("--key-source aws-kms: the answer has no Plaintext")?;
-    key_from_text(&plaintext).ok_or_else(|| shape_error("aws-kms:"))
+    Ok(String::from_utf8_lossy(&response.body).into_owned())
 }
 
 fn bearer_token(
@@ -480,6 +491,140 @@ fn from_google_kms(rest: &str) -> Result<[u8; KEY_BYTES], String> {
     key_from_text(&plaintext).ok_or_else(|| shape_error("gcp-kms:"))
 }
 
+/// The key file of the database `file` in the directory `directory`.
+pub(crate) fn key_file_in(
+    directory: &std::path::Path,
+    file: &std::path::Path,
+) -> std::sync::Arc<dyn eggdb::KeyStore> {
+    let mut name = file.file_stem().unwrap_or_default().to_os_string();
+    name.push(".key");
+    std::sync::Arc::new(eggdb::KeyFile::new(directory.join(name)))
+}
+
+/// Where a change of the key that `source` names can be written: the key's own file, or the file of
+/// its ciphertext when a key service encrypts it. `None` for a source that EggDB only reads.
+pub(crate) fn key_store(source: &str) -> Option<std::sync::Arc<dyn eggdb::KeyStore>> {
+    let (kind, rest) = source.split_once(':')?;
+    if kind == "file" {
+        return Some(std::sync::Arc::new(eggdb::KeyFile::new(rest)));
+    }
+    let service = match kind {
+        "vault-transit" => KeyService::VaultTransit,
+        "aws-kms" => KeyService::AwsKms,
+        "gcp-kms" => KeyService::GoogleKms,
+        _ => return None,
+    };
+    let (place, file) = match service {
+        KeyService::AwsKms => rest.split_once('@')?,
+        _ => rest.rsplit_once('@')?,
+    };
+    Some(std::sync::Arc::new(WrappedKey {
+        service,
+        place: place.to_owned(),
+        file: std::path::PathBuf::from(file),
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyService {
+    VaultTransit,
+    AwsKms,
+    GoogleKms,
+}
+
+/// A key that a key service encrypts, whose ciphertext is in a file.
+#[derive(Debug)]
+struct WrappedKey {
+    service: KeyService,
+    place: String,
+    file: std::path::PathBuf,
+}
+
+impl WrappedKey {
+    fn next(&self) -> std::path::PathBuf {
+        let mut path = self.file.clone().into_os_string();
+        path.push(NEXT_SUFFIX);
+        std::path::PathBuf::from(path)
+    }
+
+    fn unwrapped(&self, file: &std::path::Path) -> std::io::Result<Option<[u8; KEY_BYTES]>> {
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        let rest = format!("{}@{}", self.place, file.display());
+        match self.service {
+            KeyService::VaultTransit => from_vault_transit(&rest),
+            KeyService::AwsKms => from_kms(&rest),
+            KeyService::GoogleKms => from_google_kms(&rest),
+        }
+        .map(Some)
+        .map_err(std::io::Error::other)
+    }
+
+    fn wrapped(&self, key: &[u8; KEY_BYTES]) -> Result<String, String> {
+        let plaintext = eggdb_crypto::base64_encode(key);
+        let (answer, member) = match self.service {
+            KeyService::VaultTransit => {
+                let url = encrypt_url(&self.place).ok_or(
+                    "--key-source vault-transit: the URL is not one of a decrypt endpoint, so the new key cannot be encrypted",
+                )?;
+                let body = format!("{{\"plaintext\":\"{plaintext}\"}}");
+                (transit_answer(&url, &body)?, "ciphertext")
+            }
+            KeyService::AwsKms => {
+                let id = std::env::var(KMS_KEY_ID).map_err(|_| {
+                    format!("--key-source aws-kms: set {KMS_KEY_ID} to the KMS key that encrypts the new key")
+                })?;
+                if id.contains(['"', '\\']) {
+                    return Err(format!("--key-source aws-kms: {KMS_KEY_ID} holds quotes"));
+                }
+                let body = format!("{{\"KeyId\":\"{id}\",\"Plaintext\":\"{plaintext}\"}}");
+                (
+                    kms_answer(&self.place, KMS_ENCRYPT_TARGET, &body)?,
+                    "CiphertextBlob",
+                )
+            }
+            KeyService::GoogleKms => {
+                checked_name(&self.place, "gcp-kms")?;
+                let url = format!("https://cloudkms.googleapis.com/v1/{}:encrypt", self.place);
+                let body = format!("{{\"plaintext\":\"{plaintext}\"}}");
+                (
+                    bearer_request(&url, "POST", &google_token()?, body.as_bytes(), "gcp-kms")?,
+                    "ciphertext",
+                )
+            }
+        };
+        json_string(&answer, member)
+            .filter(|ciphertext| !ciphertext.is_empty())
+            .ok_or_else(|| format!("--key-source: the key service's answer has no {member}"))
+    }
+}
+
+/// The Transit engine's encrypt URL beside its decrypt URL.
+fn encrypt_url(decrypt: &str) -> Option<String> {
+    let (before, name) = decrypt.rsplit_once("/decrypt/")?;
+    Some(format!("{before}/encrypt/{name}"))
+}
+
+impl eggdb::KeyStore for WrappedKey {
+    fn key(&self) -> std::io::Result<Option<[u8; KEY_BYTES]>> {
+        self.unwrapped(&self.file)
+    }
+
+    fn staged_key(&self) -> std::io::Result<Option<[u8; KEY_BYTES]>> {
+        self.unwrapped(&self.next())
+    }
+
+    fn stage(&self, key: &[u8; KEY_BYTES]) -> std::io::Result<()> {
+        let ciphertext = self.wrapped(key).map_err(std::io::Error::other)?;
+        eggdb::write_private_file(&self.next(), &format!("{ciphertext}\n"))
+    }
+
+    fn adopt(&self) -> std::io::Result<()> {
+        eggdb::replace_file(&self.next(), &self.file)
+    }
+}
+
 const TOKEN_PIN: &str = "EGGDB_PKCS11_PIN";
 
 fn percent_decoded(text: &str) -> Option<Vec<u8>> {
@@ -565,6 +710,31 @@ fn from_token(uri: &str) -> Result<[u8; KEY_BYTES], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_source_that_a_key_service_encrypts_can_take_a_new_key() {
+        assert_eq!(
+            encrypt_url("https://vault:8200/v1/transit/decrypt/eggdb").as_deref(),
+            Some("https://vault:8200/v1/transit/encrypt/eggdb")
+        );
+        assert_eq!(encrypt_url("https://vault:8200/v1/secret/data/eggdb"), None);
+        for writable in [
+            "file:/etc/eggdb/key",
+            "vault-transit:https://vault:8200/v1/transit/decrypt/eggdb@/etc/eggdb/key.wrapped",
+            "aws-kms:eu-west-1@/etc/eggdb/key.blob",
+            "gcp-kms:projects/p/locations/global/keyRings/r/cryptoKeys/k@/etc/eggdb/key.blob",
+        ] {
+            assert!(key_store(writable).is_some(), "{writable}");
+        }
+        for only_read in [
+            "env:KEY",
+            "command:hsm-tool",
+            "vault:https://vault:8200/v1/s#key",
+            "aws-kms:eu-west-1",
+        ] {
+            assert!(key_store(only_read).is_none(), "{only_read}");
+        }
+    }
 
     #[test]
     fn a_pkcs11_uri_names_the_token_the_key_and_the_module() {

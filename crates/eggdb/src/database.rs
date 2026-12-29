@@ -352,6 +352,7 @@ impl Database {
         let new_file_page_size = options.new_file_page_size()?;
         options.check_cache_holds(new_file_page_size)?;
         let file = open_waiting_while_busy(path, options, new_file_page_size)?;
+        let options = &crate::key_store::with_stored_key(options, &file)?;
         let mut database = Self::with_page_file(file, path, options)?;
         database.file_options = Some(std::sync::Mutex::new(options.clone()));
         Ok(database)

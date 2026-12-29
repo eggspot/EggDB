@@ -1464,9 +1464,12 @@ fn database_row(name: &str, database_id: i32) -> Vec<Value> {
             "is_ansi_null_default_on",
             "is_fulltext_enabled",
             "is_trustworthy_on",
-            "is_encrypted",
         ],
         false,
+    )
+    .set(
+        "is_encrypted",
+        bit(database_id == DATABASE_ID && crate::encryption_commands::current().encrypted),
     )
     .done()
 }

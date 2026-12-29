@@ -311,6 +311,21 @@ fn stamp_on_update(table: &TableDefinition, index: usize) -> String {
     )
 }
 
+fn encryption_option(table: &TableDefinition, index: usize) -> Option<String> {
+    use crate::column_encryption::ColumnEncryption;
+    let asked = match table.encryption_asked(index)? {
+        ColumnEncryption::Randomized => "on".to_owned(),
+        ColumnEncryption::Deterministic => "deterministic".to_owned(),
+        ColumnEncryption::PerTenant(tenant) => format!("per {tenant}"),
+    };
+    Some(format!(
+        "ALTER TABLE {} ALTER COLUMN {} SET (eggdb.encrypted = '{}');",
+        sql_name(&table.name),
+        quote_ident(&table.columns[index].name),
+        asked.replace('\'', "''")
+    ))
+}
+
 fn stored_schemas(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
     let prefix = crate::encoding::schema_key("");
     let mut names = Vec::new();
@@ -1166,6 +1181,7 @@ impl Catalog<'_> {
                     if table.stamps_on_update(index) {
                         options.push(stamp_on_update(table, index));
                     }
+                    options.extend(encryption_option(table, index));
                     continue;
                 }
             }
@@ -1235,6 +1251,7 @@ impl Catalog<'_> {
             if table.stamps_on_update(index) {
                 options.push(stamp_on_update(table, index));
             }
+            options.extend(encryption_option(table, index));
             parts.push(text);
         }
         if !table.primary_key.is_empty() {

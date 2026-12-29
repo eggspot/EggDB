@@ -876,7 +876,10 @@ impl<'t> Parser<'t> {
         if called || self.peek_kind() == &TokenKind::LeftParen {
             self.empty_or_precision()?;
         }
-        if !matches!(column.sql_type, SqlType::Timestamp(_) | SqlType::TimestampTz(_)) {
+        if !matches!(
+            column.sql_type,
+            SqlType::Timestamp(_) | SqlType::TimestampTz(_)
+        ) {
             return Err(SqlError::new(
                 SqlState::INVALID_TABLE_DEFINITION,
                 format!("Invalid ON UPDATE clause for '{}' column", column.name.text),
@@ -957,7 +960,7 @@ impl<'t> Parser<'t> {
             match option.as_str() {
                 "engine" | "charset" | "collate" | "auto_increment" | "comment" | "row_format"
                 | "stats_persistent" | "key_block_size" | "avg_row_length" | "checksum"
-                | "pack_keys" | "min_rows" | "max_rows" => self.at += 1,
+                | "pack_keys" | "min_rows" | "max_rows" | "encryption" => self.at += 1,
                 "character" if self.is_word_at(1, "set") => self.at += 2,
                 _ => return Ok(comment),
             }
@@ -993,7 +996,8 @@ impl<'t> Parser<'t> {
             if !self.take_operator("=") {
                 return Err(self.unexpected());
             }
-            let is_default = self.is_word("default") && self.peek_kind_at(1) != &TokenKind::LeftParen;
+            let is_default =
+                self.is_word("default") && self.peek_kind_at(1) != &TokenKind::LeftParen;
             let value = if is_default {
                 self.at += 1;
                 crate::ast::InsertValue::Default
@@ -1092,9 +1096,10 @@ impl<'t> Parser<'t> {
                 })?;
             return Ok(value_expr(value, position));
         }
-        let value = crate::mysql_variables::routine_user(variable_name(name)).unwrap_or_else(|| {
-            self.settings_or_default(|settings| settings.mysql.user(variable_name(name)))
-        });
+        let value =
+            crate::mysql_variables::routine_user(variable_name(name)).unwrap_or_else(|| {
+                self.settings_or_default(|settings| settings.mysql.user(variable_name(name)))
+            });
         Ok(value_expr(value, position))
     }
 
@@ -1288,10 +1293,12 @@ impl<'t> Parser<'t> {
             self.expect(&TokenKind::RightParen)?;
         }
         let defaulted_mode = match name.text.as_str() {
-            "weekofyear" if arguments.len() == 1 => Some(crate::mysql_date_parts::WEEK_OF_YEAR_MODE),
-            "week" | "yearweek" if arguments.len() == 1 => Some(
-                self.settings_or_default(|settings| settings.mysql.default_week_format()),
-            ),
+            "weekofyear" if arguments.len() == 1 => {
+                Some(crate::mysql_date_parts::WEEK_OF_YEAR_MODE)
+            }
+            "week" | "yearweek" if arguments.len() == 1 => {
+                Some(self.settings_or_default(|settings| settings.mysql.default_week_format()))
+            }
             _ => None,
         };
         if let Some(mode) = defaulted_mode {
@@ -1470,7 +1477,10 @@ impl MysqlColumnCheck {
             Self::Members(members) => (
                 at(ExprKind::InList {
                     expr: column_expr(),
-                    list: members.iter().map(|member| at(ExprKind::Literal(Literal::String(member.clone())))).collect(),
+                    list: members
+                        .iter()
+                        .map(|member| at(ExprKind::Literal(Literal::String(member.clone()))))
+                        .collect(),
                     negated: false,
                 }),
                 format!(

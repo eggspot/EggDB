@@ -67,6 +67,23 @@ pub(super) enum PostgresqlIdentity {
     OwnedSequence,
 }
 
+fn encryption_option(asked: &str, given: &str) -> Option<EngineColumnOption> {
+    use crate::column_encryption::ColumnEncryption;
+    Some(EngineColumnOption::Encrypted(match asked {
+        "on" | "true" | "randomized" => Some(ColumnEncryption::Randomized),
+        "deterministic" => Some(ColumnEncryption::Deterministic),
+        "off" | "false" => None,
+        _ if asked.starts_with("per ") => {
+            let column = given.get("per ".len()..)?.trim();
+            if column.is_empty() {
+                return None;
+            }
+            Some(ColumnEncryption::PerTenant(column.to_owned()))
+        }
+        _ => return None,
+    }))
+}
+
 fn auto_increment_option(value: &str) -> Option<EngineColumnOption> {
     let mut words = value.splitn(3, ' ');
     let seed = words.next()?.parse().ok()?;
@@ -1293,6 +1310,14 @@ impl Parser<'_> {
             actions.push(change);
             return Ok(());
         }
+        if self.oracle() && self.take_word("rekey") {
+            if self.take_word("using") {
+                self.oracle_encryption_algorithm()?;
+            }
+            self.take_encryption_integrity()?;
+            actions.push(AlterAction::RekeyColumns);
+            return Ok(());
+        }
         if self.oracle() && self.take_word("modify") {
             let parenthesized = self.take(&TokenKind::LeftParen);
             loop {
@@ -1385,6 +1410,63 @@ impl Parser<'_> {
         }))
     }
 
+    /// What follows `ENCRYPT` on a column: `[USING 'algorithm'] [IDENTIFIED BY password]
+    /// ['integrity algorithm'] [[NO] SALT]`. The engine encrypts with AES-256-GCM whichever AES key
+    /// length is named.
+    pub(super) fn oracle_column_encryption(
+        &mut self,
+    ) -> SqlResult<crate::column_encryption::ColumnEncryption> {
+        use crate::column_encryption::ColumnEncryption;
+        if self.take_word("using") {
+            self.oracle_encryption_algorithm()?;
+        }
+        if self.is_word("identified") {
+            return Err(SqlError::not_supported("a column key made from a password")
+                .with_hint("Leave out IDENTIFIED BY: each encrypted column gets a random key, kept in the database's key store.")
+                .at(self.position()));
+        }
+        self.take_encryption_integrity()?;
+        if self.take_word("salt") {
+            return Ok(ColumnEncryption::Randomized);
+        }
+        if self.is_word("no") && self.is_word_at(1, "salt") {
+            self.at += 2;
+            return Ok(ColumnEncryption::Deterministic);
+        }
+        Ok(ColumnEncryption::Randomized)
+    }
+
+    pub(super) fn oracle_encryption_algorithm(&mut self) -> SqlResult<()> {
+        let position = self.position();
+        let TokenKind::String(name) = self.peek_kind() else {
+            return Err(self.unexpected());
+        };
+        let known = ["aes128", "aes192", "aes256"].contains(&name.to_ascii_lowercase().as_str());
+        let name = name.to_string();
+        self.at += 1;
+        match known {
+            true => Ok(()),
+            false => Err(SqlError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("\"{name}\" is not an encryption algorithm EggDB uses"),
+            )
+            .with_hint("Use AES256, AES192 or AES128; each is stored with AES-256.")
+            .with_oracle_code(28330)
+            .at(position)),
+        }
+    }
+
+    fn take_encryption_integrity(&mut self) -> SqlResult<()> {
+        let TokenKind::String(name) = self.peek_kind() else {
+            return Ok(());
+        };
+        if !["sha-1", "sha-256", "nomac"].contains(&name.to_ascii_lowercase().as_str()) {
+            return Err(self.unexpected());
+        }
+        self.at += 1;
+        Ok(())
+    }
+
     fn oracle_modify(&mut self, column: Name, actions: &mut Vec<AlterAction>) -> SqlResult<()> {
         let mut changed = false;
         let mut given = None;
@@ -1392,6 +1474,8 @@ impl Parser<'_> {
             && !self.is_word("not")
             && !self.is_word("null")
             && !self.is_word("constraint")
+            && !self.is_word("encrypt")
+            && !self.is_word("decrypt")
             && matches!(self.peek_kind(), TokenKind::Word(_))
         {
             let sql_type = self.sql_type()?;
@@ -1411,6 +1495,17 @@ impl Parser<'_> {
                 actions.push(AlterAction::SetDefault {
                     column: column.clone(),
                     default: Some((expr, source)),
+                });
+            } else if self.take_word("encrypt") {
+                let asked = self.oracle_column_encryption()?;
+                actions.push(AlterAction::EngineColumnOption {
+                    column: column.clone(),
+                    option: EngineColumnOption::Encrypted(Some(asked)),
+                });
+            } else if self.take_word("decrypt") {
+                actions.push(AlterAction::EngineColumnOption {
+                    column: column.clone(),
+                    option: EngineColumnOption::Encrypted(None),
                 });
             } else if self.take_word("constraint") {
                 given = Some(self.name()?);
@@ -1821,6 +1916,8 @@ impl Parser<'_> {
             ("on_update_current_timestamp", "false" | "off") => {
                 Some(EngineColumnOption::StampOnUpdate(false))
             }
+            ("encrypted", asked) => encryption_option(asked, &value),
+            ("destroy_key_of", _) => Some(EngineColumnOption::DestroyTenantKey(value.clone())),
             _ => None,
         };
         let option = option.ok_or_else(|| {
@@ -1828,7 +1925,7 @@ impl Parser<'_> {
                 SqlState::INVALID_PARAMETER_VALUE,
                 format!("\"{value}\" is not a value of the column option eggdb.{name}"),
             )
-            .with_hint("EggDB has eggdb.auto_increment = '<seed> <increment> [always | by default | by default on null]' and eggdb.on_update_current_timestamp = true or false.")
+            .with_hint("EggDB has eggdb.auto_increment = '<seed> <increment> [always | by default | by default on null]', eggdb.on_update_current_timestamp = true or false, eggdb.encrypted = 'on', 'deterministic', 'per <column>' or 'off', and eggdb.destroy_key_of = '<tenant>'.")
             .at(position)
         })?;
         Ok(AlterAction::EngineColumnOption { column, option })

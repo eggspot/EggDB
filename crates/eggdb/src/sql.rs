@@ -715,21 +715,87 @@ impl KeyValueStore for Store<'_> {
         }))
     }
 
+    fn encryption(&self) -> Option<&dyn eggdb_sql::StoreEncryption> {
+        file_encryption(self.0)
+    }
+
     fn compact(&self) -> SqlResult<Option<eggdb_sql::StoreCompaction>> {
-        match self.0.compact_in_place() {
-            Ok(report) => Ok(Some(eggdb_sql::StoreCompaction {
-                entries: report.entries,
-                bytes_before: report.bytes_before,
-                bytes_after: report.bytes_after,
-            })),
-            Err(error) => match error.kind() {
-                ErrorKind::InvalidOption => Ok(None),
-                ErrorKind::Locked => Err(SqlError::new(SqlState::OBJECT_IN_USE, error.to_string())
-                    .with_hint("Try again when no other session has a transaction open.")),
-                ErrorKind::WriterActive | ErrorKind::ReadOnly => Err(store_error(error)),
-                _ => Err(SqlError::new(SqlState::IO_ERROR, error.to_string())),
-            },
+        compact_file(self.0)
+    }
+}
+
+fn file_encryption(database: &Database) -> Option<&dyn eggdb_sql::StoreEncryption> {
+    match database.is_in_memory() || database.is_sqlite_file() {
+        true => None,
+        false => Some(database),
+    }
+}
+
+fn compact_file(database: &Database) -> SqlResult<Option<eggdb_sql::StoreCompaction>> {
+    match database.compact_in_place() {
+        Ok(report) => Ok(Some(eggdb_sql::StoreCompaction {
+            entries: report.entries,
+            bytes_before: report.bytes_before,
+            bytes_after: report.bytes_after,
+        })),
+        Err(error) => match error.kind() {
+            ErrorKind::InvalidOption => Ok(None),
+            ErrorKind::Locked => Err(SqlError::new(SqlState::OBJECT_IN_USE, error.to_string())
+                .with_hint("Try again when no other session has a transaction open.")),
+            ErrorKind::WriterActive | ErrorKind::ReadOnly => Err(store_error(error)),
+            _ => Err(SqlError::new(SqlState::IO_ERROR, error.to_string())),
+        },
+    }
+}
+
+fn encryption_error(error: crate::Error) -> SqlError {
+    match error.kind() {
+        ErrorKind::InvalidOption => SqlError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            error.to_string(),
+        ),
+        ErrorKind::Locked => SqlError::new(SqlState::OBJECT_IN_USE, error.to_string())
+            .with_hint("Try again when no other session has a transaction open."),
+        ErrorKind::WriterActive | ErrorKind::ReadOnly => store_error(error),
+        _ => SqlError::new(SqlState::IO_ERROR, error.to_string()),
+    }
+}
+
+impl eggdb_sql::StoreEncryption for Database {
+    fn is_encrypted(&self) -> bool {
+        Database::is_encrypted(self)
+    }
+
+    fn has_key_store(&self) -> bool {
+        Database::has_key_store(self)
+    }
+
+    fn encrypt(&self) -> SqlResult<()> {
+        self.turn_encryption_on().map_err(encryption_error)
+    }
+
+    fn decrypt(&self) -> SqlResult<()> {
+        self.decrypt_in_place()
+            .map(|_| ())
+            .map_err(encryption_error)
+    }
+
+    fn rotate_key(&self) -> SqlResult<()> {
+        Database::rotate_key(self).map_err(encryption_error)
+    }
+
+    fn change_key(&self, key: [u8; 32]) -> SqlResult<()> {
+        match Database::has_key_store(self) {
+            true => self.change_stored_key(key),
+            false => Database::change_key(self, key),
         }
+        .map_err(encryption_error)
+    }
+
+    fn renew_pages(&self) -> SqlResult<()> {
+        self.compact_in_place()
+            .map(|_| ())
+            .map_err(encryption_error)
     }
 }
 
@@ -922,6 +988,14 @@ impl KeyValueStore for OwnedStore {
         = SqlWriter<'s>
     where
         Self: 's;
+
+    fn encryption(&self) -> Option<&dyn eggdb_sql::StoreEncryption> {
+        file_encryption(&self.0)
+    }
+
+    fn compact(&self) -> SqlResult<Option<eggdb_sql::StoreCompaction>> {
+        compact_file(&self.0)
+    }
 
     fn begin_read(&self) -> SqlResult<SqlSnapshot<'_>> {
         self.0.begin_read().map(SqlSnapshot).map_err(store_error)

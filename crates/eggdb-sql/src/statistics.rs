@@ -20,17 +20,24 @@ const UNKNOWN_ROWS: u64 = u64::MAX;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum StatisticsChange {
     /// `None` forgets the count.
-    Rows { table: String, rows: Option<u64> },
+    Rows {
+        table: String,
+        rows: Option<u64>,
+    },
     Column {
         table: String,
         statistics: Box<ColumnStatistics>,
     },
-    Forget { table: String, column: String },
+    Forget {
+        table: String,
+        column: String,
+    },
 }
 
 impl StatisticsChange {
     pub(crate) fn apply(&self, writer: &mut dyn KeyValueWrite) -> SqlResult<()> {
-        let (Self::Rows { table, .. } | Self::Column { table, .. } | Self::Forget { table, .. }) = self;
+        let (Self::Rows { table, .. } | Self::Column { table, .. } | Self::Forget { table, .. }) =
+            self;
         let key = statistics_key(table);
         let (mut rows, mut columns) = match writer.get(&key)? {
             Some(bytes) => (decode(&bytes)?, decode_columns(&bytes)?),
@@ -39,7 +46,10 @@ impl StatisticsChange {
         match self {
             Self::Rows { rows: given, .. } => rows = given.unwrap_or(UNKNOWN_ROWS),
             Self::Column { statistics, .. } => {
-                match columns.iter_mut().find(|known| known.column == statistics.column) {
+                match columns
+                    .iter_mut()
+                    .find(|known| known.column == statistics.column)
+                {
                     Some(known) => known.clone_from(statistics),
                     None => columns.push((**statistics).clone()),
                 }
@@ -69,11 +79,10 @@ fn encode(rows: u64, columns: &[ColumnStatistics]) -> Vec<u8> {
 
 fn split(bytes: &[u8]) -> SqlResult<(u8, u64, &[u8])> {
     let (version, rest) = match bytes {
-        [version @ (RECORD_VERSION | RECORD_WITH_COLUMNS | RECORD_WITH_ELEMENTS), rest @ ..]
-            if rest.len() >= 8 =>
-        {
-            (*version, rest)
-        }
+        [
+            version @ (RECORD_VERSION | RECORD_WITH_COLUMNS | RECORD_WITH_ELEMENTS),
+            rest @ ..,
+        ] if rest.len() >= 8 => (*version, rest),
         _ => return Err(crate::encoding::corrupt("table statistics")),
     };
     let (count, columns) = rest.split_at(8);
@@ -157,11 +166,19 @@ pub(crate) fn analyze(
             continue;
         }
         let started = eggdb_platform_core::time::Instant::now();
-        let progress =
-            crate::progress::Reporter::start("ANALYZE", &table.name, &[("phase", "acquiring sample rows")]);
+        let progress = crate::progress::Reporter::start(
+            "ANALYZE",
+            &table.name,
+            &[("phase", "acquiring sample rows")],
+        );
         let sample = sampled_rows(writer, &table, &progress)?;
         progress.phase("computing statistics");
-        let columns = sample.statistics(&table.columns);
+        let mut columns = sample.statistics(&table.columns);
+        for (position, column) in columns.iter_mut().enumerate() {
+            if !crate::column_encryption::shows_values(&table, position) {
+                column.hide_values();
+            }
+        }
         writer.put(
             &statistics_key(&table.name),
             &encode(sample.total_rows(), &columns),

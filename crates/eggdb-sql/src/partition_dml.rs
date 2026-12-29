@@ -465,6 +465,7 @@ pub(crate) fn furthest_in_table(
             && index.method == IndexMethod::BTree
             && index.sort_options.is_default()
             && !index.has_collations()
+            && !index.has_encrypted_parts(table)
             && !index.has_own_order()
     }) {
         let entries = index_prefix(table.id, index.id);

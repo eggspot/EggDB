@@ -7,8 +7,7 @@
 //! which no definition names any more.
 
 use crate::encoding::{
-    IndexDefinition, TableDefinition, decode_row, encode_row, index_prefix, prefix_end,
-    rows_prefix, table_key,
+    IndexDefinition, TableDefinition, decode_row, index_prefix, prefix_end, rows_prefix, table_key,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
@@ -136,7 +135,8 @@ pub(crate) fn mirror_write(
             ));
         }
     }
-    writer.put(&target, &encode_row(&row))?;
+    let encoded = crate::column_encryption::encode_table_row(writer, shadow, &row)?;
+    writer.put(&target, &encoded)?;
     indexes::put_entries(writer, shadow, &row, &target)
 }
 

@@ -489,12 +489,57 @@ pub trait KeyValueStore {
         None
     }
 
+    /// The encryption of the store's file; `None`, the default, for a store without one that can
+    /// be encrypted.
+    fn encryption(&self) -> Option<&dyn StoreEncryption> {
+        None
+    }
+
     /// Rewrites the store's file without its free pages while the store stays open, for SQL's
     /// `VACUUM FULL`, `OPTIMIZE TABLE` and `DBCC SHRINKDATABASE` (#317). `None` when the store
     /// keeps no file, the default.
     fn compact(&self) -> SqlResult<Option<StoreCompaction>> {
         Ok(None)
     }
+}
+
+/// The encryption of a store's file, which SQL's encryption statements change while it is open.
+pub trait StoreEncryption {
+    /// Whether the file is encrypted.
+    fn is_encrypted(&self) -> bool;
+
+    /// Whether there is a place outside the file to keep its key in.
+    fn has_key_store(&self) -> bool;
+
+    /// Encrypts the file with a key kept in that place.
+    ///
+    /// # Errors
+    /// When there is no such place, or the file cannot be rewritten.
+    fn encrypt(&self) -> SqlResult<()>;
+
+    /// Writes the file without encryption.
+    ///
+    /// # Errors
+    /// When the file cannot be rewritten.
+    fn decrypt(&self) -> SqlResult<()>;
+
+    /// Changes the key the file opens with to a new one, without writing its pages again.
+    ///
+    /// # Errors
+    /// When there is no place for the key, or the file is not encrypted.
+    fn rotate_key(&self) -> SqlResult<()>;
+
+    /// Changes the key the file opens with to `key`.
+    ///
+    /// # Errors
+    /// When the file is not encrypted or cannot be written.
+    fn change_key(&self, key: [u8; 32]) -> SqlResult<()>;
+
+    /// Encrypts every page again under a new page key.
+    ///
+    /// # Errors
+    /// When the file cannot be rewritten.
+    fn renew_pages(&self) -> SqlResult<()>;
 }
 
 /// What [`KeyValueStore::compact`] did.
@@ -628,6 +673,10 @@ impl<S: KeyValueStore> KeyValueStore for &S {
         (**self).compact()
     }
 
+    fn encryption(&self) -> Option<&dyn StoreEncryption> {
+        (**self).encryption()
+    }
+
     fn sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl> {
         (**self).sqlite_file()
     }
@@ -696,6 +745,10 @@ impl<S: KeyValueStore> KeyValueStore for std::sync::Arc<S> {
 
     fn compact(&self) -> SqlResult<Option<StoreCompaction>> {
         (**self).compact()
+    }
+
+    fn encryption(&self) -> Option<&dyn StoreEncryption> {
+        (**self).encryption()
     }
 
     fn sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl> {
@@ -1059,6 +1112,8 @@ pub(crate) trait ErasedStore {
 
     fn erased_compact(&self) -> SqlResult<Option<StoreCompaction>>;
 
+    fn erased_encryption(&self) -> Option<&dyn StoreEncryption>;
+
     fn erased_sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl>;
 }
 
@@ -1082,6 +1137,10 @@ impl<S: KeyValueStore> ErasedStore for S {
 
     fn erased_compact(&self) -> SqlResult<Option<StoreCompaction>> {
         self.compact()
+    }
+
+    fn erased_encryption(&self) -> Option<&dyn StoreEncryption> {
+        self.encryption()
     }
 
     fn erased_sqlite_file(&self) -> Option<&dyn crate::SqliteFileControl> {

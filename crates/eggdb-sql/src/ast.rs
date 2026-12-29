@@ -63,6 +63,7 @@ pub(crate) enum Statement {
     Pragma(Pragma),
     VacuumInto(VacuumInto),
     Vacuum(Vacuum),
+    Encryption(Box<crate::encryption_commands::EncryptionCommand>),
     Truncate(Truncate),
     CreateIndex(CreateIndex),
     Reindex(Reindex),
@@ -1211,6 +1212,8 @@ pub(crate) struct AlterTable {
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum AlterAction {
     SystemVersioning(Option<SystemVersioning>),
+    /// Oracle's `REKEY`: every encrypted column gets a new key.
+    RekeyColumns,
     SystemPeriod {
         start: String,
         end: String,
@@ -1893,6 +1896,7 @@ pub(crate) struct ColumnDefinition {
     pub(crate) constraints: Vec<ConstraintSpec>,
     pub(crate) comment: Option<String>,
     pub(crate) generated: Option<GenerationSpec>,
+    pub(crate) encrypted: Option<crate::column_encryption::ColumnEncryption>,
 }
 
 impl ColumnDefinition {
@@ -1917,13 +1921,14 @@ impl ColumnDefinition {
             constraints: Vec::new(),
             comment: None,
             generated: None,
+            encrypted: None,
         }
     }
 }
 
 /// What `ALTER TABLE ... ALTER COLUMN ... SET (eggdb.<option> = ...)` gives a column: what other
 /// dialects declare with the column and PostgreSQL has no words for.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum EngineColumnOption {
     /// `eggdb.auto_increment = '<seed> <increment> [always | by default | by default on null]'`.
     AutoIncrement {
@@ -1932,6 +1937,10 @@ pub(crate) enum EngineColumnOption {
     },
     /// `eggdb.on_update_current_timestamp = true`.
     StampOnUpdate(bool),
+    /// `eggdb.encrypted = 'on' | 'deterministic' | 'per <column>' | 'off'`.
+    Encrypted(Option<crate::column_encryption::ColumnEncryption>),
+    /// `eggdb.destroy_key_of = '<tenant>'`.
+    DestroyTenantKey(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]

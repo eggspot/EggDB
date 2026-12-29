@@ -568,6 +568,7 @@ pub(crate) fn defines_objects(statement: &Statement) -> bool {
             | Statement::InstallExtension { .. }
             | Statement::Attach { .. }
             | Statement::VacuumInto(_)
+            | Statement::Encryption(_)
     )
 }
 

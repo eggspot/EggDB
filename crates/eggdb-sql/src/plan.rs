@@ -710,7 +710,7 @@ fn with(prefix: &[u8], tail: &[u8]) -> Vec<u8> {
     key
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct ColumnBounds {
     equal: Option<(Vec<Vec<u8>>, bool)>,
     lower: Option<(Vec<u8>, bool)>,
@@ -807,6 +807,45 @@ fn bounds_by_column(
     bounds
 }
 
+/// The bounds on the parts of an index over encrypted columns: only equality can be looked up in
+/// it, by the keyed hash that stands for the value. `None` when the key store is closed.
+fn blinded_bounds(
+    table: &TableDefinition,
+    columns: &[KeyColumn],
+    bounds: &HashMap<KeyColumn, ColumnBounds>,
+) -> Option<HashMap<KeyColumn, ColumnBounds>> {
+    let mut blinded = HashMap::new();
+    for column in columns {
+        let Some(found) = bounds.get(column) else {
+            continue;
+        };
+        let Some(encryption) = table.encryption_of(column.0) else {
+            blinded.insert(*column, found.clone());
+            continue;
+        };
+        let equal = match &found.equal {
+            Some((keys, nulls)) => {
+                let mut hashes = keys
+                    .iter()
+                    .map(|key| crate::column_encryption::blinded_part(encryption, key))
+                    .collect::<Option<Vec<_>>>()?;
+                hashes.sort();
+                hashes.dedup();
+                Some((hashes, *nulls))
+            }
+            None => None,
+        };
+        blinded.insert(
+            *column,
+            ColumnBounds {
+                equal,
+                ..ColumnBounds::default()
+            },
+        );
+    }
+    Some(blinded)
+}
+
 fn candidate(
     table: &TableDefinition,
     key: KeyChoice,
@@ -814,6 +853,14 @@ fn candidate(
     unique: bool,
     bounds: &HashMap<KeyColumn, ColumnBounds>,
 ) -> Option<Candidate> {
+    let blinded;
+    let bounds = match key {
+        KeyChoice::Index(_) if !table.encrypted.is_empty() => {
+            blinded = blinded_bounds(table, columns, bounds)?;
+            &blinded
+        }
+        _ => bounds,
+    };
     let first = columns.first().and_then(|column| bounds.get(column))?;
     if first.equal.is_none()
         && first.lower.is_none()
@@ -1038,7 +1085,8 @@ fn key_columns(table: &TableDefinition, key: KeyChoice) -> Vec<usize> {
                 .enumerate()
                 .map(|(at, &column)| {
                     let labelled = index.own_orders.get(at).is_some_and(Option::is_some);
-                    if labelled || index.collation_at(at).is_some() {
+                    let hashed = index.encrypted_part(table, at).is_some();
+                    if labelled || hashed || index.collation_at(at).is_some() {
                         IN_ANOTHER_ORDER
                     } else {
                         ordered(column)

@@ -1786,6 +1786,34 @@ pub(crate) fn incompatible_key(
     }
 }
 
+/// Refuses to encrypt a column that a foreign key of any table names as its parent.
+pub(crate) fn refuse_encrypting_referenced(
+    reader: &dyn KeyValueRead,
+    table: &TableDefinition,
+    column: usize,
+) -> SqlResult<()> {
+    let Some(name) = table.columns.get(column).map(|column| column.name.as_str()) else {
+        return Ok(());
+    };
+    for child in indexes::every_table(reader)? {
+        let named = child.foreign_keys.iter().any(|key| {
+            key.parent == table.name && key.parent_columns.iter().any(|parent| parent == name)
+        });
+        if named {
+            return Err(SqlError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!(
+                    "column \"{name}\" of table \"{}\" cannot be encrypted: a foreign key of table \"{}\" references it",
+                    crate::schemas::base_name(&table.name),
+                    crate::schemas::base_name(&child.name)
+                ),
+            )
+            .with_oracle_code(28335));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn define_foreign_key(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
@@ -2059,6 +2087,9 @@ pub(crate) fn define_foreign_key(
             })?;
         delete_places.push(place);
     }
+    crate::column_encryption::check_foreign_key(table, &columns)
+        .and_then(|()| crate::column_encryption::check_foreign_key(&parent, &parent_columns))
+        .map_err(|error| error.at_if_unplaced(spec.position))?;
     table.foreign_keys.push(ForeignKey {
         name,
         columns,

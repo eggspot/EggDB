@@ -5,7 +5,7 @@ use eggdb_sql::{
     is_valid_database_name,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -16,6 +16,7 @@ pub(super) struct ServedDirectory<'d> {
     default: &'d DatabaseStore<'d>,
     directory: Option<PathBuf>,
     options: eggdb::Options,
+    key_directory: Option<PathBuf>,
     read_only: bool,
     others: Mutex<BTreeMap<String, Arc<OwnedStore>>>,
     listing_version: AtomicU64,
@@ -40,7 +41,11 @@ pub(super) struct TenantFiles {
 impl TenantFiles {
     /// Tenant files under `directory/tenants`, at most `max_open` open at once, refusing the
     /// tenants in `refused`.
-    pub(super) fn new(directory: &std::path::Path, max_open: usize, refused: BTreeSet<String>) -> Self {
+    pub(super) fn new(
+        directory: &std::path::Path,
+        max_open: usize,
+        refused: BTreeSet<String>,
+    ) -> Self {
         Self {
             root: directory.join("tenants"),
             max_open: max_open.max(1),
@@ -54,7 +59,9 @@ impl TenantFiles {
     /// Gives each tenant database its own key, kept in a keyring sealed under `server_key`
     /// (D1366); a keyring that cannot be read leaves every tenant unopened.
     fn use_keyring(&mut self, server_key: &[u8; 32]) {
-        self.keyring = Some(super::serve_tenant_keys::TenantKeyring::open(&self.root, server_key));
+        self.keyring = Some(super::serve_tenant_keys::TenantKeyring::open(
+            &self.root, server_key,
+        ));
     }
 
     /// Tenant `name`'s key: `Ok(None)` without a keyring, an error when the keyring cannot be
@@ -63,10 +70,9 @@ impl TenantFiles {
         match &self.keyring {
             None => Ok(None),
             Some(Err(error)) => Err(error.clone()),
-            Some(Ok(ring)) => ring
-                .key_of(name)
-                .map(Some)
-                .ok_or_else(|| format!("tenant \"{name}\" has no key in the keyring: its data was shredded")),
+            Some(Ok(ring)) => ring.key_of(name).map(Some).ok_or_else(|| {
+                format!("tenant \"{name}\" has no key in the keyring: its data was shredded")
+            }),
         }
     }
 
@@ -108,12 +114,18 @@ impl TenantFiles {
     }
 
     fn is_refused(&self, name: &str) -> bool {
-        self.refused.lock().unwrap_or_else(PoisonError::into_inner).contains(name)
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(name)
     }
 
     fn touch(&self, name: &str) {
         let tick = self.tick.fetch_add(1, Ordering::Relaxed);
-        self.used.lock().unwrap_or_else(PoisonError::into_inner).insert(name.to_owned(), tick);
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), tick);
     }
 }
 
@@ -127,6 +139,7 @@ pub(super) struct ServedDirectorySetup<'d> {
     pub(super) default: &'d DatabaseStore<'d>,
     pub(super) directory: Option<PathBuf>,
     pub(super) options: eggdb::Options,
+    pub(super) key_directory: Option<PathBuf>,
     pub(super) read_only: bool,
     pub(super) others: Vec<(String, Database)>,
     pub(super) tenants: Option<TenantFiles>,
@@ -152,6 +165,7 @@ impl<'d> ServedDirectory<'d> {
             default: setup.default,
             directory: setup.directory,
             options: setup.options,
+            key_directory: setup.key_directory,
             read_only: setup.read_only,
             others: Mutex::new(others),
             listing_version: AtomicU64::new(0),
@@ -163,7 +177,21 @@ impl<'d> ServedDirectory<'d> {
     fn tenant_options(&self, name: &str, key: Option<[u8; 32]>) -> eggdb::Options {
         let options = match key {
             Some(key) => self.options.clone().encryption_key(key),
-            None => self.options.clone(),
+            None => match self
+                .key_directory
+                .as_ref()
+                .filter(|_| self.tenants.is_none())
+            {
+                Some(directory) => {
+                    self.options
+                        .clone()
+                        .key_store(crate::cli::key_sources::key_file_in(
+                            directory,
+                            Path::new(name),
+                        ))
+                }
+                None => self.options.clone(),
+            },
         };
         self.placed(name, options)
     }
@@ -225,7 +253,11 @@ impl<'d> ServedDirectory<'d> {
         let Some(tenants) = &self.tenants else {
             return;
         };
-        let used = tenants.used.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let used = tenants
+            .used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut open: Vec<(u64, String)> = others
             .keys()
             .filter_map(|name| used.get(name).map(|tick| (*tick, name.clone())))
@@ -239,9 +271,16 @@ impl<'d> ServedDirectory<'d> {
             if excess == 0 {
                 break;
             }
-            if others.get(&name).is_some_and(|store| Arc::strong_count(store) == 1) {
+            if others
+                .get(&name)
+                .is_some_and(|store| Arc::strong_count(store) == 1)
+            {
                 others.remove(&name);
-                tenants.used.lock().unwrap_or_else(PoisonError::into_inner).remove(&name);
+                tenants
+                    .used
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&name);
                 excess -= 1;
             }
         }
@@ -258,7 +297,10 @@ impl<'d> ServedDirectory<'d> {
             return None;
         }
         let key = tenants.key_of(name).ok()?;
-        let options = self.tenant_options(name, key).create_if_missing(false).read_only(self.read_only);
+        let options = self
+            .tenant_options(name, key)
+            .create_if_missing(false)
+            .read_only(self.read_only);
         let db = Database::open_with(&path, options).ok()?;
         let store = Arc::new(OwnedStore(db));
         let mut others = self.others();
@@ -275,16 +317,22 @@ impl<'d> ServedDirectory<'d> {
     /// The database `name` of the directory (not the default one), to move it elsewhere.
     pub(super) fn database_handle(&self, name: &str) -> Option<Arc<OwnedStore>> {
         let others = self.others();
-        served_key(&others, name).and_then(|key| others.get(key)).cloned()
+        served_key(&others, name)
+            .and_then(|key| others.get(key))
+            .cloned()
     }
 
     /// Where a database moved in from another server goes before it is served.
     pub(super) fn arrival_path(&self, name: &str) -> Result<PathBuf, ServedDatabaseError> {
         let directory = self.changing_directory()?;
         if !is_valid_database_name(name) {
-            return Err(ServedDatabaseError::Failed(format!("\"{name}\" cannot name a database file")));
+            return Err(ServedDatabaseError::Failed(format!(
+                "\"{name}\" cannot name a database file"
+            )));
         }
-        if name.eq_ignore_ascii_case(&self.default_name) || served_key(&self.others(), name).is_some() {
+        if name.eq_ignore_ascii_case(&self.default_name)
+            || served_key(&self.others(), name).is_some()
+        {
             return Err(ServedDatabaseError::Exists);
         }
         let path = directory.join(format!("{name}.{DATABASE_EXTENSION}"));
@@ -295,11 +343,23 @@ impl<'d> ServedDirectory<'d> {
     }
 
     /// Starts serving the database file at `path`, which a move just put in place, as `name`.
-    pub(super) fn adopt(&self, name: &str, path: &std::path::Path) -> Result<(), ServedDatabaseError> {
-        let options = self.placed(name, self.options.clone().create_if_missing(false).read_only(false));
-        let db = Database::open_with(path, options)
-            .map_err(|error| ServedDatabaseError::Failed(format!("cannot open {}: {error}", path.display())))?;
-        self.others().insert(name.to_owned(), Arc::new(OwnedStore(db)));
+    pub(super) fn adopt(
+        &self,
+        name: &str,
+        path: &std::path::Path,
+    ) -> Result<(), ServedDatabaseError> {
+        let options = self.placed(
+            name,
+            self.options
+                .clone()
+                .create_if_missing(false)
+                .read_only(false),
+        );
+        let db = Database::open_with(path, options).map_err(|error| {
+            ServedDatabaseError::Failed(format!("cannot open {}: {error}", path.display()))
+        })?;
+        self.others()
+            .insert(name.to_owned(), Arc::new(OwnedStore(db)));
         self.changed_listing();
         Ok(())
     }
@@ -351,7 +411,10 @@ impl ServedDatabases for ServedDirectory<'_> {
             Some(tenants) => tenants.new_key(name).map_err(ServedDatabaseError::Failed)?,
             None => None,
         };
-        let options = self.tenant_options(name, key).create_if_missing(true).read_only(false);
+        let options = self
+            .tenant_options(name, key)
+            .create_if_missing(true)
+            .read_only(false);
         let db = Database::open_with(&path, options).map_err(|error| {
             ServedDatabaseError::Failed(format!("cannot create {}: {error}", path.display()))
         })?;
@@ -397,28 +460,44 @@ impl ServedDatabases for ServedDirectory<'_> {
             store.0.backup_to(&path)
         };
         copied.map_err(|error| {
-            ServedDatabaseError::Failed(format!("cannot copy {template} to {}: {error}", path.display()))
+            ServedDatabaseError::Failed(format!(
+                "cannot copy {template} to {}: {error}",
+                path.display()
+            ))
         })?;
         let key = match &self.tenants {
             Some(tenants) if tenants.keyring.is_some() => {
                 let template_key = if template.eq_ignore_ascii_case(&self.default_name) {
                     self.options.encryption_key.as_ref().map(|key| key.0)
                 } else {
-                    tenants.key_of(template).map_err(ServedDatabaseError::Failed)?
+                    tenants
+                        .key_of(template)
+                        .map_err(ServedDatabaseError::Failed)?
                 };
                 let key = tenants.new_key(name).map_err(ServedDatabaseError::Failed)?;
                 if let Some(key) = key {
-                    Database::open_with(&path, self.tenant_options(name, template_key).create_if_missing(false).read_only(false))
-                        .and_then(|copy| copy.compact_with_key(key))
-                        .map_err(|error| {
-                            ServedDatabaseError::Failed(format!("cannot seal {} under its own key: {error}", path.display()))
-                        })?;
+                    Database::open_with(
+                        &path,
+                        self.tenant_options(name, template_key)
+                            .create_if_missing(false)
+                            .read_only(false),
+                    )
+                    .and_then(|copy| copy.compact_with_key(key))
+                    .map_err(|error| {
+                        ServedDatabaseError::Failed(format!(
+                            "cannot seal {} under its own key: {error}",
+                            path.display()
+                        ))
+                    })?;
                 }
                 key
             }
             _ => None,
         };
-        let options = self.tenant_options(name, key).create_if_missing(false).read_only(false);
+        let options = self
+            .tenant_options(name, key)
+            .create_if_missing(false)
+            .read_only(false);
         let db = Database::open_with(&path, options).map_err(|error| {
             ServedDatabaseError::Failed(format!("cannot open {}: {error}", path.display()))
         })?;
@@ -600,6 +679,7 @@ mod tests {
             default,
             directory: directory.then(|| scratch.0.clone()),
             options: eggdb::Options::new(),
+            key_directory: None,
             read_only: false,
             others: Vec::new(),
             tenants: None,
@@ -617,6 +697,7 @@ mod tests {
             default: &default,
             directory: Some(scratch.0.clone()),
             options: eggdb::Options::new(),
+            key_directory: None,
             read_only: false,
             others: Vec::new(),
             tenants: Some(TenantFiles::new(&scratch.0, 1, BTreeSet::new())),
@@ -626,7 +707,11 @@ mod tests {
         served.create("bob").expect("bob");
         let tenants = served.tenant_files().expect("tenant files");
         assert!(tenants.path_of("alice").is_file());
-        assert!(tenants.path_of("alice").starts_with(scratch.0.join("tenants")));
+        assert!(
+            tenants
+                .path_of("alice")
+                .starts_with(scratch.0.join("tenants"))
+        );
         assert_eq!(served.others().len(), 1);
         assert!(served.attach("alice").is_some());
         assert!(served.others().contains_key("alice"));

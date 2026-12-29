@@ -180,7 +180,11 @@ fn the_page_size_is_chosen_at_creation_and_sets_the_size_limits() {
 #[test]
 fn keys_and_values_over_the_limits_are_refused_and_change_nothing() {
     let file = TempPath::new("limits");
-    let db = Database::open_with(file.path(), Options::new().cache_bytes(64 * 4096).spill_changes(false)).unwrap();
+    let db = Database::open_with(
+        file.path(),
+        Options::new().cache_bytes(64 * 4096).spill_changes(false),
+    )
+    .unwrap();
     assert_eq!((db.max_key_bytes(), db.max_value_bytes()), (512, 1 << 30));
     let over_the_limit = vec![0; db.max_value_bytes() + 1];
     let error = db.put("first", &over_the_limit).unwrap_err();
@@ -399,13 +403,13 @@ fn a_page_cache_placed_on_a_numa_node_works_or_the_open_says_why() {
     match opened {
         Ok(db) => {
             db.put(b"placed", b"on node 0").unwrap();
-            assert_eq!(db.get(b"placed").unwrap().as_deref(), Some(&b"on node 0"[..]));
+            assert_eq!(
+                db.get(b"placed").unwrap().as_deref(),
+                Some(&b"on node 0"[..])
+            );
         }
         Err(error) => assert!(
-            matches!(
-                error.kind(),
-                ErrorKind::Io | ErrorKind::PermissionDenied
-            ),
+            matches!(error.kind(), ErrorKind::Io | ErrorKind::PermissionDenied),
             "{error}"
         ),
     }
@@ -464,4 +468,88 @@ fn an_encrypted_database_opens_only_with_its_key_and_keeps_no_plaintext() {
         Some(b"4111 1111 1111 1111".to_vec())
     );
     assert_eq!(db.check().unwrap().entries, 1);
+}
+
+#[test]
+fn sql_encrypts_the_file_and_rotates_its_key_in_each_dialect() {
+    use eggdb_sql::{Dialect, Session};
+    use std::sync::Arc;
+    fn run(session: &mut Session<'_>, sql: &str) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        session
+            .execute(sql, &mut |result| {
+                rows.extend(result.rows.iter().map(|row| {
+                    row.iter()
+                        .map(|value| value.to_text().unwrap_or_default())
+                        .collect()
+                }));
+                true
+            })
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        rows
+    }
+    let file = TempPath::new("tde");
+    let key_file = file.path().with_extension("key");
+    let _ = std::fs::remove_file(&key_file);
+    let options = || Options::new().key_store(Arc::new(eggdb::KeyFile::new(&key_file)));
+    let db = Database::open_with(file.path(), options()).unwrap();
+    let store = eggdb::sql::Store(&db);
+    let mut tsql = Session::with_dialect(&store, Dialect::SqlServer);
+    run(
+        &mut tsql,
+        "CREATE TABLE cards (id int PRIMARY KEY, number varchar(30))",
+    );
+    run(
+        &mut tsql,
+        "INSERT INTO cards VALUES (1, '4111 1111 1111 1111')",
+    );
+    run(
+        &mut tsql,
+        "CREATE DATABASE ENCRYPTION KEY WITH ALGORITHM = AES_256 ENCRYPTION BY SERVER CERTIFICATE tde",
+    );
+    run(&mut tsql, "ALTER DATABASE eggdb SET ENCRYPTION ON");
+    assert!(db.is_encrypted());
+    let first = std::fs::read_to_string(&key_file).unwrap();
+    assert_eq!(
+        run(
+            &mut tsql,
+            "SELECT encryption_state_desc, key_length FROM sys.dm_database_encryption_keys"
+        ),
+        [["ENCRYPTED", "256"]]
+    );
+    run(
+        &mut tsql,
+        "ALTER DATABASE ENCRYPTION KEY REGENERATE WITH ALGORITHM = AES_256",
+    );
+    drop(tsql);
+    let mut mysql = Session::with_dialect(&store, Dialect::MySql);
+    run(&mut mysql, "ALTER INSTANCE ROTATE INNODB MASTER KEY");
+    assert_ne!(std::fs::read_to_string(&key_file).unwrap(), first);
+    run(
+        &mut mysql,
+        "CREATE TABLE more (id int PRIMARY KEY) ENCRYPTION='Y'",
+    );
+    drop(mysql);
+    let raw = std::fs::read(file.path()).unwrap();
+    assert!(
+        !raw.windows(19)
+            .any(|window| window == b"4111 1111 1111 1111")
+    );
+    let mut oracle = Session::with_dialect(&store, Dialect::Oracle);
+    run(
+        &mut oracle,
+        "ALTER TABLESPACE users ENCRYPTION ONLINE REKEY",
+    );
+    run(
+        &mut oracle,
+        "ALTER TABLESPACE users ENCRYPTION ONLINE DECRYPT",
+    );
+    assert!(!db.is_encrypted());
+    drop(oracle);
+    drop(store);
+    drop(db);
+    let db = Database::open(file.path()).unwrap();
+    assert!(!db.is_encrypted());
+    drop(db);
+    let _ = std::fs::remove_file(&key_file);
 }

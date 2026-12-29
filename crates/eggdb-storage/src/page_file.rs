@@ -305,6 +305,21 @@ impl<F: File> PageFile<F> {
         Ok(())
     }
 
+    /// Whether `key` opens this encrypted file.
+    pub fn opens_with(&self, key: &[u8]) -> bool {
+        let opened = || {
+            let key = crate::page_cipher::PageKey::new(key)?;
+            let cipher = match self.has_sealed_pages() {
+                true => key
+                    .unwrap(&self.superblock.wrapped_page_key, self.superblock.file_id)?
+                    .cipher()?,
+                false => key.cipher()?,
+            };
+            Ok::<bool, StorageError>(cipher.matches(&self.superblock.page_key_check))
+        };
+        self.is_encrypted() && opened().unwrap_or(false)
+    }
+
     fn encrypt_with(&mut self, key: crate::page_cipher::PageKey) -> Result<(), StorageError> {
         if self.superblock.catalog_root != NO_PAGE || self.has_uncommitted_changes() {
             return Err(StorageError::NotEncrypted);

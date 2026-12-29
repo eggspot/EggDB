@@ -391,6 +391,7 @@ pub(crate) fn classify(
         | Statement::Pragma(_)
         | Statement::VacuumInto(_)
         | Statement::Vacuum(_)
+        | Statement::Encryption(_)
         | Statement::CreateIndex(_)
         | Statement::Reindex(_)
         | Statement::Explain(_)
@@ -1179,6 +1180,7 @@ fn altered(table: &Name, actions: &[AlterAction]) -> Option<DestructiveStatement
             | AlterAction::OwnerTo(_)
             | AlterAction::TableSettings(_)
             | AlterAction::EngineColumnOption { .. }
+            | AlterAction::RekeyColumns
             | AlterAction::Accepted => continue,
         };
         match &mut found {

@@ -21,6 +21,16 @@ pub(crate) struct ColumnStatistics {
     pub(crate) elements: ElementStatistics,
 }
 
+impl ColumnStatistics {
+    /// Leaves out the values it holds as examples, which an encrypted column must not show.
+    pub(crate) fn hide_values(&mut self) {
+        self.most_common_values.clear();
+        self.most_common_frequencies.clear();
+        self.histogram_bounds.clear();
+        self.elements = ElementStatistics::default();
+    }
+}
+
 /// What `ANALYZE` finds about the elements of an array column, as `pg_stats` shows it:
 /// `common` the most common non-null elements in element order, `frequencies` the share of
 /// non-null rows holding each, then the least and the greatest of those shares and the share
@@ -115,13 +125,7 @@ impl RowSample {
         let mut sorted: Vec<&Value> = present.iter().map(|(_, value)| *value).collect();
         sorted.sort_by(|left, right| compare_values(left, right));
         let groups = equal_runs(&sorted);
-        let distinct = estimate_distinct(
-            present.len(),
-            sampled,
-            self.seen,
-            &groups,
-            null_fraction,
-        );
+        let distinct = estimate_distinct(present.len(), sampled, self.seen, &groups, null_fraction);
         let (most_common, rest) = most_common_values(&groups, sampled, present.len());
         let histogram_bounds = histogram(&rest);
         let correlation = correlation(&present);
@@ -178,11 +182,22 @@ fn element_statistics(present: &[(u64, &Value)]) -> ElementStatistics {
         rows_with_null += usize::from(holds_null);
         distinct_counts.push(seen.len());
     }
-    let mut common: Vec<(&Value, usize)> = containing.into_values().filter(|(_, count)| *count > 1).collect();
-    common.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| compare_values(left.0, right.0)));
+    let mut common: Vec<(&Value, usize)> = containing
+        .into_values()
+        .filter(|(_, count)| *count > 1)
+        .collect();
+    common.sort_by(|left, right| {
+        right
+            .1
+            .cmp(&left.1)
+            .then_with(|| compare_values(left.0, right.0))
+    });
     common.truncate(STATISTICS_TARGET);
     common.sort_by(|left, right| compare_values(left.0, right.0));
-    let mut frequencies: Vec<f32> = common.iter().map(|(_, count)| (*count as f64 / rows) as f32).collect();
+    let mut frequencies: Vec<f32> = common
+        .iter()
+        .map(|(_, count)| (*count as f64 / rows) as f32)
+        .collect();
     if !frequencies.is_empty() {
         let least = frequencies.iter().copied().fold(f32::INFINITY, f32::min);
         let greatest = frequencies.iter().copied().fold(0.0, f32::max);
@@ -192,7 +207,11 @@ fn element_statistics(present: &[(u64, &Value)]) -> ElementStatistics {
     let last = distinct_counts.len() - 1;
     let steps = STATISTICS_TARGET.min(last).max(1);
     let mut count_histogram: Vec<f32> = (0..=steps)
-        .filter_map(|step| distinct_counts.get(step * last / steps).map(|&count| count as f32))
+        .filter_map(|step| {
+            distinct_counts
+                .get(step * last / steps)
+                .map(|&count| count as f32)
+        })
         .collect();
     let average = distinct_counts.iter().sum::<usize>() as f64 / rows;
     count_histogram.push(average as f32);
@@ -388,7 +407,10 @@ pub(crate) fn encode_into(out: &mut Vec<u8>, statistics: &[ColumnStatistics]) {
         for element in &column.elements.common {
             push_text(out, element);
         }
-        for shares in [&column.elements.frequencies, &column.elements.count_histogram] {
+        for shares in [
+            &column.elements.frequencies,
+            &column.elements.count_histogram,
+        ] {
             push_u32(out, shares.len());
             for share in shares {
                 out.extend_from_slice(&share.to_le_bytes());

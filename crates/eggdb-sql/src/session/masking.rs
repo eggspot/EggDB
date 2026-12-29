@@ -238,7 +238,7 @@ fn not_allowed(what: &str) -> SqlError {
 }
 
 impl Session<'_> {
-    fn with_block_writer(
+    pub(super) fn with_block_writer(
         &mut self,
         write: impl FnOnce(&mut dyn KeyValueWrite) -> SqlResult<()>,
     ) -> SqlResult<()> {

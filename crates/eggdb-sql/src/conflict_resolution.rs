@@ -1,6 +1,6 @@
 use crate::ast::ConflictResolution;
 use crate::constraints::{self, PreparedChecks, RowChange};
-use crate::encoding::{TableDefinition, encode_row};
+use crate::encoding::TableDefinition;
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::{self, RowUpdate, TableCache};
 use crate::indexes;
@@ -172,7 +172,8 @@ pub(crate) fn write_updated_rows_resolving_conflicts(
                 crate::online_rebuild::mirror_erase(writer, table, old_row, old_key)?;
             }
         }
-        writer.put(new_key, &encode_row(new_row))?;
+        let encoded = crate::column_encryption::encode_table_row(writer, table, new_row)?;
+        writer.put(new_key, &encoded)?;
         crate::usage_counters::rows_updated(table.id, 1);
         indexes::put_entries(writer, table, new_row, new_key)?;
         crate::online_rebuild::mirror_write(writer, table, new_row, new_key)?;

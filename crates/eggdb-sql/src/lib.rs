@@ -48,6 +48,9 @@ pub mod cdc;
 mod citext;
 mod cleanroom;
 mod collations;
+mod column_encryption;
+#[cfg(test)]
+mod column_encryption_tests;
 mod column_lineage;
 mod column_privileges;
 mod column_statistics;
@@ -83,6 +86,7 @@ mod double_metaphone;
 mod dump;
 mod encoding;
 mod encoding_functions;
+mod encryption_commands;
 mod enums;
 mod error;
 mod etl;
@@ -151,6 +155,7 @@ mod json_functions;
 mod json_path;
 mod json_to_record;
 mod jsonlogic;
+mod key_vault;
 mod large_objects;
 mod learning;
 mod ledger;
@@ -692,7 +697,7 @@ pub use statement_facts::{AuthorizedAction, ColumnOrigin, StatementFacts};
 pub use store::{
     CacheSummary, ChangedKeys, ConcurrentIsolation, ConcurrentWrite, EntryVisitor, KeyValueRead,
     KeyValueStore, KeyValueWrite, PageLookups, PreparedTransactionInfo, ScanDirection,
-    SnapshotHandle, StoreBackup, StoreCompaction, StoreFailure,
+    SnapshotHandle, StoreBackup, StoreCompaction, StoreEncryption, StoreFailure,
 };
 pub use subscriptions::{ConflictCounts, TableState, WorkerActivity};
 pub use time_zones::TimeZone;

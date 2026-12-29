@@ -70,6 +70,7 @@ pub(crate) enum DictionaryView {
     Policies,
     RedactionPolicies,
     RedactionColumns,
+    EncryptedColumns,
 }
 
 /// A relation of Oracle's data dictionary or dynamic performance views that the Oracle
@@ -78,6 +79,8 @@ pub(crate) enum DictionaryView {
 pub(crate) enum OracleRelation {
     Dictionary(DictionaryScope, DictionaryView),
     Version,
+    EncryptionWallet,
+    EncryptedTablespaces,
     NlsSessionParameters,
     NlsDatabaseParameters,
 }
@@ -166,6 +169,18 @@ static NAMED: &[(&str, OracleRelation)] = &[
     ("dba_policies", dba(DictionaryView::Policies)),
     ("redaction_policies", dba(DictionaryView::RedactionPolicies)),
     ("redaction_columns", dba(DictionaryView::RedactionColumns)),
+    (
+        "user_encrypted_columns",
+        user(DictionaryView::EncryptedColumns),
+    ),
+    (
+        "all_encrypted_columns",
+        all(DictionaryView::EncryptedColumns),
+    ),
+    (
+        "dba_encrypted_columns",
+        dba(DictionaryView::EncryptedColumns),
+    ),
     ("user_scheduler_jobs", user(DictionaryView::SchedulerJobs)),
     ("all_scheduler_jobs", all(DictionaryView::SchedulerJobs)),
     ("dba_scheduler_jobs", dba(DictionaryView::SchedulerJobs)),
@@ -175,6 +190,11 @@ static NAMED: &[(&str, OracleRelation)] = &[
     ("seq", user(DictionaryView::Sequences)),
     ("obj", user(DictionaryView::Objects)),
     ("v$version", OracleRelation::Version),
+    ("v$encryption_wallet", OracleRelation::EncryptionWallet),
+    (
+        "v$encrypted_tablespaces",
+        OracleRelation::EncryptedTablespaces,
+    ),
     (
         "nls_session_parameters",
         OracleRelation::NlsSessionParameters,
@@ -209,6 +229,8 @@ impl OracleRelation {
     pub(crate) fn columns(self) -> &'static [CatalogColumn] {
         match self {
             Self::Version => VERSION_COLUMNS,
+            Self::EncryptionWallet => ENCRYPTION_WALLET_COLUMNS,
+            Self::EncryptedTablespaces => ENCRYPTED_TABLESPACES_COLUMNS,
             Self::NlsSessionParameters | Self::NlsDatabaseParameters => NLS_COLUMNS,
             Self::Dictionary(scope, view) => dictionary_columns(scope, view),
         }
@@ -250,6 +272,7 @@ fn dictionary_columns(scope: DictionaryScope, view: DictionaryView) -> &'static 
         DictionaryView::Policies => without_owner(POLICIES_COLUMNS),
         DictionaryView::RedactionPolicies => REDACTION_POLICIES_COLUMNS,
         DictionaryView::RedactionColumns => REDACTION_COLUMNS_COLUMNS,
+        DictionaryView::EncryptedColumns => without_owner(ENCRYPTED_COLUMNS_COLUMNS),
     }
 }
 
@@ -616,6 +639,15 @@ static REDACTION_COLUMNS_COLUMNS: &[CatalogColumn] = &[
     column("column_description", VARCHAR2),
 ];
 
+static ENCRYPTED_COLUMNS_COLUMNS: &[CatalogColumn] = &[
+    column("owner", VARCHAR2),
+    column("table_name", VARCHAR2),
+    column("column_name", VARCHAR2),
+    column("encryption_alg", VARCHAR2),
+    column("salt", VARCHAR2),
+    column("integrity_alg", VARCHAR2),
+];
+
 static SCHEDULER_JOBS_COLUMNS: &[CatalogColumn] = &[
     column("owner", VARCHAR2),
     column("job_name", VARCHAR2),
@@ -641,6 +673,25 @@ static ERRORS_COLUMNS: &[CatalogColumn] = &[
     column("text", VARCHAR2),
     column("attribute", VARCHAR2),
     column("message_number", NUMBER),
+];
+
+static ENCRYPTION_WALLET_COLUMNS: &[CatalogColumn] = &[
+    column("wrl_type", VARCHAR2),
+    column("wrl_parameter", VARCHAR2),
+    column("status", VARCHAR2),
+    column("wallet_type", VARCHAR2),
+    column("wallet_order", VARCHAR2),
+    column("keystore_mode", VARCHAR2),
+    column("fully_backed_up", VARCHAR2),
+    column("con_id", NUMBER),
+];
+
+static ENCRYPTED_TABLESPACES_COLUMNS: &[CatalogColumn] = &[
+    column("ts#", NUMBER),
+    column("encryptionalg", VARCHAR2),
+    column("encryptedts", VARCHAR2),
+    column("status", VARCHAR2),
+    column("con_id", NUMBER),
 ];
 
 static VERSION_COLUMNS: &[CatalogColumn] = &[
@@ -983,6 +1034,8 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: OracleRelation) -> Vec<
     let dictionary = Dictionary::new(snapshot, relation);
     match relation {
         OracleRelation::Version => version_rows(&dictionary),
+        OracleRelation::EncryptionWallet => encryption_wallet_rows(&dictionary, snapshot),
+        OracleRelation::EncryptedTablespaces => encrypted_tablespace_rows(&dictionary),
         OracleRelation::NlsSessionParameters => nls_rows(&dictionary, true),
         OracleRelation::NlsDatabaseParameters => nls_rows(&dictionary, false),
         OracleRelation::Dictionary(_, view) => match view {
@@ -1008,6 +1061,7 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: OracleRelation) -> Vec<
             DictionaryView::Policies => policy_rows(&dictionary, snapshot),
             DictionaryView::RedactionPolicies => redaction_policy_rows(&dictionary, snapshot),
             DictionaryView::RedactionColumns => redaction_column_rows(&dictionary, snapshot),
+            DictionaryView::EncryptedColumns => encrypted_column_rows(&dictionary),
         },
     }
 }
@@ -1835,6 +1889,29 @@ fn column_comment_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
     rows
 }
 
+fn encrypted_column_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    for (_, entry, table) in dictionary.tables() {
+        for encryption in &table.encrypted {
+            let Some(column) = table.columns.get(encryption.column) else {
+                continue;
+            };
+            rows.push(
+                dictionary
+                    .row()
+                    .set("owner", dictionary.owner(&entry.schema))
+                    .set("table_name", shown(&entry.name))
+                    .set("column_name", shown(&column.name))
+                    .set("encryption_alg", text("AES 256 bits key"))
+                    .set("salt", yes_no(!encryption.deterministic))
+                    .set("integrity_alg", text("AES-GCM"))
+                    .done(),
+            );
+        }
+    }
+    rows
+}
+
 fn identity_column_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     for (_, entry, table) in dictionary.tables() {
@@ -1906,6 +1983,51 @@ fn version_banner() -> String {
         env!("CARGO_PKG_VERSION"),
         crate::parser::ORACLE_COMPATIBLE_VERSION
     )
+}
+
+fn encryption_wallet_rows(
+    dictionary: &Dictionary<'_>,
+    snapshot: &CatalogSnapshot,
+) -> Vec<Vec<Value>> {
+    let (status, kind) = match snapshot.key_vault {
+        None => ("NOT_AVAILABLE", "UNKNOWN"),
+        Some(vault) => (
+            if vault.open { "OPEN" } else { "CLOSED" },
+            if vault.opens_by_itself {
+                "AUTOLOGIN"
+            } else {
+                "PASSWORD"
+            },
+        ),
+    };
+    vec![
+        dictionary
+            .row()
+            .set("wrl_type", text("DATABASE"))
+            .set("status", text(status))
+            .set("wallet_type", text(kind))
+            .set("wallet_order", text("SINGLE"))
+            .set("keystore_mode", text("NONE"))
+            .set("fully_backed_up", text("UNDEFINED"))
+            .set("con_id", number(0))
+            .done(),
+    ]
+}
+
+fn encrypted_tablespace_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
+    if !crate::encryption_commands::current().encrypted {
+        return Vec::new();
+    }
+    vec![
+        dictionary
+            .row()
+            .set("ts#", number(4))
+            .set("encryptionalg", text("AES256"))
+            .set("encryptedts", text("YES"))
+            .set("status", text("NORMAL"))
+            .set("con_id", number(0))
+            .done(),
+    ]
 }
 
 fn version_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {

@@ -125,6 +125,7 @@ pub(crate) fn statement_kind(statement: &crate::ast::Statement) -> Option<AuditK
     use crate::ast::Statement;
     match statement {
         Statement::Role(_)
+        | Statement::Encryption(_)
         | Statement::RowSecurity(_)
         | Statement::SqlServer(crate::ast::SqlServerStatement::SecurityPolicy(_)) => {
             Some(AuditKind::PrivilegeChange)

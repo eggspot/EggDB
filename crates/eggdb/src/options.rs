@@ -83,6 +83,7 @@ pub struct Options {
     pub(crate) cache_on_memory_expander: bool,
     pub(crate) value_compression: eggdb_storage::ValueCompression,
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) key_store: crate::key_store::KeyStoreChoice,
     pub(crate) change_archive: Option<std::path::PathBuf>,
     pub(crate) change_shipping: ShippingChoice,
 }
@@ -203,6 +204,7 @@ impl Options {
             cache_on_memory_expander: false,
             value_compression: eggdb_storage::ValueCompression::Off,
             encryption_key: None,
+            key_store: crate::key_store::KeyStoreChoice::default(),
             change_archive: None,
             change_shipping: ShippingChoice::default(),
         }
@@ -351,6 +353,21 @@ impl Options {
     /// Keep the key safe: without it the data cannot be read.
     pub fn encryption_key(mut self, key: [u8; 32]) -> Self {
         self.encryption_key = Some(EncryptionKey(key));
+        self
+    }
+
+    /// Keeps the database's key in `store`, such as a [`KeyFile`](crate::KeyFile): an encrypted
+    /// file opens with the key found there, a new file is encrypted when the store holds a key, and
+    /// [`Database::turn_encryption_on`] and [`Database::rotate_key`] put new keys there. A key
+    /// given with [`Options::encryption_key`] too is tried first.
+    pub fn key_store(mut self, store: Arc<dyn crate::KeyStore>) -> Self {
+        self.key_store = crate::key_store::KeyStoreChoice::of(store);
+        self
+    }
+
+    /// Keeps the database's key nowhere: what [`Options::key_store`] named is forgotten.
+    pub fn without_key_store(mut self) -> Self {
+        self.key_store = crate::key_store::KeyStoreChoice::default();
         self
     }
 

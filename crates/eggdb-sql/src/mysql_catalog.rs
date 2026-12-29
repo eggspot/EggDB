@@ -290,7 +290,9 @@ fn trigger_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                 crate::triggers::TriggerEvent::Delete => "DELETE",
                 crate::triggers::TriggerEvent::Truncate => continue,
             };
-            let position = order.entry((entry.relation, timing, manipulation)).or_insert(0);
+            let position = order
+                .entry((entry.relation, timing, manipulation))
+                .or_insert(0);
             *position += 1;
             rows.push(build(
                 TRIGGERS,
@@ -381,17 +383,31 @@ fn event_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
                     ("time_zone", text("SYSTEM")),
                     ("event_body", text("SQL")),
                     ("event_definition", field("body")),
-                    ("event_type", text(if recurring { "RECURRING" } else { "ONE TIME" })),
+                    (
+                        "event_type",
+                        text(if recurring { "RECURRING" } else { "ONE TIME" }),
+                    ),
                     ("execute_at", stamp(number("execute_at"))),
                     ("interval_value", field("interval_value")),
                     ("interval_field", field("interval_unit")),
                     ("sql_mode", text("")),
                     ("starts", stamp(number("starts"))),
                     ("ends", stamp(number("ends"))),
-                    ("status", text(if flag("enabled") { "ENABLED" } else { "DISABLED" })),
+                    (
+                        "status",
+                        text(if flag("enabled") {
+                            "ENABLED"
+                        } else {
+                            "DISABLED"
+                        }),
+                    ),
                     (
                         "on_completion",
-                        text(if flag("preserve") { "PRESERVE" } else { "NOT PRESERVE" }),
+                        text(if flag("preserve") {
+                            "PRESERVE"
+                        } else {
+                            "NOT PRESERVE"
+                        }),
                     ),
                     ("created", stamp(number("created"))),
                     ("last_altered", stamp(number("last_altered"))),
@@ -566,7 +582,13 @@ impl MySqlRelation {
 type NamedRow = HashMap<&'static str, Value>;
 
 fn statement_digest_rows(columns: &'static [CatalogColumn]) -> Vec<Vec<Value>> {
-    let picoseconds = |ms: f64| Value::BigInt((ms * PICOSECONDS_PER_MILLISECOND).round().min(i64::MAX as f64) as i64);
+    let picoseconds = |ms: f64| {
+        Value::BigInt(
+            (ms * PICOSECONDS_PER_MILLISECOND)
+                .round()
+                .min(i64::MAX as f64) as i64,
+        )
+    };
     let count = |value: u64| Value::BigInt(i64::try_from(value).unwrap_or(i64::MAX));
     crate::statement_statistics::statistics()
         .into_iter()
@@ -580,15 +602,24 @@ fn statement_digest_rows(columns: &'static [CatalogColumn]) -> Vec<Vec<Value>> {
                 columns,
                 vec![
                     ("schema_name", Value::Text(statistics.database.clone())),
-                    ("digest", Value::Text(format!("{:016x}", statistics.query_id))),
+                    (
+                        "digest",
+                        Value::Text(format!("{:016x}", statistics.query_id)),
+                    ),
                     ("digest_text", Value::Text(statistics.query.clone())),
                     ("count_star", count(statistics.calls)),
                     ("sum_timer_wait", picoseconds(statistics.total_ms)),
                     ("min_timer_wait", picoseconds(statistics.min_ms)),
                     ("avg_timer_wait", picoseconds(statistics.mean_ms)),
                     ("max_timer_wait", picoseconds(statistics.max_ms)),
-                    ("sum_rows_affected", count(if reads { 0 } else { statistics.rows })),
-                    ("sum_rows_sent", count(if reads { statistics.rows } else { 0 })),
+                    (
+                        "sum_rows_affected",
+                        count(if reads { 0 } else { statistics.rows }),
+                    ),
+                    (
+                        "sum_rows_sent",
+                        count(if reads { statistics.rows } else { 0 }),
+                    ),
                 ],
             )
         })
@@ -600,10 +631,19 @@ fn not_null_names(snapshot: &CatalogSnapshot) -> HashSet<[String; 3]> {
     snapshot
         .constraints
         .iter()
-        .filter(|constraint| matches!(constraint.source, crate::pg_catalog::ConstraintSource::NotNull(_)))
+        .filter(|constraint| {
+            matches!(
+                constraint.source,
+                crate::pg_catalog::ConstraintSource::NotNull(_)
+            )
+        })
         .filter_map(|constraint| {
             let entry = snapshot.relations.get(constraint.table)?;
-            Some([entry.schema.clone(), entry.name.clone(), constraint.name.clone()])
+            Some([
+                entry.schema.clone(),
+                entry.name.clone(),
+                constraint.name.clone(),
+            ])
         })
         .collect()
 }
@@ -791,7 +831,14 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MySqlRelation) -> Vec<V
                         ("schema_name", Value::Text(schema)),
                         ("default_character_set_name", text(CHARACTER_SET)),
                         ("default_collation_name", text(COLLATION)),
-                        ("default_encryption", text("NO")),
+                        (
+                            "default_encryption",
+                            text(if crate::encryption_commands::current().encrypted {
+                                "YES"
+                            } else {
+                                "NO"
+                            }),
+                        ),
                     ],
                 )
             })
@@ -1305,14 +1352,16 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MySqlRelation) -> Vec<V
                     vec![
                         ("specific_name", Value::Text(routine.name.clone())),
                         ("routine_catalog", text(CATALOG)),
-                        ("routine_schema", mysql_schema(snapshot, Some(routine.schema.clone()))),
+                        (
+                            "routine_schema",
+                            mysql_schema(snapshot, Some(routine.schema.clone())),
+                        ),
                         ("routine_name", Value::Text(routine.name.clone())),
                         ("routine_type", text(definition.kind.keyword())),
                         (
                             "data_type",
-                            returned.map_or_else(|| text(""), |sql_type| {
-                                text(mysql_type_of(sql_type))
-                            }),
+                            returned
+                                .map_or_else(|| text(""), |sql_type| text(mysql_type_of(sql_type))),
                         ),
                         (
                             "dtd_identifier",
@@ -1337,7 +1386,11 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MySqlRelation) -> Vec<V
                         ("sql_data_access", text("CONTAINS SQL")),
                         (
                             "security_type",
-                            text(if definition.security_definer { "DEFINER" } else { "INVOKER" }),
+                            text(if definition.security_definer {
+                                "DEFINER"
+                            } else {
+                                "INVOKER"
+                            }),
                         ),
                         ("sql_mode", text("")),
                         ("definer", text("root@localhost")),
@@ -1371,47 +1424,59 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: MySqlRelation) -> Vec<V
                             ("specific_name", Value::Text(routine.name.clone())),
                             ("ordinal_position", Value::BigInt(0)),
                             ("data_type", text(mysql_type_of(sql_type))),
-                            ("dtd_identifier", Value::Text(mysql_type_of(sql_type).to_owned())),
-                            ("routine_type", text(definition.kind.keyword())),
-                        ],
-                    )
-                });
-                let parameter_rows = definition.parameters.iter().enumerate().map(|(at, parameter)| {
-                    let mode = match parameter.mode {
-                        crate::routines::ParameterMode::In => "IN",
-                        crate::routines::ParameterMode::Out => "OUT",
-                        crate::routines::ParameterMode::InOut => "INOUT",
-                        _ => "IN",
-                    };
-                    build(
-                        columns,
-                        vec![
-                            ("specific_catalog", text(CATALOG)),
-                            ("specific_schema", schema.clone()),
-                            ("specific_name", Value::Text(routine.name.clone())),
-                            ("ordinal_position", Value::BigInt(at as i64 + 1)),
-                            (
-                                "parameter_mode",
-                                if definition.kind == crate::routines::RoutineKind::Function {
-                                    Value::Null
-                                } else {
-                                    text(mode)
-                                },
-                            ),
-                            (
-                                "parameter_name",
-                                parameter.name.clone().map_or(Value::Null, Value::Text),
-                            ),
-                            ("data_type", text(mysql_type_of(parameter.sql_type))),
                             (
                                 "dtd_identifier",
-                                Value::Text(mysql_type_of(parameter.sql_type).to_owned()),
+                                Value::Text(mysql_type_of(sql_type).to_owned()),
                             ),
                             ("routine_type", text(definition.kind.keyword())),
                         ],
                     )
                 });
-                result_row.into_iter().chain(parameter_rows).collect::<Vec<_>>()
+                let parameter_rows =
+                    definition
+                        .parameters
+                        .iter()
+                        .enumerate()
+                        .map(|(at, parameter)| {
+                            let mode = match parameter.mode {
+                                crate::routines::ParameterMode::In => "IN",
+                                crate::routines::ParameterMode::Out => "OUT",
+                                crate::routines::ParameterMode::InOut => "INOUT",
+                                _ => "IN",
+                            };
+                            build(
+                                columns,
+                                vec![
+                                    ("specific_catalog", text(CATALOG)),
+                                    ("specific_schema", schema.clone()),
+                                    ("specific_name", Value::Text(routine.name.clone())),
+                                    ("ordinal_position", Value::BigInt(at as i64 + 1)),
+                                    (
+                                        "parameter_mode",
+                                        if definition.kind == crate::routines::RoutineKind::Function
+                                        {
+                                            Value::Null
+                                        } else {
+                                            text(mode)
+                                        },
+                                    ),
+                                    (
+                                        "parameter_name",
+                                        parameter.name.clone().map_or(Value::Null, Value::Text),
+                                    ),
+                                    ("data_type", text(mysql_type_of(parameter.sql_type))),
+                                    (
+                                        "dtd_identifier",
+                                        Value::Text(mysql_type_of(parameter.sql_type).to_owned()),
+                                    ),
+                                    ("routine_type", text(definition.kind.keyword())),
+                                ],
+                            )
+                        });
+                result_row
+                    .into_iter()
+                    .chain(parameter_rows)
+                    .collect::<Vec<_>>()
             })
             .collect(),
         MySqlRelation::Events => event_rows(snapshot),

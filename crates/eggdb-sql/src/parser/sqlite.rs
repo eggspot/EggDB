@@ -696,6 +696,7 @@ impl<'t> Parser<'t> {
             constraints: Vec::new(),
             comment: None,
             generated: None,
+            encrypted: None,
         };
         let mut autoincrement = None;
         loop {

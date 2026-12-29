@@ -12,8 +12,8 @@ use crate::constraints::{self, PreparedChecks, RowChange};
 use crate::dialect::Dialect;
 use crate::encoding::{
     Column, IdentityGeneration, IdentitySeed, MAX_COLUMNS, TableDefinition, ViewDefinition,
-    decode_meta, decode_row, decode_row_into, encode_column_key, encode_meta, encode_row,
-    encode_row_into, is_view_record, meta_key, prefix_end, rows_prefix, table_key,
+    decode_meta, decode_row, decode_row_into, encode_column_key, encode_meta, is_view_record,
+    meta_key, prefix_end, rows_prefix, table_key,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::eval::{
@@ -234,6 +234,9 @@ impl TableCache {
         }
         if cached.needs_text_search {
             crate::text_search_catalog::load_now(reader)?;
+        }
+        if let Relation::Table(table) = &cached.relation {
+            crate::column_encryption::ensure_loaded(reader, table)?;
         }
         Ok(Some(cached.relation.clone()))
     }
@@ -467,6 +470,12 @@ pub(crate) fn create_table(
             table.identity_seed = definition.identity_seed;
         } else if definition.default.is_some() {
             table.set_default_dialect(index, definition.default_dialect);
+        }
+    }
+    for (index, definition) in create.columns.iter().enumerate() {
+        if let Some(asked) = &definition.encrypted {
+            crate::column_encryption::define(writer, &mut table, index, asked)
+                .map_err(|error| error.at_if_unplaced(definition.name.position))?;
         }
     }
     let generated: Vec<(usize, &crate::ast::GenerationSpec)> = create
@@ -873,6 +882,7 @@ pub(crate) fn erase_tables(
         crate::statistics::forget(writer, &table.name)?;
         crate::sqlite_schema_text::forget(writer, &table.name)?;
         crate::roles::forget_relation_access(writer, &table.name)?;
+        crate::column_encryption::forget_table(writer, &table)?;
         crate::table_settings::forget(writer, &table.name)?;
         writer.delete(&table_key(&table.name))?;
     }
@@ -2914,7 +2924,8 @@ fn put_row_checked(
             &other,
         ));
     }
-    writer.put(row_key, &encode_row(row))?;
+    let encoded = crate::column_encryption::encode_table_row(writer, table, row)?;
+    writer.put(row_key, &encoded)?;
     indexes::put_entries(writer, table, row, row_key)?;
     crate::online_rebuild::mirror_write(writer, table, row, row_key)
 }
@@ -3203,7 +3214,7 @@ impl<'a> StoredRows<'a> {
             }
             put_row_checked(writer, table, &combined, &new_key)?;
         } else {
-            let encoded = encode_row(&combined);
+            let encoded = crate::column_encryption::encode_table_row(writer, table, &combined)?;
             if new_key == existing_key {
                 writer.put(existing_key, &encoded)?;
             } else {
@@ -3261,7 +3272,7 @@ impl<'a> StoredRows<'a> {
             checks.check(&*writer, table, row)?;
         }
         self.encoded.clear();
-        encode_row_into(&mut self.encoded, row);
+        crate::column_encryption::encode_table_row_into(&mut self.encoded, writer, table, row)?;
         self.key.truncate(self.prefix_length);
         if table.primary_key.is_empty() {
             let id = match self.next_row_id {
@@ -3966,7 +3977,8 @@ pub(crate) fn replace_stored_row(
     }
     usage_counters::rows_updated(table.id, 1);
     if table.indexes.is_empty() {
-        writer.put(&new_key, &encode_row(new_row))?;
+        let encoded = crate::column_encryption::encode_table_row(writer, table, new_row)?;
+        writer.put(&new_key, &encoded)?;
         crate::online_rebuild::mirror_write(writer, table, new_row, &new_key)
     } else {
         put_row_checked(writer, table, new_row, &new_key)
@@ -6138,7 +6150,8 @@ pub(crate) fn write_updated_rows(
             return Err(duplicate_key(table, new_row));
         }
         if table.indexes.is_empty() {
-            writer.put(new_key, &encode_row(new_row))?;
+            let encoded = crate::column_encryption::encode_table_row(writer, table, new_row)?;
+            writer.put(new_key, &encoded)?;
             crate::online_rebuild::mirror_write(writer, table, new_row, new_key)?;
         } else {
             put_row_checked(writer, table, new_row, new_key)?;

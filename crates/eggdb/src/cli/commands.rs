@@ -1,7 +1,8 @@
 use super::Console;
-use super::args::{ColorChoice, CommandName, Format, Request};
+use super::args::{ColorChoice, CommandName, Format, KeyPlace, Request};
 use super::byte_argument::ByteArgument;
 use super::failure::{Exit, Failure, code_for_error};
+use super::key_sources;
 use super::output::{Output, Style};
 use super::render::{self, JsonObject, LineBreaks};
 use super::reports::{self, Damage};
@@ -957,10 +958,47 @@ impl<'a> Session<'a> {
         if let Some(key) = &self.request.encryption_key {
             options = options.encryption_key(key.0);
         }
+        if let Some(store) = self.key_store_of(&self.request.file) {
+            options = options.key_store(store);
+        }
         if let (Access::Write { .. }, Some(directory)) = (access, self.change_archive_directory()) {
             options = options.archive_changes_to(directory);
         }
         options
+    }
+
+    /// The directory of one key file per database that `--key-store` names.
+    fn key_directory(&self) -> Option<&std::path::Path> {
+        match &self.request.key_place {
+            Some(KeyPlace::Store(path)) if path.is_dir() => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Where the key of the database file `file` is kept. A served directory's databases share the
+    /// key of `--key-file` and `--key-source`, so there it cannot be changed for one of them.
+    fn key_store_of(&self, file: &std::path::Path) -> Option<std::sync::Arc<dyn eggdb::KeyStore>> {
+        if let Some(directory) = self.key_directory() {
+            return Some(key_sources::key_file_in(directory, file));
+        }
+        if self.request.file.is_dir() {
+            return None;
+        }
+        match self.request.key_place.as_ref()? {
+            KeyPlace::File(path) | KeyPlace::Store(path) => {
+                Some(std::sync::Arc::new(eggdb::KeyFile::new(path)))
+            }
+            KeyPlace::Source(source) => key_sources::key_store(source),
+        }
+    }
+
+    /// The options another database of the served directory opens with.
+    fn options_beside(&self, file: &std::path::Path, options: Options) -> Options {
+        let options = options.without_key_store();
+        match self.key_directory() {
+            Some(directory) => options.key_store(key_sources::key_file_in(directory, file)),
+            None => options,
+        }
     }
 
     fn archive_changes_bucket(&self) -> Option<&str> {

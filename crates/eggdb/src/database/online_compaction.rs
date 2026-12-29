@@ -3,6 +3,7 @@ use super::{
     staging_path,
 };
 use crate::error::{Error, ErrorKind, Result};
+use crate::key_store::store_failure;
 use crate::options::EncryptionKey;
 use eggdb_platform::time::Instant;
 use eggdb_platform::{FileSystem, OsFileSystem, OsMemory};
@@ -140,6 +141,63 @@ impl Database {
             }
             Err(error) => Err(Error::storage(error)),
         }
+    }
+
+    /// Encrypts the database with the key in its [`KeyStore`](crate::KeyStore), or with a new one put
+    /// there, while it stays open. Does nothing for one that is encrypted. Needs
+    /// [`Options::key_store`](crate::Options::key_store), else it is refused with
+    /// [`ErrorKind::InvalidOption`].
+    pub fn turn_encryption_on(&self) -> Result<()> {
+        if self.is_encrypted() {
+            return Ok(());
+        }
+        let store = self.key_store()?;
+        if let Some(key) = store.key().map_err(store_failure)? {
+            return self.encrypt_in_place(key).map(|_| ());
+        }
+        let key = crate::key_store::random_key()?;
+        store.stage(&key).map_err(store_failure)?;
+        self.encrypt_in_place(key)?;
+        store.adopt().map_err(store_failure)
+    }
+
+    /// Changes the key of the encrypted database to a new random one, put in its
+    /// [`KeyStore`](crate::KeyStore), as [`Database::change_key`] does.
+    pub fn rotate_key(&self) -> Result<()> {
+        let key = crate::key_store::random_key()?;
+        self.change_stored_key(key)
+    }
+
+    /// Changes the key of the encrypted database to `key`, in its file and in its
+    /// [`KeyStore`](crate::KeyStore) when it has one.
+    pub fn change_stored_key(&self, key: [u8; 32]) -> Result<()> {
+        if !self.is_encrypted() {
+            return Err(Error::storage(StorageError::NotEncrypted));
+        }
+        let store = self.key_store()?;
+        store.stage(&key).map_err(store_failure)?;
+        self.change_key(key)?;
+        store.adopt().map_err(store_failure)
+    }
+
+    /// Whether the database was opened with a place to keep its key in.
+    pub fn has_key_store(&self) -> bool {
+        self.key_store().is_ok()
+    }
+
+    fn key_store(&self) -> Result<Arc<dyn crate::KeyStore>> {
+        self.file_options
+            .as_ref()
+            .and_then(|options| {
+                let options = options.lock().unwrap_or_else(PoisonError::into_inner);
+                options.key_store.store().map(Arc::clone)
+            })
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidOption,
+                    "the database was opened without a place to keep its key: name one with Options::key_store, or --key-store on the command line",
+                )
+            })
     }
 
     /// Whether the database's pages are encrypted.

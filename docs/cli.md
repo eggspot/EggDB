@@ -1828,6 +1828,14 @@ Each page ends in a 16-byte tag, so a page that was changed, moved or put there 
 key is refused as damaged instead of being read. A file an earlier release encrypted keeps opening, and
 its next compaction or key change writes it in this form.
 
+`--key-store <file>` names where the key is kept when there may be none yet: SQL's encryption statements
+([sql.md](sql.md#encrypting-the-databases-file)) turn encryption on for a plain file and put a new random key
+there, readable by its owner only, and change it there later. With `--key-file`, and with the sources `file:`,
+`vault-transit:`, `aws-kms:` and `gcp-kms:`, they change the key in that file, encrypted by the key service where one
+is named (AWS needs the KMS key's id in `EGGDB_KMS_KEY_ID`). A new key is written beside the old one as
+`<file>.next` before the database takes it, so a crash at any moment leaves a key that opens the file. When a
+directory of databases is served, `--key-store <directory>` keeps one key per database, as `<directory>/<name>.key`.
+
 To encrypt a file that holds plain data, or to renew every page's encryption, compact it under the new key:
 `eggdb compact app.db --new-key-file new.key` (with `--key-file old.key` for a file already
 encrypted). The rewritten file, built beside the old one and renamed over it in one step, holds

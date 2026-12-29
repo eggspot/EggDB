@@ -1,7 +1,7 @@
 use crate::ast::{CreateIndex, DropIndex, IndexSpec, Name, Reindex, ReindexTarget};
 use crate::dialect::Dialect;
 use crate::encoding::{
-    IndexDefinition, IndexMethod, MAX_INDEXES, NAMESPACE, TableDefinition, corrupt,
+    IndexDefinition, IndexMethod, MAX_INDEXES, NAMESPACE, NULL_IN_KEY, TableDefinition, corrupt,
     decode_key_values, decode_row, encode_column_key, index_prefix, prefix_end, push_index_prefix,
     push_rows_prefix, rows_prefix, skip_key_values, table_indexes_prefix, table_key,
 };
@@ -36,6 +36,9 @@ pub(crate) fn column_types<'a>(
     };
     (0..kept)
         .map(move |position| {
+            if index.encrypted_part(table, position).is_some() {
+                return SqlType::Bytea;
+            }
             let labelled = index.own_orders.get(position).is_some_and(Option::is_some);
             if let Some(sql_type) = index.collation_at(position).and_then(sqlite_order_type) {
                 return sql_type;
@@ -70,6 +73,12 @@ fn push_column_key(
     position: usize,
     value: &Value,
 ) {
+    if let Some(encryption) = index.encrypted_part(table, position) {
+        let mut plain = Vec::new();
+        encode_column_key(&mut plain, value, part_type(table, index, position));
+        let blinded = crate::column_encryption::blinded_part(encryption, &plain);
+        return key.extend(blinded.unwrap_or_else(|| vec![NULL_IN_KEY]));
+    }
     if let Some(sql_type) = index.collation_at(position).and_then(sqlite_order_type) {
         return encode_column_key(key, value, sql_type);
     }
@@ -959,7 +968,10 @@ pub(crate) fn define_index(
         own_orders: if exclusion { Vec::new() } else { own_orders },
         computed,
     });
-    Ok(table.indexes.len() - 1)
+    let defined = table.indexes.len() - 1;
+    crate::column_encryption::check_index(table, &table.indexes[defined])
+        .map_err(|error| error.at_if_unplaced(spec.position))?;
+    Ok(defined)
 }
 
 fn backfill(

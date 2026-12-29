@@ -6,6 +6,7 @@ mod copy;
 mod create_table_as;
 mod cursors;
 mod databases;
+mod encryption_commands;
 mod event_triggers;
 mod extended_statistics;
 mod foreign_tables;
@@ -1102,6 +1103,9 @@ impl<'t> Parser<'t> {
     }
 
     fn statement_body(&mut self) -> SqlResult<Statement> {
+        if let Some(command) = self.encryption_command()? {
+            return Ok(Statement::Encryption(Box::new(command)));
+        }
         if let Some(statement) = self.trigger_statement()? {
             return Ok(statement);
         }
@@ -2726,6 +2730,7 @@ impl<'t> Parser<'t> {
             constraints: Vec::new(),
             comment: None,
             generated: None,
+            encrypted: None,
         };
         if let Some(check) = implicit_check {
             column.constraints.push(check.constraint(&column.name));
@@ -2768,6 +2773,10 @@ impl<'t> Parser<'t> {
                 continue;
             }
             if self.oracle() && (self.take_word("visible") || self.take_word("invisible")) {
+                continue;
+            }
+            if self.oracle() && self.take_word("encrypt") {
+                column.encrypted = Some(self.oracle_column_encryption()?);
                 continue;
             }
             let constraint = if self.take_word("constraint") {

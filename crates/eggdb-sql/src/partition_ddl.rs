@@ -83,9 +83,12 @@ pub(crate) fn copied_column(
         on_update_current_timestamp: table.on_update_current_timestamp.contains(&index),
         unique: None,
         unique_nulls_not_distinct: false,
-        constraints: crate::not_null_constraints::copied(table, index, position).into_iter().collect(),
+        constraints: crate::not_null_constraints::copied(table, index, position)
+            .into_iter()
+            .collect(),
         comment: None,
         generated,
+        encrypted: table.encryption_asked(index),
     })
 }
 
@@ -240,7 +243,10 @@ fn validated_key(
         strategy: by.strategy,
         parts,
     };
-    let has_unique_index = table.indexes.iter().any(|index| index.unique || index.is_exclusion());
+    let has_unique_index = table
+        .indexes
+        .iter()
+        .any(|index| index.unique || index.is_exclusion());
     if key.has_expressions()
         && dialect != Dialect::MySql
         && (!table.primary_key.is_empty() || has_unique_index)
@@ -269,7 +275,13 @@ fn validated_key(
             .any(|index| {
                 let separating: Vec<usize> = index
                     .plain_columns()
-                    .filter(|(position, _)| index.computed.operators.get(*position).is_none_or(|operator| operator == "="))
+                    .filter(|(position, _)| {
+                        index
+                            .computed
+                            .operators
+                            .get(*position)
+                            .is_none_or(|operator| operator == "=")
+                    })
                     .map(|(_, column)| column)
                     .collect();
                 !covers(&separating)
@@ -403,7 +415,8 @@ fn add_own_elements(
     let mut own_key = create.primary_key.clone();
     for written in &create.columns {
         let name = &written.name;
-        let fault = |state: SqlState, message: String| SqlError::new(state, message).at(name.position);
+        let fault =
+            |state: SqlState, message: String| SqlError::new(state, message).at(name.position);
         if seen.contains(&name.text.as_str()) {
             return Err(fault(
                 SqlState::DUPLICATE_COLUMN,
@@ -472,14 +485,18 @@ fn add_own_elements(
     child.indexes.extend(create.indexes.iter().cloned());
     for spec in &create.constraints {
         if let Some(on) = crate::not_null_constraints::column_of(spec)
-            && let Some(column) = child.columns.iter_mut().find(|column| column.name.text == on.text)
+            && let Some(column) = child
+                .columns
+                .iter_mut()
+                .find(|column| column.name.text == on.text)
         {
             add_own_constraint(&mut column.constraints, spec)?;
             continue;
         }
         let merges = match (&spec.name, &spec.kind) {
             (Some(name), ConstraintKind::Check { text, .. }) => parent.checks.iter().any(|check| {
-                check.name == name.text && crate::inheritance::same_expression(&check.expression, text)
+                check.name == name.text
+                    && crate::inheritance::same_expression(&check.expression, text)
             }),
             _ => false,
         };
@@ -497,13 +514,20 @@ fn add_own_elements(
 
 /// Adds a constraint a partition writes for a column to those the column has from the parent. A
 /// `NOT NULL` with a name of its own takes the place of the parent's.
-fn add_own_constraint(constraints: &mut Vec<ConstraintSpec>, spec: &ConstraintSpec) -> SqlResult<()> {
-    let is_not_null = |known: &ConstraintSpec| crate::not_null_constraints::column_of(known).is_some();
+fn add_own_constraint(
+    constraints: &mut Vec<ConstraintSpec>,
+    spec: &ConstraintSpec,
+) -> SqlResult<()> {
+    let is_not_null =
+        |known: &ConstraintSpec| crate::not_null_constraints::column_of(known).is_some();
     if let Some(on) = crate::not_null_constraints::column_of(spec)
         && let Some(at) = constraints.iter().position(is_not_null)
     {
         if spec.no_inherit {
-            return Err(crate::inheritance::not_null_already_inherited(on, spec.position));
+            return Err(crate::inheritance::not_null_already_inherited(
+                on,
+                spec.position,
+            ));
         }
         if spec.name.is_none() {
             return Ok(());
@@ -751,7 +775,9 @@ fn subpartitioning(
                 "Wrong number of subpartitions defined, mismatch with previous setting",
             )
             .with_vendor_code(1485)
-            .at(named.first().map_or(sub.position, |first| first.name.position)));
+            .at(named
+                .first()
+                .map_or(sub.position, |first| first.name.position)));
         }
         named.to_vec()
     };

@@ -75,6 +75,7 @@ mod database;
 mod error;
 mod expiry;
 pub mod inbox;
+mod key_store;
 pub mod keyspace;
 mod lsm_tables;
 mod memory_collections;
@@ -126,6 +127,7 @@ pub use eggdb_replication::{
 pub use eggdb_storage::CommitStamp;
 pub use eggdb_storage::ValueCompression;
 pub use error::{Error, ErrorKind, Result};
+pub use key_store::{KeyFile, KeyStore, replace_file, write_private_file};
 pub use memory_collections::MemoryCollection;
 pub use options::{Durability, Options};
 pub use replay::{ReplayReport, replay_changes, replay_events};

@@ -3,6 +3,7 @@ mod classifier_catalog;
 mod coordinated;
 mod cursors;
 pub(crate) mod database_switch;
+mod encryption_commands;
 mod event_triggers;
 mod foreign_tables;
 mod rowversion;
@@ -2348,6 +2349,7 @@ impl<'s> Session<'s> {
             return Ok(());
         }
         let _workload_slot = self.admit_workload()?;
+        let _file_encryption = self.enter_file_encryption(text)?;
         self.prepare_writer_snapshot(text)?;
         self.prepare_database_links(text)?;
         let federated = self.prepare_federated_names(text)?;
@@ -4104,6 +4106,7 @@ impl<'s> Session<'s> {
             Statement::Pragma(pragma) => self.run_pragma(pragma),
             Statement::VacuumInto(vacuum) => self.vacuum_into(vacuum),
             Statement::Vacuum(vacuum) => self.vacuum(vacuum, binding),
+            Statement::Encryption(command) => self.run_encryption_command(command),
             Statement::Listen(channel) => {
                 self.notifications.listen(&channel.text);
                 Ok(QueryResult::command("LISTEN"))
@@ -4960,6 +4963,7 @@ impl<'s> Session<'s> {
                     | Statement::DropTable { .. }
                     | Statement::Truncate(_)
                     | Statement::Vacuum(_)
+                    | Statement::Encryption(_)
                     | Statement::CreateIndex(_)
                     | Statement::DropIndex(_)
                     | Statement::CreateSequence(_)

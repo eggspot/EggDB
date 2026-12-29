@@ -278,6 +278,7 @@ impl CommandName {
             | OptionName::BusyTimeout
             | OptionName::KeyFile
             | OptionName::KeySource
+            | OptionName::KeyStore
             | OptionName::Help
             | OptionName::Version => true,
             OptionName::Color => true,
@@ -603,6 +604,7 @@ enum OptionName {
     BusyTimeout,
     KeyFile,
     KeySource,
+    KeyStore,
     Help,
     Version,
     PageSize,
@@ -813,6 +815,7 @@ impl OptionName {
             b"busy-timeout" => Self::BusyTimeout,
             b"key-file" => Self::KeyFile,
             b"key-source" => Self::KeySource,
+            b"key-store" => Self::KeyStore,
             b"help" => Self::Help,
             b"version" => Self::Version,
             b"page-size" => Self::PageSize,
@@ -1113,6 +1116,17 @@ pub(crate) fn read_key_file(value: &OsStr) -> Result<EncryptionKey, String> {
     Ok(EncryptionKey(key))
 }
 
+/// Where the key of the database is kept, so that a change of the key can be written there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum KeyPlace {
+    /// `--key-file`: the file that holds the key.
+    File(PathBuf),
+    /// `--key-source`: what names the key.
+    Source(String),
+    /// `--key-store`: a file that may not exist yet, or a directory of one key file per database.
+    Store(PathBuf),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
     pub(crate) command: CommandName,
@@ -1124,6 +1138,7 @@ pub(crate) struct Request {
     pub(crate) cache_bytes: Option<usize>,
     pub(crate) busy_timeout_ms: Option<u64>,
     pub(crate) encryption_key: Option<EncryptionKey>,
+    pub(crate) key_place: Option<KeyPlace>,
     pub(crate) page_size: Option<usize>,
     pub(crate) value_compression: Option<crate::ValueCompression>,
     pub(crate) create: bool,
@@ -1672,6 +1687,7 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
         cache_bytes: None,
         busy_timeout_ms: None,
         encryption_key: None,
+        key_place: None,
         page_size: None,
         value_compression: None,
         create: false,
@@ -1769,13 +1785,20 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
             }
             OptionName::KeyFile => {
                 request.encryption_key = Some(read_key_file(value).map_err(usage)?);
+                request
+                    .key_place
+                    .get_or_insert(KeyPlace::File(PathBuf::from(value)));
             }
+            OptionName::KeyStore => request.key_place = Some(KeyPlace::Store(PathBuf::from(value))),
             OptionName::KeySource => {
                 let spec = value
                     .to_str()
                     .ok_or_else(|| usage("--key-source must be UTF-8 text".to_owned()))?;
                 let key = super::key_sources::read_key(spec).map_err(usage)?;
                 request.encryption_key = Some(EncryptionKey(key));
+                request
+                    .key_place
+                    .get_or_insert(KeyPlace::Source(spec.to_owned()));
             }
             OptionName::ArchiveChanges => request.archive_changes = Some(PathBuf::from(value)),
             OptionName::Differential => request.differential = true,
