@@ -58,6 +58,7 @@ mod pbkdf2;
 mod poly1305;
 mod psi;
 mod rsa;
+mod rsa_keys;
 mod sha1;
 mod sha256;
 mod sha3;
@@ -105,6 +106,10 @@ pub use rsa::{
     RSA_MAX_MODULUS_BITS, RSA_MAX_PUBLIC_EXPONENT_BITS, RSA_MIN_PRIVATE_MODULUS_BITS,
     RSA_MIN_PUBLIC_MODULUS_BITS, RsaError, RsaPkcs1Hash, RsaPrivateKey, RsaPublicKey,
     rsa_pkcs1v15_sign, rsa_pkcs1v15_verify, rsa_pss_sign, rsa_pss_verify,
+};
+pub use rsa_keys::{
+    FillRandomBytes, RsaKeyGenerationError, RsaKeyPair, generate_rsa_key, rsa_oaep_decrypt,
+    rsa_oaep_encrypt, rsa_pkcs1v15_decrypt, rsa_pkcs1v15_encrypt,
 };
 pub use sha1::{SHA1_BLOCK_BYTES, SHA1_DIGEST_BYTES, Sha1, sha1};
 pub use sha3::{

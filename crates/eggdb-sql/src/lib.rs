@@ -336,6 +336,9 @@ mod sqlserver_format;
 mod sqlserver_fulltext;
 mod sqlserver_functions;
 mod sqlserver_hierarchy;
+mod sqlserver_keys;
+#[cfg(test)]
+mod sqlserver_keys_tests;
 mod sqlserver_numbers;
 mod sqlserver_partitions;
 mod sqlserver_security;

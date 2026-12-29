@@ -95,7 +95,7 @@ impl Parser<'_> {
         }
     }
 
-    fn take_words(&mut self, words: &[&str]) -> bool {
+    pub(super) fn take_words(&mut self, words: &[&str]) -> bool {
         let found = words
             .iter()
             .enumerate()
@@ -106,7 +106,7 @@ impl Parser<'_> {
         found
     }
 
-    fn take_text(&mut self) -> Option<String> {
+    pub(super) fn take_text(&mut self) -> Option<String> {
         let TokenKind::String(text) = self.peek_kind() else {
             return None;
         };

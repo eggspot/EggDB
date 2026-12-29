@@ -22,7 +22,8 @@ pub mod sigv2;
 pub mod sigv4;
 pub mod totp;
 
+pub use eggdb_tls as tls;
+pub use eggdb_tls::SessionInfo as TlsSession;
 pub use jwt::{JwtError, JwtKeys, JwtPolicy};
 pub use ldap::{LdapConfig, LdapError, LdapSearch, LdapSecurity};
-pub use eggdb_tls::SessionInfo as TlsSession;
 pub use rules::{AuthMethod, AuthRules, DescribedRule, RulesError};

@@ -168,6 +168,7 @@ pub(crate) fn refused_in_function(
             SqlServerStatement::InsertBulk(_) => "INSERT BULK",
             SqlServerStatement::SecurityPolicy(_) => "CREATE SECURITY POLICY",
             SqlServerStatement::DdlTrigger(command) => command.tag(),
+            SqlServerStatement::Keys(command) => command.tag(),
             SqlServerStatement::PartitionScheme(command) => command.tag(),
             SqlServerStatement::Use(_)
             | SqlServerStatement::DeclareCursor(_)
@@ -203,8 +204,12 @@ pub(crate) fn refused_in_function(
         Statement::TwoPhase(command) => command.tag(),
         Statement::Attach { .. } => "ATTACH",
         Statement::Detach(_) => "DETACH",
-        Statement::ExtendedStatistics(crate::ast::ExtendedStatistics::Create { .. }) => "CREATE STATISTICS",
-        Statement::ExtendedStatistics(crate::ast::ExtendedStatistics::Drop { .. }) => "DROP STATISTICS",
+        Statement::ExtendedStatistics(crate::ast::ExtendedStatistics::Create { .. }) => {
+            "CREATE STATISTICS"
+        }
+        Statement::ExtendedStatistics(crate::ast::ExtendedStatistics::Drop { .. }) => {
+            "DROP STATISTICS"
+        }
         Statement::Set { .. } | Statement::Reset { .. } => "SET ON/OFF",
         Statement::CreateTable(_) => "CREATE TABLE",
         Statement::DropTable { .. } => "DROP TABLE",

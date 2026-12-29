@@ -315,6 +315,7 @@ impl<'s> Session<'s> {
     /// state after login, cursors are deallocated and temporary procedures (`#name`) dropped.
     /// The user, the database and `@@SPID` stay. An error is the rollback's.
     pub fn reset_connection(&mut self, keep_transaction: bool) -> SqlResult<()> {
+        self.open_keys = Arc::default();
         let rolled_back = if keep_transaction || !self.in_block() {
             Ok(())
         } else {
@@ -554,6 +555,7 @@ impl<'s> Session<'s> {
             }
             SqlServerStatement::SecurityPolicy(command) => self.run_security_policy(command),
             SqlServerStatement::DdlTrigger(command) => self.run_ddl_trigger_command(command),
+            SqlServerStatement::Keys(command) => self.run_key_command(command),
             SqlServerStatement::PartitionScheme(command) => {
                 self.run_partition_scheme_command(command)
             }

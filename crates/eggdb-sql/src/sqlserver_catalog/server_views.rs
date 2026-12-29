@@ -27,6 +27,12 @@ pub(crate) enum ServerView {
     Configurations,
     ExecSessions,
     DatabaseEncryptionKeys,
+    SymmetricKeys,
+    AsymmetricKeys,
+    Certificates,
+    KeyEncryptions,
+    OpenKeys,
+    CryptProperties,
     ExecRequests,
     ExecQueryStats,
     ServerPrincipals,
@@ -278,10 +284,16 @@ fn database_encryption_key_rows(
 }
 
 impl ServerView {
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 31] = [
         Self::Configurations,
         Self::ExecSessions,
         Self::DatabaseEncryptionKeys,
+        Self::SymmetricKeys,
+        Self::AsymmetricKeys,
+        Self::Certificates,
+        Self::KeyEncryptions,
+        Self::OpenKeys,
+        Self::CryptProperties,
         Self::ExecRequests,
         Self::ExecQueryStats,
         Self::ServerPrincipals,
@@ -311,6 +323,12 @@ impl ServerView {
             Self::Configurations => "configurations",
             Self::ExecSessions => "dm_exec_sessions",
             Self::DatabaseEncryptionKeys => "dm_database_encryption_keys",
+            Self::SymmetricKeys => "symmetric_keys",
+            Self::AsymmetricKeys => "asymmetric_keys",
+            Self::Certificates => "certificates",
+            Self::KeyEncryptions => "key_encryptions",
+            Self::OpenKeys => "openkeys",
+            Self::CryptProperties => "crypt_properties",
             Self::ExecRequests => "dm_exec_requests",
             Self::ExecQueryStats => "dm_exec_query_stats",
             Self::ServerPrincipals => "server_principals",
@@ -347,6 +365,12 @@ impl ServerView {
             Self::Configurations => CONFIGURATIONS,
             Self::ExecSessions => EXEC_SESSIONS,
             Self::DatabaseEncryptionKeys => DATABASE_ENCRYPTION_KEYS,
+            Self::SymmetricKeys => super::keys::SYMMETRIC_KEYS,
+            Self::AsymmetricKeys => super::keys::ASYMMETRIC_KEYS,
+            Self::Certificates => super::keys::CERTIFICATES,
+            Self::KeyEncryptions => super::keys::KEY_ENCRYPTIONS,
+            Self::OpenKeys => super::keys::OPENKEYS,
+            Self::CryptProperties => super::keys::CRYPT_PROPERTIES,
             Self::ExecRequests => EXEC_REQUESTS,
             Self::ExecQueryStats => EXEC_QUERY_STATS,
             Self::ServerPrincipals | Self::DatabasePrincipals => PRINCIPALS,
@@ -700,6 +724,12 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, view: ServerView) -> Vec<Vec<Valu
             })
             .collect(),
         ServerView::DatabaseEncryptionKeys => database_encryption_key_rows(columns, snapshot),
+        ServerView::SymmetricKeys => super::keys::symmetric_key_rows(snapshot),
+        ServerView::AsymmetricKeys => super::keys::asymmetric_key_rows(snapshot),
+        ServerView::Certificates => super::keys::certificate_rows(snapshot),
+        ServerView::KeyEncryptions => super::keys::key_encryption_rows(snapshot),
+        ServerView::OpenKeys => super::keys::open_key_rows(snapshot),
+        ServerView::CryptProperties => super::keys::crypt_property_rows(snapshot),
         ServerView::ExecSessions => vec![
             CatalogRow::new(columns)
                 .set("session_id", int(SESSION_ID))

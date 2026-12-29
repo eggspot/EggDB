@@ -822,6 +822,7 @@ pub(crate) enum SqlServerStatement {
     InsertBulk(crate::bulk_load::InsertBulk),
     SecurityPolicy(Box<crate::sqlserver_security::SecurityPolicyCommand>),
     DdlTrigger(Box<crate::sqlserver_ddl_triggers::DdlTriggerCommand>),
+    Keys(Box<crate::sqlserver_keys::KeyCommand>),
     PartitionScheme(Box<crate::sqlserver_partitions::PartitionSchemeCommand>),
     Declare(Vec<VariableDeclaration>),
     SetVariable {

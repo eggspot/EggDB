@@ -127,9 +127,10 @@ pub(crate) fn statement_kind(statement: &crate::ast::Statement) -> Option<AuditK
         Statement::Role(_)
         | Statement::Encryption(_)
         | Statement::RowSecurity(_)
-        | Statement::SqlServer(crate::ast::SqlServerStatement::SecurityPolicy(_)) => {
-            Some(AuditKind::PrivilegeChange)
-        }
+        | Statement::SqlServer(
+            crate::ast::SqlServerStatement::SecurityPolicy(_)
+            | crate::ast::SqlServerStatement::Keys(_),
+        ) => Some(AuditKind::PrivilegeChange),
         Statement::SqlServer(crate::ast::SqlServerStatement::DdlTrigger(_))
         | Statement::SqlServer(crate::ast::SqlServerStatement::PartitionScheme(_)) => {
             Some(AuditKind::SchemaChange)

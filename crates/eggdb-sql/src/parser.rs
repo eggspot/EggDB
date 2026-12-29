@@ -56,6 +56,7 @@ mod sqlserver_batch;
 mod sqlserver_ddl_triggers;
 mod sqlserver_fulltext;
 mod sqlserver_functions;
+mod sqlserver_keys;
 mod sqlserver_logic;
 mod sqlserver_partitions;
 mod sqlserver_routines;

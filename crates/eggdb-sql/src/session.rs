@@ -43,6 +43,7 @@ mod sqlite_pragmas;
 pub(crate) mod sqlserver;
 pub(crate) mod sqlserver_agent;
 mod sqlserver_ddl_triggers;
+mod sqlserver_keys;
 mod sqlserver_partitions;
 mod sqlserver_security;
 pub(crate) mod subscriptions;
@@ -626,6 +627,7 @@ pub struct Session<'s> {
     explain_plan_displays: bool,
     scan_stats: bool,
     key_ring: Option<Arc<crate::key_ring::KeyRing>>,
+    open_keys: Arc<Vec<crate::sqlserver_keys::OpenKey>>,
     creating_plan_table: bool,
     table_variables: crate::table_variables::TableVariables,
     extra_results: Vec<QueryResult>,
@@ -731,6 +733,7 @@ impl<'s> Session<'s> {
             explain_plan_displays: false,
             scan_stats: false,
             key_ring: None,
+            open_keys: Arc::default(),
             creating_plan_table: false,
             table_variables: crate::table_variables::TableVariables::default(),
             extra_results: Vec::new(),

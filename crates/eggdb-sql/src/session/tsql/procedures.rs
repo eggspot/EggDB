@@ -489,6 +489,8 @@ impl<'s> Session<'s> {
         if let Some(definer) = definer {
             Arc::make_mut(&mut self.settings).take_rights_of(&definer);
         }
+        let _signed =
+            crate::roles::enter_signed_rights(self.settings.checked_role.as_deref(), &definition);
         let ended = self.run_procedure_body(procedure, statement_start, in_try, on_step);
         if self.settings.checked_role != caller.checked_role
             || self.settings.set_role() != caller.set_role()

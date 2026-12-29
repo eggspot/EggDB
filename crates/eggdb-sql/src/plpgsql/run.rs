@@ -210,6 +210,7 @@ fn invoke_with(
     let _depth = enter_routine()?;
     crate::cancel::check()?;
     let definition = Arc::clone(call.definition);
+    let _signed = crate::roles::enter_signed_rights(settings.checked_role.as_deref(), &definition);
     if (is_trigger_function(&definition) && call.trigger.is_none())
         || (crate::plpgsql::is_event_trigger_function(&definition)
             && !crate::event_triggers::firing())

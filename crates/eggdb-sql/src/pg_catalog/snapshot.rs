@@ -608,6 +608,7 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) redaction_policies: Vec<crate::redaction::RedactionPolicy>,
     pub(crate) key_vault: Option<crate::key_vault::VaultStatus>,
     pub(crate) database_key: Option<crate::encryption_commands::DatabaseKey>,
+    pub(crate) keys: crate::sqlserver_keys::KeyCatalog,
     pub(crate) stored_roles: Vec<crate::roles::StoredRole>,
     pub(crate) synonyms: Vec<crate::synonyms::StoredSynonym>,
     pub(crate) role_connection_limits: HashMap<String, u32>,
@@ -1039,6 +1040,7 @@ impl CatalogSnapshot {
             redaction_policies: crate::redaction::every_policy(reader)?,
             key_vault: crate::key_vault::status(reader)?,
             database_key: crate::encryption_commands::database_key(reader)?,
+            keys: crate::sqlserver_keys::KeyCatalog::load(reader)?,
             role_connection_limits: {
                 let mut limits = HashMap::new();
                 for role in crate::roles::stored_roles(reader)? {

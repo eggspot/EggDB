@@ -1,5 +1,6 @@
 mod functions;
 mod information_schema;
+mod keys;
 mod procedures;
 mod routines;
 mod server_views;
@@ -350,11 +351,15 @@ impl SqlServerObjects {
                 internal: None,
             },
         ];
-        schemas.extend(FIXED_ROLE_SCHEMAS.iter().map(|(schema_id, name)| SqlServerSchema {
-            schema_id: *schema_id,
-            name: (*name).to_owned(),
-            internal: None,
-        }));
+        schemas.extend(
+            FIXED_ROLE_SCHEMAS
+                .iter()
+                .map(|(schema_id, name)| SqlServerSchema {
+                    schema_id: *schema_id,
+                    name: (*name).to_owned(),
+                    internal: None,
+                }),
+        );
         let mut user_schemas: Vec<&str> = snapshot
             .schemas
             .iter()

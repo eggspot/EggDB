@@ -798,6 +798,9 @@ impl<'t> Parser<'t> {
             }
             return Ok(None);
         };
+        if let Some(statement) = self.sqlserver_key_statement()? {
+            return Ok(Some(statement));
+        }
         let position = self.position();
         let statement = match word.as_ref() {
             "begin" => self.sqlserver_begin()?,

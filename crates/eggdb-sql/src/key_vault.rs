@@ -568,6 +568,40 @@ pub(crate) fn create(writer: &mut dyn KeyValueWrite, password: &str) -> SqlResul
     header.write_changed(writer, root)
 }
 
+/// Makes the store with `password` and lets it open by itself too, as SQL Server's `CREATE MASTER
+/// KEY` does.
+pub(crate) fn create_open(writer: &mut dyn KeyValueWrite, password: &str) -> SqlResult<()> {
+    let (mut header, root) = header_and_root(writer)?;
+    if header.password.is_some() {
+        return Err(SqlError::new(
+            SqlState::DUPLICATE_OBJECT,
+            "There is already a master key in the database. Please drop it before performing this statement.",
+        )
+        .with_sqlserver_code(15578));
+    }
+    header.seal_under(password, &root)?;
+    header.stored_root = Some(root);
+    header.write_changed(writer, root)
+}
+
+/// Draws a new root key, sealed under `password` from now on; the store must be open.
+pub(crate) fn regenerate(writer: &mut dyn KeyValueWrite, password: &str) -> SqlResult<()> {
+    let mut header = header_of(&*writer)?;
+    let root = header.known_root().ok_or_else(closed)?;
+    header.seal_under(password, &root)?;
+    header.write_changed(writer, root)?;
+    renew_root(writer, Some(password))
+}
+
+/// Takes the store's password away, so that it opens by itself only.
+pub(crate) fn forget_password(writer: &mut dyn KeyValueWrite) -> SqlResult<()> {
+    let mut header = header_of(&*writer)?;
+    let root = header.known_root().ok_or_else(closed)?;
+    header.password = None;
+    header.stored_root = Some(root);
+    header.write_changed(writer, root)
+}
+
 /// Opens the store with its password for this process, until [`close`] or its end.
 pub(crate) fn open(reader: &dyn KeyValueRead, password: &str) -> SqlResult<()> {
     let header = header_of(reader)?;

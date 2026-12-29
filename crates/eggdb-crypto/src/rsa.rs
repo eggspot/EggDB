@@ -129,6 +129,11 @@ impl RsaPublicKey {
         self.modulus.byte_length()
     }
 
+    /// `message` (as long as the modulus) to the power e.
+    pub(crate) fn public_operation(&self, message: &[u8]) -> Option<Vec<u8>> {
+        self.encoded_message(message)
+    }
+
     fn encoded_message(&self, signature: &[u8]) -> Option<Vec<u8>> {
         if signature.len() != self.signature_bytes() {
             return None;
@@ -212,6 +217,14 @@ impl RsaPrivateKey {
     /// The public key.
     pub fn public_key(&self) -> &RsaPublicKey {
         &self.public_key
+    }
+
+    /// `ciphertext` (as long as the modulus) to the power d.
+    pub(crate) fn decrypted_message(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {
+        if ciphertext.len() != self.public_key.signature_bytes() {
+            return None;
+        }
+        self.private_operation(ciphertext)
     }
 
     fn private_operation(&self, message: &[u8]) -> Option<Vec<u8>> {

@@ -7,6 +7,7 @@ use crate::key_ring::KeyRing;
 use crate::key_vault;
 use crate::lexer::{TokenKind, tokenize_in};
 use crate::store::StoreEncryption;
+use std::collections::BTreeSet;
 
 pub(crate) const CLIENT_SECRETS: u8 = 1;
 
@@ -71,6 +72,10 @@ impl Session<'_> {
     /// Lets the functions of the next statement use the database's named keys, read again when they
     /// changed. A process in which no database has any looks once per session.
     pub(super) fn enter_key_ring(&mut self) -> SqlResult<Option<crate::key_ring::EnteredRing>> {
+        Ok(self.usable_keys()?.map(crate::key_ring::enter))
+    }
+
+    pub(super) fn usable_keys(&mut self) -> SqlResult<Option<crate::key_ring::Entered>> {
         if self.key_ring.is_none() || crate::key_ring::is_used() {
             let known = self.key_ring.take();
             let ring = self.with_block_reader(|reader| KeyRing::current(reader, known.as_ref()))?;
@@ -79,16 +84,18 @@ impl Session<'_> {
         let Some(ring) = self.key_ring.as_ref().map(std::sync::Arc::clone) else {
             return Ok(None);
         };
-        let may_use =
-            match self.settings.checked_role.clone() {
-                None => true,
-                Some(_) if ring.change == 0 => false,
-                Some(role) => self.with_block_reader(|reader| {
-                    Ok(crate::roles::role_closure(reader, &role)?
-                        .contains(crate::key_ring::USERS_ROLE))
-                })?,
-            };
-        Ok(Some(crate::key_ring::enter(ring, may_use)))
+        let held = match self.settings.checked_role.clone() {
+            None => None,
+            Some(role) if ring.change == 0 => Some(BTreeSet::from([role])),
+            Some(role) => {
+                Some(self.with_block_reader(|reader| crate::roles::role_closure(reader, &role))?)
+            }
+        };
+        Ok(Some(crate::key_ring::Entered {
+            ring,
+            held: held.map(std::sync::Arc::new),
+            open_keys: std::sync::Arc::clone(&self.open_keys),
+        }))
     }
 
     fn asks_for_encryption(&self, text: &str) -> bool {
@@ -112,7 +119,7 @@ impl Session<'_> {
             })
     }
 
-    fn superuser_only(&self, what: &str) -> SqlResult<()> {
+    pub(super) fn superuser_only(&self, what: &str) -> SqlResult<()> {
         if self.settings.checked_role.is_some() || !self.settings.is_superuser() {
             return Err(SqlError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,

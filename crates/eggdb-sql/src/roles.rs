@@ -1726,9 +1726,51 @@ fn change_membership(
     Ok(())
 }
 
+thread_local! {
+    static SIGNED_RIGHTS: std::cell::RefCell<Vec<(String, Vec<String>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The rights of a signed module's users, held while it runs.
+pub(crate) struct SignedRights(bool);
+
+impl Drop for SignedRights {
+    fn drop(&mut self) {
+        if self.0 {
+            SIGNED_RIGHTS.with_borrow_mut(|signed| signed.pop());
+        }
+    }
+}
+
+/// Gives `role` the rights of the users created from the certificates that `definition` is signed
+/// with, until what this returns is dropped.
+pub(crate) fn enter_signed_rights(
+    role: Option<&str>,
+    definition: &crate::routines::RoutineDefinition,
+) -> SignedRights {
+    let Some(role) = role else {
+        return SignedRights(false);
+    };
+    let users = crate::key_ring::users_of_signed(&definition.name, &definition.text);
+    if users.is_empty() {
+        return SignedRights(false);
+    }
+    SIGNED_RIGHTS.with_borrow_mut(|signed| signed.push((role.to_owned(), users)));
+    SignedRights(true)
+}
+
 pub(crate) fn role_closure(reader: &dyn KeyValueRead, user: &str) -> SqlResult<BTreeSet<String>> {
     let mut held = BTreeSet::from([user.to_owned(), PUBLIC.to_owned()]);
     let mut frontier = vec![user.to_owned()];
+    SIGNED_RIGHTS.with_borrow(|signed| {
+        for (_, users) in signed.iter().filter(|(role, _)| role == user) {
+            frontier.extend(
+                users
+                    .iter()
+                    .filter(|user| held.insert((*user).clone()))
+                    .cloned(),
+            );
+        }
+    });
     for _ in 0..MAX_MEMBERSHIP_DEPTH {
         let mut next = Vec::new();
         for name in frontier {

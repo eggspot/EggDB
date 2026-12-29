@@ -3,9 +3,10 @@
 
 use crate::error::SqlResult;
 use crate::key_vault;
+use crate::sqlserver_keys::{KeyUse, Keys, OpenKey};
 use crate::store::{KeyValueRead, KeyValueWrite};
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,6 +26,7 @@ pub(crate) struct KeyRing {
     /// Whether the store was open. A closed one gives an error for every key.
     open: bool,
     keyring: BTreeMap<String, (String, Vec<u8>)>,
+    sqlserver: Keys,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,7 +70,11 @@ impl KeyRing {
             change,
             open: key_vault::status(reader)?.is_none_or(|status| status.open),
             keyring: BTreeMap::new(),
+            sqlserver: Keys::default(),
         };
+        if change != 0 {
+            ring.sqlserver = Keys::read(reader, ring.open)?;
+        }
         if !ring.open {
             return Ok(ring);
         }
@@ -107,41 +113,95 @@ pub(crate) fn is_used() -> bool {
     USED.load(Ordering::Acquire)
 }
 
-thread_local! {
-    static CURRENT: RefCell<Option<Arc<KeyRing>>> = const { RefCell::new(None) };
-    static MAY_USE: Cell<bool> = const { Cell::new(false) };
+/// What a statement may use of the named keys.
+#[derive(Debug, Clone)]
+pub(crate) struct Entered {
+    pub(crate) ring: Arc<KeyRing>,
+    /// The roles the session has the rights of; `None` for one that may do anything.
+    pub(crate) held: Option<Arc<BTreeSet<String>>>,
+    /// The symmetric keys the session has open.
+    pub(crate) open_keys: Arc<Vec<OpenKey>>,
 }
 
-pub(crate) struct EnteredRing {
-    before: Option<Arc<KeyRing>>,
-    might: bool,
+thread_local! {
+    static CURRENT: RefCell<Option<Entered>> = const { RefCell::new(None) };
 }
+
+pub(crate) struct EnteredRing(Option<Entered>);
 
 impl Drop for EnteredRing {
     fn drop(&mut self) {
-        CURRENT.set(self.before.take());
-        MAY_USE.set(self.might);
+        CURRENT.set(self.0.take());
     }
 }
 
-/// Lets functions of the statement that runs next use `ring`, and its session's role use the
-/// keyring functions when `may_use`.
-pub(crate) fn enter(ring: Arc<KeyRing>, may_use: bool) -> EnteredRing {
-    EnteredRing {
-        before: CURRENT.replace(Some(ring)),
-        might: MAY_USE.replace(may_use),
-    }
+/// Changes what the running statement's functions may use, until the guard its [`enter`] gave puts
+/// back what was there before.
+pub(crate) fn change(entered: Entered) {
+    CURRENT.set(Some(entered));
 }
 
+/// Lets the functions of the statement that runs next use the named keys.
+pub(crate) fn enter(entered: Entered) -> EnteredRing {
+    EnteredRing(CURRENT.replace(Some(entered)))
+}
+
+/// Whether the statement's role may use the keyring functions.
 pub(crate) fn may_use() -> bool {
-    MAY_USE.get()
+    CURRENT.with_borrow(|current| {
+        current.as_ref().is_some_and(|entered| {
+            entered
+                .held
+                .as_ref()
+                .is_none_or(|held| held.contains(USERS_ROLE))
+        })
+    })
+}
+
+/// Runs `call` with SQL Server's keys as the statement may use them.
+pub(crate) fn with_keys<T>(call: impl FnOnce(&KeyUse<'_>) -> T) -> T {
+    let current = CURRENT.with_borrow(Clone::clone);
+    let none = Keys::default();
+    let nobody = BTreeSet::new();
+    call(&match &current {
+        Some(entered) => KeyUse {
+            keys: &entered.ring.sqlserver,
+            open_keys: &entered.open_keys,
+            held: entered.held.as_deref(),
+        },
+        None => KeyUse {
+            keys: &none,
+            open_keys: &[],
+            held: Some(&nobody),
+        },
+    })
+}
+
+/// The symmetric keys the statement's session has open.
+pub(crate) fn open_keys() -> Arc<Vec<OpenKey>> {
+    CURRENT.with_borrow(|current| {
+        current
+            .as_ref()
+            .map(|entered| Arc::clone(&entered.open_keys))
+            .unwrap_or_default()
+    })
+}
+
+/// The users whose rights the module `name` has because it is signed.
+pub(crate) fn users_of_signed(name: &str, definition: &str) -> Vec<String> {
+    CURRENT.with_borrow(|current| match current {
+        Some(entered) if entered.ring.sqlserver.has_signatures() => {
+            entered.ring.sqlserver.users_of_signed(name, definition)
+        }
+        _ => Vec::new(),
+    })
 }
 
 /// The type and bytes of the keyring's key `id`.
 pub(crate) fn keyring_key(id: &str) -> SqlResult<Option<(String, Vec<u8>)>> {
-    CURRENT.with_borrow(|ring| match ring {
-        Some(ring) if !ring.open => Err(key_vault::closed()),
-        Some(ring) => Ok(ring.keyring.get(id).cloned()),
+    CURRENT.with_borrow(|current| match current {
+        Some(entered) if !entered.ring.open => Err(key_vault::closed()),
+        Some(entered) => Ok(entered.ring.keyring.get(id).cloned()),
         None => Ok(None),
     })
 }

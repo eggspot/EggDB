@@ -3059,6 +3059,41 @@ mode `block_encryption_mode` names: `aes-128-ecb` (the default), or 128, 192 or 
 and `keyring_key_remove` keep keys in the database's key store, for a superuser and members of a role named
 `eggdb_keyring_user`. A stored key is there for the next statement, not for the one that stores it.
 
+### SQL Server's keys and certificates
+
+Transact-SQL's keys work as in SQL Server:
+
+```sql
+CREATE MASTER KEY ENCRYPTION BY PASSWORD = 'a long password';
+CREATE CERTIFICATE HRCert WITH SUBJECT = 'Employee numbers';
+CREATE SYMMETRIC KEY SSN_Key WITH ALGORITHM = AES_256 ENCRYPTION BY CERTIFICATE HRCert;
+OPEN SYMMETRIC KEY SSN_Key DECRYPTION BY CERTIFICATE HRCert;
+UPDATE staff SET sealed = ENCRYPTBYKEY(KEY_GUID('SSN_Key'), ssn);
+SELECT CONVERT(varchar(20), DECRYPTBYKEY(sealed)) FROM staff;
+CLOSE SYMMETRIC KEY SSN_Key;
+```
+
+- **Objects:** the master key (the password of the database's key store, which also opens by itself until
+  `ALTER MASTER KEY DROP ENCRYPTION BY SERVICE MASTER KEY`), certificates (RSA 2048, signed by themselves, or
+  `FROM BINARY` and `FROM FILE`), asymmetric keys (`RSA_2048`, `RSA_3072`, `RSA_4096`) and symmetric keys (`AES_128`,
+  `AES_192`, `AES_256`), each protected by the master key, a password, a certificate or another key.
+- **Functions:** `ENCRYPTBYKEY`, `ENCRYPTBYPASSPHRASE`, `ENCRYPTBYCERT` and `ENCRYPTBYASYMKEY` with their `DECRYPT`
+  counterparts, `DECRYPTBYKEYAUTOCERT` and `DECRYPTBYKEYAUTOASYMKEY`, `SIGNBYCERT`, `SIGNBYASYMKEY` and their
+  `VERIFYSIGNED` counterparts, `KEY_GUID`, `KEY_ID`, `KEY_NAME`, `CERT_ID`, `CERT_NAME`, `ASYMKEY_ID`, `CERTENCODED`,
+  `CERTPRIVATEKEY`, `CERTPROPERTY` and `CRYPT_GEN_RANDOM`. As in SQL Server, a missing or closed key gives NULL.
+- **Rights:** a superuser makes keys, with `AUTHORIZATION` for another owner. `GRANT CONTROL ON CERTIFICATE::c TO u` (or
+  any other right, and `SYMMETRIC KEY::k`) lets a role use one.
+- **Signed modules:** `ADD SIGNATURE TO p BY CERTIFICATE c` signs a procedure or function, and while it runs its caller
+  also has the rights of the users made with `CREATE USER u FROM CERTIFICATE c`. Changing the module breaks its
+  signature.
+- **Catalogs:** `sys.symmetric_keys`, `sys.asymmetric_keys`, `sys.certificates`, `sys.key_encryptions`, `sys.openkeys` and
+  `sys.crypt_properties`.
+
+Private keys are read and written as PKCS#8, plain or encrypted with a password, in DER form, as OpenSSL does, not in
+SQL Server's PVK format. Convert one with `openssl rsa -inform PVK`. Data that `ENCRYPTBYPASSPHRASE` made on SQL Server
+2017 or later with the same passphrase decrypts here. `KEY_SOURCE` and `IDENTITY_VALUE` give the same key in every EggDB
+database, but not the one SQL Server makes from them. Counter signatures and extensible key management are not there.
+
 ### Encrypting the database's file
 
 Each product's own statements encrypt the whole file while the database stays open. The server needs a place outside

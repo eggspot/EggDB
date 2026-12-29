@@ -196,6 +196,9 @@ impl Parser<'_> {
                 options.login = Some(true);
             } else if self.take_word("nologin") {
                 options.login = Some(false);
+            } else if self.sqlserver() && self.is_word("without") && self.is_word_at(1, "login") {
+                self.at += 2;
+                options.login = Some(false);
             } else if self.take_word("superuser") {
                 options.superuser = Some(true);
             } else if self.take_word("nosuperuser") {
