@@ -524,14 +524,23 @@ fn role_rows(snapshot: &CatalogSnapshot, view: &str, columns: &[CatalogColumn]) 
         "pg_group" => !role.login,
         _ => true,
     });
+    let account = |name: &str| snapshot.role_accounts.get(name);
     each(columns, listed, |role, column| match column {
         "oid" | "usesysid" | "grosysid" => oid(role.oid),
         "rolname" | "usename" | "groname" => text(role.name),
-        "rolsuper" | "usesuper" | "rolcreaterole" => flag(role.superuser),
-        "rolinherit" => flag(true),
+        "rolsuper" | "usesuper" => flag(role.superuser),
+        "rolcreaterole" => {
+            flag(role.superuser || account(role.name).is_some_and(|account| account.creates_roles))
+        }
+        "rolinherit" => flag(account(role.name).is_none_or(|account| !account.keeps_apart)),
+        "rolvaliduntil" | "valuntil" => account(role.name)
+            .and_then(|account| account.valid_until)
+            .map_or(Value::Null, Value::TimestampTz),
         "rolcreatedb" | "usecreatedb" => flag(role.create_database),
         "rolcanlogin" => flag(role.login),
-        "rolreplication" | "userepl" => flag(role.superuser),
+        "rolreplication" | "userepl" => {
+            flag(role.superuser || account(role.name).is_some_and(|account| account.replicates))
+        }
         "rolbypassrls" | "usebypassrls" => flag(role.bypasses_policies),
         "rolconnlimit" => int(role.connections),
         "passwd" if view == "pg_user" => text(HIDDEN_PASSWORD),
@@ -558,7 +567,12 @@ pub(super) fn membership_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             "roleid" => oid(role_oid_of(snapshot, group)),
             "member" => oid(role_oid_of(snapshot, member)),
             "grantor" => oid(oids::SESSION_USER),
-            "admin_option" => flag(false),
+            "admin_option" => flag(
+                snapshot
+                    .role_accounts
+                    .get(member)
+                    .is_some_and(|account| account.administers.iter().any(|held| held == group)),
+            ),
             _ => flag(true),
         },
     )

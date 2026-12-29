@@ -71,6 +71,7 @@ pub(crate) enum DictionaryView {
     RedactionPolicies,
     RedactionColumns,
     EncryptedColumns,
+    Profiles,
 }
 
 /// A relation of Oracle's data dictionary or dynamic performance views that the Oracle
@@ -272,6 +273,7 @@ fn dictionary_columns(scope: DictionaryScope, view: DictionaryView) -> &'static 
         DictionaryView::Policies => without_owner(POLICIES_COLUMNS),
         DictionaryView::RedactionPolicies => REDACTION_POLICIES_COLUMNS,
         DictionaryView::RedactionColumns => REDACTION_COLUMNS_COLUMNS,
+        DictionaryView::Profiles => PROFILES_COLUMNS,
         DictionaryView::EncryptedColumns => without_owner(ENCRYPTED_COLUMNS_COLUMNS),
     }
 }
@@ -637,6 +639,13 @@ static REDACTION_COLUMNS_COLUMNS: &[CatalogColumn] = &[
     column("regexp_occurrence", NUMBER),
     column("regexp_match_parameter", VARCHAR2),
     column("column_description", VARCHAR2),
+];
+
+static PROFILES_COLUMNS: &[CatalogColumn] = &[
+    column("profile", VARCHAR2),
+    column("resource_name", VARCHAR2),
+    column("resource_type", VARCHAR2),
+    column("limit", VARCHAR2),
 ];
 
 static ENCRYPTED_COLUMNS_COLUMNS: &[CatalogColumn] = &[
@@ -1062,6 +1071,7 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: OracleRelation) -> Vec<
             DictionaryView::RedactionPolicies => redaction_policy_rows(&dictionary, snapshot),
             DictionaryView::RedactionColumns => redaction_column_rows(&dictionary, snapshot),
             DictionaryView::EncryptedColumns => encrypted_column_rows(&dictionary),
+            DictionaryView::Profiles => profile_rows(&dictionary, snapshot),
         },
     }
 }
@@ -1882,6 +1892,61 @@ fn column_comment_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
                     .set("table_name", shown(&entry.name))
                     .set("column_name", shown(facts.name))
                     .set("comments", optional_text(comment))
+                    .done(),
+            );
+        }
+    }
+    rows
+}
+
+fn profile_rows(dictionary: &Dictionary<'_>, snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    let mut rows = Vec::new();
+    for (name, policy) in &snapshot.profiles {
+        let seconds_as_days = |seconds: u32| (f64::from(seconds) / 86_400.0).to_string();
+        let limits = [
+            (
+                "FAILED_LOGIN_ATTEMPTS",
+                policy
+                    .failed_attempts
+                    .map(|limit| (limit, limit.to_string())),
+            ),
+            (
+                "PASSWORD_LIFE_TIME",
+                policy.lifetime_days.map(|limit| (limit, limit.to_string())),
+            ),
+            (
+                "PASSWORD_GRACE_TIME",
+                policy.grace_days.map(|limit| (limit, limit.to_string())),
+            ),
+            (
+                "PASSWORD_REUSE_TIME",
+                policy.reuse_days.map(|limit| (limit, limit.to_string())),
+            ),
+            (
+                "PASSWORD_REUSE_MAX",
+                policy.reuse_times.map(|limit| (limit, limit.to_string())),
+            ),
+            (
+                "PASSWORD_LOCK_TIME",
+                policy
+                    .lock_seconds
+                    .map(|limit| (limit, seconds_as_days(limit))),
+            ),
+        ];
+        for (resource, limit) in limits {
+            let shown = match limit {
+                Some((0, _)) => "UNLIMITED".to_owned(),
+                Some((_, shown)) => shown,
+                None if name == crate::roles::accounts::DEFAULT_PROFILE => "UNLIMITED".to_owned(),
+                None => "DEFAULT".to_owned(),
+            };
+            rows.push(
+                dictionary
+                    .row()
+                    .set("profile", text(&swap_uniform_case(name)))
+                    .set("resource_name", text(resource))
+                    .set("resource_type", text("PASSWORD"))
+                    .set("limit", Value::Text(shown))
                     .done(),
             );
         }

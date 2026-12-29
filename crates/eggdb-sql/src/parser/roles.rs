@@ -2,11 +2,32 @@ use super::Parser;
 use crate::ast::{Name, Statement};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
+use crate::roles::accounts::{AccountChanges, DefaultRoles, PasswordPolicy};
 use crate::roles::{
-    DefaultPrivilegeChange, GrantTerms, ObjectKind, ObjectPrivilege, Privilege, RoleOptions,
-    RoleStatement, SchemaReach,
+    ActivatedRoles, DefaultPrivilegeChange, GrantTerms, ObjectKind, ObjectPrivilege, Privilege,
+    RoleOptions, RoleStatement, SchemaReach,
 };
 use crate::settings::Settings;
+
+const SQLSERVER_PASSWORD_DAYS: u32 = 42;
+
+/// The number a constant expression such as `1/24` stands for.
+fn constant_number(expression: &crate::ast::Expr) -> Option<f64> {
+    use crate::ast::ExprKind;
+    match &expression.kind {
+        ExprKind::Constant { value, .. } => value.to_text()?.trim().parse().ok(),
+        ExprKind::Binary(operator, left, right) => {
+            let (left, right) = (constant_number(left)?, constant_number(right)?);
+            match operator {
+                crate::ast::BinaryOperator::Divide if right != 0.0 => Some(left / right),
+                crate::ast::BinaryOperator::Multiply => Some(left * right),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+    .filter(|number: &f64| number.is_finite() && *number >= 0.0)
+}
 
 impl Parser<'_> {
     pub(super) fn at_role_definition(&self) -> bool {
@@ -188,6 +209,327 @@ impl Parser<'_> {
         }
     }
 
+    /// `{DEFAULT | n}` or `INTERVAL n DAY` in MySQL's account options.
+    fn day_count(&mut self) -> SqlResult<Option<u32>> {
+        if self.take_word("default") {
+            return Ok(None);
+        }
+        self.take_word("interval");
+        let days = self.limit_count()?;
+        self.take_word("day");
+        Ok(Some(days))
+    }
+
+    /// `ON` or `OFF` after an equals sign.
+    fn switch_given(&mut self) -> SqlResult<bool> {
+        if !self.take_operator("=") {
+            return Err(self.unexpected());
+        }
+        if self.take_word("on") {
+            return Ok(true);
+        }
+        self.expect_word("off").map(|()| false)
+    }
+
+    /// One option of an account beside its rights: what PostgreSQL, MySQL, Oracle and SQL Server
+    /// let `CREATE` and `ALTER USER`, `ROLE` and `LOGIN` say of its password, its locks and its
+    /// roles. Whether there was one.
+    fn account_option(&mut self, changes: &mut AccountChanges) -> SqlResult<bool> {
+        for (word, change) in [("createrole", true), ("nocreaterole", false)] {
+            if self.take_word(word) {
+                changes.creates_roles = Some(change);
+                return Ok(true);
+            }
+        }
+        for (word, change) in [("inherit", true), ("noinherit", false)] {
+            if self.take_word(word) {
+                changes.inherits = Some(change);
+                return Ok(true);
+            }
+        }
+        for (word, change) in [("replication", true), ("noreplication", false)] {
+            if self.take_word(word) {
+                changes.replicates = Some(change);
+                return Ok(true);
+            }
+        }
+        if self.take_word("valid") {
+            self.expect_word("until")?;
+            let position = self.position();
+            let text = self.take_text().ok_or_else(|| self.unexpected())?;
+            changes.valid_until = Some(match text.trim().to_ascii_lowercase().as_str() {
+                "infinity" => None,
+                _ => Some(
+                    crate::datetime::parse_timestamp(&text, true)
+                        .map_err(|error| error.at(position))?,
+                ),
+            });
+            return Ok(true);
+        }
+        if self.postgresql()
+            && (self.is_word("role") || self.is_word("admin") || self.is_word("user"))
+        {
+            let administers = self.is_word("admin");
+            self.at += 1;
+            let mut members = vec![self.role_name()?.text];
+            while self.take(&TokenKind::Comma) {
+                members.push(self.role_name()?.text);
+            }
+            match administers {
+                true => changes.administrators = members,
+                false => changes.members = members,
+            }
+            return Ok(true);
+        }
+        if self.take_words(&["account", "lock"]) {
+            changes.locked = Some(true);
+        } else if self.take_words(&["account", "unlock"]) {
+            changes.locked = Some(false);
+        } else if self.oracle() && self.take_word("profile") {
+            changes.profile = Some(self.name()?.text);
+        } else if (self.mysql() || self.oracle())
+            && self.is_word("password")
+            && self.is_word_at(1, "expire")
+        {
+            self.at += 2;
+            if self.take_word("never") {
+                changes.policy.lifetime_days = Some(0);
+            } else if self.is_word("interval") || self.is_word("default") {
+                changes.policy.lifetime_days = self.day_count()?;
+            } else {
+                changes.must_change = Some(true);
+            }
+        } else if self.mysql() && self.take_words(&["password", "history"]) {
+            changes.policy.reuse_times = self.day_count()?;
+        } else if self.mysql() && self.take_words(&["password", "reuse", "interval"]) {
+            changes.policy.reuse_days = self.day_count()?;
+        } else if self.mysql() && self.take_words(&["password", "require", "current"]) {
+            let _ = self.take_word("default") || self.take_word("optional");
+        } else if self.mysql() && self.take_word("failed_login_attempts") {
+            changes.policy.failed_attempts = Some(self.limit_count()?);
+        } else if self.mysql() && self.take_word("password_lock_time") {
+            changes.policy.lock_seconds = Some(match self.take_word("unbounded") {
+                true => 0,
+                false => self.limit_count()?.saturating_mul(86_400),
+            });
+        } else if self.mysql() && self.take_words(&["retain", "current", "password"]) {
+            changes.keeps_password = true;
+        } else if self.mysql() && self.take_words(&["discard", "old", "password"]) {
+            changes.drops_second = true;
+        } else if self.mysql() && self.take_words(&["default", "role"]) {
+            changes.default_roles = Some(self.default_role_list()?);
+        } else if self.sqlserver() && self.take_word("must_change") {
+            changes.must_change = Some(true);
+        } else if self.sqlserver() && self.take_word("unlock") {
+            changes.locked = Some(false);
+        } else if self.sqlserver() && (self.is_word("enable") || self.is_word("disable")) {
+            changes.locked = Some(self.is_word("disable"));
+            self.at += 1;
+        } else if self.sqlserver() && self.take_word("check_policy") {
+            changes.policy.windows_rules = Some(u32::from(self.switch_given()?));
+        } else if self.sqlserver() && self.take_word("check_expiration") {
+            changes.policy.lifetime_days = Some(if self.switch_given()? {
+                SQLSERVER_PASSWORD_DAYS
+            } else {
+                0
+            });
+        } else if self.sqlserver() && self.take_word("old_password") {
+            self.take_operator("=");
+            changes.old_password = self.password_text()?;
+        } else if self.sqlserver()
+            && [
+                "default_database",
+                "default_language",
+                "default_schema",
+                "sid",
+                "name",
+            ]
+            .iter()
+            .any(|word| self.is_word(word))
+            && self.peek_kind_at(1) == &TokenKind::Operator("=")
+        {
+            if self.is_word("name") {
+                return Err(self.not_supported("renaming a login"));
+            }
+            self.at += 3;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// `NONE`, `ALL` or a list of roles.
+    fn default_role_list(&mut self) -> SqlResult<DefaultRoles> {
+        if self.take_word("none") {
+            return Ok(DefaultRoles::None);
+        }
+        if self.take_word("all") {
+            return Ok(DefaultRoles::All);
+        }
+        self.role_names().map(DefaultRoles::Named)
+    }
+
+    fn role_names(&mut self) -> SqlResult<Vec<String>> {
+        let mut names = vec![self.role_name()?.text];
+        while self.take(&TokenKind::Comma) {
+            names.push(self.role_name()?.text);
+        }
+        Ok(names)
+    }
+
+    /// MySQL's `SET ROLE ...`, `SET DEFAULT ROLE ... TO ...` and `SET PASSWORD [FOR user] = '...'`,
+    /// after `SET`.
+    pub(super) fn mysql_set_account(&mut self) -> SqlResult<Statement> {
+        if self.take_words(&["default", "role"]) {
+            let roles = self.default_role_list()?;
+            self.expect_word("to")?;
+            return Ok(Statement::Role(RoleStatement::DefaultRoles {
+                users: self.role_names()?,
+                roles,
+            }));
+        }
+        if self.take_word("role") {
+            let roles = if self.take_word("default") {
+                ActivatedRoles::Default
+            } else if self.take_word("none") {
+                ActivatedRoles::None
+            } else if self.take_word("all") {
+                match self.take_word("except") {
+                    true => ActivatedRoles::AllBut(self.role_names()?),
+                    false => ActivatedRoles::AllBut(Vec::new()),
+                }
+            } else {
+                ActivatedRoles::Named(self.role_names()?)
+            };
+            return Ok(Statement::Role(RoleStatement::ActivateRoles(roles)));
+        }
+        let position = self.position();
+        self.expect_word("password")?;
+        let name = if self.take_word("for") {
+            self.role_name()?
+        } else {
+            let user = self.settings_or_default(|settings| settings.current_user());
+            crate::ast::Name {
+                text: user,
+                position,
+            }
+        };
+        if !self.take_operator("=") {
+            return Err(self.unexpected());
+        }
+        let mut options = RoleOptions {
+            password: Some(self.password_text()?),
+            ..RoleOptions::default()
+        };
+        if self.take_words(&["retain", "current", "password"]) {
+            options.account.keeps_password = true;
+        }
+        Ok(Statement::Role(RoleStatement::Alter { name, options }))
+    }
+
+    /// Oracle's `CREATE`, `ALTER` and `DROP PROFILE`.
+    pub(super) fn oracle_profile(&mut self) -> SqlResult<Statement> {
+        let creating = self.is_word("create");
+        let dropping = self.is_word("drop");
+        self.at += 2;
+        let name = match self.take_word("default") {
+            true => crate::roles::accounts::DEFAULT_PROFILE.to_owned(),
+            false => self.name()?.text,
+        };
+        if dropping {
+            let cascade = self.take_word("cascade");
+            return Ok(Statement::Role(RoleStatement::DropProfile {
+                name,
+                cascade,
+            }));
+        }
+        self.expect_word("limit")?;
+        let mut policy = PasswordPolicy::default();
+        while let TokenKind::Word(limit) = self.peek_kind() {
+            let limit = limit.to_ascii_lowercase();
+            self.at += 1;
+            self.profile_limit(&limit, &mut policy)?;
+        }
+        Ok(Statement::Role(RoleStatement::ChangeProfile {
+            name,
+            creating,
+            policy,
+        }))
+    }
+
+    fn profile_limit(&mut self, limit: &str, policy: &mut PasswordPolicy) -> SqlResult<()> {
+        let is_text_limit = limit == "password_verify_function";
+        if self.take_word("default") {
+            return Ok(());
+        }
+        if is_text_limit {
+            let position = self.position();
+            let null = self.take_word("null");
+            let function = if null {
+                String::new()
+            } else {
+                self.name()?.text.to_ascii_lowercase()
+            };
+            let rule = |value: u32| Some(if null { 0 } else { value });
+            if !null && !function.starts_with("ora12c") && !function.starts_with("verify_function")
+            {
+                return Err(self
+                    .not_supported("a password function of your own in a profile")
+                    .with_hint("Use ORA12C_VERIFY_FUNCTION or ORA12C_STRONG_VERIFY_FUNCTION, whose rules are built in.")
+                    .at(position));
+            }
+            let strong = function.contains("strong");
+            policy.least_length = rule(if strong { 9 } else { 8 });
+            policy.least_mixed_case = rule(if strong { 2 } else { 0 });
+            policy.least_digits = rule(if strong { 2 } else { 1 });
+            policy.least_special = rule(if strong { 2 } else { 1 });
+            policy.differs_from_name = rule(1);
+            return Ok(());
+        }
+        let start = self.position();
+        let amount = if self.take_word("unlimited") {
+            None
+        } else {
+            let expression = self.expression()?;
+            Some(constant_number(&expression).ok_or_else(|| {
+                SqlError::syntax("invalid resource limit", start).with_oracle_code(2376)
+            })?)
+        };
+        let days = |amount: Option<f64>| Some(amount.map_or(0, |days| days.ceil() as u32));
+        match limit {
+            "failed_login_attempts" => policy.failed_attempts = days(amount),
+            "password_life_time" => policy.lifetime_days = days(amount),
+            "password_grace_time" => policy.grace_days = days(amount),
+            "password_reuse_time" => {
+                policy.reuse_days = Some(amount.map_or(0, |days| days.ceil() as u32))
+            }
+            "password_reuse_max" => policy.reuse_times = days(amount),
+            "password_lock_time" => {
+                policy.lock_seconds =
+                    Some(amount.map_or(0, |days| (days * 86_400.0).max(1.0) as u32))
+            }
+            "sessions_per_user"
+            | "cpu_per_session"
+            | "cpu_per_call"
+            | "connect_time"
+            | "idle_time"
+            | "logical_reads_per_session"
+            | "logical_reads_per_call"
+            | "composite_limit"
+            | "private_sga"
+            | "inactive_account_time"
+            | "password_rollover_time" => {
+                if amount.is_some() {
+                    return Err(self
+                        .not_supported(&format!("the profile limit {}", limit.to_uppercase()))
+                        .at(start));
+                }
+            }
+            _ => return Err(self.unexpected()),
+        }
+        Ok(())
+    }
+
     fn role_options(&mut self) -> SqlResult<RoleOptions> {
         let mut options = RoleOptions::default();
         self.take_word("with");
@@ -226,18 +568,8 @@ impl Parser<'_> {
                 options.bypass_row_security = Some(true);
             } else if self.take_word("nobypassrls") {
                 options.bypass_row_security = Some(false);
-            } else if [
-                "createrole",
-                "nocreaterole",
-                "inherit",
-                "noinherit",
-                "replication",
-                "noreplication",
-            ]
-            .iter()
-            .any(|word| self.is_word(word))
-            {
-                self.at += 1;
+            } else if self.account_option(&mut options.account)? {
+                continue;
             } else if self.take_word("max_queries_per_hour") {
                 options.limits.queries_per_hour = Some(self.limit_count()?);
             } else if self.take_word("max_updates_per_hour") {
@@ -255,9 +587,6 @@ impl Parser<'_> {
                 } else {
                     self.limit_count()?
                 });
-            } else if self.take_word("valid") {
-                self.expect_word("until")?;
-                self.at += 1;
             } else if !self.take(&TokenKind::Comma) {
                 break;
             }
@@ -371,6 +700,7 @@ impl Parser<'_> {
 
     fn object_privileges(&mut self, granting: bool, kind: ObjectKind) -> SqlResult<Statement> {
         self.at += 1;
+        let takes_admin_option = !granting && self.take_words(&["admin", "option", "for"]);
         let mut grant_option = self.grant_option_for(granting)?;
         let mut privileges = self.object_privilege(kind)?;
         while self.take(&TokenKind::Comma) {
@@ -412,6 +742,18 @@ impl Parser<'_> {
         Ok(schemas)
     }
 
+    fn granted_by(
+        &mut self,
+        grantees: Vec<String>,
+        mut terms: GrantTerms,
+    ) -> SqlResult<(Vec<String>, GrantTerms)> {
+        if self.take_word("granted") {
+            self.expect_word("by")?;
+            terms.granted_by = Some(self.role_spec()?);
+        }
+        Ok((grantees, terms))
+    }
+
     /// `TO grantees [WITH GRANT OPTION] [GRANTED BY role]` or `FROM grantees [GRANTED BY role]
     /// [CASCADE | RESTRICT]`.
     fn grantees_and_terms(
@@ -433,7 +775,12 @@ impl Parser<'_> {
         if granting && self.take_word("with") {
             if self.take_word("grant") {
                 *grant_option = true;
-            } else if !self.take_word("admin") && !self.take_word("hierarchy") {
+            } else if self.take_word("admin") {
+                terms.admin_option = !self.take_word("false");
+                if self.take_word("true") || !terms.admin_option {
+                    return self.granted_by(grantees, terms);
+                }
+            } else if !self.take_word("hierarchy") {
                 return Err(self.unexpected());
             }
             self.expect_word("option")?;
@@ -663,11 +1010,12 @@ impl Parser<'_> {
             return Err(self.unexpected());
         }
         if !role_names.is_empty() {
-            let (members, _) = self.grantees_and_terms(granting, &mut grant_option)?;
+            let (members, terms) = self.grantees_and_terms(granting, &mut grant_option)?;
             return Ok(Statement::Role(RoleStatement::Membership {
                 granting,
                 roles: role_names,
                 members,
+                admin_option: terms.admin_option || takes_admin_option,
             }));
         }
         let mut tables = Vec::new();

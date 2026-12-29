@@ -479,6 +479,9 @@ impl<'t> Parser<'t> {
         };
         let statement = match word.as_ref() {
             "drop" if self.is_word_at(1, "table") => self.oracle_drop_table()?,
+            "create" | "alter" | "drop" if self.is_word_at(1, "profile") => {
+                self.oracle_profile()?
+            }
             "create" | "drop" if self.at_database_link() => self.database_link_statement()?,
             "create"
                 if self.is_word_at(1, "context")

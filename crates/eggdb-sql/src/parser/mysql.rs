@@ -482,11 +482,13 @@ impl<'t> Parser<'t> {
                     .transaction_characteristics(target)
                     .map(Statement::SetTransaction);
             }
-            if self.is_word("password") || self.is_word("role") || self.is_word("default") {
-                return Err(self.not_supported(&format!(
-                    "SET {}",
-                    self.word_text().unwrap_or_default().to_ascii_uppercase()
-                )));
+            if assignments.is_empty() && !global && !session_wide {
+                let sets_account = self.is_word("password")
+                    || self.is_word("role")
+                    || (self.is_word("default") && self.is_word_at(1, "role"));
+                if sets_account && self.peek_kind_at(1) != &TokenKind::Dot {
+                    return self.mysql_set_account();
+                }
             }
             let target = match self.peek_kind() {
                 TokenKind::Variable(name) if name.starts_with("@@") => {

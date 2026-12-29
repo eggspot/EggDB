@@ -1241,6 +1241,9 @@ pub(crate) fn log_in<'a, D: DatabaseDirectory>(
         }
     };
     let accepted = matches!(outcome, AuthenticationOutcome::Authenticated);
+    if !own_user {
+        eggdb_sql::note_sign_in(roles_store, &startup.user, accepted);
+    }
     eggdb_sql::audit_events::record_login(
         &startup.user,
         &startup.database,

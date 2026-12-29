@@ -9,6 +9,7 @@ mod foreign_tables;
 mod rowversion;
 mod system_versioning;
 pub(crate) use rowversion::{FIRST_ROWVERSION, ROWVERSION_SEQUENCE};
+mod accounts;
 mod attached_files;
 mod backup;
 pub(crate) mod distributed;
@@ -628,6 +629,8 @@ pub struct Session<'s> {
     scan_stats: bool,
     key_ring: Option<Arc<crate::key_ring::KeyRing>>,
     open_keys: Arc<Vec<crate::sqlserver_keys::OpenKey>>,
+    active_roles: Option<crate::roles::accounts::ActiveRoles>,
+    must_change_password: bool,
     creating_plan_table: bool,
     table_variables: crate::table_variables::TableVariables,
     extra_results: Vec<QueryResult>,
@@ -734,6 +737,8 @@ impl<'s> Session<'s> {
             scan_stats: false,
             key_ring: None,
             open_keys: Arc::default(),
+            active_roles: None,
+            must_change_password: false,
             creating_plan_table: false,
             table_variables: crate::table_variables::TableVariables::default(),
             extra_results: Vec::new(),
@@ -1334,7 +1339,7 @@ impl<'s> Session<'s> {
         settings.open_connection = open_connection.map(Arc::new);
         settings.checked_role = (!role.superuser).then(|| role.name.clone());
         settings.set_superuser(role.superuser);
-        settings.login_role = Some(role.name);
+        settings.login_role = Some(role.name.clone());
         settings.role_limits = limits;
         settings.wasm_ceiling = crate::wasm_routines::WasmCeiling::of_settings(&login_settings);
         settings.script_ceiling =
@@ -1345,7 +1350,7 @@ impl<'s> Session<'s> {
             }
             let _ = settings.start_with(&name, &value);
         }
-        Ok(())
+        self.start_account(&role)
     }
 
     /// Sets the run-time parameter `name` (case-insensitive) as `SET name = value` would, for
@@ -2355,6 +2360,7 @@ impl<'s> Session<'s> {
         }
         let _workload_slot = self.admit_workload()?;
         let _file_encryption = self.enter_file_encryption(text)?;
+        let _active_roles = crate::roles::accounts::enter_active(self.active_roles.clone());
         let _key_ring = self.enter_key_ring()?;
         self.prepare_writer_snapshot(text)?;
         self.prepare_database_links(text)?;
@@ -3841,6 +3847,7 @@ impl<'s> Session<'s> {
         io: &mut CopyIo<'_, '_>,
     ) -> SqlResult<QueryResult> {
         self.refuse_after_database_switch()?;
+        self.check_password_changed(statement)?;
         if !self.columns_read_as_null.is_empty() {
             let hidden = self.columns_read_as_null.clone();
             self.read(|reader, cache| {
@@ -4151,6 +4158,9 @@ impl<'s> Session<'s> {
                 self.set_role(role.as_deref())
                     .map(|()| QueryResult::command(tag))
             }
+            Statement::Role(crate::roles::RoleStatement::ActivateRoles(roles)) => self
+                .activate_roles(roles)
+                .map(|()| QueryResult::command("SET")),
             Statement::Role(role) => {
                 let mut role = role.clone();
                 let tag = role.tag();

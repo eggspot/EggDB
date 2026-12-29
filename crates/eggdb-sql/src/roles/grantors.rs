@@ -40,6 +40,8 @@ pub(crate) struct GrantTerms {
     pub(crate) cascade: bool,
     /// MySQL and Oracle keep no grantor: a `REVOKE` takes the privilege back whoever granted it.
     pub(crate) every_grantor: bool,
+    /// `WITH ADMIN OPTION`, and `ADMIN OPTION FOR` in a `REVOKE`: the right to grant the role.
+    pub(crate) admin_option: bool,
 }
 
 /// One `GRANT` or `REVOKE` on one place, as `grantor`.

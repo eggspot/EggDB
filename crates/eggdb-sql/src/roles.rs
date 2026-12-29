@@ -74,6 +74,7 @@ pub(crate) struct RoleOptions {
     pub(crate) password: Option<Option<String>>,
     pub(crate) member_of: Vec<String>,
     pub(crate) limits: RoleLimitChanges,
+    pub(crate) account: accounts::AccountChanges,
 }
 
 /// The resource limits an account's `CREATE USER` or `ALTER USER ... WITH` names (MySQL's
@@ -177,12 +178,40 @@ pub(crate) enum RoleStatement {
         granting: bool,
         roles: Vec<String>,
         members: Vec<String>,
+        /// Whether the right to grant the roles is given or taken too.
+        admin_option: bool,
     },
     SetRole {
         role: Option<String>,
         reset: bool,
     },
+    /// MySQL's `SET ROLE`: which of the session's roles are active.
+    ActivateRoles(ActivatedRoles),
+    /// MySQL's `SET DEFAULT ROLE`.
+    DefaultRoles {
+        users: Vec<String>,
+        roles: accounts::DefaultRoles,
+    },
+    /// Oracle's `CREATE PROFILE` and `ALTER PROFILE`.
+    ChangeProfile {
+        name: String,
+        creating: bool,
+        policy: accounts::PasswordPolicy,
+    },
+    DropProfile {
+        name: String,
+        cascade: bool,
+    },
     Settings(RoleSettingStatement),
+}
+
+/// The roles `SET ROLE` makes active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActivatedRoles {
+    Default,
+    None,
+    AllBut(Vec<String>),
+    Named(Vec<String>),
 }
 
 /// The objects a `GRANT` reaches without naming them.
@@ -219,7 +248,11 @@ impl RoleStatement {
             Self::ReassignOwned { .. } => "REASSIGN OWNED",
             Self::DropOwned { .. } => "DROP OWNED",
             Self::SetRole { reset: true, .. } => "RESET",
-            Self::SetRole { .. } => "SET",
+            Self::SetRole { .. } | Self::ActivateRoles(_) => "SET",
+            Self::DefaultRoles { .. } => "SET DEFAULT ROLE",
+            Self::ChangeProfile { creating: true, .. } => "CREATE PROFILE",
+            Self::ChangeProfile { .. } => "ALTER PROFILE",
+            Self::DropProfile { .. } => "DROP PROFILE",
         }
     }
 
@@ -844,6 +877,7 @@ pub(crate) fn run(
             | RoleStatement::DropOwned { .. },
             _,
         ) => true,
+        (statement, Some(role)) if may_manage(writer, statement, role)? => true,
         (RoleStatement::Settings(statement), Some(role)) => {
             role_settings::may_change(writer, statement, role)?
         }
@@ -878,7 +912,9 @@ pub(crate) fn run(
                 scram_verifier: None,
                 member_of: Vec::new(),
             };
+            check_new_attributes(writer, settings, options)?;
             apply_options(settings, &mut role, options)?;
+            accounts::apply(writer, &mut role, options, None, true)?;
             for parent in &options.member_of {
                 if stored_role(writer, parent)?.is_none() {
                     return Err(missing_role(parent));
@@ -889,11 +925,18 @@ pub(crate) fn run(
             }
             writer.put(&role_key(&role.name), &encode_role(&role))?;
             change_role_limits(writer, &role.name, options.limits)?;
+            let created = std::slice::from_ref(&role.name);
+            change_membership(writer, true, created, &options.account.members, false)?;
+            change_membership(writer, true, created, &options.account.administrators, true)?;
         }
         RoleStatement::Alter { name, options } => {
             let mut role = stored_role(writer, &name.text)?
                 .ok_or_else(|| missing_role(&name.text).at(name.position))?;
+            check_new_attributes(writer, settings, options)?;
+            check_old_password(settings, &role, options)?;
+            let present = role.scram_verifier.clone();
             apply_options(settings, &mut role, options)?;
+            accounts::apply(writer, &mut role, options, present, false)?;
             writer.put(&role_key(&role.name), &encode_role(&role))?;
             change_role_limits(writer, &role.name, options.limits)?;
         }
@@ -1028,7 +1071,19 @@ pub(crate) fn run(
             granting,
             roles,
             members,
-        } => change_membership(writer, *granting, roles, members)?,
+            admin_option,
+        } => change_membership(writer, *granting, roles, members, *admin_option)?,
+        RoleStatement::DefaultRoles { users, roles } => {
+            accounts::change_default_roles(writer, users, roles)?
+        }
+        RoleStatement::ChangeProfile {
+            name,
+            creating,
+            policy,
+        } => accounts::change_profile(writer, name, policy, *creating)?,
+        RoleStatement::DropProfile { name, cascade } => {
+            accounts::drop_profile(writer, name, *cascade)?
+        }
         RoleStatement::ObjectPrivileges {
             granting,
             grant_option,
@@ -1082,7 +1137,7 @@ pub(crate) fn run(
                 )?;
             }
         }
-        RoleStatement::SetRole { .. } => {
+        RoleStatement::SetRole { .. } | RoleStatement::ActivateRoles(_) => {
             return Err(SqlError::new(
                 SqlState::INTERNAL_ERROR,
                 "SET ROLE reached the catalog writer",
@@ -1194,7 +1249,7 @@ pub(crate) fn choose_role(
             format!("role \"{wanted}\" does not exist"),
         ));
     };
-    if !login_superuser && !role_closure(reader, login)?.contains(wanted) {
+    if !login_superuser && !memberships(reader, login)?.contains(wanted) {
         return Err(SqlError::new(
             SqlState::INSUFFICIENT_PRIVILEGE,
             format!("permission denied to set role \"{wanted}\""),
@@ -1204,6 +1259,147 @@ pub(crate) fn choose_role(
         checked_role: (!role.superuser).then(|| role.name.clone()),
         superuser: role.superuser,
     })
+}
+
+/// Every role `user` is a member of, directly or through others, whether or not it has their rights
+/// before `SET ROLE`.
+pub(crate) fn memberships(reader: &dyn KeyValueRead, user: &str) -> SqlResult<BTreeSet<String>> {
+    let mut held = BTreeSet::from([user.to_owned()]);
+    let mut frontier = vec![user.to_owned()];
+    while let Some(name) = frontier.pop() {
+        for parent in stored_role(reader, &name)?
+            .map(|role| role.member_of)
+            .unwrap_or_default()
+        {
+            if held.insert(parent.clone()) {
+                frontier.push(parent);
+            }
+        }
+    }
+    Ok(held)
+}
+
+/// Whether `role`, which is no superuser, may run a statement about roles: anyone changes their own
+/// password, a role with `CREATEROLE` makes and changes roles that are no superusers, and one with
+/// the admin option on a role grants it.
+fn may_manage(reader: &dyn KeyValueRead, statement: &RoleStatement, role: &str) -> SqlResult<bool> {
+    let creates = || Ok::<bool, SqlError>(accounts::of(reader, role)?.creates_roles);
+    let is_superuser = |name: &str| {
+        Ok::<bool, SqlError>(stored_role(reader, name)?.is_some_and(|role| role.superuser))
+    };
+    Ok(match statement {
+        RoleStatement::Alter { name, options } => {
+            let only_password = RoleOptions {
+                password: options.password.clone(),
+                account: accounts::AccountChanges {
+                    keeps_password: options.account.keeps_password,
+                    drops_second: options.account.drops_second,
+                    old_password: options.account.old_password.clone(),
+                    ..accounts::AccountChanges::default()
+                },
+                ..RoleOptions::default()
+            };
+            (name.text == role && *options == only_password)
+                || (creates()? && !is_superuser(&name.text)?)
+        }
+        RoleStatement::Create { .. } => creates()?,
+        RoleStatement::Drop { names, .. } => {
+            if !creates()? {
+                return Ok(false);
+            }
+            for name in names {
+                if is_superuser(&name.text)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        RoleStatement::Membership { roles, .. } => {
+            let administers = accounts::of(reader, role)?.administers;
+            for wanted in roles {
+                let may = administers.contains(wanted)
+                    || (creates()?
+                        && !is_superuser(wanted)?
+                        && !crate::pg_catalog::is_predefined_role(wanted));
+                if !may {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        RoleStatement::DefaultRoles { users, .. } => users.iter().all(|user| user == role),
+        _ => false,
+    })
+}
+
+/// Refuses attributes that the session's role may not give away.
+fn check_new_attributes(
+    reader: &dyn KeyValueRead,
+    settings: &Settings,
+    options: &RoleOptions,
+) -> SqlResult<()> {
+    let Some(role) = &settings.checked_role else {
+        return Ok(());
+    };
+    let own = accounts::of(reader, role)?;
+    let creates_databases = stored_role(reader, role)?.is_some_and(|role| role.create_database);
+    let refused = [
+        (options.superuser == Some(true), "SUPERUSER"),
+        (options.bypass_row_security == Some(true), "BYPASSRLS"),
+        (
+            options.account.replicates == Some(true) && !own.replicates,
+            "REPLICATION",
+        ),
+        (
+            options.create_database == Some(true) && !creates_databases,
+            "CREATEDB",
+        ),
+    ];
+    if let Some((_, attribute)) = refused.iter().find(|(refused, _)| *refused) {
+        return Err(SqlError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            "permission denied to give a role an attribute",
+        )
+        .with_detail(format!(
+            "Only a role with the {attribute} attribute may give it."
+        )));
+    }
+    for parent in &options.member_of {
+        if !own.administers.contains(parent) {
+            return Err(SqlError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied to grant role \"{parent}\""),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Checks the present password a statement gives with the new one.
+fn check_old_password(
+    settings: &Settings,
+    role: &StoredRole,
+    options: &RoleOptions,
+) -> SqlResult<()> {
+    let Some(given) = &options.account.old_password else {
+        return Ok(());
+    };
+    let matches = role
+        .scram_verifier
+        .as_deref()
+        .and_then(eggdb_auth::scram::ScramVerifier::from_stored)
+        .is_some_and(|verifier| verifier.matches_password(eggdb_text::saslprep(given).as_bytes()));
+    if matches || settings.checked_role.is_none() {
+        return Ok(());
+    }
+    Err(SqlError::new(
+        SqlState::INVALID_PASSWORD,
+        format!(
+            "Cannot alter the login '{}': the old password is not its own.",
+            role.name
+        ),
+    )
+    .with_sqlserver_code(15151))
 }
 
 fn role_still_used(name: &Name, detail: String) -> SqlError {
@@ -1267,6 +1463,7 @@ fn drop_roles(writer: &mut dyn KeyValueWrite, names: &[Name], if_exists: bool) -
         default_privileges::forget_role(writer, &name.text)?;
         writer.delete(&role_key(&name.text))?;
         writer.delete(&role_limit_key(&name.text))?;
+        accounts::forget(writer, &name.text)?;
         role_settings::forget_role(writer, &name.text)?;
         for mut role in stored_roles(writer)? {
             let before = role.member_of.len();
@@ -1700,6 +1897,7 @@ fn change_membership(
     granting: bool,
     roles: &[String],
     members: &[String],
+    admin_option: bool,
 ) -> SqlResult<()> {
     for parent in roles {
         if !is_known_role(writer, parent)? {
@@ -1707,8 +1905,14 @@ fn change_membership(
         }
         for member in members {
             let mut role = stored_role(writer, member)?.ok_or_else(|| missing_role(member))?;
+            if admin_option || !granting {
+                accounts::set_administers(writer, member, parent, granting)?;
+            }
+            if admin_option && !granting {
+                continue;
+            }
             if granting {
-                if member == parent || role_closure(writer, parent)?.contains(member.as_str()) {
+                if member == parent || memberships(writer, parent)?.contains(member.as_str()) {
                     return Err(SqlError::new(
                         SqlState::INVALID_GRANT_OPERATION,
                         format!("role \"{parent}\" is a member of role \"{member}\""),
@@ -1776,7 +1980,7 @@ pub(crate) fn role_closure(reader: &dyn KeyValueRead, user: &str) -> SqlResult<B
         for name in frontier {
             if let Some(role) = stored_role(reader, &name)? {
                 for parent in role.member_of {
-                    if held.insert(parent.clone()) {
+                    if accounts::inherits(reader, &name, &parent)? && held.insert(parent.clone()) {
                         next.push(parent);
                     }
                 }
@@ -2005,12 +2209,14 @@ pub fn protocol_access(reader: &dyn KeyValueRead, user: &str) -> SqlResult<Optio
 
 /// Logs in a stored role: its SCRAM verifier when it may log in and has a password.
 pub fn login_verifier(reader: &dyn KeyValueRead, user: &str) -> SqlResult<Option<String>> {
-    Ok(stored_role(reader, user)?
-        .filter(|role| role.login)
-        .and_then(|role| role.scram_verifier))
+    match stored_role(reader, user)?.filter(|role| role.login) {
+        Some(role) => accounts::sign_in_verifier(reader, &role),
+        None => Ok(None),
+    }
 }
 
 mod access_records;
+pub(crate) mod accounts;
 mod columns;
 mod default_privileges;
 mod definer;

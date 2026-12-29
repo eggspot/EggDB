@@ -1,7 +1,6 @@
 mod distributed_requests;
 
 use crate::attention::AttentionWatch;
-use distributed_requests::DistributedPart;
 use crate::bulk::{BulkInput, BulkLoadError, BulkReader};
 use crate::messages::{
     ATTENTION, BULK_LOAD, ENCRYPT_CLIENT_CERT, ENCRYPT_NOT_SUP, ENCRYPT_OFF, ENCRYPT_ON,
@@ -19,14 +18,15 @@ use crate::tokens::{
 };
 use crate::types::{declared_wire_columns, push_value, wire_columns};
 use crate::wire::{DEFAULT_PACKET_SIZE, Message, POLL_INTERVAL, Packet, Wire, WireError};
+use distributed_requests::DistributedPart;
+pub(crate) use eggdb_listener::printable;
 use eggdb_platform::connection_limits::LoginTicket;
 use eggdb_sql::{
-    BatchStep, BulkRows, DatabaseDirectory, DatabaseSwitch, Dialect, InfoMessage, NamedParameter,
-    KeyValueStore, QueryResult, SQLSERVER_COMPATIBLE_VERSION, ServedDatabases, Session, SqlError,
+    BatchStep, BulkRows, DatabaseDirectory, DatabaseSwitch, Dialect, InfoMessage, KeyValueStore,
+    NamedParameter, QueryResult, SQLSERVER_COMPATIBLE_VERSION, ServedDatabases, Session, SqlError,
     SqlResult, SqlState, Value,
 };
 use std::time::{Duration, Instant};
-pub(crate) use eggdb_listener::printable;
 
 const DATETIME_OUT_OF_RANGE: u32 = 242;
 const ARITHMETIC_OVERFLOW: u32 = 8115;
@@ -403,11 +403,19 @@ fn login_refusal(shared: &Shared<'_>, wire: &mut Wire<'_>, user: &str, reason: &
     refuse(wire, &[(LOGIN_FAILED, 14, &login_failed(user))]);
 }
 
-fn failed_sign_in_delay<D: DatabaseDirectory>(directory: &D, database: &str) -> std::time::Duration {
+fn failed_sign_in_delay<D: DatabaseDirectory>(
+    directory: &D,
+    database: &str,
+) -> std::time::Duration {
     directory
         .matching_name(database)
         .and_then(|name| directory.attach(&name))
-        .and_then(|attached| attached.begin_read().ok().map(|reader| eggdb_sql::failed_sign_in_delay(&reader)))
+        .and_then(|attached| {
+            attached
+                .begin_read()
+                .ok()
+                .map(|reader| eggdb_sql::failed_sign_in_delay(&reader))
+        })
         .unwrap_or_default()
 }
 
@@ -421,6 +429,15 @@ fn stored_role_verifier<D: DatabaseDirectory>(
     let reader = attached.begin_read().ok()?;
     let text = eggdb_sql::login_verifier(&reader, user).ok()??;
     eggdb_auth::scram::ScramVerifier::from_stored(&text)
+}
+
+fn note_sign_in<D: DatabaseDirectory>(directory: &D, database: &str, user: &str, succeeded: bool) {
+    let attached = directory
+        .matching_name(database)
+        .and_then(|name| directory.attach(&name));
+    if let Some(attached) = attached {
+        eggdb_sql::note_sign_in(&attached, user, succeeded);
+    }
 }
 
 fn log_in<D: DatabaseDirectory>(
@@ -520,10 +537,20 @@ fn check_login<D: DatabaseDirectory>(
     };
     let stored_role = user != config.user;
     let accepted = if stored_role {
-        let wanted = if login.database.is_empty() { config.database.as_str() } else { login.database.as_str() };
-        let method = config.auth_rules.as_ref().map_or(eggdb_auth::AuthMethod::ScramSha256, |rules| {
-            rules.method_for_connection(&user, Some(wanted), wire.peer_ip()).clone()
-        });
+        let wanted = if login.database.is_empty() {
+            config.database.as_str()
+        } else {
+            login.database.as_str()
+        };
+        let method =
+            config
+                .auth_rules
+                .as_ref()
+                .map_or(eggdb_auth::AuthMethod::ScramSha256, |rules| {
+                    rules
+                        .method_for_connection(&user, Some(wanted), wire.peer_ip())
+                        .clone()
+                });
         let may_log_in = || {
             served
                 .matching_name(wanted)
@@ -534,14 +561,23 @@ fn check_login<D: DatabaseDirectory>(
                 })
                 .is_some_and(|role| role.login)
         };
-        shared.throttle.wait_at_least(failed_sign_in_delay(served, wanted));
+        shared
+            .throttle
+            .wait_at_least(failed_sign_in_delay(served, wanted));
         match (&method, &login.password) {
-            (eggdb_auth::AuthMethod::ScramSha256, Some(password)) => stored_role_verifier(served, wanted, &user)
-                .is_some_and(|verifier| verifier.matches_password(password.bytes())),
+            (eggdb_auth::AuthMethod::ScramSha256, Some(password)) => {
+                stored_role_verifier(served, wanted, &user)
+                    .is_some_and(|verifier| verifier.matches_password(password.bytes()))
+            }
             (eggdb_auth::AuthMethod::Certificate, _) => {
                 wire.tls()
                     .and_then(|info| info.peer_certificates.first())
-                    .is_some_and(|leaf| leaf.subject().common_names().iter().any(|name| name == &user))
+                    .is_some_and(|leaf| {
+                        leaf.subject()
+                            .common_names()
+                            .iter()
+                            .any(|name| name == &user)
+                    })
                     && may_log_in()
             }
             (
@@ -555,7 +591,9 @@ fn check_login<D: DatabaseDirectory>(
                     served
                         .matching_name(wanted)
                         .and_then(|name| served.attach(&name))
-                        .is_some_and(|attached| eggdb_sql::api_keys::check_api_key(&attached, &user, key))
+                        .is_some_and(|attached| {
+                            eggdb_sql::api_keys::check_api_key(&attached, &user, key)
+                        })
                 };
                 std::str::from_utf8(password.bytes())
                     .is_ok_and(|secret| method.check_secret(&user, secret, &api_key_ok).is_ok())
@@ -572,12 +610,24 @@ fn check_login<D: DatabaseDirectory>(
             }
         }
     };
+    if stored_role {
+        let wanted = if login.database.is_empty() {
+            config.database.as_str()
+        } else {
+            login.database.as_str()
+        };
+        note_sign_in(served, wanted, &user, accepted);
+    }
     eggdb_sql::audit_events::record_login(
         &user,
         &login.database,
         "tds",
         &wire.peer(),
-        if stored_role { "stored-role" } else { "sql-login" },
+        if stored_role {
+            "stored-role"
+        } else {
+            "sql-login"
+        },
         accepted,
     );
     if !accepted {
@@ -746,7 +796,14 @@ fn serve_databases<'a, 'd, D: DatabaseDirectory>(
                 session.set_backend_pid(i32::try_from(connection_id).unwrap_or(i32::MAX));
                 if let Err(error) = session.fire_login_event_triggers() {
                     if let Some(mut wire) = wire.take() {
-                        refuse(&mut wire, &[(LOGON_TRIGGER_FAILED, 14, &logon_trigger_failed(&user, error.message()))]);
+                        refuse(
+                            &mut wire,
+                            &[(
+                                LOGON_TRIGGER_FAILED,
+                                14,
+                                &logon_trigger_failed(&user, error.message()),
+                            )],
+                        );
                     }
                     let _ = session.close();
                     return;
@@ -1060,7 +1117,10 @@ impl Connection<'_> {
         match self.ended_distributed.take() {
             Some(descriptor) => self
                 .wire
-                .write(&tokens::env_change_end(tokens::ENV_TRANSACTION_ENDED, descriptor))
+                .write(&tokens::env_change_end(
+                    tokens::ENV_TRANSACTION_ENDED,
+                    descriptor,
+                ))
                 .is_ok(),
             None => true,
         }
@@ -1105,7 +1165,9 @@ impl Connection<'_> {
             TransactionRequest::Begin {
                 isolation_level, ..
             } => match isolation_name(*isolation_level) {
-                Some(level) => format!("SET TRANSACTION ISOLATION LEVEL {level}; BEGIN TRANSACTION"),
+                Some(level) => {
+                    format!("SET TRANSACTION ISOLATION LEVEL {level}; BEGIN TRANSACTION")
+                }
                 None => "BEGIN TRANSACTION".to_owned(),
             },
             TransactionRequest::Commit {

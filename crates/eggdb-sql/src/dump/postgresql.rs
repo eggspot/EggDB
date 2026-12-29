@@ -640,6 +640,21 @@ impl Catalog<'_> {
                 }
             }
             options.push(if role.login { "LOGIN" } else { "NOLOGIN" }.to_owned());
+            let account = crate::roles::accounts::of(self.reader, &role.name)?;
+            for (set, word) in [
+                (account.creates_roles, "CREATEROLE"),
+                (account.keeps_apart, "NOINHERIT"),
+                (account.replicates, "REPLICATION"),
+            ] {
+                if set {
+                    options.push(word.to_owned());
+                }
+            }
+            if let Some(until) = account.valid_until
+                && let Some(text) = crate::types::Value::TimestampTz(until).to_text()
+            {
+                options.push(format!("VALID UNTIL {}", sql_string(&text)));
+            }
             if limits.connections > 0 {
                 options.push(format!("CONNECTION LIMIT {}", limits.connections));
             }
@@ -672,10 +687,18 @@ impl Catalog<'_> {
         }
         for role in &self.roles {
             for parent in &role.member_of {
+                let administers = crate::roles::accounts::of(self.reader, &role.name)?
+                    .administers
+                    .contains(parent);
                 script.line(&format!(
-                    "GRANT {} TO {};",
+                    "GRANT {} TO {}{};",
                     quote_ident(parent),
-                    quote_ident(&role.name)
+                    quote_ident(&role.name),
+                    if administers {
+                        " WITH ADMIN OPTION"
+                    } else {
+                        ""
+                    }
                 ));
             }
         }

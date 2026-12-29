@@ -27,6 +27,8 @@ pub struct ScramVerifier {
     iterations: u32,
     stored_key: [u8; SHA256_DIGEST_BYTES],
     server_key: [u8; SHA256_DIGEST_BYTES],
+    /// The keys of a second password that is good too, derived with the same salt and rounds.
+    second: Option<([u8; SHA256_DIGEST_BYTES], [u8; SHA256_DIGEST_BYTES])>,
 }
 
 /// The form of `password` that SCRAM-SHA-256 derives its keys from, on both ends: SASLprep's, or
@@ -61,6 +63,7 @@ impl ScramVerifier {
             iterations,
             stored_key: sha256(&client_key),
             server_key: hmac_sha256(&salted, b"Server Key"),
+            second: None,
         }
     }
 
@@ -74,12 +77,19 @@ impl ScramVerifier {
     /// same time wherever the keys differ.
     pub fn matches_password(&self, password: &[u8]) -> bool {
         let derived = Self::derive(password, &self.salt, self.iterations);
-        derived
-            .stored_key
-            .iter()
-            .zip(&self.stored_key)
-            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-            == 0
+        let is = |stored_key: &[u8; SHA256_DIGEST_BYTES]| {
+            derived
+                .stored_key
+                .iter()
+                .zip(stored_key)
+                .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+                == 0
+        };
+        let first = is(&self.stored_key);
+        self.second
+            .as_ref()
+            .is_some_and(|(stored_key, _)| is(stored_key))
+            || first
     }
 
     fn unmatchable(salt: &[u8], iterations: u32, stored_key: [u8; SHA256_DIGEST_BYTES]) -> Self {
@@ -88,6 +98,7 @@ impl ScramVerifier {
             iterations: iterations.max(MIN_SCRAM_ITERATIONS),
             stored_key,
             server_key: stored_key,
+            second: None,
         }
     }
 
@@ -95,12 +106,19 @@ impl ScramVerifier {
     /// (`SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`), or `None` when the text
     /// is not one or asks for fewer than [`MIN_SCRAM_ITERATIONS`].
     pub fn from_stored(text: &str) -> Option<Self> {
-        let (iterations, salt, stored_key, server_key) = parse_scram_verifier(text)?;
+        let (first, second) = match text.rsplit_once('$') {
+            Some((first, keys)) if parse_scram_verifier(first).is_some() => {
+                (first, Some(keys_of(keys)?))
+            }
+            _ => (text, None),
+        };
+        let (iterations, salt, stored_key, server_key) = parse_scram_verifier(first)?;
         (iterations >= MIN_SCRAM_ITERATIONS).then_some(Self {
             salt,
             iterations,
             stored_key,
             server_key,
+            second,
         })
     }
 
@@ -333,15 +351,22 @@ impl ScramExchange {
             ));
         }
         let auth_message = format!("{client_first_bare},{server_first},{without_proof}");
-        let client_signature = hmac_sha256(&self.verifier.stored_key, auth_message.as_bytes());
-        let mut client_key = [0u8; SHA256_DIGEST_BYTES];
-        for ((key, proof), signature) in client_key.iter_mut().zip(&proof).zip(client_signature) {
-            *key = proof ^ signature;
-        }
-        if !constant_time_eq(&sha256(&client_key), &self.verifier.stored_key) {
-            return Err(ScramFailure::WrongProof);
-        }
-        let server_signature = hmac_sha256(&self.verifier.server_key, auth_message.as_bytes());
+        let proves = |stored_key: &[u8; SHA256_DIGEST_BYTES]| {
+            let client_signature = hmac_sha256(stored_key, auth_message.as_bytes());
+            let mut client_key = [0u8; SHA256_DIGEST_BYTES];
+            for ((key, proof), signature) in client_key.iter_mut().zip(&proof).zip(client_signature)
+            {
+                *key = proof ^ signature;
+            }
+            constant_time_eq(&sha256(&client_key), stored_key)
+        };
+        let first = proves(&self.verifier.stored_key);
+        let server_key = match &self.verifier.second {
+            Some((stored_key, server_key)) if proves(stored_key) => server_key,
+            _ if first => &self.verifier.server_key,
+            _ => return Err(ScramFailure::WrongProof),
+        };
+        let server_signature = hmac_sha256(server_key, auth_message.as_bytes());
         Ok(format!("v={}", base64_encode(&server_signature)))
     }
 }
@@ -362,6 +387,21 @@ fn split_gs2_header(text: &str) -> Result<(&str, &str), ScramFailure> {
     }
     let header_length = first_comma + 2;
     Ok((&text[..header_length], &text[header_length..]))
+}
+
+fn keys_of(keys: &str) -> Option<([u8; 32], [u8; 32])> {
+    let (stored, server) = keys.split_once(':')?;
+    let key = |text: &str| base64_decode(text.as_bytes()).ok()?.try_into().ok();
+    Some((key(stored)?, key(server)?))
+}
+
+/// One verifier that either password matches, from two with the same salt and rounds, in the form
+/// [`ScramVerifier::from_stored`] reads; `None` when their salts or rounds differ.
+pub fn both_verifiers(first: &str, second: &str) -> Option<String> {
+    let (rounds, salt, _, _) = parse_scram_verifier(first)?;
+    let (other_rounds, other_salt, _, _) = parse_scram_verifier(second)?;
+    let keys = second.rsplit_once('$')?.1;
+    (rounds == other_rounds && salt == other_salt).then(|| format!("{first}${keys}"))
 }
 
 /// The parts of a verifier in `pg_authid.rolpassword`'s form: iterations, salt, stored key and
@@ -410,6 +450,28 @@ mod tests {
             exchange.client_first(CLIENT_FIRST.as_bytes()).unwrap(),
             SERVER_FIRST
         );
+        assert_eq!(
+            exchange.client_final(CLIENT_FINAL.as_bytes()).unwrap(),
+            SERVER_FINAL
+        );
+    }
+
+    #[test]
+    fn either_of_two_passwords_is_accepted() {
+        let old = ScramVerifier::derive(b"pencil", b"salt", 4096).to_stored();
+        let new = ScramVerifier::derive(b"crayon", b"salt", 4096).to_stored();
+        let both = ScramVerifier::from_stored(&super::both_verifiers(&new, &old).unwrap()).unwrap();
+        assert!(both.matches_password(b"pencil") && both.matches_password(b"crayon"));
+        assert!(!both.matches_password(b"chalk"));
+        let elsewhere = ScramVerifier::derive(b"pencil", b"pepper", 4096).to_stored();
+        assert_eq!(super::both_verifiers(&new, &elsewhere), None);
+        let salt = base64_decode(b"W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
+        let old = ScramVerifier::derive(b"pencil", &salt, 4096).to_stored();
+        let new = ScramVerifier::derive(b"crayon", &salt, 4096).to_stored();
+        let mut exchange = rfc_7677_exchange(b"crayon");
+        exchange.verifier =
+            ScramVerifier::from_stored(&super::both_verifiers(&new, &old).unwrap()).unwrap();
+        exchange.client_first(CLIENT_FIRST.as_bytes()).unwrap();
         assert_eq!(
             exchange.client_final(CLIENT_FINAL.as_bytes()).unwrap(),
             SERVER_FINAL

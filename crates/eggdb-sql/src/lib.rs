@@ -667,8 +667,8 @@ pub use restore::{
 };
 pub use restore_points::restore_point_key;
 pub use roles::{
-    ProtocolAccess, StoredRole, failed_sign_in_delay, login_verifier, protocol_access, stored_role,
-    stored_roles,
+    ProtocolAccess, StoredRole, accounts::note_sign_in, failed_sign_in_delay, login_verifier,
+    protocol_access, stored_role, stored_roles,
 };
 pub use schema::{
     ColumnGeneration, ColumnSchema, IndexColumnOrder, IndexSchema, TableSchema, ViewColumnSchema,

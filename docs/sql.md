@@ -2953,6 +2953,33 @@ Oracle's policy groups work too: `CREATE_POLICY_GROUP`, `ADD_GROUPED_POLICY` and
 policies of the group a driving context names apply (all groups while no context is set, and `SYS_DEFAULT` always),
 `REFRESH_POLICY` asks a static policy's function again, and `ALL_POLICIES` lists them.
 
+### Accounts, passwords and locks
+
+`CREATE` and `ALTER ROLE`, `USER` and `LOGIN` take each product's own words for an account. The rules are one set
+underneath, checked at every sign-in over every protocol:
+
+| What | PostgreSQL | MySQL | Oracle | SQL Server |
+|------|------------|-------|--------|------------|
+| End of an account | `VALID UNTIL 'time'` | | | |
+| Lifetime of a password | | `PASSWORD EXPIRE [NEVER \| INTERVAL n DAY]` | profile `PASSWORD_LIFE_TIME`, `PASSWORD_GRACE_TIME`; `PASSWORD EXPIRE` | `CHECK_EXPIRATION = ON` (42 days), `MUST_CHANGE` |
+| No old password again | | `PASSWORD HISTORY n`, `PASSWORD REUSE INTERVAL n DAY` | `PASSWORD_REUSE_MAX`, `PASSWORD_REUSE_TIME` | |
+| Lock after failures | | `FAILED_LOGIN_ATTEMPTS n PASSWORD_LOCK_TIME {n \| UNBOUNDED}` | `FAILED_LOGIN_ATTEMPTS`, `PASSWORD_LOCK_TIME` | |
+| Lock and unlock | | `ACCOUNT LOCK`, `ACCOUNT UNLOCK` | the same | `DISABLE`, `ENABLE`, `UNLOCK` |
+| Length and characters | the `passwordcheck` library | | `PASSWORD_VERIFY_FUNCTION ORA12C_VERIFY_FUNCTION` or `ORA12C_STRONG_VERIFY_FUNCTION` | `CHECK_POLICY = ON` |
+| Two passwords at once | | `IDENTIFIED BY 'new' RETAIN CURRENT PASSWORD`, `DISCARD OLD PASSWORD` | | |
+
+- **Profiles** are Oracle's: `CREATE PROFILE p LIMIT ...`, `ALTER PROFILE`, `DROP PROFILE [CASCADE]`, listed in `DBA_PROFILES`.
+  An account without a rule of its own follows its profile, then the profile `DEFAULT`, whose limits
+  `ALTER PROFILE DEFAULT LIMIT ...` sets for every account in every dialect. Limits on resources are not there.
+- **An expired password** still signs in, but every statement is refused until the password is changed.
+- **A locked, expired or ended account** is refused as a wrong password is, so nobody learns which it was.
+- Anyone may change their own password. A role with `CREATEROLE` makes, changes and drops roles that are no superusers,
+  and one that has a role `WITH ADMIN OPTION` grants that role to others.
+- **`NOINHERIT`**: the role has the rights of the roles it belongs to only after `SET ROLE`.
+- **MySQL's active roles:** `SET DEFAULT ROLE` and `DEFAULT ROLE` say which granted roles are active at sign-in, and `SET ROLE
+  {DEFAULT | NONE | ALL [EXCEPT ...] | r, ...}` changes them. Unlike in MySQL, an account that was never given default
+  roles starts with all of them active, as with `activate_all_roles_on_login`.
+
 ### Masked columns
 
 A masked column shows a role something else than its value in what a query returns, while conditions, joins and sorts

@@ -2868,15 +2868,31 @@ fn role_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
         } else {
             crate::roles::role_oid(&role.name)
         };
+        let account = snapshot.role_accounts.get(&role.name);
         rows.push(
             Row::new(CatalogRelation::Roles)
                 .set("rolname", text(&role.name))
                 .set("rolsuper", flag(role.superuser))
-                .set("rolinherit", flag(true))
-                .set("rolcreaterole", flag(role.superuser))
+                .set(
+                    "rolinherit",
+                    flag(account.is_none_or(|account| !account.keeps_apart)),
+                )
+                .set(
+                    "rolcreaterole",
+                    flag(role.superuser || account.is_some_and(|account| account.creates_roles)),
+                )
                 .set("rolcreatedb", flag(role.superuser || role.create_database))
                 .set("rolcanlogin", flag(role.login))
-                .set("rolreplication", flag(false))
+                .set(
+                    "rolreplication",
+                    flag(role.superuser || account.is_some_and(|account| account.replicates)),
+                )
+                .set(
+                    "rolvaliduntil",
+                    account
+                        .and_then(|account| account.valid_until)
+                        .map_or(Value::Null, Value::TimestampTz),
+                )
                 .set(
                     "rolconnlimit",
                     snapshot

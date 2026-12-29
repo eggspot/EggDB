@@ -1,23 +1,24 @@
 use crate::auth::{CACHING_SHA2_PASSWORD, MYSQL_NATIVE_PASSWORD, NONCE_BYTES};
 use crate::packets::{
-    BoundValue, CLIENT_LOCAL_FILES, CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH, CLIENT_SSL, ColumnDefinition, Command,
-    ParameterType, Payload, SERVER_CAPABILITIES, STATUS_AUTOCOMMIT, STATUS_IN_TRANSACTION,
-    STATUS_MORE_RESULTS, TYPE_BLOB, TYPE_GEOMETRY, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE, TYPE_FLOAT, TYPE_JSON,
-    TYPE_LONG, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_SHORT, TYPE_TIME, TYPE_TIMESTAMP, TYPE_TINY,
-    TYPE_TINY_BLOB, TYPE_VAR_STRING, UTF8MB4_0900_AI_CI, column_definition_packet, eof_packet,
-    err_packet, is_ssl_request, ok_packet, parse_command, parse_execute, parse_handshake_response, text_bytes,
+    BoundValue, CLIENT_LOCAL_FILES, CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH, CLIENT_SSL,
+    ColumnDefinition, Command, ParameterType, Payload, SERVER_CAPABILITIES, STATUS_AUTOCOMMIT,
+    STATUS_IN_TRANSACTION, STATUS_MORE_RESULTS, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_DOUBLE,
+    TYPE_FLOAT, TYPE_GEOMETRY, TYPE_JSON, TYPE_LONG, TYPE_LONGLONG, TYPE_NEWDECIMAL, TYPE_SHORT,
+    TYPE_TIME, TYPE_TIMESTAMP, TYPE_TINY, TYPE_TINY_BLOB, TYPE_VAR_STRING, UTF8MB4_0900_AI_CI,
+    column_definition_packet, eof_packet, err_packet, is_ssl_request, ok_packet, parse_command,
+    parse_execute, parse_handshake_response, text_bytes,
 };
 use crate::server::{Shared, take_slot};
 use crate::wire::{POLL_INTERVAL, Wire, WireError};
+pub(crate) use eggdb_listener::printable;
 use eggdb_platform::connection_limits::LoginTicket;
 use eggdb_sql::{
-    ClientEncoding, DatabaseDirectory, DatabaseSwitch, Dialect, KeyValueStore, MySqlCharacterSet, MYSQL_COMPATIBLE_VERSION,
-    OutputColumn, Parameter, QueryResult, Session, SqlError, SqlState, SqlType, TransactionStatus,
-    Value,
+    ClientEncoding, DatabaseDirectory, DatabaseSwitch, Dialect, KeyValueStore,
+    MYSQL_COMPATIBLE_VERSION, MySqlCharacterSet, OutputColumn, Parameter, QueryResult, Session,
+    SqlError, SqlState, SqlType, TransactionStatus, Value,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-pub(crate) use eggdb_listener::printable;
 
 /// The largest packet accepted before authentication succeeds.
 pub const MAX_AUTHENTICATION_PACKET_BYTES: usize = 16 * 1024;
@@ -99,7 +100,11 @@ fn send_sql_error(wire: &mut Wire<'_>, error: &SqlError, encoding: Option<Client
         Some(code) => (code, error.state().code().to_owned()),
         None => (1105, "HY000".to_owned()),
     };
-    wire.send(&err_packet(code, &state, &text_bytes(error.message(), encoding)));
+    wire.send(&err_packet(
+        code,
+        &state,
+        &text_bytes(error.message(), encoding),
+    ));
 }
 
 fn refuse(wire: &mut Wire<'_>, code: u16, state: &str, message: &str) {
@@ -330,11 +335,19 @@ fn new_session<'s, S: KeyValueStore + 's>(
 const MYSQL_CLEAR_PASSWORD: &str = "mysql_clear_password";
 const PERFORM_FULL_AUTHENTICATION: [u8; 2] = [0x01, 0x04];
 
-fn failed_sign_in_delay<D: DatabaseDirectory>(directory: &D, database: &str) -> std::time::Duration {
+fn failed_sign_in_delay<D: DatabaseDirectory>(
+    directory: &D,
+    database: &str,
+) -> std::time::Duration {
     directory
         .matching_name(database)
         .and_then(|name| directory.attach(&name))
-        .and_then(|attached| attached.begin_read().ok().map(|reader| eggdb_sql::failed_sign_in_delay(&reader)))
+        .and_then(|attached| {
+            attached
+                .begin_read()
+                .ok()
+                .map(|reader| eggdb_sql::failed_sign_in_delay(&reader))
+        })
         .unwrap_or_default()
 }
 
@@ -348,6 +361,15 @@ fn stored_role_verifier<D: DatabaseDirectory>(
     let reader = attached.begin_read().ok()?;
     let text = eggdb_sql::login_verifier(&reader, user).ok()??;
     eggdb_auth::scram::ScramVerifier::from_stored(&text)
+}
+
+fn note_sign_in<D: DatabaseDirectory>(directory: &D, database: &str, user: &str, succeeded: bool) {
+    let attached = directory
+        .matching_name(database)
+        .and_then(|name| directory.attach(&name));
+    if let Some(attached) = attached {
+        eggdb_sql::note_sign_in(&attached, user, succeeded);
+    }
 }
 
 fn may_log_in<D: DatabaseDirectory>(directory: &D, database: &str, user: &str) -> bool {
@@ -368,15 +390,16 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
     directory: &D,
     database: &str,
 ) -> Outcome {
-    let method = shared
-        .config
-        .auth_rules
-        .as_ref()
-        .map_or(eggdb_auth::AuthMethod::ScramSha256, |rules| {
-            rules
-                .method_for_connection(&response.user, Some(database), wire.peer_ip())
-                .clone()
-        });
+    let method =
+        shared
+            .config
+            .auth_rules
+            .as_ref()
+            .map_or(eggdb_auth::AuthMethod::ScramSha256, |rules| {
+                rules
+                    .method_for_connection(&response.user, Some(database), wire.peer_ip())
+                    .clone()
+            });
     let deny = |wire: &mut Wire<'_>, why: &str| {
         (shared.log)(&format!(
             "{}  login refused for user \"{}\": {why}",
@@ -401,26 +424,56 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
     };
     match &method {
         eggdb_auth::AuthMethod::ScramSha256 => {
-            shared.throttle.wait_at_least(failed_sign_in_delay(directory, database));
+            shared
+                .throttle
+                .wait_at_least(failed_sign_in_delay(directory, database));
             let verifier = stored_role_verifier(directory, database, &response.user);
-            authenticate_stored_role(wire, shared, response, verifier.as_ref(), None)
+            let outcome = authenticate_stored_role(wire, shared, response, verifier.as_ref(), None);
+            note_sign_in(
+                directory,
+                database,
+                &response.user,
+                matches!(outcome, Outcome::Accepted),
+            );
+            outcome
         }
         eggdb_auth::AuthMethod::Reject => deny(wire, "the rule file rejects the user"),
-        eggdb_auth::AuthMethod::Gss(_) => deny(wire, "Kerberos (gss) logins go through the PostgreSQL protocol"),
-        eggdb_auth::AuthMethod::PasswordTotp => deny(wire, "password+totp logins go through the PostgreSQL protocol"),
-        eggdb_auth::AuthMethod::OAuthBearer { .. } => deny(wire, "oauth needs OAUTHBEARER, which MySQL clients do not have"),
+        eggdb_auth::AuthMethod::Gss(_) => deny(
+            wire,
+            "Kerberos (gss) logins go through the PostgreSQL protocol",
+        ),
+        eggdb_auth::AuthMethod::PasswordTotp => deny(
+            wire,
+            "password+totp logins go through the PostgreSQL protocol",
+        ),
+        eggdb_auth::AuthMethod::OAuthBearer { .. } => deny(
+            wire,
+            "oauth needs OAUTHBEARER, which MySQL clients do not have",
+        ),
         eggdb_auth::AuthMethod::Certificate => {
             let named = wire
                 .tls()
                 .and_then(|info| info.peer_certificates.first())
-                .is_some_and(|leaf| leaf.subject().common_names().iter().any(|name| name == &response.user));
+                .is_some_and(|leaf| {
+                    leaf.subject()
+                        .common_names()
+                        .iter()
+                        .any(|name| name == &response.user)
+                });
             if !named {
                 return deny(wire, "no TLS client certificate names the user");
             }
             if !may_log_in(directory, database, &response.user) {
                 return deny(wire, "no stored role with LOGIN has this name");
             }
-            eggdb_sql::audit_events::record_login(&response.user, database, "mysql", &wire.peer(), "cert", true);
+            eggdb_sql::audit_events::record_login(
+                &response.user,
+                database,
+                "mysql",
+                &wire.peer(),
+                "cert",
+                true,
+            );
             Outcome::Accepted
         }
         external => {
@@ -428,12 +481,16 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
                 directory
                     .matching_name(database)
                     .and_then(|name| directory.attach(&name))
-                    .is_some_and(|attached| eggdb_sql::api_keys::check_api_key(&attached, &response.user, key))
+                    .is_some_and(|attached| {
+                        eggdb_sql::api_keys::check_api_key(&attached, &response.user, key)
+                    })
             };
             let check = |password: &[u8]| {
-                std::str::from_utf8(password)
-                    .is_ok_and(|secret| external.check_secret(&response.user, secret, &api_key_ok).is_ok())
-                    && may_log_in(directory, database, &response.user)
+                std::str::from_utf8(password).is_ok_and(|secret| {
+                    external
+                        .check_secret(&response.user, secret, &api_key_ok)
+                        .is_ok()
+                }) && may_log_in(directory, database, &response.user)
             };
             authenticate_stored_role(wire, shared, response, None, Some(&check))
         }
@@ -462,7 +519,9 @@ fn authenticate_stored_role(
         wire.send(&PERFORM_FULL_AUTHENTICATION);
     } else {
         let mut switch = Payload::new();
-        switch.u8(0xFE).null_terminated(MYSQL_CLEAR_PASSWORD.as_bytes());
+        switch
+            .u8(0xFE)
+            .null_terminated(MYSQL_CLEAR_PASSWORD.as_bytes());
         wire.send(&switch.0);
     }
     if wire.flush().is_err() {
@@ -486,7 +545,11 @@ fn authenticate_stored_role(
         response.database.as_deref().unwrap_or_default(),
         "mysql",
         &wire.peer(),
-        if caching { CACHING_SHA2_PASSWORD } else { MYSQL_CLEAR_PASSWORD },
+        if caching {
+            CACHING_SHA2_PASSWORD
+        } else {
+            MYSQL_CLEAR_PASSWORD
+        },
         accepted,
     );
     if !accepted {
@@ -500,7 +563,10 @@ fn authenticate_stored_role(
             wire,
             1045,
             "28000",
-            &format!("Access denied for user '{}'@'localhost' (using password: YES)", response.user),
+            &format!(
+                "Access denied for user '{}'@'localhost' (using password: YES)",
+                response.user
+            ),
         );
         return Outcome::Refused;
     }
@@ -706,12 +772,21 @@ fn serve_database<'a, 'd, D: DatabaseDirectory>(
         Some((switch, reply)) => (switch.into_session(attached), reply),
         None => {
             let stored_role = carried.user != shared.config.user;
-            let Some(mut session) = new_session(attached, &carried.user, &database, connection_id, stored_role) else {
+            let Some(mut session) = new_session(
+                attached,
+                &carried.user,
+                &database,
+                connection_id,
+                stored_role,
+            ) else {
                 refuse(
                     &mut carried.wire,
                     1045,
                     "28000",
-                    &format!("Access denied for user '{}': the role may not log in to this database", carried.user),
+                    &format!(
+                        "Access denied for user '{}': the role may not log in to this database",
+                        carried.user
+                    ),
                 );
                 return None;
             };
@@ -1035,7 +1110,9 @@ fn binary_row(
                     values.length_encoded_bytes(bytes);
                 }
                 other if eggdb_sql::mysql_geometry_bytes(other).is_some() => {
-                    values.length_encoded_bytes(&eggdb_sql::mysql_geometry_bytes(other).unwrap_or_default());
+                    values.length_encoded_bytes(
+                        &eggdb_sql::mysql_geometry_bytes(other).unwrap_or_default(),
+                    );
                 }
                 other => {
                     let text = Dialect::MySql.value_text(other).unwrap_or_default();
@@ -1347,9 +1424,13 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
                 },
                 Command::ResetConnection => {
                     let stored_role = self.user != self.shared.config.user;
-                    let Some(mut fresh) =
-                        new_session(self.store, &self.user, &self.database, self.connection_id, stored_role)
-                    else {
+                    let Some(mut fresh) = new_session(
+                        self.store,
+                        &self.user,
+                        &self.database,
+                        self.connection_id,
+                        stored_role,
+                    ) else {
                         return self.error(1045, "28000", "the role may no longer log in");
                     };
                     fresh.set_mysql_character_set(MySqlCharacterSet::of_collation(self.collation));
@@ -1485,8 +1566,11 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
         self.wire.send(&count.0);
         let database = self.database.clone();
         for definition in &definitions {
-            self.wire
-                .send(&column_definition_packet(definition, &database, character_set));
+            self.wire.send(&column_definition_packet(
+                definition,
+                &database,
+                character_set,
+            ));
         }
         self.wire
             .send(&eof_packet(warnings, status & !STATUS_MORE_RESULTS));
@@ -1607,15 +1691,21 @@ impl<'a, 's, S: KeyValueStore + 's> Connection<'a, 's, S> {
         if count > 0 {
             let parameter = column_for("?", None, &[], 0);
             for _ in 0..count {
-                self.wire
-                    .send(&column_definition_packet(&parameter, &database, character_set));
+                self.wire.send(&column_definition_packet(
+                    &parameter,
+                    &database,
+                    character_set,
+                ));
             }
             self.wire.send(&eof_packet(0, status));
         }
         if !columns.is_empty() {
             for definition in wire_columns(&columns, &[]) {
-                self.wire
-                    .send(&column_definition_packet(&definition, &database, character_set));
+                self.wire.send(&column_definition_packet(
+                    &definition,
+                    &database,
+                    character_set,
+                ));
             }
             self.wire.send(&eof_packet(0, status));
         }
