@@ -354,6 +354,7 @@ pub struct PgClient {
     backend_key: Option<(i32, Vec<u8>)>,
     ready_status: u8,
     notifications: Vec<Notification>,
+    binary_rows: bool,
 }
 
 /// A `NOTIFY` the server sent.
@@ -371,7 +372,9 @@ const MOST_KEPT_NOTIFICATIONS: usize = 10_000;
 
 fn notification(body: &[u8]) -> Option<Notification> {
     let (process_id, rest) = body.split_first_chunk::<4>()?;
-    let mut texts = rest.split(|byte| *byte == 0).map(|text| String::from_utf8_lossy(text).into_owned());
+    let mut texts = rest
+        .split(|byte| *byte == 0)
+        .map(|text| String::from_utf8_lossy(text).into_owned());
     Some(Notification {
         process_id: i32::from_be_bytes(*process_id),
         channel: texts.next()?,
@@ -458,6 +461,7 @@ impl PgClient {
             },
             backend_key: None,
             notifications: Vec::new(),
+            binary_rows: false,
             ready_status: b'I',
         };
         if let Transport::Tls(stream) = &client.transport {
@@ -820,7 +824,7 @@ impl PgClient {
         loop {
             let (tag, body) = self.read_message()?;
             match tag {
-                b'T' => (current.columns, current.column_types) = row_description(&body)?,
+                b'T' => (current.columns, current.column_types, _) = row_description(&body)?,
                 b'D' => current.rows.push(data_row(&body)?),
                 b'C' => {
                     current.tag = String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(&body))
@@ -1023,9 +1027,14 @@ pub enum Answer {
         names: Vec<String>,
         /// The columns' type OIDs, in the same order.
         types: Vec<u32>,
+        /// Whether each column's values come in the type's binary form.
+        binary: Vec<bool>,
     },
     /// One row's values as text, `None` for null.
     Row(Vec<Option<String>>),
+    /// One row's values as the server sent them, `None` for null, of a statement some of whose
+    /// columns come in binary.
+    BinaryRow(Vec<Option<Vec<u8>>>),
     /// The statement ended with this command tag.
     Complete(String),
     /// The answer has ended and the connection is ready for the next query.
@@ -1102,7 +1111,7 @@ fn statement_target(kind: u8, name: &str) -> Vec<u8> {
     body
 }
 
-fn parameter_types(body: &[u8]) -> Result<Vec<u32>, ClientError> {
+fn described_parameter_types(body: &[u8]) -> Result<Vec<u32>, ClientError> {
     let malformed = || ClientError::Protocol("a malformed parameter description".to_owned());
     let count = usize::from(u16::from_be_bytes(
         *body.first_chunk::<2>().ok_or_else(malformed)?,
@@ -1123,7 +1132,11 @@ fn command_tag(body: &[u8]) -> String {
     String::from_utf8_lossy(body.strip_suffix(&[0]).unwrap_or(body)).into_owned()
 }
 
-fn bind_message(statement: &str, parameters: &[Option<&[u8]>]) -> Result<Vec<u8>, ClientError> {
+fn bind_message(
+    statement: &str,
+    parameters: &[Option<&[u8]>],
+    binary: &[bool],
+) -> Result<Vec<u8>, ClientError> {
     let count = u16::try_from(parameters.len())
         .map_err(|_| ClientError::Protocol("more than 65,535 parameters".to_owned()))?;
     let mut bind = cstring("");
@@ -1142,7 +1155,13 @@ fn bind_message(statement: &str, parameters: &[Option<&[u8]>]) -> Result<Vec<u8>
             }
         }
     }
-    bind.extend_from_slice(&0u16.to_be_bytes());
+    let formats = if binary.contains(&true) { binary } else { &[] };
+    let count = u16::try_from(formats.len())
+        .map_err(|_| ClientError::Protocol("more than 65,535 columns".to_owned()))?;
+    bind.extend_from_slice(&count.to_be_bytes());
+    for is_binary in formats {
+        bind.extend_from_slice(&u16::from(*is_binary).to_be_bytes());
+    }
     Ok(frontend_message(b'B', &bind))
 }
 
@@ -1172,9 +1191,25 @@ impl PgClient {
     /// server, and returns what its Describe step told. The statement lives until
     /// [`PgClient::close_statement`] or the end of the connection.
     pub fn prepare_named(&mut self, name: &str, sql: &str) -> Result<PreparedOutline, ClientError> {
+        self.prepare_typed(name, sql, &[])
+    }
+
+    /// Prepares `sql` as [`PgClient::prepare_named`] does, telling the server the type OIDs of its
+    /// first parameters; 0 leaves one to the server.
+    pub fn prepare_typed(
+        &mut self,
+        name: &str,
+        sql: &str,
+        parameter_types: &[u32],
+    ) -> Result<PreparedOutline, ClientError> {
+        let count = u16::try_from(parameter_types.len())
+            .map_err(|_| ClientError::Protocol("more than 65,535 parameters".to_owned()))?;
         let mut parse = cstring(name);
         parse.extend_from_slice(&cstring(sql));
-        parse.extend_from_slice(&0u16.to_be_bytes());
+        parse.extend_from_slice(&count.to_be_bytes());
+        for oid in parameter_types {
+            parse.extend_from_slice(&oid.to_be_bytes());
+        }
         let mut messages = frontend_message(b'P', &parse);
         messages.extend_from_slice(&frontend_message(b'D', &statement_target(b'S', name)));
         messages.extend_from_slice(&frontend_message(b'S', &[]));
@@ -1185,8 +1220,8 @@ impl PgClient {
             let (tag, body) = self.read_message()?;
             match tag {
                 b'1' | b'n' | b'N' | b'S' => {}
-                b't' => outline.parameter_types = parameter_types(&body)?,
-                b'T' => (outline.columns, outline.column_types) = row_description(&body)?,
+                b't' => outline.parameter_types = described_parameter_types(&body)?,
+                b'T' => (outline.columns, outline.column_types, _) = row_description(&body)?,
                 b'E' => {
                     let (code, message) = error_fields(&body);
                     failure = Some(ClientError::Server { code, message });
@@ -1246,8 +1281,20 @@ impl PgClient {
         name: &str,
         parameters: &[Option<&[u8]>],
     ) -> Result<(), ClientError> {
-        let mut messages = bind_message(name, parameters)?;
+        self.start_prepared_in_formats(name, parameters, &[])
+    }
+
+    /// Runs the prepared statement `name` as [`PgClient::start_prepared`] does, asking for the
+    /// values of the columns that are `true` in `binary` in their types' binary form.
+    pub fn start_prepared_in_formats(
+        &mut self,
+        name: &str,
+        parameters: &[Option<&[u8]>],
+        binary: &[bool],
+    ) -> Result<(), ClientError> {
+        let mut messages = bind_message(name, parameters, binary)?;
         messages.extend_from_slice(&run_portal_messages());
+        self.binary_rows = false;
         self.send(&messages)
     }
 
@@ -1260,12 +1307,21 @@ impl PgClient {
             match tag {
                 b'1' | b'2' | b'3' | b'n' | b'I' | b'N' | b'S' | b's' | b't' => {}
                 b'T' => {
-                    let (names, types) = row_description(&body)?;
-                    return Ok(Answer::Columns { names, types });
+                    let (names, types, binary) = row_description(&body)?;
+                    self.binary_rows = binary.contains(&true);
+                    return Ok(Answer::Columns {
+                        names,
+                        types,
+                        binary,
+                    });
                 }
+                b'D' if self.binary_rows => return Ok(Answer::BinaryRow(data_fields(&body)?)),
                 b'D' => return Ok(Answer::Row(data_row(&body)?)),
                 b'C' => return Ok(Answer::Complete(command_tag(&body))),
-                b'Z' => return Ok(Answer::Ready),
+                b'Z' => {
+                    self.binary_rows = false;
+                    return Ok(Answer::Ready);
+                }
                 b'E' => {
                     let (code, message) = error_fields(&body);
                     self.wait_ready()?;
@@ -1288,11 +1344,16 @@ impl PgClient {
         let mut results = Vec::new();
         loop {
             match self.next_answer()? {
-                Answer::Columns { names, types } => {
+                Answer::Columns { names, types, .. } => {
                     current.columns = names;
                     current.column_types = types;
                 }
                 Answer::Row(row) => current.rows.push(row),
+                Answer::BinaryRow(_) => {
+                    return Err(ClientError::Protocol(
+                        "a row in binary where text was asked for".to_owned(),
+                    ));
+                }
                 Answer::Complete(tag) => {
                     current.tag = tag;
                     results.push(std::mem::take(&mut current));
@@ -1344,16 +1405,19 @@ impl PgClient {
 
 #[cfg(test)]
 fn row_description_names(body: &[u8]) -> Result<Vec<String>, ClientError> {
-    row_description(body).map(|(names, _)| names)
+    row_description(body).map(|(names, _, _)| names)
 }
 
-fn row_description(body: &[u8]) -> Result<(Vec<String>, Vec<u32>), ClientError> {
+type RowColumns = (Vec<String>, Vec<u32>, Vec<bool>);
+
+fn row_description(body: &[u8]) -> Result<RowColumns, ClientError> {
     let malformed = || ClientError::Protocol("a malformed row description".to_owned());
     let count = usize::from(u16::from_be_bytes(
         *body.first_chunk::<2>().ok_or_else(malformed)?,
     ));
     let mut names = Vec::with_capacity(count.min(body.len()));
     let mut types = Vec::with_capacity(count.min(body.len()));
+    let mut binary = Vec::with_capacity(count.min(body.len()));
     let mut at = 2;
     for _ in 0..count {
         let end = body
@@ -1364,12 +1428,21 @@ fn row_description(body: &[u8]) -> Result<(Vec<String>, Vec<u32>), ClientError> 
         at += end + 1;
         let oid = body.get(at + 6..at + 10).ok_or_else(malformed)?;
         types.push(u32::from_be_bytes([oid[0], oid[1], oid[2], oid[3]]));
+        let format = body.get(at + 16..at + 18).ok_or_else(malformed)?;
+        binary.push(format == [0, 1]);
         at += 18;
     }
-    Ok((names, types))
+    Ok((names, types, binary))
 }
 
 fn data_row(body: &[u8]) -> Result<Vec<Option<String>>, ClientError> {
+    Ok(data_fields(body)?
+        .into_iter()
+        .map(|field| field.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
+        .collect())
+}
+
+fn data_fields(body: &[u8]) -> Result<Vec<Option<Vec<u8>>>, ClientError> {
     let malformed = || ClientError::Protocol("a malformed data row".to_owned());
     let count = usize::from(u16::from_be_bytes(
         *body.first_chunk::<2>().ok_or_else(malformed)?,
@@ -1390,7 +1463,7 @@ fn data_row(body: &[u8]) -> Result<Vec<Option<String>>, ClientError> {
         }
         let length = length as usize;
         let value = body.get(at..at + length).ok_or_else(malformed)?;
-        values.push(Some(String::from_utf8_lossy(value).into_owned()));
+        values.push(Some(value.to_vec()));
         at += length;
     }
     Ok(values)
@@ -1514,15 +1587,18 @@ mod tests {
         let mut description = 2u16.to_be_bytes().to_vec();
         description.extend_from_slice(&20u32.to_be_bytes());
         description.extend_from_slice(&25u32.to_be_bytes());
-        assert_eq!(parameter_types(&description).unwrap(), vec![20, 25]);
+        assert_eq!(
+            described_parameter_types(&description).unwrap(),
+            vec![20, 25]
+        );
         for cut in 0..description.len() {
-            assert!(parameter_types(&description[..cut]).is_err());
+            assert!(described_parameter_types(&description[..cut]).is_err());
         }
         let mut longer = description.clone();
         longer.push(0);
-        assert!(parameter_types(&longer).is_err());
+        assert!(described_parameter_types(&longer).is_err());
         assert_eq!(
-            parameter_types(&0u16.to_be_bytes()).unwrap(),
+            described_parameter_types(&0u16.to_be_bytes()).unwrap(),
             Vec::<u32>::new()
         );
     }

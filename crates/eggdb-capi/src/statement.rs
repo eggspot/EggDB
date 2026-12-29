@@ -1,8 +1,8 @@
 use crate::args;
 use crate::sql::{
     Backend, EGGDB_BLOB, EGGDB_INTEGER, EGGDB_NULL, EGGDB_REAL, EGGDB_TEXT, EggdbResult, EggdbSql,
-    EggdbValue, Holder, ResultBatch, SessionState, gather_local, remote_kind, session_state,
-    text_values,
+    EggdbValue, Holder, ResultBatch, SessionState, binary_columns, gather_local, remote_kind,
+    session_state, text_values,
 };
 use crate::status::{EGGDB_ERR_INTERNAL, Failure, guarded};
 use eggdb::sql::{Dialect, OutputColumn, Parameter, SqlType, Value};
@@ -25,6 +25,7 @@ enum Stepping {
     },
     Remote {
         column_types: Vec<u32>,
+        binary: Vec<bool>,
     },
     Ended,
 }
@@ -40,6 +41,8 @@ pub struct EggdbStmt {
     id: u64,
     text: String,
     remote_name: Option<String>,
+    binary_columns: Vec<bool>,
+    declared_types: Vec<Option<SqlType>>,
     parameters: Vec<Parameter>,
     columns: Vec<StatementColumn>,
     retired_names: Vec<CString>,
@@ -167,7 +170,13 @@ impl EggdbStmt {
             })
     }
 
-    fn bind(&mut self, index: usize, bound: Parameter) -> Result<(), Failure> {
+    fn bind(&mut self, index: usize, mut bound: Parameter) -> Result<(), Failure> {
+        let declared = index
+            .checked_sub(1)
+            .and_then(|at| self.declared_types.get(at).copied().flatten());
+        if declared.is_some() {
+            bound.declared_type = declared;
+        }
         *self.parameter_mut(index)? = bound;
         Ok(())
     }
@@ -194,7 +203,9 @@ impl EggdbStmt {
 
     fn start_stepping(&mut self, state: &mut SessionState) -> Result<(), Failure> {
         match &mut state.backend {
-            Backend::Local { session, functions, .. } => {
+            Backend::Local {
+                session, functions, ..
+            } => {
                 let gathered = gather_local(
                     session,
                     functions,
@@ -228,10 +239,15 @@ impl EggdbStmt {
                     )
                 })?;
                 let bound = text_values(&self.parameters);
-                let started = remote.ready_client()?.start_prepared(name, &bound);
+                let started = remote.ready_client()?.start_prepared_in_formats(
+                    name,
+                    &bound,
+                    &self.binary_columns,
+                );
                 started.map_err(|error| remote.failed(error))?;
                 self.stepping = Stepping::Remote {
                     column_types: Vec::new(),
+                    binary: Vec::new(),
                 };
             }
             Backend::MySql(_) => return Err(prepared_on_mysql()),
@@ -264,21 +280,33 @@ impl EggdbStmt {
                 }
                 None => false,
             },
-            Stepping::Remote { column_types } => {
+            Stepping::Remote {
+                column_types,
+                binary,
+            } => {
                 let remote = state.remote()?;
                 loop {
                     let answer = remote.client().map(|client| client.next_answer());
                     match answer {
-                        Ok(Ok(Answer::Columns { names, types })) => {
+                        Ok(Ok(Answer::Columns {
+                            names,
+                            types,
+                            binary: formats,
+                        })) => {
                             adopt_columns(
                                 &mut self.columns,
                                 &mut self.retired_names,
                                 remote_columns(&names, &types),
                             );
                             *column_types = types;
+                            *binary = formats;
                         }
                         Ok(Ok(Answer::Row(values))) => {
                             self.row.set_remote_row(&values, column_types);
+                            break true;
+                        }
+                        Ok(Ok(Answer::BinaryRow(values))) => {
+                            self.row.set_binary_row(&values, column_types, binary);
                             break true;
                         }
                         Ok(Ok(Answer::Complete(_))) => {}
@@ -372,9 +400,46 @@ pub unsafe extern "C" fn eggdb_sql_prepare(
     len: usize,
     stmt: *mut *mut EggdbStmt,
 ) -> c_int {
+    // SAFETY: the caller's promises are the ones `eggdb_sql_prepare_typed` needs, and it reads no
+    // type when there are none.
+    unsafe { eggdb_sql_prepare_typed(sql, text, len, std::ptr::null(), 0, stmt) }
+}
+
+/// Prepares a statement as [`eggdb_sql_prepare`] does and says what its first `type_count`
+/// parameters are: `types` holds PostgreSQL's number of each type (`23` for `integer`, `25` for
+/// `text`), 0 where the statement decides. A bound value is read as its parameter's type, so
+/// `SELECT $1` answers that type; a server session sends the numbers with the statement (Parse).
+///
+/// # Safety
+/// As for [`eggdb_sql_prepare`], and `types` points to `type_count` readable numbers, or is NULL
+/// with a `type_count` of 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eggdb_sql_prepare_typed(
+    sql: *mut EggdbSql,
+    text: *const c_char,
+    len: usize,
+    types: *const u32,
+    type_count: usize,
+    stmt: *mut *mut EggdbStmt,
+) -> c_int {
     guarded(|| {
         // SAFETY: eggdb.h asks for writable memory for one handle at `stmt`.
         unsafe { args::write(stmt, std::ptr::null_mut(), "stmt") }?;
+        // SAFETY: eggdb.h asks for `type_count` readable numbers at `types`.
+        let type_oids = unsafe { args::numbers(types, type_count, "types") }?;
+        let declared_types: Vec<Option<SqlType>> = type_oids
+            .iter()
+            .map(|oid| eggdb_pgwire::types::sql_type_of(*oid))
+            .collect();
+        if let Some(unknown) = type_oids
+            .iter()
+            .zip(&declared_types)
+            .find_map(|(oid, known)| (*oid != 0 && known.is_none()).then_some(oid))
+        {
+            return Err(Failure::invalid_argument(format!(
+                "{unknown} is not the number of a type a parameter can have"
+            )));
+        }
         // SAFETY: eggdb.h asks for a live SQL session handle used by this call alone.
         let state = unsafe { session_state(sql, "sql") }?;
         // SAFETY: eggdb.h asks for `len` readable bytes at `text`.
@@ -384,30 +449,34 @@ pub unsafe extern "C" fn eggdb_sql_prepare(
         })?;
         state.ensure_free()?;
         let id = state.next_handle_id();
-        let (parameter_count, columns, remote_name) = match &mut state.backend {
-            Backend::Local { session, functions, .. } => {
-                let (parameter_count, columns) = eggdb::sql::with_native_functions(functions, || {
-                    let outline = session
-                        .prepare(text, &[])
-                        .map_err(|error| Failure::sql(&error))?;
-                    let columns = if outline.is_empty {
-                        Vec::new()
-                    } else {
-                        let described = session
-                            .describe(text, &[])
+        let (parameter_count, columns, remote_name, binary) = match &mut state.backend {
+            Backend::Local {
+                session, functions, ..
+            } => {
+                let (parameter_count, columns) =
+                    eggdb::sql::with_native_functions(functions, || {
+                        let outline = session
+                            .prepare(text, &declared_types)
                             .map_err(|error| Failure::sql(&error))?;
-                        statement_columns(described.columns.as_deref().unwrap_or_default())
-                    };
-                    Ok::<_, Failure>((outline.parameter_count, columns))
-                })?;
-                (parameter_count, columns, None)
+                        let columns = if outline.is_empty {
+                            Vec::new()
+                        } else {
+                            let described = session
+                                .describe(text, &declared_types)
+                                .map_err(|error| Failure::sql(&error))?;
+                            statement_columns(described.columns.as_deref().unwrap_or_default())
+                        };
+                        Ok::<_, Failure>((outline.parameter_count, columns))
+                    })?;
+                (parameter_count, columns, None, Vec::new())
             }
             Backend::Remote(remote) => {
                 let name = format!("eggdb_capi_{id}");
-                let described = remote.ready_client()?.prepare_named(&name, text);
+                let described = remote.ready_client()?.prepare_typed(&name, text, type_oids);
                 let outline = described.map_err(|error| remote.failed(error))?;
                 let columns = remote_columns(&outline.columns, &outline.column_types);
-                (outline.parameter_types.len(), columns, Some(name))
+                let binary = binary_columns(&outline.column_types);
+                (outline.parameter_types.len(), columns, Some(name), binary)
             }
             Backend::MySql(_) => return Err(prepared_on_mysql()),
         };
@@ -418,6 +487,8 @@ pub unsafe extern "C" fn eggdb_sql_prepare(
             id,
             text: text.to_owned(),
             remote_name,
+            binary_columns: binary,
+            declared_types,
             parameters: vec![NULL_PARAMETER; parameter_count],
             columns,
             retired_names: Vec::new(),
@@ -623,7 +694,9 @@ pub unsafe extern "C" fn eggdb_stmt_execute(
         let (published, len) = state.run_statement_into(
             &mut stmt.results,
             &stmt.text,
-            stmt.remote_name.as_deref(),
+            stmt.remote_name
+                .as_deref()
+                .map(|name| (name, stmt.binary_columns.as_slice())),
             &stmt.parameters,
         )?;
         // SAFETY: as for the first write to `results`.

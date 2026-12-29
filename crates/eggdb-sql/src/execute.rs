@@ -162,6 +162,14 @@ pub(crate) struct TableCache {
 }
 
 impl TableCache {
+    /// The definition of the table `name` as the last read of it found it.
+    pub(crate) fn last_seen(&self, name: &str) -> Option<Arc<TableDefinition>> {
+        match &self.entries.get(name)?.relation {
+            Relation::Table(table) => Some(Arc::clone(table)),
+            Relation::View(_) => None,
+        }
+    }
+
     pub(crate) fn relation(
         &mut self,
         reader: &dyn KeyValueRead,

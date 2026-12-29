@@ -11,10 +11,10 @@ use eggdb_capi::{
     eggdb_copy_read, eggdb_last_error, eggdb_last_sqlstate, eggdb_open, eggdb_sql_cancel,
     eggdb_sql_close, eggdb_sql_connect, eggdb_sql_copy_in, eggdb_sql_copy_in_begin,
     eggdb_sql_copy_out_begin, eggdb_sql_execute, eggdb_sql_open, eggdb_sql_prepare,
-    eggdb_stmt_bind_int64, eggdb_stmt_column_count, eggdb_stmt_column_name, eggdb_stmt_execute,
-    eggdb_stmt_finalize, eggdb_stmt_parameter_count, eggdb_stmt_reset, eggdb_stmt_row,
-    eggdb_stmt_step, eggdb_stmt_value_blob, eggdb_stmt_value_double, eggdb_stmt_value_int64,
-    eggdb_stmt_value_kind, eggdb_stmt_value_text,
+    eggdb_sql_prepare_typed, eggdb_stmt_bind_int64, eggdb_stmt_column_count,
+    eggdb_stmt_column_name, eggdb_stmt_execute, eggdb_stmt_finalize, eggdb_stmt_parameter_count,
+    eggdb_stmt_reset, eggdb_stmt_row, eggdb_stmt_step, eggdb_stmt_value_blob,
+    eggdb_stmt_value_double, eggdb_stmt_value_int64, eggdb_stmt_value_kind, eggdb_stmt_value_text,
 };
 use eggdb_pgwire::{ScramVerifier, ServerConfig};
 use std::ffi::{CStr, CString, c_char, c_int};
@@ -817,4 +817,50 @@ fn statements_on_a_server_are_prepared_there_and_closed_when_finalized() {
     assert_eq!(value_int64(select, 0), (EGGDB_OK, 41));
     assert_eq!(step(select), (EGGDB_OK, false));
     finalize(select);
+}
+
+#[test]
+fn a_typed_parameter_answers_its_type_and_numbers_and_bytes_come_back_whole() {
+    Fixture::both("typed-parameters", |sql| {
+        let text = "SELECT $1, $2, $3, 1.5::double precision, 7::smallint, true";
+        let types = [23u32, 17, 0];
+        let mut stmt = ptr::null_mut();
+        // SAFETY: a live session, the text with its length, three type numbers and a place for the
+        // statement.
+        ok(unsafe {
+            eggdb_sql_prepare_typed(
+                sql,
+                text.as_ptr().cast(),
+                text.len(),
+                types.as_ptr(),
+                types.len(),
+                &mut stmt,
+            )
+        });
+        for run in 1..=2i64 {
+            let blob = [0u8, 255, run as u8];
+            // SAFETY: a live statement.
+            ok(unsafe { eggdb_stmt_bind_int64(stmt, 1, run) });
+            // SAFETY: a live statement and three readable bytes.
+            ok(unsafe { eggdb_stmt_bind_blob(stmt, 2, blob.as_ptr(), blob.len()) });
+            // SAFETY: a live statement and one readable byte.
+            ok(unsafe { eggdb_stmt_bind_text(stmt, 3, c"x".as_ptr(), 1) });
+            let (mut results, mut count) = (ptr::null(), 0);
+            // SAFETY: a live statement and places for the results.
+            ok(unsafe { eggdb_stmt_execute(stmt, &mut results, &mut count) });
+            let result = lent_results(results, count)[0];
+            // SAFETY: the result holds one row of six values until the statement's next call.
+            let values = unsafe { std::slice::from_raw_parts(result.values, 6) };
+            assert_eq!((values[0].kind, values[0].integer), (EGGDB_INTEGER, run));
+            // SAFETY: a value's bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(values[1].data, values[1].len) };
+            assert_eq!((values[1].kind, bytes), (EGGDB_BLOB, &blob[..]));
+            assert_eq!(values[2].kind, EGGDB_TEXT);
+            assert_eq!((values[3].kind, values[3].real), (EGGDB_REAL, 1.5));
+            assert_eq!((values[4].kind, values[4].integer), (EGGDB_INTEGER, 7));
+            assert_eq!((values[5].kind, values[5].integer), (EGGDB_INTEGER, 1));
+        }
+        // SAFETY: the statement, given up here.
+        ok(unsafe { eggdb_stmt_finalize(stmt) });
+    });
 }

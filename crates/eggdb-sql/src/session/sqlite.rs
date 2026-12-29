@@ -318,7 +318,14 @@ pub(super) fn single(name: &str, sql_type: SqlType, value: Value) -> QueryResult
 impl<'s> Session<'s> {
     /// Names a result's columns as SQLite does, from the statement's text and its tables'.
     pub(super) fn name_sqlite_columns(&mut self, text: &str, columns: &mut [OutputColumn]) {
-        let written = crate::sqlite_names::written_items(text);
+        let written = match &self.last_written {
+            Some((known, written)) if known == text => Arc::clone(written),
+            _ => {
+                let written = Arc::new(crate::sqlite_names::written_items(text));
+                self.last_written = Some((text.to_owned(), Arc::clone(&written)));
+                written
+            }
+        };
         let declared: Vec<Arc<Vec<String>>> = written
             .tables
             .iter()
@@ -343,6 +350,12 @@ impl<'s> Session<'s> {
     /// The columns of a table as its `CREATE TABLE` writes them, kept while its definition stays.
     fn written_columns_of(&mut self, table: &str) -> Option<Arc<Vec<String>>> {
         let known = self.sqlite_names.get(table).cloned();
+        if let Some((of, names)) = &known
+            && let (Some(of), Some(seen)) = (of.upgrade(), self.tables.last_seen(table))
+            && Arc::ptr_eq(&of, &seen)
+        {
+            return Some(Arc::clone(names));
+        }
         let read = self.read(|reader, cache| {
             let Some(definition) = cache.table(reader, table)? else {
                 return Ok(None);

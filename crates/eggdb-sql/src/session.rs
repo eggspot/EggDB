@@ -619,6 +619,7 @@ pub struct Session<'s> {
     shown_statement: Option<String>,
     written_statement: Option<String>,
     sqlite_names: std::collections::HashMap<String, KnownNames>,
+    last_written: Option<(String, Arc<crate::sqlite_names::Written>)>,
     global_temporary_tables: Vec<String>,
     ddl_command_text: Option<String>,
     explain_plan_displays: bool,
@@ -722,6 +723,7 @@ impl<'s> Session<'s> {
             shown_statement: None,
             written_statement: None,
             sqlite_names: std::collections::HashMap::new(),
+            last_written: None,
             global_temporary_tables: Vec::new(),
             ddl_command_text: None,
             explain_plan_displays: false,
@@ -2563,25 +2565,35 @@ impl<'s> Session<'s> {
             let statement_point = parser.resume_point();
             crate::user_types::take_wanted();
             let condition = std::mem::take(&mut self.condition_next);
+            let bound = crate::plan_cache::Bound {
+                values: match parameters {
+                    Parameters::Values(values) => values,
+                    _ => &[],
+                },
+                placeholders_before: statement_point.1,
+            };
             let shape = if !condition
                 && parses_without_types
                 && self.batch_resume.is_none()
-                && matches!(parameters, Parameters::Absent)
+                && matches!(parameters, Parameters::Absent | Parameters::Values(_))
             {
                 self.plan_cache
-                    .shape(text, tokens, first_token, self.dialect)
+                    .shape(text, tokens, first_token, self.dialect, bound)
             } else {
                 None
             };
             let cached = match shape {
-                Some(shape) => self.plan_cache.find(shape, tokens, self.dialect, &settings),
+                Some(shape) => self
+                    .plan_cache
+                    .find(shape, tokens, self.dialect, &settings, bound),
                 None => CachedStatement::NeverCached,
             };
             let parsed_unknown_shape = matches!(cached, CachedStatement::Unknown);
             let (parsed, cached_flags) = match (condition, cached, shape) {
                 (true, _, _) => (parser.sqlserver_condition(), None),
                 (false, CachedStatement::Parsed { statement, flags }, Some(shape)) => {
-                    parser = parser.resuming_at((shape.stop(), statement_point.1));
+                    parser = parser
+                        .resuming_at((shape.stop(), statement_point.1 + shape.placeholders()));
                     (Ok(statement), Some(flags))
                 }
                 (false, _, _) => (parser.statement(), None),
@@ -2594,7 +2606,7 @@ impl<'s> Session<'s> {
                 && let Some(shape) = shape
                 && let Ok(statement) = &parsed
                 && setting_changes.is_empty()
-                && resume.1 == statement_point.1
+                && resume.1 == statement_point.1 + shape.placeholders()
                 && !crate::user_types::take_wanted()
             {
                 self.plan_cache.remember(
@@ -2602,6 +2614,7 @@ impl<'s> Session<'s> {
                     tokens,
                     self.dialect,
                     &settings,
+                    bound,
                     statement,
                     resume.0,
                 );

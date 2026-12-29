@@ -417,7 +417,6 @@ pub(crate) enum CollationSource {
     Wide(unsafe extern "C" fn(*mut c_void, *mut Sqlite3, c_int, *const c_void)),
 }
 
-/// Asks the program to define the collating sequence `name`, when it said it would.
 /// Asks the program to define the collating sequence `name`; whether it is there now.
 pub(crate) fn ask_for_collation(connection: &Sqlite3, name: &str) -> bool {
     let Some((source, argument)) = connection.collation_source.get() else {

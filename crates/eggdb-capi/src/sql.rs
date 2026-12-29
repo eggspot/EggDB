@@ -7,7 +7,7 @@ use eggdb::sql::{
     CancelSignal, CopyChannel, Dialect, OutputColumn, Parameter, QueryResult, Session, SqlResult,
     Store, Value,
 };
-use eggdb_pgwire::client::{CancelRequest, ClientError, PgClient, QueryRows};
+use eggdb_pgwire::client::{Answer, CancelRequest, ClientError, PgClient, QueryRows};
 use std::cell::UnsafeCell;
 use std::ffi::{c_char, c_int};
 use std::sync::Arc;
@@ -224,6 +224,57 @@ impl ResultBatch {
         });
     }
 
+    fn add_remote_bytes(&mut self, value: Option<&[u8]>, type_oid: u32, is_binary: bool) {
+        let Some(bytes) = value else {
+            return self.add_remote_value(None, type_oid);
+        };
+        let Some(value) = is_binary.then(|| binary_value(bytes, type_oid)).flatten() else {
+            return self.add_remote_value(Some(&String::from_utf8_lossy(bytes)), type_oid);
+        };
+        let (kind, integer, real) = kind_and_number(&value);
+        let text = match &value {
+            Value::Bytea(bytes) => self.keep(bytes),
+            other => self.keep(other.to_text().unwrap_or_default().as_bytes()),
+        };
+        self.pending_values.push(PendingValue {
+            kind,
+            integer,
+            real,
+            text: Some(text),
+        });
+    }
+
+    fn add_answered(&mut self, result: &AnsweredRows) {
+        let (tag, _) = self.keep(result.tag.as_bytes());
+        let first_name = self.name_offsets.len();
+        for column in &result.columns {
+            let (name, _) = self.keep(column.as_bytes());
+            self.name_offsets.push(name);
+        }
+        let first_value = self.pending_values.len();
+        let column_count = result.columns.len();
+        let row_count = if column_count == 0 {
+            0
+        } else {
+            result.rows.len()
+        };
+        for row in result.rows.iter().take(row_count) {
+            for column in 0..column_count {
+                let type_oid = result.types.get(column).copied().unwrap_or(0);
+                let is_binary = result.binary.get(column).copied().unwrap_or(false);
+                let value = row.get(column).and_then(Option::as_deref);
+                self.add_remote_bytes(value, type_oid, is_binary);
+            }
+        }
+        self.pending_results.push(PendingResult {
+            tag,
+            first_name,
+            column_count,
+            first_value,
+            row_count,
+        });
+    }
+
     pub(crate) fn add_remote(&mut self, result: &QueryRows) {
         let (tag, _) = self.keep(result.tag.as_bytes());
         let first_name = self.name_offsets.len();
@@ -350,6 +401,21 @@ impl ResultBatch {
         self.publish_row();
     }
 
+    pub(crate) fn set_binary_row(
+        &mut self,
+        row: &[Option<Vec<u8>>],
+        column_types: &[u32],
+        binary: &[bool],
+    ) {
+        self.clear();
+        for (index, value) in row.iter().enumerate() {
+            let type_oid = column_types.get(index).copied().unwrap_or(0);
+            let is_binary = binary.get(index).copied().unwrap_or(false);
+            self.add_remote_bytes(value.as_deref(), type_oid, is_binary);
+        }
+        self.publish_row();
+    }
+
     fn publish_row(&mut self) {
         let base = self.bytes.as_ptr();
         self.values.extend(
@@ -366,6 +432,80 @@ impl ResultBatch {
     pub(crate) fn row_bytes(&self, column: usize) -> Option<&[u8]> {
         let (start, len) = self.pending_values.get(column)?.text?;
         self.bytes.get(start..start.checked_add(len)?)
+    }
+}
+
+/// The columns whose values are asked for in binary: numbers, truth values and byte strings,
+/// which then need no digits read or written on the way.
+pub(crate) fn binary_columns(types: &[u32]) -> Vec<bool> {
+    types
+        .iter()
+        .map(|oid| {
+            matches!(
+                *oid,
+                OID_BOOL
+                    | OID_BYTEA
+                    | OID_INT2
+                    | OID_INT4
+                    | OID_INT8
+                    | OID_OID
+                    | OID_FLOAT4
+                    | OID_FLOAT8
+            )
+        })
+        .collect()
+}
+
+fn binary_value(bytes: &[u8], type_oid: u32) -> Option<Value> {
+    Some(match type_oid {
+        OID_BOOL => Value::Boolean(bytes.first()? != &0),
+        OID_BYTEA => Value::Bytea(bytes.to_vec()),
+        OID_INT2 => Value::SmallInt(i16::from_be_bytes(bytes.try_into().ok()?)),
+        OID_INT4 => Value::Integer(i32::from_be_bytes(bytes.try_into().ok()?)),
+        OID_INT8 => Value::BigInt(i64::from_be_bytes(bytes.try_into().ok()?)),
+        OID_OID => Value::Oid(u32::from_be_bytes(bytes.try_into().ok()?)),
+        OID_FLOAT4 => Value::Real(f32::from_be_bytes(bytes.try_into().ok()?)),
+        OID_FLOAT8 => Value::Double(f64::from_be_bytes(bytes.try_into().ok()?)),
+        _ => return None,
+    })
+}
+
+/// A statement's rows as the server sent them.
+#[derive(Debug, Default)]
+struct AnsweredRows {
+    tag: String,
+    columns: Vec<String>,
+    types: Vec<u32>,
+    binary: Vec<bool>,
+    rows: Vec<Vec<Option<Vec<u8>>>>,
+}
+
+fn answered_rows(client: &mut PgClient) -> Result<Vec<AnsweredRows>, ClientError> {
+    let mut current = AnsweredRows::default();
+    let mut results = Vec::new();
+    loop {
+        match client.next_answer()? {
+            Answer::Columns {
+                names,
+                types,
+                binary,
+            } => {
+                current.columns = names;
+                current.types = types;
+                current.binary = binary;
+            }
+            Answer::Row(row) => current.rows.push(
+                row.into_iter()
+                    .map(|value| value.map(String::into_bytes))
+                    .collect(),
+            ),
+            Answer::BinaryRow(row) => current.rows.push(row),
+            Answer::Complete(tag) => {
+                current.tag = tag;
+                results.push(std::mem::take(&mut current));
+            }
+            Answer::Ready => return Ok(results),
+        }
     }
 }
 
@@ -515,7 +655,9 @@ impl EggdbSql {
 
 impl SessionState {
     /// The functions defined on an embedded session (D1266).
-    pub(crate) fn defined_functions(&mut self) -> Result<&mut crate::functions::DefinedFunctions, Failure> {
+    pub(crate) fn defined_functions(
+        &mut self,
+    ) -> Result<&mut crate::functions::DefinedFunctions, Failure> {
         match &mut self.backend {
             Backend::Local { functions, .. } => Ok(functions),
             _ => Err(Failure::invalid_argument(
@@ -558,7 +700,12 @@ impl EggdbSql {
         self.running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| ())
-            .map_err(|_| Failure::new(EGGDB_ERR_IN_USE, "the session is running an asynchronous call; wait for its callback"))
+            .map_err(|_| {
+                Failure::new(
+                    EGGDB_ERR_IN_USE,
+                    "the session is running an asynchronous call; wait for its callback",
+                )
+            })
     }
 
     pub(crate) fn release_after_asynchronous_call(&self) {
@@ -689,20 +836,22 @@ impl SessionState {
         &mut self,
         batch: &mut ResultBatch,
         text: &str,
-        remote_statement: Option<&str>,
+        remote_statement: Option<(&str, &[bool])>,
         parameters: &[Parameter],
     ) -> Result<(*const EggdbResult, usize), Failure> {
         self.ensure_free()?;
         match (&mut self.backend, remote_statement) {
-            (Backend::Remote(remote), Some(name)) => {
+            (Backend::Remote(remote), Some((name, binary))) => {
                 batch.clear();
                 let bound = text_values(parameters);
-                let started = remote.ready_client()?.start_prepared(name, &bound);
+                let started = remote
+                    .ready_client()?
+                    .start_prepared_in_formats(name, &bound, binary);
                 started.map_err(|error| remote.failed(error))?;
-                let answered = remote.client()?.collect_answers();
+                let answered = answered_rows(remote.client()?);
                 let gathered = answered.map_err(|error| remote.failed(error))?;
                 for result in &gathered {
-                    batch.add_remote(result);
+                    batch.add_answered(result);
                 }
                 Ok(batch.publish())
             }
@@ -735,7 +884,9 @@ pub(crate) fn gather_local(
     parameters: Option<&[Parameter]>,
     copy: Option<&mut dyn CopyChannel>,
 ) -> Result<Vec<QueryResult>, Failure> {
-    eggdb::sql::with_native_functions(functions, || gather_local_now(session, text, parameters, copy))
+    eggdb::sql::with_native_functions(functions, || {
+        gather_local_now(session, text, parameters, copy)
+    })
 }
 
 fn gather_local_now(
@@ -771,7 +922,9 @@ pub(crate) fn run_on(
 ) -> Result<(*const EggdbResult, usize), Failure> {
     batch.clear();
     match backend {
-        Backend::Local { session, functions, .. } => {
+        Backend::Local {
+            session, functions, ..
+        } => {
             let gathered = gather_local(session, functions, text, parameters, copy)?;
             let dialect = session.dialect();
             for result in &gathered {
@@ -972,11 +1125,13 @@ pub(crate) fn connected(url: &str) -> Result<*mut EggdbSql, Failure> {
     let options = eggdb_pgwire::client::parse_postgres_url_with_password(url)
         .map_err(Failure::invalid_argument)?;
     let client = PgClient::connect(&options).map_err(remote_failure)?;
-    Ok(args::give(EggdbSql::new(Backend::Remote(Box::new(RemoteSession {
-        client,
-        broken: false,
-        statements_to_close: Vec::new(),
-    })))))
+    Ok(args::give(EggdbSql::new(Backend::Remote(Box::new(
+        RemoteSession {
+            client,
+            broken: false,
+            statements_to_close: Vec::new(),
+        },
+    )))))
 }
 
 impl EggdbSql {

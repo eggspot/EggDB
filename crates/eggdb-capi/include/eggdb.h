@@ -265,6 +265,8 @@ int eggdb_sql_create_aggregate(eggdb_sql *sql, const char *name, int arguments,
 void *eggdb_aggregate_context(eggdb_function_context *context, size_t bytes);
 
 int eggdb_sql_prepare(eggdb_sql *sql, const char *text, size_t len, eggdb_stmt **stmt);
+int eggdb_sql_prepare_typed(eggdb_sql *sql, const char *text, size_t len,
+                            const uint32_t *types, size_t type_count, eggdb_stmt **stmt);
 int eggdb_stmt_parameter_count(eggdb_stmt *stmt, size_t *count);
 int eggdb_stmt_bind_null(eggdb_stmt *stmt, size_t index);
 int eggdb_stmt_bind_int64(eggdb_stmt *stmt, size_t index, int64_t value);

@@ -1,6 +1,27 @@
 use crate::status::Failure;
 use std::ffi::{CStr, c_char};
 
+pub(crate) unsafe fn numbers<'a>(
+    data: *const u32,
+    count: usize,
+    what: &str,
+) -> Result<&'a [u32], Failure> {
+    if count == 0 {
+        return Ok(&[]);
+    }
+    let fits = count
+        .checked_mul(size_of::<u32>())
+        .is_some_and(|bytes| isize::try_from(bytes).is_ok());
+    if data.is_null() || !fits || !data.is_aligned() {
+        return Err(Failure::invalid_argument(format!(
+            "{what} does not point to {count} numbers"
+        )));
+    }
+    // SAFETY: eggdb.h asks for `count` readable numbers at `data` that stay unchanged during the
+    // call; `data` is aligned and not NULL, and they fit an isize.
+    Ok(unsafe { std::slice::from_raw_parts(data, count) })
+}
+
 pub(crate) unsafe fn bytes<'a>(
     data: *const u8,
     len: usize,

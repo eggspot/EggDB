@@ -268,6 +268,11 @@ eggdb_stmt_finalize(insert);
   takes, and `eggdb_stmt_column_count`, `eggdb_stmt_column_name` and `eggdb_stmt_column_type`
   the columns of its rows when they are known before it runs (the kind their values come back
   with, `EGGDB_NULL` when only the run tells; 0 columns for a statement that returns no rows).
+- `eggdb_sql_prepare_typed(sql, text, len, types, type_count, &stmt)` also says what the first
+  parameters are, by PostgreSQL's type numbers (`23` for `integer`, `1700` for `numeric`, 0 where the
+  statement decides), so `SELECT $1` answers a value of that type.
+- A statement's text is parsed once: later runs in the same session take the parsed `SELECT` with
+  the values bound for each run.
 - Parameters are numbered from 1 (`$1`, or the first `?` in SQLite's and MySQL's dialects) and
   are NULL until bound: `eggdb_stmt_bind_null`, `eggdb_stmt_bind_int64` (a `bigint`),
   `eggdb_stmt_bind_double` (a `double precision`, exactly, infinities and NaN included),
@@ -399,8 +404,10 @@ from the columns' types (integers, reals, `bytea` as a blob, the rest as text).
 `postgresql://` URL instead of a file. Every other SQL call works on it too:
 `eggdb_sql_prepare` prepares a named statement on the server (Parse and Describe, so its
 parameter count and columns come from the server) that `eggdb_stmt_finalize` closes with the
-session's next call; bound values go as text, typed by their place in the statement (so
-`SELECT $1` with an integer gives text back, where a session in the process gives an integer);
+session's next call; bound values go as text, typed by their place in the statement or by
+`eggdb_sql_prepare_typed` (so `SELECT $1` with an integer gives text back without a type, where a
+session in the process gives an integer); numbers, truth values and `bytea` come back in
+PostgreSQL's binary form;
 `eggdb_stmt_step` reads rows from the connection one at a time; `eggdb_sql_copy_in` and the
 `eggdb_copy_*` calls use PostgreSQL's copy sub-protocol; and `eggdb_sql_cancel` sends a cancel
 request. A connection that breaks fails that call with `EGGDB_ERR_IO`, and every later call on
