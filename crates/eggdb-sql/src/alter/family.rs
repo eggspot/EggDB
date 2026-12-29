@@ -1,7 +1,9 @@
-use super::{apply as apply_to_one, column_change, constraint_changes, current, save, set_not_null};
+use super::{
+    apply as apply_to_one, column_change, constraint_changes, current, save, set_not_null,
+};
 use crate::ast::{
-    AlterAction, ColumnDefinition, ConstraintChange, ConstraintKind, ConstraintSpec, CreateIndex, Expr, IndexSpec,
-    Name,
+    AlterAction, ColumnDefinition, ConstraintChange, ConstraintKind, ConstraintSpec, CreateIndex,
+    Expr, IndexSpec, Name,
 };
 use crate::constraints;
 use crate::dialect::Dialect;
@@ -178,6 +180,7 @@ fn change(
     if let AlterAction::DropColumn { name: column, .. } = action {
         crate::comments::forget_part(writer, name, CommentKind::Column, &column.text)?;
         crate::roles::forget_column(writer, name, &column.text)?;
+        crate::masking::forget_column(writer, name, &column.text)?;
         inheritance::forget_column(writer, name, &column.text)?;
     }
     Ok(notice)
@@ -220,9 +223,10 @@ fn without_constraints(
             false,
         );
     }
-    let (own, others): (Vec<ConstraintSpec>, Vec<ConstraintSpec>) = std::mem::take(&mut plain.constraints)
-        .into_iter()
-        .partition(|spec| crate::not_null_constraints::column_of(spec).is_some());
+    let (own, others): (Vec<ConstraintSpec>, Vec<ConstraintSpec>) =
+        std::mem::take(&mut plain.constraints)
+            .into_iter()
+            .partition(|spec| crate::not_null_constraints::column_of(spec).is_some());
     plain.constraints = own;
     specs.extend(others);
     (plain, specs)
@@ -297,7 +301,9 @@ impl Reach<'_> {
             } => match constraint {
                 Some(constraint) => self.alter_constraint(name, constraint, *change, only)?,
                 None => {
-                    for constraint in constraint_changes::checks_and_foreign_keys(&self.table(name)?) {
+                    for constraint in
+                        constraint_changes::checks_and_foreign_keys(&self.table(name)?)
+                    {
                         self.alter_constraint(name, &constraint, *change, only)?;
                     }
                 }
@@ -396,7 +402,10 @@ impl Reach<'_> {
             return self.change(name, action);
         }
         if only && !children.is_empty() {
-            return Err(invalid("column must be added to child tables too", position));
+            return Err(invalid(
+                "column must be added to child tables too",
+                position,
+            ));
         }
         let (plain, specs) = without_constraints(column, false);
         self.change(
@@ -516,7 +525,12 @@ impl Reach<'_> {
         Ok(())
     }
 
-    fn drop_inherited_column(&mut self, table: &str, column: &Name, cascade: bool) -> SqlResult<()> {
+    fn drop_inherited_column(
+        &mut self,
+        table: &str,
+        column: &Name,
+        cascade: bool,
+    ) -> SqlResult<()> {
         if !self.has_column(table, &column.text)?
             || self.inherits_column(table, &column.text)?
             || inheritance::stored(self.writer, table)?
@@ -628,12 +642,7 @@ impl Reach<'_> {
         self.check_placement(&keyed, column.position)
     }
 
-    fn keyed_by(
-        &mut self,
-        name: &str,
-        holding: &[String],
-        column: &str,
-    ) -> SqlResult<Vec<String>> {
+    fn keyed_by(&mut self, name: &str, holding: &[String], column: &str) -> SqlResult<Vec<String>> {
         let mut keyed = Vec::new();
         for table in std::iter::once(name).chain(holding.iter().map(String::as_str)) {
             let Some(key) = self.family.partitions.key_of(table).cloned() else {
@@ -785,7 +794,13 @@ impl Reach<'_> {
         Ok(())
     }
 
-    fn add_not_null(&mut self, name: &str, spec: &ConstraintSpec, column: &Name, only: bool) -> SqlResult<()> {
+    fn add_not_null(
+        &mut self,
+        name: &str,
+        spec: &ConstraintSpec,
+        column: &Name,
+        only: bool,
+    ) -> SqlResult<()> {
         if spec.no_inherit && self.family.is_partitioned(name) {
             return Err(inheritance::not_null_of_partitions(spec.position));
         }
@@ -795,7 +810,11 @@ impl Reach<'_> {
             self.holding(name, &column.text)?
         };
         if only && !holding.is_empty() {
-            return Err(invalid("constraint must be added to child tables too", spec.position).with_hint(NO_ONLY));
+            return Err(invalid(
+                "constraint must be added to child tables too",
+                spec.position,
+            )
+            .with_hint(NO_ONLY));
         }
         self.change(name, &AlterAction::AddConstraint(spec.clone()))?;
         if holding.is_empty() {
@@ -845,7 +864,9 @@ impl Reach<'_> {
                 && !table.passes_on_not_null(at)
                 && !holding.is_empty()
             {
-                return Err(constraint_changes::cannot_change_inheritance(&table, at).at(column.position));
+                return Err(
+                    constraint_changes::cannot_change_inheritance(&table, at).at(column.position)
+                );
             }
             self.change(name, &action)?;
             return self.pass_on_not_null(name, column, true, false);
@@ -874,7 +895,9 @@ impl Reach<'_> {
             let definition = self.table(table)?;
             let in_key = definition.column_index(&column.text).is_some_and(|index| {
                 definition.primary_key.contains(&index)
-                    || definition.primary_index().is_some_and(|key| key.columns.contains(&index))
+                    || definition
+                        .primary_index()
+                        .is_some_and(|key| key.columns.contains(&index))
             });
             if !in_key && !self.not_null_from_parents(table, &column.text)? {
                 self.change(table, &action)?;
@@ -952,7 +975,14 @@ impl Reach<'_> {
                     online: false,
                     sqlite_text: None,
                 };
-                crate::indexes::create_index_as(self.writer, self.tables, &create, self.dialect, true).map(|_| ())
+                crate::indexes::create_index_as(
+                    self.writer,
+                    self.tables,
+                    &create,
+                    self.dialect,
+                    true,
+                )
+                .map(|_| ())
             }
             ConstraintKind::PrimaryKey(columns) if spec.is_indexed_primary_key() => {
                 for column in columns {
@@ -998,7 +1028,8 @@ impl Reach<'_> {
         {
             if spec.no_inherit {
                 return Err(
-                    inheritance::conflicting_check(&given.text, "inherited", name).at(given.position)
+                    inheritance::conflicting_check(&given.text, "inherited", name)
+                        .at(given.position),
                 );
             }
             return self.merge_check(name, &given.text);
@@ -1135,7 +1166,12 @@ impl Reach<'_> {
         let table = self.table(name)?;
         if let Some(key) = self.family.partitions.key_of(name) {
             let written: Vec<&str> = columns.iter().map(|column| column.text.as_str()).collect();
-            crate::partition_indexes::check_unique_covers_key(&table, key, &written, spec.position)?;
+            crate::partition_indexes::check_unique_covers_key(
+                &table,
+                key,
+                &written,
+                spec.position,
+            )?;
         }
         if !only {
             for column in columns {
@@ -1238,7 +1274,11 @@ impl Reach<'_> {
     ) -> SqlResult<()> {
         if let Some(column) = self.not_null_column(name, constraint)? {
             if self.not_null_from_parents(name, &column.text)? {
-                return Err(inherited_constraint(name, &constraint.text, constraint.position));
+                return Err(inherited_constraint(
+                    name,
+                    &constraint.text,
+                    constraint.position,
+                ));
             }
             return self.set_not_null(name, &column, false, only);
         }
@@ -1389,7 +1429,11 @@ impl Reach<'_> {
     }
 
     /// The foreign keys partitions below `name` have from `key` of it, each with its table.
-    fn shared_foreign_keys(&mut self, name: &str, key: &ForeignKey) -> SqlResult<Vec<(String, String)>> {
+    fn shared_foreign_keys(
+        &mut self,
+        name: &str,
+        key: &ForeignKey,
+    ) -> SqlResult<Vec<(String, String)>> {
         let mut found = Vec::new();
         let mut waiting = vec![(name.to_owned(), key.clone())];
         while let Some((owner, key)) = waiting.pop() {
@@ -1411,7 +1455,11 @@ impl Reach<'_> {
     }
 
     /// The parent's foreign key that `key` of the partition `name` comes from.
-    fn foreign_key_above(&mut self, name: &str, key: &ForeignKey) -> SqlResult<Option<(String, String)>> {
+    fn foreign_key_above(
+        &mut self,
+        name: &str,
+        key: &ForeignKey,
+    ) -> SqlResult<Option<(String, String)>> {
         let Some((parent, _)) = self.family.partitions.parent_of(name) else {
             return Ok(None);
         };
@@ -1437,11 +1485,19 @@ impl Reach<'_> {
         };
         let action = alter(constraint.clone());
         let table = self.table(name)?;
-        if let Some(key) = table.foreign_keys.iter().find(|key| key.name == constraint.text) {
+        if let Some(key) = table
+            .foreign_keys
+            .iter()
+            .find(|key| key.name == constraint.text)
+        {
             if let Some((above, parent)) = self.foreign_key_above(name, key)? {
                 return Err(SqlError::new(
                     SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("cannot alter constraint \"{}\" on relation \"{}\"", constraint.text, shown(name)),
+                    format!(
+                        "cannot alter constraint \"{}\" on relation \"{}\"",
+                        constraint.text,
+                        shown(name)
+                    ),
                 )
                 .with_detail(format!(
                     "Constraint \"{}\" is derived from constraint \"{above}\" of relation \"{}\".",
@@ -1458,14 +1514,27 @@ impl Reach<'_> {
             }
             return Ok(());
         }
-        if table.checks.iter().any(|check| check.name == constraint.text) {
+        if table
+            .checks
+            .iter()
+            .any(|check| check.name == constraint.text)
+        {
             self.change(name, &action)?;
-            if only || !self.family.inheritance.passes_on_check(name, &constraint.text) {
+            if only
+                || !self
+                    .family
+                    .inheritance
+                    .passes_on_check(name, &constraint.text)
+            {
                 return Ok(());
             }
             for member in self.family.below(name) {
                 let definition = self.table(&member)?;
-                if definition.checks.iter().any(|check| check.name == constraint.text) {
+                if definition
+                    .checks
+                    .iter()
+                    .any(|check| check.name == constraint.text)
+                {
                     self.change(&member, &action)?;
                 }
             }
@@ -1495,9 +1564,11 @@ impl Reach<'_> {
             return self.change(name, &action);
         }
         if only && !self.holding(name, &column.text)?.is_empty() {
-            return Err(
-                invalid("constraint must be added to child tables too", constraint.position).with_hint(NO_ONLY)
-            );
+            return Err(invalid(
+                "constraint must be added to child tables too",
+                constraint.position,
+            )
+            .with_hint(NO_ONLY));
         }
         self.change(name, &action)?;
         let table = self.table(name)?;
@@ -1554,7 +1625,13 @@ impl Reach<'_> {
         Ok(())
     }
 
-    fn validate_not_null(&mut self, name: &str, action: &AlterAction, column: &Name, only: bool) -> SqlResult<()> {
+    fn validate_not_null(
+        &mut self,
+        name: &str,
+        action: &AlterAction,
+        column: &Name,
+        only: bool,
+    ) -> SqlResult<()> {
         let table = self.table(name)?;
         let passed_on = table
             .column_index(&column.text)
@@ -1863,8 +1940,7 @@ pub(crate) fn share_primary_key(
     dialect: Dialect,
 ) -> SqlResult<()> {
     let table = current(writer, tables, partition)?;
-    if parent.primary_key.is_empty()
-        || crate::partition_indexes::primary_keys_match(parent, &table)
+    if parent.primary_key.is_empty() || crate::partition_indexes::primary_keys_match(parent, &table)
     {
         return Ok(());
     }
@@ -1889,7 +1965,15 @@ pub(crate) fn share_primary_key(
         included: Vec::new(),
         deferral: Deferral::default(),
     });
-    apply(writer, tables, &mut partition.to_owned(), &add, false, dialect).map(|_| ())
+    apply(
+        writer,
+        tables,
+        &mut partition.to_owned(),
+        &add,
+        false,
+        dialect,
+    )
+    .map(|_| ())
 }
 
 pub(super) fn inherit(
@@ -1906,7 +1990,10 @@ pub(super) fn inherit(
     inheritance::refuse_as_parent(&*writer, tables, &parent, name, position)?;
     let mut record = inheritance::stored(&*writer, name)?;
     if record.of_type.is_some() {
-        return Err(wrong_kind("cannot change inheritance of typed table", position));
+        return Err(wrong_kind(
+            "cannot change inheritance of typed table",
+            position,
+        ));
     }
     if record.parents.contains(&parent.name) {
         return Err(inheritance::inherited_twice(&parent.name, position));
@@ -1931,12 +2018,21 @@ pub(super) fn inherit(
     if record.parents.len() >= inheritance::MAX_PARENTS {
         return Err(SqlError::new(
             SqlState::PROGRAM_LIMIT_EXCEEDED,
-            format!("a table can inherit from at most {} tables", inheritance::MAX_PARENTS),
+            format!(
+                "a table can inherit from at most {} tables",
+                inheritance::MAX_PARENTS
+            ),
         )
         .at(position));
     }
     let kept_back = inheritance::stored(&*writer, &parent.name)?.checks_not_inherited;
-    inheritance::require_matching_child(&parent, &kept_back, &child, &record.checks_not_inherited, position)?;
+    inheritance::require_matching_child(
+        &parent,
+        &kept_back,
+        &child,
+        &record.checks_not_inherited,
+        position,
+    )?;
     let mut known_columns: HashSet<String> = HashSet::new();
     let mut known_checks: HashSet<String> = HashSet::new();
     for other in &record.parents {
@@ -1997,15 +2093,22 @@ pub(super) fn follow_type(
     if !record.parents.is_empty() {
         return Err(wrong_kind("typed tables cannot inherit", position));
     }
-    if partitions::catalog(&*writer, tables)?.parent_of(name).is_some() {
+    if partitions::catalog(&*writer, tables)?
+        .parent_of(name)
+        .is_some()
+    {
         return Err(wrong_kind("a partition cannot be a typed table", position));
     }
     let attributes = crate::user_types::composite_attributes(type_oid)
         .ok_or_else(|| crate::encoding::corrupt("composite type"))?;
-    let mismatch = |message: String| SqlError::new(SqlState::DATATYPE_MISMATCH, message).at(position);
+    let mismatch =
+        |message: String| SqlError::new(SqlState::DATATYPE_MISMATCH, message).at(position);
     for (at, attribute) in attributes.iter().enumerate() {
         let Some(column) = table.columns.get(at) else {
-            return Err(mismatch(format!("table is missing column \"{}\"", attribute.name)));
+            return Err(mismatch(format!(
+                "table is missing column \"{}\"",
+                attribute.name
+            )));
         };
         if column.name != attribute.name {
             return Err(mismatch(format!(
@@ -2022,7 +2125,10 @@ pub(super) fn follow_type(
         }
     }
     if let Some(extra) = table.columns.get(attributes.len()) {
-        return Err(mismatch(format!("table has extra column \"{}\"", extra.name)));
+        return Err(mismatch(format!(
+            "table has extra column \"{}\"",
+            extra.name
+        )));
     }
     record.of_type = Some(type_oid);
     inheritance::save(writer, name, &record)

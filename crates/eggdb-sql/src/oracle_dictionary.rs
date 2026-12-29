@@ -67,6 +67,9 @@ pub(crate) enum DictionaryView {
     Triggers,
     Errors,
     SchedulerJobs,
+    Policies,
+    RedactionPolicies,
+    RedactionColumns,
 }
 
 /// A relation of Oracle's data dictionary or dynamic performance views that the Oracle
@@ -158,6 +161,11 @@ static NAMED: &[(&str, OracleRelation)] = &[
     ("user_errors", user(DictionaryView::Errors)),
     ("all_errors", all(DictionaryView::Errors)),
     ("dba_errors", dba(DictionaryView::Errors)),
+    ("user_policies", user(DictionaryView::Policies)),
+    ("all_policies", all(DictionaryView::Policies)),
+    ("dba_policies", dba(DictionaryView::Policies)),
+    ("redaction_policies", dba(DictionaryView::RedactionPolicies)),
+    ("redaction_columns", dba(DictionaryView::RedactionColumns)),
     ("user_scheduler_jobs", user(DictionaryView::SchedulerJobs)),
     ("all_scheduler_jobs", all(DictionaryView::SchedulerJobs)),
     ("dba_scheduler_jobs", dba(DictionaryView::SchedulerJobs)),
@@ -239,6 +247,9 @@ fn dictionary_columns(scope: DictionaryScope, view: DictionaryView) -> &'static 
         DictionaryView::Triggers => without_owner(TRIGGERS_COLUMNS),
         DictionaryView::Errors => without_owner(ERRORS_COLUMNS),
         DictionaryView::SchedulerJobs => without_owner(SCHEDULER_JOBS_COLUMNS),
+        DictionaryView::Policies => without_owner(POLICIES_COLUMNS),
+        DictionaryView::RedactionPolicies => REDACTION_POLICIES_COLUMNS,
+        DictionaryView::RedactionColumns => REDACTION_COLUMNS_COLUMNS,
     }
 }
 
@@ -567,6 +578,42 @@ static TRIGGERS_COLUMNS: &[CatalogColumn] = &[
     column("instead_of_row", VARCHAR2),
     column("fire_once", VARCHAR2),
     column("apply_server_only", VARCHAR2),
+];
+
+static POLICIES_COLUMNS: &[CatalogColumn] = &[
+    column("object_owner", VARCHAR2),
+    column("object_name", VARCHAR2),
+    column("policy_group", VARCHAR2),
+    column("policy_name", VARCHAR2),
+    column("sel", VARCHAR2),
+    column("ins", VARCHAR2),
+    column("upd", VARCHAR2),
+    column("del", VARCHAR2),
+    column("chk_option", VARCHAR2),
+    column("enable", VARCHAR2),
+];
+
+static REDACTION_POLICIES_COLUMNS: &[CatalogColumn] = &[
+    column("object_owner", VARCHAR2),
+    column("object_name", VARCHAR2),
+    column("policy_name", VARCHAR2),
+    column("expression", VARCHAR2),
+    column("enable", VARCHAR2),
+    column("policy_description", VARCHAR2),
+];
+
+static REDACTION_COLUMNS_COLUMNS: &[CatalogColumn] = &[
+    column("object_owner", VARCHAR2),
+    column("object_name", VARCHAR2),
+    column("column_name", VARCHAR2),
+    column("function_type", VARCHAR2),
+    column("function_parameters", VARCHAR2),
+    column("regexp_pattern", VARCHAR2),
+    column("regexp_replace_string", VARCHAR2),
+    column("regexp_position", NUMBER),
+    column("regexp_occurrence", NUMBER),
+    column("regexp_match_parameter", VARCHAR2),
+    column("column_description", VARCHAR2),
 ];
 
 static SCHEDULER_JOBS_COLUMNS: &[CatalogColumn] = &[
@@ -958,14 +1005,135 @@ pub(crate) fn rows(snapshot: &CatalogSnapshot, relation: OracleRelation) -> Vec<
             DictionaryView::Triggers => plsql::trigger_rows(&dictionary),
             DictionaryView::Errors => Vec::new(),
             DictionaryView::SchedulerJobs => scheduler_job_rows(&dictionary, snapshot),
+            DictionaryView::Policies => policy_rows(&dictionary, snapshot),
+            DictionaryView::RedactionPolicies => redaction_policy_rows(&dictionary, snapshot),
+            DictionaryView::RedactionColumns => redaction_column_rows(&dictionary, snapshot),
         },
     }
 }
 
+fn yes_no(value: bool) -> Value {
+    flag(value, "YES", "NO")
+}
+
+fn unless_empty(value: &str) -> Value {
+    optional_text(Some(value).filter(|value| !value.is_empty()))
+}
+
+fn policy_rows(dictionary: &Dictionary<'_>, snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
+    snapshot
+        .oracle_policies
+        .iter()
+        .map(|policy| {
+            let field = |name: &str| {
+                policy
+                    .iter()
+                    .find(|(column, _)| column == name)
+                    .and_then(|(_, value)| value.to_text())
+                    .unwrap_or_default()
+            };
+            let flag = |name: &str| {
+                policy
+                    .iter()
+                    .any(|(column, value)| column == name && *value == Value::Boolean(true))
+            };
+            let name = field("policy_name");
+            let (group, name) = name.split_once('.').unwrap_or(("SYS_DEFAULT", &name));
+            let kinds = field("statement_types");
+            let guards = |kind: &str| yes_no(kinds.split(',').any(|known| known == kind));
+            dictionary
+                .row()
+                .set("object_owner", text(&field("object_schema")))
+                .set("object_name", text(&field("object_name")))
+                .set("policy_group", text(group))
+                .set("policy_name", text(name))
+                .set("sel", guards("SELECT"))
+                .set("ins", guards("INSERT"))
+                .set("upd", guards("UPDATE"))
+                .set("del", guards("DELETE"))
+                .set("chk_option", yes_no(flag("update_check")))
+                .set("enable", yes_no(flag("enabled")))
+                .done()
+        })
+        .collect()
+}
+
+fn redaction_policy_rows(
+    dictionary: &Dictionary<'_>,
+    snapshot: &CatalogSnapshot,
+) -> Vec<Vec<Value>> {
+    snapshot
+        .redaction_policies
+        .iter()
+        .map(|policy| {
+            dictionary
+                .row()
+                .set(
+                    "object_owner",
+                    dictionary.owner(crate::schemas::schema_of(&policy.table)),
+                )
+                .set(
+                    "object_name",
+                    text(&swap_uniform_case(crate::schemas::base_name(&policy.table))),
+                )
+                .set("policy_name", text(&policy.name))
+                .set("expression", text(&policy.expression))
+                .set("enable", yes_no(policy.enabled))
+                .set("policy_description", unless_empty(&policy.description))
+                .done()
+        })
+        .collect()
+}
+
+fn redaction_column_rows(
+    dictionary: &Dictionary<'_>,
+    snapshot: &CatalogSnapshot,
+) -> Vec<Vec<Value>> {
+    use crate::redaction::Redaction;
+    let mut rows = Vec::new();
+    for policy in &snapshot.redaction_policies {
+        for column in &policy.columns {
+            let mut row = dictionary
+                .row()
+                .set(
+                    "object_owner",
+                    dictionary.owner(crate::schemas::schema_of(&policy.table)),
+                )
+                .set(
+                    "object_name",
+                    text(&swap_uniform_case(crate::schemas::base_name(&policy.table))),
+                )
+                .set("column_name", text(&swap_uniform_case(&column.name)))
+                .set("function_type", text(column.redaction.type_name()))
+                .set("column_description", unless_empty(&column.description));
+            row = match &column.redaction {
+                Redaction::Partial(parameters) => row.set("function_parameters", text(parameters)),
+                Redaction::Regexp {
+                    pattern,
+                    replacement,
+                    position,
+                    occurrence,
+                    options,
+                } => row
+                    .set("regexp_pattern", text(pattern))
+                    .set("regexp_replace_string", unless_empty(replacement))
+                    .set("regexp_position", number(*position))
+                    .set("regexp_occurrence", number(*occurrence))
+                    .set("regexp_match_parameter", unless_empty(options)),
+                _ => row,
+            };
+            rows.push(row.done());
+        }
+    }
+    rows
+}
+
 fn scheduler_job_rows(dictionary: &Dictionary<'_>, snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
     let stamp = |value: Option<&Value>| match value {
-        Some(Value::BigInt(seconds)) => crate::mysql_date_functions::micros_of_epoch_seconds(*seconds)
-            .map_or(Value::Null, Value::TimestampTz),
+        Some(Value::BigInt(seconds)) => {
+            crate::mysql_date_functions::micros_of_epoch_seconds(*seconds)
+                .map_or(Value::Null, Value::TimestampTz)
+        }
         _ => Value::Null,
     };
     let truth = |flag: bool| text(if flag { "TRUE" } else { "FALSE" });
@@ -973,7 +1141,11 @@ fn scheduler_job_rows(dictionary: &Dictionary<'_>, snapshot: &CatalogSnapshot) -
         .oracle_scheduler_jobs
         .iter()
         .map(|job| {
-            let field = |name: &str| job.iter().find(|(column, _)| column == name).map(|(_, value)| value);
+            let field = |name: &str| {
+                job.iter()
+                    .find(|(column, _)| column == name)
+                    .map(|(_, value)| value)
+            };
             let flag = |name: &str| matches!(field(name), Some(Value::Boolean(true)));
             let shown = |name: &str| field(name).cloned().unwrap_or(Value::Null);
             let name = match field("job_name") {
@@ -991,7 +1163,14 @@ fn scheduler_job_rows(dictionary: &Dictionary<'_>, snapshot: &CatalogSnapshot) -
                 .set("end_date", stamp(field("end_epoch")))
                 .set("enabled", truth(flag("enabled")))
                 .set("auto_drop", truth(flag("auto_drop")))
-                .set("state", text(if flag("enabled") { "SCHEDULED" } else { "DISABLED" }))
+                .set(
+                    "state",
+                    text(if flag("enabled") {
+                        "SCHEDULED"
+                    } else {
+                        "DISABLED"
+                    }),
+                )
                 .set("last_start_date", stamp(field("last_run")))
                 .done()
         })
@@ -1159,7 +1338,10 @@ fn not_null_constraints(table: &TableDefinition) -> Vec<NotNullConstraint<'_>> {
         .map(|(position, column)| {
             let given = table.given_not_null_name(position);
             NotNullConstraint {
-                name: given.map_or_else(|| not_null_constraint_name(table.id, position), swap_uniform_case),
+                name: given.map_or_else(
+                    || not_null_constraint_name(table.id, position),
+                    swap_uniform_case,
+                ),
                 given: given.is_some(),
                 column,
             }
@@ -1170,7 +1352,12 @@ fn not_null_constraints(table: &TableDefinition) -> Vec<NotNullConstraint<'_>> {
 fn not_null_constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
     let mut rows = Vec::new();
     for (_, entry, table) in dictionary.tables() {
-        for NotNullConstraint { name, given, column } in not_null_constraints(table) {
+        for NotNullConstraint {
+            name,
+            given,
+            column,
+        } in not_null_constraints(table)
+        {
             let condition = format!("\"{}\" IS NOT NULL", swap_uniform_case(&column.name));
             rows.push(
                 dictionary
@@ -1232,17 +1419,32 @@ fn constraint_rows(dictionary: &Dictionary<'_>) -> Vec<Vec<Value>> {
             .set("constraint_name", shown(&constraint.name))
             .set(
                 "constraint_type",
-                text(if constraint.source.is_primary_key_of(table) { "P" } else { constraint_code(constraint.source) }),
+                text(if constraint.source.is_primary_key_of(table) {
+                    "P"
+                } else {
+                    constraint_code(constraint.source)
+                }),
             )
             .set("table_name", shown(&entry.name))
-            .set("status", flag(table.is_enforced(&constraint.name), "ENABLED", "DISABLED"))
+            .set(
+                "status",
+                flag(table.is_enforced(&constraint.name), "ENABLED", "DISABLED"),
+            )
             .set(
                 "deferred",
-                flag(constraint.is_initially_deferred(table), "DEFERRED", "IMMEDIATE"),
+                flag(
+                    constraint.is_initially_deferred(table),
+                    "DEFERRED",
+                    "IMMEDIATE",
+                ),
             )
             .set(
                 "validated",
-                flag(table.is_validated(&constraint.name), "VALIDATED", "NOT VALIDATED"),
+                flag(
+                    table.is_validated(&constraint.name),
+                    "VALIDATED",
+                    "NOT VALIDATED",
+                ),
             )
             .set(
                 "generated",

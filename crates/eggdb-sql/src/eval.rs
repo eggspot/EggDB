@@ -2061,6 +2061,9 @@ impl Evaluator<'_> {
         if name == crate::system_columns::ORACLE_ROWID_FUNCTION {
             return Ok(crate::system_columns::oracle_rowid_of(&values));
         }
+        if name == crate::masked_outputs::MASK_VALUE {
+            return crate::masked_outputs::mask_value(&values);
+        }
         if name == crate::sqlserver_security::BLOCK_VIOLATION_FUNCTION {
             return crate::sqlserver_security::block_violation(&values);
         }

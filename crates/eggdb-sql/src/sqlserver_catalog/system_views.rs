@@ -42,6 +42,7 @@ pub(crate) enum SystemView {
     DefaultConstraints,
     CheckConstraints,
     IdentityColumns,
+    MaskedColumns,
     Sequences,
     Databases,
     SqlModules,
@@ -68,6 +69,7 @@ impl SystemView {
         Self::DefaultConstraints,
         Self::CheckConstraints,
         Self::IdentityColumns,
+        Self::MaskedColumns,
         Self::Sequences,
         Self::Databases,
         Self::SqlModules,
@@ -94,6 +96,7 @@ impl SystemView {
             Self::DefaultConstraints => "default_constraints",
             Self::CheckConstraints => "check_constraints",
             Self::IdentityColumns => "identity_columns",
+            Self::MaskedColumns => "masked_columns",
             Self::Sequences => "sequences",
             Self::Databases => "databases",
             Self::SqlModules => "sql_modules",
@@ -125,6 +128,7 @@ impl SystemView {
             Self::DefaultConstraints => DEFAULT_CONSTRAINT_COLUMNS,
             Self::CheckConstraints => CHECK_CONSTRAINT_COLUMNS,
             Self::IdentityColumns => IDENTITY_COLUMN_COLUMNS,
+            Self::MaskedColumns => MASKED_COLUMN_COLUMNS,
             Self::Sequences => SEQUENCE_COLUMNS,
             Self::Databases => DATABASE_COLUMNS,
             Self::SqlModules => SQL_MODULE_COLUMNS,
@@ -227,6 +231,50 @@ const VIEW_COLUMNS: &[CatalogColumn] = &[
     column("ledger_view_type", TINYINT),
     column("ledger_view_type_desc", DESCRIPTION),
     column("is_dropped_ledger_view", BIT),
+];
+
+const MASKED_COLUMN_COLUMNS: &[CatalogColumn] = &[
+    column("object_id", INT),
+    column("name", SYSNAME),
+    column("column_id", INT),
+    column("system_type_id", TINYINT),
+    column("user_type_id", INT),
+    column("max_length", SMALLINT),
+    column("precision", TINYINT),
+    column("scale", TINYINT),
+    column("collation_name", SYSNAME),
+    column("is_nullable", BIT),
+    column("is_ansi_padded", BIT),
+    column("is_rowguidcol", BIT),
+    column("is_identity", BIT),
+    column("is_computed", BIT),
+    column("is_filestream", BIT),
+    column("is_replicated", BIT),
+    column("is_non_sql_subscribed", BIT),
+    column("is_merge_published", BIT),
+    column("is_dts_replicated", BIT),
+    column("is_xml_document", BIT),
+    column("xml_collection_id", INT),
+    column("default_object_id", INT),
+    column("rule_object_id", INT),
+    column("is_sparse", BIT),
+    column("is_column_set", BIT),
+    column("generated_always_type", TINYINT),
+    column("generated_always_type_desc", DESCRIPTION),
+    column("encryption_type", INT),
+    column("encryption_type_desc", DESCRIPTION),
+    column("encryption_algorithm_name", SYSNAME),
+    column("column_encryption_key_id", INT),
+    column("column_encryption_key_database_name", SYSNAME),
+    column("is_hidden", BIT),
+    column("is_masked", BIT),
+    column("graph_type", INT),
+    column("graph_type_desc", DESCRIPTION),
+    column("is_data_deletion_filter_column", BIT),
+    column("ledger_view_column_type", INT),
+    column("ledger_view_column_type_desc", DESCRIPTION),
+    column("is_dropped_ledger_column", BIT),
+    column("masking_function", NVARCHAR_MAX),
 ];
 
 const COLUMN_COLUMNS: &[CatalogColumn] = &[
@@ -648,8 +696,9 @@ pub(super) fn rows(snapshot: &CatalogSnapshot, view: SystemView) -> Vec<Vec<Valu
             .collect(),
         SystemView::Tables => table_rows(snapshot, objects),
         SystemView::Views => view_rows(objects),
-        SystemView::Columns => column_rows(snapshot, objects, false),
-        SystemView::IdentityColumns => column_rows(snapshot, objects, true),
+        SystemView::Columns => column_rows(snapshot, objects, ColumnView::Every),
+        SystemView::IdentityColumns => column_rows(snapshot, objects, ColumnView::Identity),
+        SystemView::MaskedColumns => column_rows(snapshot, objects, ColumnView::Masked),
         SystemView::Types => type_rows(),
         SystemView::Schemas => schema_rows(objects),
         SystemView::Indexes => index_rows(snapshot, objects),
@@ -815,15 +864,24 @@ fn view_rows(objects: &SqlServerObjects) -> Vec<Vec<Value>> {
         .collect()
 }
 
+/// Which columns a view lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColumnView {
+    Every,
+    Identity,
+    Masked,
+}
+
 fn column_rows(
     snapshot: &CatalogSnapshot,
     objects: &SqlServerObjects,
-    identity_only: bool,
+    view: ColumnView,
 ) -> Vec<Vec<Value>> {
-    let columns = if identity_only {
-        IDENTITY_COLUMN_COLUMNS
-    } else {
-        COLUMN_COLUMNS
+    let identity_only = view == ColumnView::Identity;
+    let columns = match view {
+        ColumnView::Identity => IDENTITY_COLUMN_COLUMNS,
+        ColumnView::Masked => MASKED_COLUMN_COLUMNS,
+        ColumnView::Every => COLUMN_COLUMNS,
     };
     let mut rows = Vec::new();
     for object in objects.relations() {
@@ -835,6 +893,13 @@ fn column_rows(
         };
         for (position, facts) in relation_columns(entry).into_iter().enumerate() {
             if identity_only && !facts.identity {
+                continue;
+            }
+            let mask = snapshot
+                .column_masks
+                .iter()
+                .find(|mask| mask.table == entry.internal && mask.column == facts.name);
+            if view == ColumnView::Masked && mask.is_none() {
                 continue;
             }
             let column_type = facts.column_type;
@@ -891,7 +956,13 @@ fn column_rows(
             let computed = entry
                 .table()
                 .is_some_and(|table| table.is_generated(position));
-            row = row.set("is_computed", bit(computed));
+            row = row
+                .set("is_computed", bit(computed))
+                .set("is_masked", bit(mask.is_some()));
+            if view == ColumnView::Masked {
+                let function = mask.map(|mask| mask.function.text()).unwrap_or_default();
+                row = row.set("masking_function", text(&function));
+            }
             if identity_only {
                 row = row
                     .set("seed_value", Value::BigInt(facts.identity_seed.seed))
@@ -1079,7 +1150,10 @@ fn foreign_key_rows(snapshot: &CatalogSnapshot, objects: &SqlServerObjects) -> V
         let referenced = facts
             .referenced_relation
             .and_then(|relation| objects.relation_object(relation));
-        let table = snapshot.relations.get(object.relation).and_then(|entry| entry.table());
+        let table = snapshot
+            .relations
+            .get(object.relation)
+            .and_then(|entry| entry.table());
         let enforced = table.is_none_or(|table| table.is_enforced(&facts.key.name));
         let trusted = table.is_none_or(|table| table.is_validated(&facts.key.name));
         let (delete, delete_description) = referential_action(facts.key.on_delete);

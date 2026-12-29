@@ -2338,14 +2338,6 @@ impl<'s> Session<'s> {
         let text = masked_create
             .as_ref()
             .map_or(text, |create| create.text.as_str());
-        let result_masks = self.result_masks(text)?;
-        let mut masking_results = |mut result: QueryResult| {
-            if let Some(masks) = &result_masks {
-                masks.apply(&mut result);
-            }
-            on_result(result)
-        };
-        let on_result: &mut dyn FnMut(QueryResult) -> bool = &mut masking_results;
         if self.prepare_backup(text, on_result)?
             || self.prepare_switchover(text, on_result)?
             || self.prepare_shard_move(text, on_result)?
@@ -3431,6 +3423,14 @@ impl<'s> Session<'s> {
                                     "COPY of a table with row-level security to this role",
                                 )
                                 .with_hint("Use COPY (SELECT * FROM table) TO STDOUT, which applies the policies."));
+                            }
+                            if crate::masking::RoleMasks::for_role(reader, binding.settings)?
+                                .is_some_and(|masks| masks.hides_some_of(&name.text))
+                            {
+                                return Err(SqlError::not_supported(
+                                    "COPY of a table with columns masked for this role",
+                                )
+                                .with_hint("Use COPY (SELECT * FROM table) TO STDOUT, which masks them."));
                             }
                         }
                         crate::copy::copy_table_to_client(reader, tables, copy, channel)

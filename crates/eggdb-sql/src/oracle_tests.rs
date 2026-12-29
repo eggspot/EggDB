@@ -992,6 +992,111 @@ fn scheduler_jobs_take_their_action_from_a_program_and_their_timing_from_a_sched
 }
 
 #[test]
+fn column_policies_limit_statements_that_use_a_column_or_hide_its_values() {
+    crate::memory_store::use_seeded_random_bytes();
+    let store = MemoryStore::default();
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE TABLE staff (id integer PRIMARY KEY, name text, salary integer)",
+        "INSERT INTO staff VALUES (1, 'ADA', 900), (2, 'GRACE', 800)",
+        "CREATE USER ada LOGIN",
+        "GRANT SELECT ON staff TO ada",
+    ] {
+        values(&mut admin, sql);
+    }
+    let mut oracle = Session::with_dialect(&store, Dialect::Oracle);
+    values(
+        &mut oracle,
+        "CREATE OR REPLACE FUNCTION own_pay(schema_name IN VARCHAR2, table_name IN VARCHAR2) RETURN VARCHAR2 IS\nBEGIN\n  RETURN 'name = SYS_CONTEXT(''USERENV'', ''SESSION_USER'')';\nEND;",
+    );
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.ADD_POLICY(object_name => 'STAFF', policy_name => 'PAY', policy_function => 'OWN_PAY', policy_type => DBMS_RLS.STATIC, sec_relevant_cols => 'SALARY'); END;",
+    );
+    let as_ada = |sql: &str| {
+        let mut ada = Session::with_dialect(&store, Dialect::Oracle);
+        ada.identify_role("ada", "eggdb").unwrap();
+        values(&mut ada, sql)
+    };
+    assert_eq!(as_ada("SELECT id FROM staff").len(), 2);
+    assert_eq!(as_ada("SELECT id FROM staff WHERE salary > 0").len(), 1);
+    assert_eq!(as_ada("SELECT * FROM staff").len(), 1);
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.DROP_POLICY(object_name => 'STAFF', policy_name => 'PAY'); END;",
+    );
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.ADD_POLICY(object_name => 'STAFF', policy_name => 'PAY', policy_function => 'OWN_PAY', statement_types => 'SELECT', policy_type => DBMS_RLS.STATIC, sec_relevant_cols => 'SALARY', sec_relevant_cols_opt => DBMS_RLS.ALL_ROWS); END;",
+    );
+    assert_eq!(
+        as_ada("SELECT id, salary FROM staff ORDER BY id"),
+        vec![
+            vec![Value::Integer(1), Value::Integer(900)],
+            vec![Value::Integer(2), Value::Null],
+        ]
+    );
+}
+
+#[test]
+fn a_grouped_policy_applies_when_the_driving_context_names_its_group() {
+    crate::memory_store::use_seeded_random_bytes();
+    let store = MemoryStore::default();
+    let mut admin = Session::new(&store);
+    for sql in [
+        "CREATE TABLE orders (id integer PRIMARY KEY, region text)",
+        "INSERT INTO orders VALUES (1, 'EU'), (2, 'US')",
+        "CREATE USER ada LOGIN",
+        "GRANT SELECT ON orders TO ada",
+    ] {
+        values(&mut admin, sql);
+    }
+    let mut oracle = Session::with_dialect(&store, Dialect::Oracle);
+    for (function, predicate) in [
+        ("eu_only", "region = ''EU''"),
+        ("us_only", "region = ''US''"),
+    ] {
+        values(
+            &mut oracle,
+            &format!(
+                "CREATE OR REPLACE FUNCTION {function}(schema_name IN VARCHAR2, table_name IN VARCHAR2) RETURN VARCHAR2 IS\nBEGIN\n  RETURN '{predicate}';\nEND;"
+            ),
+        );
+    }
+    for sql in [
+        "BEGIN DBMS_RLS.CREATE_POLICY_GROUP(object_name => 'ORDERS', policy_group => 'EUROPE'); END;",
+        "BEGIN DBMS_RLS.CREATE_POLICY_GROUP(object_name => 'ORDERS', policy_group => 'AMERICA'); END;",
+        "BEGIN DBMS_RLS.ADD_GROUPED_POLICY(object_name => 'ORDERS', policy_group => 'EUROPE', policy_name => 'ROWS_IN', policy_function => 'EU_ONLY', policy_type => DBMS_RLS.STATIC); END;",
+        "BEGIN DBMS_RLS.ADD_GROUPED_POLICY(object_name => 'ORDERS', policy_group => 'AMERICA', policy_name => 'ROWS_IN', policy_function => 'US_ONLY', policy_type => DBMS_RLS.STATIC); END;",
+    ] {
+        values(&mut oracle, sql);
+    }
+    let count = |store: &MemoryStore| {
+        let mut ada = Session::with_dialect(store, Dialect::Oracle);
+        ada.identify_role("ada", "eggdb").unwrap();
+        values(&mut ada, "SELECT id FROM orders").len()
+    };
+    assert_eq!(count(&store), 0);
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.ADD_POLICY_CONTEXT(object_name => 'ORDERS', namespace => 'USERENV', attribute => 'SESSION_USER'); END;",
+    );
+    assert_eq!(count(&store), 2);
+    failure(
+        &mut oracle,
+        "BEGIN DBMS_RLS.DELETE_POLICY_GROUP(object_name => 'ORDERS', policy_group => 'EUROPE'); END;",
+    );
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.DROP_GROUPED_POLICY(object_name => 'ORDERS', group_name => 'EUROPE', policy_name => 'ROWS_IN'); END;",
+    );
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.DELETE_POLICY_GROUP(object_name => 'ORDERS', policy_group => 'EUROPE'); END;",
+    );
+}
+
+#[test]
 fn static_vpd_policies_filter_and_check_rows_for_every_user() {
     let store = MemoryStore::default();
     crate::memory_store::use_seeded_random_bytes();

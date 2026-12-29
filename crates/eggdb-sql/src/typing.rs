@@ -531,6 +531,11 @@ fn function_type(name: &str, arguments: &[Expr], scope: Scope<'_>) -> Option<Sql
     if let Some(sql_type) = crate::pg_catalog::monitoring_result_type(name) {
         return Some(sql_type);
     }
+    if name == crate::masked_outputs::MASK_VALUE {
+        return arguments
+            .get(1)
+            .and_then(|argument| static_type(argument, scope));
+    }
     if name == crate::sqlserver_security::BLOCK_VIOLATION_FUNCTION {
         return Some(SqlType::Boolean);
     }

@@ -2,7 +2,7 @@ use super::Parser;
 use crate::ast::Statement;
 use crate::error::SqlResult;
 use crate::lexer::TokenKind;
-use crate::row_security::{Policy, PolicyCommand, RowSecurityStatement};
+use crate::row_security::{Policy, PolicyColumns, PolicyCommand, RowSecurityStatement};
 
 const MAX_LOOKAHEAD: usize = 12;
 
@@ -56,6 +56,16 @@ impl Parser<'_> {
         let end = self.tokens[self.at.saturating_sub(1)].end;
         self.expect(&TokenKind::RightParen)?;
         Ok(self.text.get(start..end).unwrap_or_default().to_owned())
+    }
+
+    fn policy_columns(&mut self) -> SqlResult<Vec<String>> {
+        self.expect(&TokenKind::LeftParen)?;
+        let mut columns = vec![self.name()?.text];
+        while self.take(&TokenKind::Comma) {
+            columns.push(self.name()?.text);
+        }
+        self.expect(&TokenKind::RightParen)?;
+        Ok(columns)
     }
 
     pub(super) fn create_policy(&mut self) -> SqlResult<Statement> {
@@ -113,6 +123,14 @@ impl Parser<'_> {
         } else {
             None
         };
+        let columns = if self.take_word("when") {
+            self.expect_word("reading")?;
+            PolicyColumns::WhenReading(self.policy_columns()?)
+        } else if self.take_word("hiding") {
+            PolicyColumns::Hiding(self.policy_columns()?)
+        } else {
+            PolicyColumns::Every
+        };
         Ok(Statement::RowSecurity(RowSecurityStatement::CreatePolicy {
             table,
             policy: Policy {
@@ -122,6 +140,7 @@ impl Parser<'_> {
                 roles,
                 using,
                 check,
+                columns,
             },
         }))
     }

@@ -104,6 +104,57 @@ fn owners_first<T>(grants: Vec<T>, parts: impl Fn(&T) -> (String, String, String
     ordered
 }
 
+/// The `DBMS_REDACT` calls that make `policy` again.
+fn redaction_calls(policy: &crate::redaction::RedactionPolicy) -> Vec<String> {
+    use crate::redaction::Redaction;
+    let shown = |name: &str| sql_string(&crate::lexer::swap_uniform_case(name));
+    let target = format!(
+        "object_schema => {}, object_name => {}, policy_name => {}",
+        shown(schema_of(&policy.table)),
+        shown(base_name(&policy.table)),
+        sql_string(&policy.name)
+    );
+    let columns = policy.columns.iter().map(|column| {
+        let function = match &column.redaction {
+            Redaction::None => "function_type => DBMS_REDACT.NONE".to_owned(),
+            Redaction::Full(_) => "function_type => DBMS_REDACT.FULL".to_owned(),
+            Redaction::Partial(parameters) => format!(
+                "function_type => DBMS_REDACT.PARTIAL, function_parameters => {}",
+                sql_string(parameters)
+            ),
+            Redaction::Random => "function_type => DBMS_REDACT.RANDOM".to_owned(),
+            Redaction::Regexp {
+                pattern,
+                replacement,
+                position,
+                occurrence,
+                options,
+            } => format!(
+                "function_type => DBMS_REDACT.REGEXP, regexp_pattern => {}, regexp_replace_string => {}, regexp_position => {position}, regexp_occurrence => {occurrence}, regexp_match_parameter => {}",
+                sql_string(pattern),
+                sql_string(replacement),
+                sql_string(options)
+            ),
+            Redaction::Nullify => "function_type => DBMS_REDACT.NULLIFY".to_owned(),
+        };
+        format!(
+            "column_name => {}, {function}, column_description => {}",
+            shown(&column.name),
+            sql_string(&column.description)
+        )
+    });
+    let mut calls = vec![format!(
+        "BEGIN DBMS_REDACT.ADD_POLICY({target}, expression => {}, policy_description => {}, enable => {}); END;",
+        sql_string(&policy.expression),
+        sql_string(&policy.description),
+        if policy.enabled { "TRUE" } else { "FALSE" }
+    )];
+    calls.extend(columns.map(|column| {
+        format!("BEGIN DBMS_REDACT.ALTER_POLICY({target}, action => DBMS_REDACT.ADD_COLUMN, {column}); END;")
+    }));
+    calls
+}
+
 fn statement(text: &str) -> String {
     format!("{};", text.trim().trim_end_matches(';').trim_end())
 }
@@ -1791,8 +1842,24 @@ impl Catalog<'_> {
                     .check
                     .as_ref()
                     .map_or_else(String::new, |text| format!(" WITH CHECK ({text})"));
+                let quoted_list = |columns: &[String]| {
+                    columns
+                        .iter()
+                        .map(|column| quote_ident(column))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let columns = match &policy.columns {
+                    crate::row_security::PolicyColumns::Every => String::new(),
+                    crate::row_security::PolicyColumns::WhenReading(columns) => {
+                        format!(" WHEN READING ({})", quoted_list(columns))
+                    }
+                    crate::row_security::PolicyColumns::Hiding(columns) => {
+                        format!(" HIDING ({})", quoted_list(columns))
+                    }
+                };
                 script.line(&format!(
-                    "CREATE POLICY {} ON {name}{} FOR {command} TO {to}{using}{check};",
+                    "CREATE POLICY {} ON {name}{} FOR {command} TO {to}{using}{check}{columns};",
                     quote_ident(&policy.name),
                     if policy.permissive {
                         ""
@@ -1820,6 +1887,15 @@ impl Catalog<'_> {
                     sql_string(&policy.name)
                 ),
             );
+            script.report.policies += 1;
+        }
+        for policy in crate::redaction::every_policy(self.reader)? {
+            if !self.is_dumped_table(&policy.table) {
+                continue;
+            }
+            for text in redaction_calls(&policy) {
+                script.foreign(Dialect::Oracle, DEFAULT_SCHEMA, &text);
+            }
             script.report.policies += 1;
         }
         script.under_base_path();
@@ -2300,10 +2376,22 @@ impl Catalog<'_> {
                 ));
             }
         }
-        for role in crate::masking::every_unmasked_role(self.reader)? {
-            if let Some(role) = role_name(&role) {
-                statements.push(format!("GRANT UNMASK TO {role};"));
-            }
+        for (role, scope) in crate::masking::every_unmask_grant(self.reader)? {
+            use crate::masking::UnmaskScope;
+            let Some(role) = role_name(&role) else {
+                continue;
+            };
+            let reach = match &scope {
+                UnmaskScope::Database => String::new(),
+                UnmaskScope::Schema(schema) => whole(schema),
+                UnmaskScope::Table(table) => format!(" ON {}", sqlserver_name(table)),
+                UnmaskScope::Column(table, column) => format!(
+                    " ON {}({})",
+                    sqlserver_name(table),
+                    name_in(Dialect::SqlServer, column)
+                ),
+            };
+            statements.push(format!("GRANT UNMASK{reach} TO {role};"));
         }
         script.report.grants += statements.len() as u64;
         for text in statements {

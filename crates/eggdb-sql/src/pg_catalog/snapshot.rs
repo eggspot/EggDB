@@ -603,6 +603,9 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) mysql_events: Vec<Vec<(String, Value)>>,
     pub(crate) event_triggers: Vec<Vec<(String, Value)>>,
     pub(crate) oracle_scheduler_jobs: Vec<Vec<(String, Value)>>,
+    pub(crate) oracle_policies: Vec<Vec<(String, Value)>>,
+    pub(crate) column_masks: Vec<crate::masking::ColumnMask>,
+    pub(crate) redaction_policies: Vec<crate::redaction::RedactionPolicy>,
     pub(crate) stored_roles: Vec<crate::roles::StoredRole>,
     pub(crate) synonyms: Vec<crate::synonyms::StoredSynonym>,
     pub(crate) role_connection_limits: HashMap<String, u32>,
@@ -995,6 +998,7 @@ impl CatalogSnapshot {
             })
             .collect();
         let oracle_scheduler_jobs = internal_rows(reader, &relations, "oracle_scheduler_jobs")?;
+        let oracle_policies = internal_rows(reader, &relations, "oracle_rls_policies")?;
         let mut snapshot = Self {
             user,
             database,
@@ -1028,6 +1032,9 @@ impl CatalogSnapshot {
             mysql_events,
             event_triggers,
             oracle_scheduler_jobs,
+            oracle_policies,
+            column_masks: crate::masking::every_mask(reader)?,
+            redaction_policies: crate::redaction::every_policy(reader)?,
             role_connection_limits: {
                 let mut limits = HashMap::new();
                 for role in crate::roles::stored_roles(reader)? {

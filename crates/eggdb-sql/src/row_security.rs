@@ -160,6 +160,34 @@ pub(crate) struct Policy {
     pub(crate) roles: Vec<String>,
     pub(crate) using: Option<String>,
     pub(crate) check: Option<String>,
+    pub(crate) columns: PolicyColumns,
+}
+
+/// The columns a policy is about, as Oracle's column-level policies name them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum PolicyColumns {
+    /// The policy limits every statement.
+    #[default]
+    Every,
+    /// `WHEN READING (columns)`: the policy limits only the statements that use one of them.
+    WhenReading(Vec<String>),
+    /// `HIDING (columns)`: every row shows, with these columns NULL in the rows the policy's
+    /// condition does not let through.
+    Hiding(Vec<String>),
+}
+
+/// The columns a statement uses of the tables it names; `None` when it may use any.
+pub(crate) type UsedColumns<'a> = Option<&'a std::collections::HashSet<String>>;
+
+impl PolicyColumns {
+    fn applies_to(&self, used: UsedColumns<'_>) -> bool {
+        match (self, used) {
+            (Self::WhenReading(columns), Some(used)) => columns
+                .iter()
+                .any(|column| used.contains(&column.to_ascii_lowercase())),
+            _ => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -243,6 +271,9 @@ fn put_text(out: &mut Vec<u8>, text: Option<&str>) {
     }
 }
 
+const WHEN_READING: u8 = 1;
+const HIDING: u8 = 2;
+
 fn encode(policy: &Policy) -> Vec<u8> {
     let mut out = vec![
         RECORD_VERSION,
@@ -255,6 +286,15 @@ fn encode(policy: &Policy) -> Vec<u8> {
     }
     put_text(&mut out, policy.using.as_deref());
     put_text(&mut out, policy.check.as_deref());
+    let (kind, columns) = match &policy.columns {
+        PolicyColumns::Every => return out,
+        PolicyColumns::WhenReading(columns) => (WHEN_READING, columns),
+        PolicyColumns::Hiding(columns) => (HIDING, columns),
+    };
+    out.push(kind);
+    for column in columns {
+        put_text(&mut out, Some(column));
+    }
     out
 }
 
@@ -304,9 +344,20 @@ fn decode(name: &str, bytes: &[u8]) -> SqlResult<Policy> {
     }
     let using = take_text(bytes, &mut at)?;
     let check = take_text(bytes, &mut at)?;
-    if at != bytes.len() {
-        return Err(corrupt());
-    }
+    let columns = if at == bytes.len() {
+        PolicyColumns::Every
+    } else {
+        let kind = take(bytes, &mut at, 1)?.first().copied();
+        let mut columns = Vec::new();
+        while at < bytes.len() {
+            columns.push(take_text(bytes, &mut at)?.ok_or_else(corrupt)?);
+        }
+        match kind {
+            Some(WHEN_READING) => PolicyColumns::WhenReading(columns),
+            Some(HIDING) => PolicyColumns::Hiding(columns),
+            _ => return Err(corrupt()),
+        }
+    };
     Ok(Policy {
         name: name.to_owned(),
         command,
@@ -314,6 +365,7 @@ fn decode(name: &str, bytes: &[u8]) -> SqlResult<Policy> {
         roles,
         using,
         check,
+        columns,
     })
 }
 
@@ -445,6 +497,21 @@ pub(crate) fn run(
                     ),
                 ));
             }
+            if let PolicyColumns::WhenReading(columns) | PolicyColumns::Hiding(columns) =
+                &policy.columns
+            {
+                let known =
+                    crate::roles::relation_columns(writer, &table.text)?.unwrap_or_default();
+                if let Some(missing) = columns.iter().find(|column| !known.contains(column)) {
+                    return Err(SqlError::new(
+                        SqlState::UNDEFINED_COLUMN,
+                        format!(
+                            "column \"{missing}\" of relation \"{}\" does not exist",
+                            crate::schemas::display(&table.text)
+                        ),
+                    ));
+                }
+            }
             for role in &policy.roles {
                 if role != crate::roles::PUBLIC
                     && crate::roles::stored_role(writer, role)?.is_none()
@@ -500,6 +567,7 @@ fn applicable(
     settings: &Settings,
     table: &str,
     command: PolicyCommand,
+    used: UsedColumns<'_>,
 ) -> SqlResult<Option<Vec<Policy>>> {
     let Some(user) = settings.checked_role.as_deref() else {
         return Ok(None);
@@ -529,7 +597,7 @@ fn applicable(
     }
     let applying: Vec<Policy> = policies(reader, table)?
         .into_iter()
-        .filter(|policy| policy.command.covers(command))
+        .filter(|policy| policy.command.covers(command) && policy.columns.applies_to(used))
         .filter(|policy| policy.roles.iter().any(|role| held.contains(role)))
         .collect();
     for condition in applying
@@ -569,8 +637,127 @@ pub(crate) fn visible_rows(
     table: &str,
     command: PolicyCommand,
 ) -> SqlResult<Option<String>> {
-    Ok(applicable(reader, settings, table, command)?
+    Ok(applicable(reader, settings, table, command, None)?
         .map(|policies| combined(&policies, |policy| policy.using.clone())))
+}
+
+/// What a statement that uses the columns `used` of `table` sees of it: the condition its rows
+/// must meet, as [`visible_rows`] gives it, and each column a policy hides with the condition
+/// under which its value shows.
+pub(crate) struct VisibleTable {
+    pub(crate) rows: String,
+    pub(crate) hidden: Vec<(String, String)>,
+}
+
+pub(crate) fn visible_table(
+    reader: &dyn KeyValueRead,
+    settings: &Settings,
+    table: &str,
+    command: PolicyCommand,
+    used: UsedColumns<'_>,
+) -> SqlResult<Option<VisibleTable>> {
+    let Some(policies) = applicable(reader, settings, table, command, used)? else {
+        return Ok(None);
+    };
+    let hides = |policy: &Policy| matches!(policy.columns, PolicyColumns::Hiding(_));
+    let (hiding, limiting): (Vec<Policy>, Vec<Policy>) = policies.into_iter().partition(hides);
+    let mut hidden: Vec<(String, String)> = Vec::new();
+    for policy in hiding {
+        let PolicyColumns::Hiding(columns) = policy.columns else {
+            continue;
+        };
+        let shows = policy.using.unwrap_or_else(|| "true".to_owned());
+        for column in columns {
+            match hidden.iter_mut().find(|(known, _)| *known == column) {
+                Some((_, condition)) => condition.push_str(&format!(" AND ({shows})")),
+                None => hidden.push((column, format!("({shows})"))),
+            }
+        }
+    }
+    Ok(Some(VisibleTable {
+        rows: combined(&limiting, |policy| policy.using.clone()),
+        hidden,
+    }))
+}
+
+/// Adds the columns `expr` names; false when it may use any, as a subquery or a whole row may.
+fn add_columns(expr: &Expr, used: &mut std::collections::HashSet<String>) -> bool {
+    match &expr.kind {
+        ExprKind::Column { name, .. } => {
+            used.insert(name.to_ascii_lowercase());
+        }
+        ExprKind::Subquery(_) => return false,
+        ExprKind::Function { name, .. } if name == crate::json_functions::WHOLE_ROW => {
+            return false;
+        }
+        _ => {}
+    }
+    crate::eval::children(expr)
+        .into_iter()
+        .all(|child| add_columns(child, used))
+}
+
+fn add_items(items: &[SelectItem], used: &mut std::collections::HashSet<String>) -> bool {
+    items.iter().all(|item| match item {
+        SelectItem::Wildcard { .. } => false,
+        SelectItem::Expr { expr, .. } => add_columns(expr, used),
+    })
+}
+
+/// The columns `select` names anywhere in it, in lower case; `None` when it may use any.
+pub(crate) fn columns_used_by(
+    select: &crate::ast::Select,
+    query_order: &[crate::ast::OrderItem],
+) -> Option<std::collections::HashSet<String>> {
+    let mut used = std::collections::HashSet::new();
+    let mut others: Vec<&Expr> = select.filter.iter().chain(&select.having).collect();
+    others.extend(&select.group_by);
+    others.extend(&select.distinct_on);
+    others.extend(
+        select
+            .order_by
+            .iter()
+            .chain(query_order)
+            .map(|item| &item.expr),
+    );
+    let mut names_every_one = add_items(&select.items, &mut used)
+        && others.into_iter().all(|expr| add_columns(expr, &mut used));
+    for join in select.from.iter().flat_map(|from| &from.joins) {
+        names_every_one = names_every_one
+            && match &join.condition {
+                crate::ast::JoinCondition::On(expr) => add_columns(expr, &mut used),
+                crate::ast::JoinCondition::Using { names, .. } => {
+                    used.extend(names.iter().map(|name| name.text.to_ascii_lowercase()));
+                    true
+                }
+                crate::ast::JoinCondition::Natural => false,
+                crate::ast::JoinCondition::Always => true,
+            };
+    }
+    names_every_one.then_some(used)
+}
+
+/// The columns an `UPDATE` changes or reads, in lower case; `None` when it may use any.
+pub(crate) fn columns_written_by(
+    update: &crate::ast::Update,
+) -> Option<std::collections::HashSet<String>> {
+    let mut used: std::collections::HashSet<String> = update
+        .assignments
+        .iter()
+        .map(|(name, _)| name.text.to_ascii_lowercase())
+        .collect();
+    let values = update
+        .assignments
+        .iter()
+        .filter_map(|(_, value)| match value {
+            crate::ast::InsertValue::Expr(expr) => Some(expr),
+            crate::ast::InsertValue::Default => None,
+        });
+    let names_every_one = values
+        .chain(&update.filter)
+        .all(|expr| add_columns(expr, &mut used))
+        && add_items(update.returning.as_deref().unwrap_or_default(), &mut used);
+    names_every_one.then_some(used)
 }
 
 /// Refuses a write that does not evaluate its new rows under row security
@@ -581,7 +768,7 @@ pub(crate) fn check_new_rows(
     table: &str,
     command: PolicyCommand,
 ) -> SqlResult<()> {
-    let Some(policies) = applicable(reader, settings, table, command)? else {
+    let Some(policies) = applicable(reader, settings, table, command, None)? else {
         return Ok(());
     };
     let open = !policies.is_empty()
@@ -645,8 +832,9 @@ pub(crate) fn new_row_condition(
     table: &str,
     command: PolicyCommand,
     returns_rows: bool,
+    used: UsedColumns<'_>,
 ) -> SqlResult<Option<String>> {
-    let Some(policies) = applicable(reader, settings, table, command)? else {
+    let Some(policies) = applicable(reader, settings, table, command, used)? else {
         return Ok(None);
     };
     let check = combined(&policies, |policy| {
@@ -654,9 +842,9 @@ pub(crate) fn new_row_condition(
     });
     let mut condition = format!("({check})");
     if returns_rows
-        && let Some(visible) = visible_rows(reader, settings, table, PolicyCommand::Select)?
+        && let Some(visible) = visible_table(reader, settings, table, PolicyCommand::Select, used)?
     {
-        condition = format!("{condition} AND ({visible})");
+        condition = format!("{condition} AND ({})", visible.rows);
     }
     Ok(Some(condition))
 }

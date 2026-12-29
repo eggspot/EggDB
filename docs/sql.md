@@ -2944,6 +2944,36 @@ it is forced. A table's owner, or a superuser, creates and drops its policies an
 and `pg_policy` and `pg_policies` list the policies with their roles, command and conditions in
 `pg_get_expr`'s form, so psql's `\d` and `\dp` show them.
 
+A policy can be about single columns, which PostgreSQL has no words for: `CREATE POLICY ... USING (...) WHEN READING
+(salary)` limits only the statements that use one of the columns, and `... HIDING (salary)` shows every row with
+those columns NULL in the rows its condition does not let through. They are what Oracle's column-level policies
+become: `DBMS_RLS.ADD_POLICY(..., sec_relevant_cols => 'SALARY' [, sec_relevant_cols_opt => DBMS_RLS.ALL_ROWS])`.
+Oracle's policy groups work too: `CREATE_POLICY_GROUP`, `ADD_GROUPED_POLICY` and `ADD_POLICY_CONTEXT` make the
+policies of the group a driving context names apply (all groups while no context is set, and `SYS_DEFAULT` always),
+`REFRESH_POLICY` asks a static policy's function again, and `ALL_POLICIES` lists them.
+
+### Masked columns
+
+A masked column shows a role something else than its value in what a query returns, while conditions, joins and sorts
+keep using the real one. Superusers, the table's owner and roles granted `UNMASK` see it as it is. What a role reads
+masked it also copies masked, with `INSERT ... SELECT`, `CREATE TABLE AS`, an assignment or a `COPY (SELECT ...)`; a
+`COPY` of the table itself is refused. Each result column is traced to where it comes from, through views,
+subqueries, common tables and joins: one that shows a masked column gets its mask, and one computed from it the
+default mask (`count` shows the count).
+
+- SQL Server: `MASKED WITH (FUNCTION = '...')` on a column of `CREATE TABLE`, `ALTER TABLE t ALTER COLUMN c ADD
+  MASKED WITH (FUNCTION = '...')` and `... DROP MASKED`, with `default()`, `email()`, `random(low, high)`, `partial(prefix,
+  "padding", suffix)` and `datetime("Y")` (or `M`, `D`, `h`, `m`, `s`: that part of a date or time replaced). `GRANT UNMASK
+  [ON SCHEMA::s | ON t | ON t(column)] TO role` and `REVOKE` say who reads what; `sys.masked_columns` lists the masks.
+- Oracle: `DBMS_REDACT.ADD_POLICY` with a column, a function type (`FULL`, `PARTIAL`, `REGEXP`, `RANDOM`, `NULLIFY` or
+  `NONE`), its parameters as Oracle writes them (`'VVVFVVFVVVV,VVV-VV-VVVV,X,1,5'`, `'9,1,5'`, `'m1d1Y'`) and the
+  expression that says when it applies; `ALTER_POLICY`, `DROP_POLICY`, `ENABLE_POLICY`, `DISABLE_POLICY` and
+  `UPDATE_FULL_REDACTION_VALUES`; `REDACTION_POLICIES` and `REDACTION_COLUMNS` list them. A value a pattern or format
+  does not fit is redacted in full.
+
+Masking keeps values off screens and exports; a role that may write its own conditions can still find a value by
+asking for it (`WHERE salary > 9000`). Leave out `SELECT` on the column where that matters.
+
 Roles can also log in through a directory or an identity provider (D185). Give `eggdb serve
 --auth-rules auth.conf` a file such as:
 

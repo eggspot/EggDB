@@ -894,6 +894,7 @@ fn add_column(
         rewrite_in_place(writer, &table, &old_columns, &mut map, &settle)?;
     }
     crate::roles::forget_column(writer, &table.name, &definition.name.text)?;
+    crate::masking::forget_column(writer, &table.name, &definition.name.text)?;
     save(writer, &table)?;
     if definition.unique.is_some() {
         add_constraint(

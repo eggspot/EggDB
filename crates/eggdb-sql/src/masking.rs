@@ -1,14 +1,15 @@
 //! Dynamic data masking (D1348, D1360): SQL Server's `MASKED WITH (FUNCTION = ...)` masks kept
-//! in a catalog space of their own, `UNMASK` grants, and the masking of the values a statement
-//! returns to a role that holds no `UNMASK`.
+//! in a catalog space of their own, `UNMASK` grants, and which columns a role sees masked, by them
+//! or by Oracle's redaction policies.
 
 use crate::encoding::{NAMESPACE, prefix_end};
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::numeric::Numeric;
-use crate::session::QueryResult;
+use crate::redaction::Redaction;
+use crate::settings::Settings;
 use crate::store::{KeyValueRead, KeyValueWrite, ScanDirection};
 use crate::types::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 pub(crate) const COLUMN_MASK_SPACE: u8 = 0x24;
 const MASK_RECORDS: u8 = 1;
@@ -30,23 +31,44 @@ pub(crate) enum MaskFunction {
     Random { low: f64, high: f64 },
     /// `partial(prefix, "padding", suffix)`: the first `prefix` characters, the padding, and
     /// the last `suffix` characters.
-    Partial { prefix: usize, padding: String, suffix: usize },
+    Partial {
+        prefix: usize,
+        padding: String,
+        suffix: usize,
+    },
+    /// `datetime("Y")`: one part of a date or time (`Y`, `M`, `D`, `h`, `m` or `s`) replaced.
+    Datetime(char),
+    /// A column of an Oracle redaction policy.
+    Redacted(Redaction),
 }
 
+const REDACTED: &str = "redact\u{1}";
+
 impl MaskFunction {
+    /// The function in `text` as [`Self::text`] wrote it, an Oracle redaction included.
+    pub(crate) fn parse_stored(text: &str) -> SqlResult<Self> {
+        match text.strip_prefix(REDACTED) {
+            Some(redaction) => Redaction::from_text(redaction).map(Self::Redacted),
+            None => Self::parse(text),
+        }
+    }
+
     /// The function in `text`, such as `partial(1, "XXX-XX-", 4)`.
     pub(crate) fn parse(text: &str) -> SqlResult<Self> {
         let invalid = || {
             SqlError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
-                format!("'{text}' is not a mask function: use default(), email(), random(low, high) or partial(prefix, \"padding\", suffix)"),
+                format!("'{text}' is not a mask function: use default(), email(), random(low, high), partial(prefix, \"padding\", suffix) or datetime(\"part\")"),
             )
             .with_sqlserver_code(16003)
         };
         let trimmed = text.trim();
         let open = trimmed.find('(').ok_or_else(invalid)?;
         let name = trimmed[..open].trim().to_ascii_lowercase();
-        let arguments = trimmed[open + 1..].strip_suffix(')').ok_or_else(invalid)?.trim();
+        let arguments = trimmed[open + 1..]
+            .strip_suffix(')')
+            .ok_or_else(invalid)?
+            .trim();
         let parts = split_arguments(arguments).ok_or_else(invalid)?;
         match (name.as_str(), parts.as_slice()) {
             ("default", []) => Ok(Self::Default),
@@ -70,6 +92,15 @@ impl MaskFunction {
                     suffix: suffix.parse().map_err(|_| invalid())?,
                 })
             }
+            ("datetime", [part]) => match part
+                .trim_matches('"')
+                .chars()
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [part @ ('Y' | 'M' | 'D' | 'h' | 'm' | 's')] => Ok(Self::Datetime(*part)),
+                _ => Err(invalid()),
+            },
             _ => Err(invalid()),
         }
     }
@@ -80,26 +111,89 @@ impl MaskFunction {
             Self::Default => "default()".to_owned(),
             Self::Email => "email()".to_owned(),
             Self::Random { low, high } => format!("random({low}, {high})"),
-            Self::Partial { prefix, padding, suffix } => format!("partial({prefix}, \"{padding}\", {suffix})"),
+            Self::Partial {
+                prefix,
+                padding,
+                suffix,
+            } => format!("partial({prefix}, \"{padding}\", {suffix})"),
+            Self::Datetime(part) => format!("datetime(\"{part}\")"),
+            Self::Redacted(redaction) => format!("{REDACTED}{}", redaction.text()),
         }
     }
 
     /// `value` as a user without `UNMASK` sees it; NULL stays NULL.
     pub(crate) fn apply(&self, value: &Value) -> Value {
         match (self, value) {
+            (Self::Redacted(redaction), value) => redaction.apply(value),
             (_, Value::Null) => Value::Null,
+            (Self::Datetime(part), Value::Date(days)) => Value::Date(
+                (without_part(i64::from(*days) * MICROS_PER_DAY, *part).div_euclid(MICROS_PER_DAY))
+                    as i32,
+            ),
+            (Self::Datetime(part), Value::Timestamp(micros)) => {
+                Value::Timestamp(without_part(*micros, *part))
+            }
+            (Self::Datetime(part), Value::TimestampTz(micros)) => {
+                Value::TimestampTz(without_part(*micros, *part))
+            }
+            (Self::Datetime(part), Value::Time(micros)) => {
+                Value::Time(without_part(*micros, *part).rem_euclid(MICROS_PER_DAY))
+            }
             (Self::Email, Value::Text(text)) => Value::Text(email_mask(text)),
             (Self::Email, Value::Bpchar(text)) => Value::Bpchar(email_mask(text)),
-            (Self::Partial { prefix, padding, suffix }, Value::Text(text)) => {
-                Value::Text(partial_mask(text, *prefix, padding, *suffix))
+            (
+                Self::Partial {
+                    prefix,
+                    padding,
+                    suffix,
+                },
+                Value::Text(text),
+            ) => Value::Text(partial_mask(text, *prefix, padding, *suffix)),
+            (
+                Self::Partial {
+                    prefix,
+                    padding,
+                    suffix,
+                },
+                Value::Bpchar(text),
+            ) => Value::Bpchar(partial_mask(text, *prefix, padding, *suffix)),
+            (Self::Random { low, high }, number) if is_number(number) => {
+                random_number(number, *low, *high)
             }
-            (Self::Partial { prefix, padding, suffix }, Value::Bpchar(text)) => {
-                Value::Bpchar(partial_mask(text, *prefix, padding, *suffix))
-            }
-            (Self::Random { low, high }, number) if is_number(number) => random_number(number, *low, *high),
             (_, other) => default_mask(other),
         }
     }
+}
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+const MASKED_YEAR: i64 = 2000;
+
+/// `micros` with its year shown as 2000, its month or day as the first, or its hour, minute or
+/// second as zero.
+fn without_part(micros: i64, part: char) -> i64 {
+    let (mut year, mut month, mut day) =
+        crate::datetime::civil_from_days(micros.div_euclid(MICROS_PER_DAY));
+    let time = micros.rem_euclid(MICROS_PER_DAY);
+    let (mut hour, mut minute) = (time / 3_600_000_000, time / 60_000_000 % 60);
+    let mut second = time % 60_000_000;
+    match part {
+        'Y' => year = MASKED_YEAR,
+        'M' => month = 1,
+        'D' => day = 1,
+        'h' => hour = 0,
+        'm' => minute = 0,
+        _ => second = 0,
+    }
+    let most = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    crate::datetime::days_from_civil(year, month, day.min(most)) * MICROS_PER_DAY
+        + hour * 3_600_000_000
+        + minute * 60_000_000
+        + second
 }
 
 fn split_arguments(text: &str) -> Option<Vec<String>> {
@@ -147,7 +241,12 @@ fn partial_mask(text: &str, prefix: usize, padding: &str, suffix: usize) -> Stri
 fn is_number(value: &Value) -> bool {
     matches!(
         value,
-        Value::SmallInt(_) | Value::Integer(_) | Value::BigInt(_) | Value::Real(_) | Value::Double(_) | Value::Numeric(_)
+        Value::SmallInt(_)
+            | Value::Integer(_)
+            | Value::BigInt(_)
+            | Value::Real(_)
+            | Value::Double(_)
+            | Value::Numeric(_)
     )
 }
 
@@ -155,11 +254,21 @@ fn random_number(like: &Value, low: f64, high: f64) -> Value {
     let fraction = crate::math_functions::random_double().unwrap_or(0.0);
     let drawn = low + (high - low) * fraction;
     match like {
-        Value::SmallInt(_) => Value::SmallInt(drawn.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16),
-        Value::Integer(_) => Value::Integer(drawn.round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32),
+        Value::SmallInt(_) => Value::SmallInt(
+            drawn
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+        ),
+        Value::Integer(_) => Value::Integer(
+            drawn
+                .round()
+                .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32,
+        ),
         Value::BigInt(_) => Value::BigInt(drawn.round() as i64),
         Value::Real(_) => Value::Real(drawn as f32),
-        Value::Numeric(_) => Numeric::parse(&format!("{drawn:.4}")).map_or(Value::Null, Value::Numeric),
+        Value::Numeric(_) => {
+            Numeric::parse(&format!("{drawn:.4}")).map_or(Value::Null, Value::Numeric)
+        }
         _ => Value::Double(drawn),
     }
 }
@@ -174,16 +283,30 @@ fn default_mask(value: &Value) -> Value {
         Value::Real(_) => Value::Real(0.0),
         Value::Double(_) => Value::Double(0.0),
         Value::Numeric(_) => Numeric::parse("0").map_or(Value::Null, Value::Numeric),
-        Value::Text(text) => Value::Text(DEFAULT_TEXT.chars().take(text.chars().count().min(4)).collect()),
-        Value::Bpchar(text) => Value::Bpchar(DEFAULT_TEXT.chars().take(text.chars().count().min(4)).collect()),
+        Value::Text(text) => Value::Text(
+            DEFAULT_TEXT
+                .chars()
+                .take(text.chars().count().min(4))
+                .collect(),
+        ),
+        Value::Bpchar(text) => Value::Bpchar(
+            DEFAULT_TEXT
+                .chars()
+                .take(text.chars().count().min(4))
+                .collect(),
+        ),
         Value::Date(_) => Value::Date(DEFAULT_DATE_DAYS),
         Value::Timestamp(_) => Value::Timestamp(DEFAULT_TIMESTAMP_MICROS),
         Value::TimestampTz(_) => Value::TimestampTz(DEFAULT_TIMESTAMP_MICROS),
         Value::Time(_) => Value::Time(0),
-        Value::TimeTz { .. } => Value::TimeTz { micros: 0, offset_seconds: 0 },
+        Value::TimeTz { .. } => Value::TimeTz {
+            micros: 0,
+            offset_seconds: 0,
+        },
         Value::Bytea(_) => Value::Bytea(vec![0]),
-        Value::Json(_) | Value::Jsonb(_) => Value::Text(DEFAULT_TEXT.to_owned()),
-        _ => Value::Text(DEFAULT_TEXT.to_owned()),
+        Value::Json(_) => Value::Json(format!("\"{DEFAULT_TEXT}\"")),
+        Value::Jsonb(_) => Value::Jsonb(format!("\"{DEFAULT_TEXT}\"")),
+        _ => Value::Null,
     }
 }
 
@@ -202,9 +325,55 @@ fn mask_key(table: &str, column: &str) -> Vec<u8> {
     key
 }
 
-fn unmask_key(role: &str) -> Vec<u8> {
+/// What a `GRANT UNMASK` reaches.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum UnmaskScope {
+    Database,
+    Schema(String),
+    Table(String),
+    Column(String, String),
+}
+
+impl UnmaskScope {
+    fn encoded(&self) -> String {
+        match self {
+            Self::Database => String::new(),
+            Self::Schema(schema) => format!("\0s{schema}"),
+            Self::Table(table) => format!("\0t{table}"),
+            Self::Column(table, column) => format!("\0c{column}\u{1}{table}"),
+        }
+    }
+
+    fn decoded(text: &str) -> Option<Self> {
+        let Some(text) = text.strip_prefix('\0') else {
+            return Some(Self::Database);
+        };
+        let (kind, name) = text.split_at_checked(1)?;
+        Some(match kind {
+            "s" => Self::Schema(name.to_owned()),
+            "t" => Self::Table(name.to_owned()),
+            "c" => {
+                let (column, table) = name.split_once('\u{1}')?;
+                Self::Column(table.to_owned(), column.to_owned())
+            }
+            _ => return None,
+        })
+    }
+
+    fn reaches(&self, table: &str, column: &str) -> bool {
+        match self {
+            Self::Database => true,
+            Self::Schema(schema) => schema == crate::schemas::schema_of(table),
+            Self::Table(granted) => granted == table,
+            Self::Column(granted, name) => granted == table && name.eq_ignore_ascii_case(column),
+        }
+    }
+}
+
+fn unmask_key(role: &str, scope: &UnmaskScope) -> Vec<u8> {
     let mut key = space(UNMASK_RECORDS);
     key.extend_from_slice(role.as_bytes());
+    key.extend_from_slice(scope.encoded().as_bytes());
     key
 }
 
@@ -217,29 +386,50 @@ pub(crate) struct ColumnMask {
 }
 
 /// Masks `table.column` with `function`, replacing its mask.
-pub(crate) fn set_mask(writer: &mut dyn KeyValueWrite, table: &str, column: &str, function: &MaskFunction) -> SqlResult<()> {
+pub(crate) fn set_mask(
+    writer: &mut dyn KeyValueWrite,
+    table: &str,
+    column: &str,
+    function: &MaskFunction,
+) -> SqlResult<()> {
     let mut record = vec![RECORD_VERSION];
     record.extend_from_slice(function.text().as_bytes());
     writer.put(&mask_key(table, column), &record)
 }
 
 /// Removes the mask of `table.column`; whether there was one.
-pub(crate) fn drop_mask(writer: &mut dyn KeyValueWrite, table: &str, column: &str) -> SqlResult<bool> {
+pub(crate) fn drop_mask(
+    writer: &mut dyn KeyValueWrite,
+    table: &str,
+    column: &str,
+) -> SqlResult<bool> {
     writer.delete(&mask_key(table, column))
 }
 
-/// Every mask of every table.
-/// The roles `GRANT UNMASK` lets read masked columns as they are.
-pub(crate) fn every_unmasked_role(reader: &dyn KeyValueRead) -> SqlResult<Vec<String>> {
+/// Every `UNMASK` granted, as the role and what it reaches.
+pub(crate) fn every_unmask_grant(
+    reader: &dyn KeyValueRead,
+) -> SqlResult<BTreeSet<(String, UnmaskScope)>> {
     let start = space(UNMASK_RECORDS);
-    let mut roles = Vec::new();
-    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, _| {
-        roles.push(String::from_utf8_lossy(&key[start.len()..]).into_owned());
-        Ok(true)
-    })?;
-    Ok(roles)
+    let mut grants = BTreeSet::new();
+    reader.scan(
+        &start,
+        &prefix_end(&start),
+        ScanDirection::Forward,
+        &mut |key, _| {
+            let named = String::from_utf8_lossy(&key[start.len()..]);
+            let at = named.find('\0').unwrap_or(named.len());
+            let (role, scope) = named.split_at(at);
+            let scope = UnmaskScope::decoded(scope)
+                .ok_or_else(|| crate::encoding::corrupt("UNMASK grant"))?;
+            grants.insert((role.to_owned(), scope));
+            Ok(true)
+        },
+    )?;
+    Ok(grants)
 }
 
+/// Every mask of every table.
 pub(crate) fn every_mask(reader: &dyn KeyValueRead) -> SqlResult<Vec<ColumnMask>> {
     let start = space(MASK_RECORDS);
     let end = prefix_end(&start);
@@ -247,18 +437,19 @@ pub(crate) fn every_mask(reader: &dyn KeyValueRead) -> SqlResult<Vec<ColumnMask>
     let mut failure = None;
     reader.scan(&start, &end, ScanDirection::Forward, &mut |key, value| {
         let named = &key[start.len()..];
-        let parsed = named
-            .iter()
-            .position(|byte| *byte == 0)
-            .and_then(|at| {
-                let table = std::str::from_utf8(&named[..at]).ok()?;
-                let column = std::str::from_utf8(&named[at + 1..]).ok()?;
-                let text = std::str::from_utf8(value.strip_prefix(&[RECORD_VERSION])?).ok()?;
-                Some((table.to_owned(), column.to_owned(), text.to_owned()))
-            });
+        let parsed = named.iter().rposition(|byte| *byte == 0).and_then(|at| {
+            let table = std::str::from_utf8(&named[..at]).ok()?;
+            let column = std::str::from_utf8(&named[at + 1..]).ok()?;
+            let text = std::str::from_utf8(value.strip_prefix(&[RECORD_VERSION])?).ok()?;
+            Some((table.to_owned(), column.to_owned(), text.to_owned()))
+        });
         match parsed {
             Some((table, column, text)) => match MaskFunction::parse(&text) {
-                Ok(function) => masks.push(ColumnMask { table, column, function }),
+                Ok(function) => masks.push(ColumnMask {
+                    table,
+                    column,
+                    function,
+                }),
                 Err(error) => failure = Some(error),
             },
             None => failure = Some(crate::encoding::corrupt("column mask")),
@@ -271,8 +462,19 @@ pub(crate) fn every_mask(reader: &dyn KeyValueRead) -> SqlResult<Vec<ColumnMask>
     }
 }
 
+/// Removes the mask and the redaction of a column that is dropped.
+pub(crate) fn forget_column(
+    writer: &mut dyn KeyValueWrite,
+    table: &str,
+    column: &str,
+) -> SqlResult<()> {
+    writer.delete(&mask_key(table, column))?;
+    crate::redaction::change_column(writer, table, column, None)
+}
+
 /// Removes every mask of `table`, when the table goes.
 pub(crate) fn forget_table(writer: &mut dyn KeyValueWrite, table: &str) -> SqlResult<()> {
+    crate::redaction::drop_policy(writer, table)?;
     let mut start = space(MASK_RECORDS);
     start.extend_from_slice(table.as_bytes());
     start.push(0);
@@ -293,6 +495,7 @@ pub(crate) fn move_table(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -
     if from == to {
         return Ok(());
     }
+    crate::redaction::move_table(writer, from, to)?;
     let mut start = space(MASK_RECORDS);
     start.extend_from_slice(from.as_bytes());
     start.push(0);
@@ -303,7 +506,8 @@ pub(crate) fn move_table(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -
         Ok(true)
     })?;
     for (key, value) in moved {
-        let column = std::str::from_utf8(&key[start.len()..]).map_err(|_| crate::encoding::corrupt("column mask"))?;
+        let column = std::str::from_utf8(&key[start.len()..])
+            .map_err(|_| crate::encoding::corrupt("column mask"))?;
         writer.put(&mask_key(to, column), &value)?;
         writer.delete(&key)?;
     }
@@ -311,122 +515,111 @@ pub(crate) fn move_table(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -
 }
 
 /// Moves the mask of `table.from` to the column's new name `to`.
-pub(crate) fn rename_column(writer: &mut dyn KeyValueWrite, table: &str, from: &str, to: &str) -> SqlResult<()> {
+pub(crate) fn rename_column(
+    writer: &mut dyn KeyValueWrite,
+    table: &str,
+    from: &str,
+    to: &str,
+) -> SqlResult<()> {
     let old = mask_key(table, from);
     if let Some(value) = writer.get(&old)? {
         writer.put(&mask_key(table, to), &value)?;
         writer.delete(&old)?;
     }
-    Ok(())
+    crate::redaction::change_column(writer, table, from, Some(to))
 }
 
-/// Gives `role` the `UNMASK` permission on the whole database.
-pub(crate) fn grant_unmask(writer: &mut dyn KeyValueWrite, role: &str) -> SqlResult<()> {
-    writer.put(&unmask_key(role), &[RECORD_VERSION])
+/// Lets `role` read the masked columns `scope` reaches as they are.
+pub(crate) fn grant_unmask(
+    writer: &mut dyn KeyValueWrite,
+    role: &str,
+    scope: &UnmaskScope,
+) -> SqlResult<()> {
+    writer.put(&unmask_key(role, scope), &[RECORD_VERSION])
 }
 
-/// Takes the database-wide `UNMASK` permission from `role`; whether it held it.
-pub(crate) fn revoke_unmask(writer: &mut dyn KeyValueWrite, role: &str) -> SqlResult<bool> {
-    writer.delete(&unmask_key(role))
+/// Takes `UNMASK` on `scope` from `role`; whether it held it.
+pub(crate) fn revoke_unmask(
+    writer: &mut dyn KeyValueWrite,
+    role: &str,
+    scope: &UnmaskScope,
+) -> SqlResult<bool> {
+    writer.delete(&unmask_key(role, scope))
 }
 
-/// Whether `role`, or a role it is a member of, holds `UNMASK`.
-pub(crate) fn holds_unmask(reader: &dyn KeyValueRead, role: &str) -> SqlResult<bool> {
-    for held in crate::roles::role_closure(reader, role)? {
-        if reader.get(&unmask_key(&held))?.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// What a statement's results show a role without `UNMASK`: each masked column named in the
-/// statement keeps its function, the masked tables' other columns show as they are, and every
-/// other result column, which could be computed from a masked one, gets `default()` (D1348).
+/// The columns the session's role sees masked, and how.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ResultMasks {
-    functions: HashMap<String, MaskFunction>,
-    unmasked: HashSet<String>,
+pub(crate) struct RoleMasks {
+    columns: HashMap<String, HashMap<String, MaskFunction>>,
 }
 
-impl ResultMasks {
-    /// The masks for a statement whose identifiers (lowercased) are `named`, from `masks`
-    /// minus those of tables the role may see unmasked; `None` when the statement names no
-    /// masked column, so its results show as they are. Only when `plain` (every result column
-    /// is named after the column it shows) do the masked tables' other columns show as they
-    /// are; otherwise every result column without a mask of its own gets `default()`.
-    pub(crate) fn for_statement(
+impl RoleMasks {
+    /// The masks that apply to the session: none for a superuser, on a table one of its roles
+    /// owns, or on a column one of them holds `UNMASK` for. An Oracle redaction policy applies
+    /// when its expression holds, and wins over a mask of the same column.
+    pub(crate) fn for_role(
         reader: &dyn KeyValueRead,
-        masks: &[ColumnMask],
-        exempt_tables: &HashSet<String>,
-        named: &HashSet<String>,
-        plain: bool,
+        settings: &Settings,
     ) -> SqlResult<Option<Self>> {
-        let mentioned: Vec<&ColumnMask> = masks
-            .iter()
-            .filter(|mask| !exempt_tables.contains(&mask.table))
-            .filter(|mask| named.contains(&mask.column.to_ascii_lowercase()))
-            .collect();
-        if mentioned.is_empty() {
+        let Some(role) = settings.checked_role.as_deref() else {
+            return Ok(None);
+        };
+        let masks = every_mask(reader)?;
+        let policies = crate::redaction::every_policy(reader)?;
+        if masks.is_empty() && policies.is_empty() {
             return Ok(None);
         }
-        let mut result = Self::default();
-        for mask in &mentioned {
-            let column = mask.column.to_ascii_lowercase();
-            let function = match result.functions.get(&column) {
-                Some(known) if *known != mask.function => MaskFunction::Default,
-                _ => mask.function.clone(),
-            };
-            result.functions.insert(column, function);
+        let held = crate::roles::role_closure(reader, role)?;
+        let grants: Vec<UnmaskScope> = every_unmask_grant(reader)?
+            .into_iter()
+            .filter(|(role, _)| held.contains(role))
+            .map(|(_, scope)| scope)
+            .collect();
+        let owned = |table: &str| -> SqlResult<bool> {
+            Ok(crate::roles::owner_of(reader, table)?.is_some_and(|owner| held.contains(&owner)))
+        };
+        let mut found = Self::default();
+        for mask in masks {
+            if !owned(&mask.table)? {
+                found.add(&grants, &mask.table, &mask.column, mask.function);
+            }
         }
-        if !plain {
-            return Ok(Some(result));
-        }
-        let tables: HashSet<&str> = mentioned.iter().map(|mask| mask.table.as_str()).collect();
-        for table in tables {
-            let Some(bytes) = reader.get(&crate::encoding::table_key(table))? else {
-                continue;
-            };
-            let Ok(definition) = crate::encoding::TableDefinition::decode(table, &bytes) else {
-                continue;
-            };
-            for column in &definition.columns {
-                let name = column.name.to_ascii_lowercase();
-                if !masks
-                    .iter()
-                    .any(|mask| mask.table == table && mask.column.eq_ignore_ascii_case(&name))
-                {
-                    result.unmasked.insert(name);
+        for policy in policies {
+            if policy.enabled
+                && !owned(&policy.table)?
+                && crate::redaction::applies(&policy, settings)?
+            {
+                for column in policy.columns {
+                    let function = MaskFunction::Redacted(column.redaction);
+                    found.add(&grants, &policy.table, &column.name, function);
                 }
             }
         }
-        result.unmasked.retain(|name| !result.functions.contains_key(name));
-        Ok(Some(result))
+        Ok((!found.columns.is_empty()).then_some(found))
     }
 
-    /// Masks the values of `result` in place.
-    pub(crate) fn apply(&self, result: &mut QueryResult) {
-        let Some(columns) = &result.columns else {
+    fn add(&mut self, grants: &[UnmaskScope], table: &str, column: &str, function: MaskFunction) {
+        if grants.iter().any(|scope| scope.reaches(table, column)) {
             return;
-        };
-        let plan: Vec<Option<MaskFunction>> = columns
-            .iter()
-            .map(|column| {
-                let name = column.name.to_ascii_lowercase();
-                match self.functions.get(&name) {
-                    Some(function) => Some(function.clone()),
-                    None if self.unmasked.contains(&name) => None,
-                    None => Some(MaskFunction::Default),
-                }
-            })
-            .collect();
-        for row in &mut result.rows {
-            for (value, function) in row.iter_mut().zip(&plan) {
-                if let Some(function) = function {
-                    *value = function.apply(value);
-                }
-            }
         }
+        self.columns
+            .entry(table.to_owned())
+            .or_default()
+            .insert(column.to_ascii_lowercase(), function);
+    }
+
+    /// How `table.column` is masked, when it is.
+    pub(crate) fn of(&self, table: &str, column: &str) -> Option<&MaskFunction> {
+        self.columns.get(table)?.get(&column.to_ascii_lowercase())
+    }
+
+    pub(crate) fn hides_some_of(&self, table: &str) -> bool {
+        self.columns.contains_key(table)
+    }
+
+    /// How many columns are masked.
+    pub(crate) fn len(&self) -> usize {
+        self.columns.values().map(HashMap::len).sum()
     }
 }
 
@@ -438,10 +631,19 @@ mod tests {
     #[test]
     fn the_mask_functions_hide_values_as_sql_server_does() {
         let email = MaskFunction::parse("email()").unwrap();
-        assert_eq!(email.apply(&Value::Text("ada@example.com".to_owned())), Value::Text("aXXX@XXXX.com".to_owned()));
+        assert_eq!(
+            email.apply(&Value::Text("ada@example.com".to_owned())),
+            Value::Text("aXXX@XXXX.com".to_owned())
+        );
         let default = MaskFunction::parse(" default() ").unwrap();
-        assert_eq!(default.apply(&Value::Text("swordfish".to_owned())), Value::Text("xxxx".to_owned()));
-        assert_eq!(default.apply(&Value::Text("ab".to_owned())), Value::Text("xx".to_owned()));
+        assert_eq!(
+            default.apply(&Value::Text("swordfish".to_owned())),
+            Value::Text("xxxx".to_owned())
+        );
+        assert_eq!(
+            default.apply(&Value::Text("ab".to_owned())),
+            Value::Text("xx".to_owned())
+        );
         assert_eq!(default.apply(&Value::Integer(42)), Value::Integer(0));
         assert_eq!(default.apply(&Value::Null), Value::Null);
         let partial = MaskFunction::parse("partial(1, \"XXX-XX-\", 4)").unwrap();
@@ -456,7 +658,20 @@ mod tests {
         };
         assert!((1..=12).contains(&drawn));
         assert_eq!(random.text(), "random(1, 12)");
-        for wrong in ["mask()", "random(5, 1)", "partial(1, XXX, 2)", "email", "default(1)"] {
+        let year = MaskFunction::parse("datetime(\"Y\")").unwrap();
+        let day = |year, month, day| crate::datetime::days_from_civil(year, month, day) as i32;
+        assert_eq!(
+            year.apply(&Value::Date(day(1987, 5, 20))),
+            Value::Date(day(2000, 5, 20))
+        );
+        assert_eq!(MaskFunction::parse(&year.text()).unwrap(), year);
+        for wrong in [
+            "mask()",
+            "random(5, 1)",
+            "partial(1, XXX, 2)",
+            "email",
+            "default(1)",
+        ] {
             assert!(MaskFunction::parse(wrong).is_err(), "{wrong}");
         }
     }

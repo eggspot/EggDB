@@ -11,6 +11,14 @@ const OWNER: &str = "sys";
 const POLICIES_TABLE: &str = "eggdb_internal.oracle_rls_policies";
 const CREATE_SCHEMA: &str = "CREATE SCHEMA IF NOT EXISTS eggdb_internal";
 const CREATE_TABLE: &str = "CREATE TABLE IF NOT EXISTS eggdb_internal.oracle_rls_policies (object_schema text NOT NULL, object_name text NOT NULL, policy_name text NOT NULL, statement_types text NOT NULL, update_check boolean NOT NULL, enabled boolean NOT NULL, predicate text, PRIMARY KEY (object_schema, object_name, policy_name))";
+const CREATE_OPTIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS eggdb_internal.oracle_rls_options (object_schema text NOT NULL, object_name text NOT NULL, policy_name text NOT NULL, policy_group text NOT NULL, relevant_columns text NOT NULL, hides_values boolean NOT NULL, policy_function text NOT NULL, PRIMARY KEY (object_schema, object_name, policy_name))";
+const OPTIONS_TABLE: &str = "eggdb_internal.oracle_rls_options";
+const CREATE_GROUPS_TABLE: &str = "CREATE TABLE IF NOT EXISTS eggdb_internal.oracle_rls_groups (object_schema text NOT NULL, object_name text NOT NULL, policy_group text NOT NULL, PRIMARY KEY (object_schema, object_name, policy_group))";
+const GROUPS_TABLE: &str = "eggdb_internal.oracle_rls_groups";
+const CREATE_CONTEXTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS eggdb_internal.oracle_rls_contexts (object_schema text NOT NULL, object_name text NOT NULL, namespace text NOT NULL, attribute text NOT NULL, PRIMARY KEY (object_schema, object_name, namespace, attribute))";
+const CONTEXTS_TABLE: &str = "eggdb_internal.oracle_rls_contexts";
+/// The group whose policies always apply.
+const DEFAULT_GROUP: &str = "SYS_DEFAULT";
 const BASE_POLICY: &str = "eggdb_oracle_base";
 const STATIC_POLICY_TYPES: [&str; 2] = ["STATIC", "SHARED_STATIC"];
 const DYNAMIC_POLICY_TYPES: [&str; 3] =
@@ -35,6 +43,52 @@ const ADD_POLICY: [&str; 15] = [
 ];
 const DROP_POLICY: [&str; 3] = ["object_schema", "object_name", "policy_name"];
 const ENABLE_POLICY: [&str; 4] = ["object_schema", "object_name", "policy_name", "enable"];
+const ADD_GROUPED_POLICY: [&str; 16] = [
+    "object_schema",
+    "object_name",
+    "policy_group",
+    "policy_name",
+    "function_schema",
+    "policy_function",
+    "statement_types",
+    "update_check",
+    "enable",
+    "static_policy",
+    "policy_type",
+    "long_predicate",
+    "sec_relevant_cols",
+    "sec_relevant_cols_opt",
+    "namespace",
+    "attribute",
+];
+const GROUPED_POLICY: [&str; 4] = ["object_schema", "object_name", "group_name", "policy_name"];
+const ENABLE_GROUPED_POLICY: [&str; 5] = [
+    "object_schema",
+    "object_name",
+    "group_name",
+    "policy_name",
+    "enable",
+];
+const ALTER_POLICY: [&str; 6] = [
+    "object_schema",
+    "object_name",
+    "policy_name",
+    "alter_option",
+    "namespace",
+    "attribute",
+];
+const ALTER_GROUPED_POLICY: [&str; 7] = [
+    "object_schema",
+    "object_name",
+    "policy_group",
+    "policy_name",
+    "alter_option",
+    "namespace",
+    "attribute",
+];
+const POLICY_GROUP: [&str; 3] = ["object_schema", "object_name", "policy_group"];
+const POLICY_CONTEXT: [&str; 4] = ["object_schema", "object_name", "namespace", "attribute"];
+const GROUP_MISSING: u16 = 28106;
 const POLICY_EXISTS: u16 = 28101;
 const POLICY_MISSING: u16 = 28102;
 const INVALID_INPUT: u16 = 28104;
@@ -93,13 +147,14 @@ impl GuardedStatement {
     }
 }
 
-struct RlsCall {
-    member: String,
-    arguments: String,
+/// A call of one of Oracle's packages, by its member and its arguments' text.
+pub(super) struct RlsCall {
+    pub(super) member: String,
+    pub(super) arguments: String,
 }
 
 impl RlsCall {
-    fn of(text: &str) -> Option<Self> {
+    pub(super) fn of(text: &str, package: &str) -> Option<Self> {
         let text = text.trim();
         if !text.get(..4)?.eq_ignore_ascii_case("call") {
             return None;
@@ -114,7 +169,7 @@ impl RlsCall {
             .to_ascii_lowercase();
         let parts: Vec<&str> = name.split('.').map(str::trim).collect();
         let member = match parts.as_slice() {
-            [PACKAGE, member] | [OWNER, PACKAGE, member] => (*member).to_owned(),
+            [named, member] | [OWNER, named, member] if *named == package => (*member).to_owned(),
             _ => return None,
         };
         Some(Self {
@@ -130,7 +185,17 @@ struct PolicyTarget {
     policy: String,
 }
 
+/// What `ADD_GROUPED_POLICY` and `sec_relevant_cols` add to a policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolicyOptions {
+    group: String,
+    columns: Vec<String>,
+    hides_values: bool,
+    function: String,
+}
+
 struct StoredPolicy {
+    options: PolicyOptions,
     kinds: Vec<GuardedStatement>,
     update_check: bool,
     predicate: Option<String>,
@@ -199,6 +264,14 @@ fn policy_type_name(raw: &str) -> String {
         .to_owned()
 }
 
+fn listed_columns(text: &str) -> Vec<String> {
+    text.split([',', ' '])
+        .map(str::trim)
+        .filter(|column| !column.is_empty())
+        .map(str::to_uppercase)
+        .collect()
+}
+
 fn truth(value: &Value, default: bool) -> bool {
     match value {
         Value::Null => default,
@@ -240,7 +313,7 @@ impl Run<'_> {
             .to_uppercase()
     }
 
-    fn rls_bound(
+    pub(super) fn rls_bound(
         arguments: &str,
         names: &[&str],
         member: &str,
@@ -276,7 +349,7 @@ impl Run<'_> {
         Ok(bound)
     }
 
-    fn rls_value(&mut self, bound: &[(String, String)], name: &str) -> SqlResult<Value> {
+    pub(super) fn rls_value(&mut self, bound: &[(String, String)], name: &str) -> SqlResult<Value> {
         match bound.iter().find(|(bound_name, _)| bound_name == name) {
             Some((_, expression)) => self.text_value(expression),
             None => Ok(Value::Null),
@@ -289,12 +362,107 @@ impl Run<'_> {
         let object = text_of(&self.rls_value(bound, "object_name")?)
             .ok_or_else(|| invalid_input("object_name", "NULL"))?;
         let policy = text_of(&self.rls_value(bound, "policy_name")?)
-            .ok_or_else(|| invalid_input("policy_name", "NULL"))?;
+            .ok_or_else(|| invalid_input("policy_name", "NULL"))?
+            .to_uppercase();
+        let group = self.rls_group(bound)?;
         Ok(PolicyTarget {
             schema: schema.to_uppercase(),
             object: object.to_uppercase(),
-            policy: policy.to_uppercase(),
+            policy: match group == DEFAULT_GROUP {
+                true => policy,
+                false => format!("{group}.{policy}"),
+            },
         })
+    }
+
+    /// The policy group a call names, `SYS_DEFAULT` when it names none.
+    fn rls_group(&mut self, bound: &[(String, String)]) -> SqlResult<String> {
+        for name in ["policy_group", "group_name"] {
+            if let Some(group) = text_of(&self.rls_value(bound, name)?) {
+                return Ok(group.to_uppercase());
+            }
+        }
+        Ok(DEFAULT_GROUP.to_owned())
+    }
+
+    /// The object a call about groups or contexts names, as a target without a policy.
+    fn rls_object(&mut self, bound: &[(String, String)]) -> SqlResult<PolicyTarget> {
+        let schema =
+            text_of(&self.rls_value(bound, "object_schema")?).unwrap_or_else(|| self.rls_user());
+        let object = text_of(&self.rls_value(bound, "object_name")?)
+            .ok_or_else(|| invalid_input("object_name", "NULL"))?;
+        Ok(PolicyTarget {
+            schema: schema.to_uppercase(),
+            object: object.to_uppercase(),
+            policy: String::new(),
+        })
+    }
+
+    fn rls_object_key(target: &PolicyTarget) -> String {
+        format!(
+            "object_schema = {} AND object_name = {}",
+            quoted(&target.schema),
+            quoted(&target.object)
+        )
+    }
+
+    fn rls_create_tables(&mut self) -> SqlResult<()> {
+        for text in [
+            CREATE_SCHEMA,
+            CREATE_TABLE,
+            CREATE_DYNAMIC_TABLE,
+            CREATE_OPTIONS_TABLE,
+            CREATE_GROUPS_TABLE,
+            CREATE_CONTEXTS_TABLE,
+        ] {
+            self.rls_sql(text)?;
+        }
+        Ok(())
+    }
+
+    /// The condition under which the policies of `group` apply to a session: one of the table's
+    /// driving contexts names the group, or none of them is set. `None` when they always apply.
+    fn rls_group_applies(
+        &mut self,
+        target: &PolicyTarget,
+        group: &str,
+    ) -> SqlResult<Option<String>> {
+        if group == DEFAULT_GROUP {
+            return Ok(None);
+        }
+        let contexts: Vec<String> = self
+            .rls_sql(&format!(
+                "SELECT namespace, attribute FROM {CONTEXTS_TABLE} WHERE {} ORDER BY 1, 2",
+                Self::rls_object_key(target)
+            ))?
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let namespace = row.first().and_then(text_of)?;
+                let attribute = row.get(1).and_then(text_of)?;
+                Some(format!(
+                    "SYS_CONTEXT({}, {})",
+                    quoted(&namespace),
+                    quoted(&attribute)
+                ))
+            })
+            .collect();
+        if contexts.is_empty() {
+            return Ok(None);
+        }
+        let named: Vec<String> = contexts
+            .iter()
+            .map(|context| format!("UPPER({context}) = {}", quoted(group)))
+            .collect();
+        let unset: Vec<String> = contexts
+            .iter()
+            .map(|context| format!("{context} IS NULL"))
+            .collect();
+        Ok(Some(crate::row_security::oracle_condition(&format!(
+            "{} OR ({})",
+            named.join(" OR "),
+            unset.join(" AND ")
+        ))))
     }
 
     /// The table a policy is on. A policy made without a schema keeps its maker's name there, so
@@ -340,7 +508,25 @@ impl Run<'_> {
         let kinds = GuardedStatement::list(row.first().and_then(text_of).as_deref())?;
         let update_check = row.get(1).is_some_and(|value| truth(value, false));
         let predicate = row.get(2).and_then(text_of);
-        self.rls_sql(CREATE_DYNAMIC_TABLE)?;
+        let options = self
+            .rls_sql(&format!(
+                "SELECT policy_group, relevant_columns, hides_values, policy_function FROM {OPTIONS_TABLE} WHERE {}",
+                Self::rls_key(target)
+            ))?
+            .rows
+            .first()
+            .map(|row| PolicyOptions {
+                group: row.first().and_then(text_of).unwrap_or_else(|| DEFAULT_GROUP.to_owned()),
+                columns: listed_columns(&row.get(1).and_then(text_of).unwrap_or_default()),
+                hides_values: row.get(2).is_some_and(|value| truth(value, false)),
+                function: row.get(3).and_then(text_of).unwrap_or_default(),
+            })
+            .unwrap_or_else(|| PolicyOptions {
+                group: DEFAULT_GROUP.to_owned(),
+                columns: Vec::new(),
+                hides_values: false,
+                function: String::new(),
+            });
         let dynamic = !self
             .rls_sql(&format!(
                 "SELECT 1 FROM {} WHERE {}",
@@ -350,6 +536,7 @@ impl Run<'_> {
             .rows
             .is_empty();
         Ok(Some(StoredPolicy {
+            options,
             kinds,
             update_check,
             predicate,
@@ -371,6 +558,16 @@ impl Run<'_> {
                 .as_deref()
                 .map_or_else(|| "true".to_owned(), crate::row_security::oracle_condition)
         };
+        let condition = match self.rls_group_applies(target, &stored.options.group)? {
+            Some(applies) => format!("CASE WHEN {applies} THEN ({condition}) ELSE true END"),
+            None => condition,
+        };
+        let columns: Vec<String> = stored
+            .options
+            .columns
+            .iter()
+            .map(|column| identifier(&swap_uniform_case(column)))
+            .collect();
         let base = identifier(BASE_POLICY);
         for text in [
             format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
@@ -396,10 +593,17 @@ impl Run<'_> {
                 }
                 GuardedStatement::Insert => continue,
             };
+            let about = match (columns.is_empty(), stored.options.hides_values) {
+                (true, _) => String::new(),
+                (false, true) if *kind == GuardedStatement::Select => {
+                    format!(" HIDING ({})", columns.join(", "))
+                }
+                (false, _) => format!(" WHEN READING ({})", columns.join(", ")),
+            };
             let row_policy = row_policy_name(&target.policy, *kind);
             self.rls_sql(&format!("DROP POLICY IF EXISTS {row_policy} ON {table}"))?;
             self.rls_sql(&format!(
-                "CREATE POLICY {row_policy} ON {table} AS RESTRICTIVE FOR {} {clause}",
+                "CREATE POLICY {row_policy} ON {table} AS RESTRICTIVE FOR {} {clause}{about}",
                 kind.keyword().to_ascii_uppercase()
             ))?;
         }
@@ -416,7 +620,15 @@ impl Run<'_> {
     }
 
     fn rls_add_policy(&mut self, bound: &[(String, String)]) -> SqlResult<()> {
+        self.rls_create_tables()?;
         let target = self.rls_target(bound)?;
+        let group = self.rls_group(bound)?;
+        if group != DEFAULT_GROUP && !self.rls_has_group(&target, &group)? {
+            return Err(rls_error(
+                GROUP_MISSING,
+                format!("policy group {group} does not exist"),
+            ));
+        }
         if self.rls_stored(&target)?.is_some() {
             return Err(rls_error(POLICY_EXISTS, "policy already exists".to_owned()));
         }
@@ -432,12 +644,18 @@ impl Run<'_> {
             None => !static_policy,
             Some(other) => return Err(invalid_input("policy_type", other)),
         };
-        if text_of(&self.rls_value(bound, "sec_relevant_cols")?).is_some() {
-            return Err(SqlError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "column-level VPD (sec_relevant_cols) is not supported yet".to_owned(),
-            ));
-        }
+        let relevant = text_of(&self.rls_value(bound, "sec_relevant_cols")?).unwrap_or_default();
+        let hides_values = match bound
+            .iter()
+            .find(|(name, _)| name == "sec_relevant_cols_opt")
+        {
+            None => false,
+            Some((_, raw)) => match policy_type_name(raw).as_str() {
+                "ALL_ROWS" | "1" => true,
+                "NULL" | "" => false,
+                other => return Err(invalid_input("sec_relevant_cols_opt", other)),
+            },
+        };
         let function = text_of(&self.rls_value(bound, "policy_function")?)
             .ok_or_else(|| invalid_input("policy_function", "NULL"))?;
         let function = match text_of(&self.rls_value(bound, "function_schema")?) {
@@ -480,8 +698,27 @@ impl Run<'_> {
                 ));
             }
         }
-        self.rls_sql(CREATE_SCHEMA)?;
-        self.rls_sql(CREATE_TABLE)?;
+        let options = PolicyOptions {
+            group,
+            columns: listed_columns(&relevant),
+            hides_values,
+            function: function.clone(),
+        };
+        if hides_values && kinds.iter().any(|kind| *kind != GuardedStatement::Select) {
+            return Err(rls_error(
+                INVALID_INPUT,
+                "sec_relevant_cols_opt ALL_ROWS applies to SELECT statements only".to_owned(),
+            ));
+        }
+        self.rls_sql(&format!(
+            "INSERT INTO {OPTIONS_TABLE} VALUES ({}, {}, {}, {}, {}, {hides_values}, {})",
+            quoted(&target.schema),
+            quoted(&target.object),
+            quoted(&target.policy),
+            quoted(&options.group),
+            quoted(&options.columns.join(",")),
+            quoted(&options.function)
+        ))?;
         self.rls_sql(&format!(
             "INSERT INTO {POLICIES_TABLE} VALUES ({}, {}, {}, {}, {update_check}, {enabled}, {})",
             quoted(&target.schema),
@@ -493,7 +730,6 @@ impl Run<'_> {
                 .map_or_else(|| "NULL".to_owned(), quoted)
         ))?;
         if dynamic {
-            self.rls_sql(CREATE_DYNAMIC_TABLE)?;
             self.rls_sql(&format!(
                 "INSERT INTO {} VALUES ({}, {}, {}, {})",
                 crate::row_security::DYNAMIC_POLICIES_TABLE,
@@ -506,6 +742,7 @@ impl Run<'_> {
         }
         if enabled {
             let stored = StoredPolicy {
+                options,
                 kinds,
                 update_check,
                 predicate,
@@ -518,8 +755,7 @@ impl Run<'_> {
 
     fn rls_drop_policy(&mut self, bound: &[(String, String)]) -> SqlResult<()> {
         let target = self.rls_target(bound)?;
-        self.rls_sql(CREATE_SCHEMA)?;
-        self.rls_sql(CREATE_TABLE)?;
+        self.rls_create_tables()?;
         if self.rls_stored(&target)?.is_none() {
             return Err(rls_error(
                 POLICY_MISSING,
@@ -531,7 +767,10 @@ impl Run<'_> {
             "DELETE FROM {POLICIES_TABLE} WHERE {}",
             Self::rls_key(&target)
         ))?;
-        self.rls_sql(CREATE_DYNAMIC_TABLE)?;
+        self.rls_sql(&format!(
+            "DELETE FROM {OPTIONS_TABLE} WHERE {}",
+            Self::rls_key(&target)
+        ))?;
         self.rls_sql(&format!(
             "DELETE FROM {} WHERE {}",
             crate::row_security::DYNAMIC_POLICIES_TABLE,
@@ -540,11 +779,10 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn rls_enable_policy(&mut self, bound: &[(String, String)]) -> SqlResult<()> {
+    fn rls_enable_policy(&mut self, bound: &[(String, String)], enables: bool) -> SqlResult<()> {
         let target = self.rls_target(bound)?;
-        let enable = truth(&self.rls_value(bound, "enable")?, true);
-        self.rls_sql(CREATE_SCHEMA)?;
-        self.rls_sql(CREATE_TABLE)?;
+        let enable = truth(&self.rls_value(bound, "enable")?, enables);
+        self.rls_create_tables()?;
         let Some(stored) = self.rls_stored(&target)? else {
             return Err(rls_error(
                 POLICY_MISSING,
@@ -565,14 +803,169 @@ impl Run<'_> {
         }
     }
 
+    fn rls_has_group(&mut self, target: &PolicyTarget, group: &str) -> SqlResult<bool> {
+        Ok(!self
+            .rls_sql(&format!(
+                "SELECT 1 FROM {GROUPS_TABLE} WHERE {} AND policy_group = {}",
+                Self::rls_object_key(target),
+                quoted(group)
+            ))?
+            .rows
+            .is_empty())
+    }
+
+    fn rls_change_group(&mut self, bound: &[(String, String)], creates: bool) -> SqlResult<()> {
+        self.rls_create_tables()?;
+        let target = self.rls_object(bound)?;
+        let group = self.rls_group(bound)?;
+        let exists = group == DEFAULT_GROUP || self.rls_has_group(&target, &group)?;
+        if creates {
+            if exists {
+                return Err(rls_error(
+                    POLICY_EXISTS,
+                    format!("policy group {group} already exists"),
+                ));
+            }
+            return self
+                .rls_sql(&format!(
+                    "INSERT INTO {GROUPS_TABLE} VALUES ({}, {}, {})",
+                    quoted(&target.schema),
+                    quoted(&target.object),
+                    quoted(&group)
+                ))
+                .map(drop);
+        }
+        let is_used = !self
+            .rls_sql(&format!(
+                "SELECT 1 FROM {OPTIONS_TABLE} WHERE {} AND policy_group = {}",
+                Self::rls_object_key(&target),
+                quoted(&group)
+            ))?
+            .rows
+            .is_empty();
+        if !exists || is_used || group == DEFAULT_GROUP {
+            return Err(rls_error(
+                GROUP_MISSING,
+                format!("policy group {group} does not exist or still has policies"),
+            ));
+        }
+        self.rls_sql(&format!(
+            "DELETE FROM {GROUPS_TABLE} WHERE {} AND policy_group = {}",
+            Self::rls_object_key(&target),
+            quoted(&group)
+        ))
+        .map(drop)
+    }
+
+    fn rls_change_context(&mut self, bound: &[(String, String)], adds: bool) -> SqlResult<()> {
+        self.rls_create_tables()?;
+        let target = self.rls_object(bound)?;
+        let mut part = |name: &str| -> SqlResult<String> {
+            text_of(&self.rls_value(bound, name)?)
+                .map(|text| text.to_uppercase())
+                .ok_or_else(|| invalid_input(name, "NULL"))
+        };
+        let (namespace, attribute) = (part("namespace")?, part("attribute")?);
+        self.rls_sql(&format!(
+            "DELETE FROM {CONTEXTS_TABLE} WHERE {} AND namespace = {} AND attribute = {}",
+            Self::rls_object_key(&target),
+            quoted(&namespace),
+            quoted(&attribute)
+        ))?;
+        if adds {
+            self.rls_sql(&format!(
+                "INSERT INTO {CONTEXTS_TABLE} VALUES ({}, {}, {}, {})",
+                quoted(&target.schema),
+                quoted(&target.object),
+                quoted(&namespace),
+                quoted(&attribute)
+            ))?;
+        }
+        self.rls_reinstall(&target)
+    }
+
+    /// Writes the row policies of every enabled policy of a table again, after its driving
+    /// contexts changed.
+    fn rls_reinstall(&mut self, object: &PolicyTarget) -> SqlResult<()> {
+        let names: Vec<String> = self
+            .rls_sql(&format!(
+                "SELECT policy_name FROM {POLICIES_TABLE} WHERE {} AND enabled ORDER BY 1",
+                Self::rls_object_key(object)
+            ))?
+            .rows
+            .iter()
+            .filter_map(|row| row.first().and_then(text_of))
+            .collect();
+        for policy in names {
+            let target = PolicyTarget {
+                schema: object.schema.clone(),
+                object: object.object.clone(),
+                policy,
+            };
+            if let Some(stored) = self.rls_stored(&target)? {
+                self.rls_install(&target, &stored)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the function of a static policy for its predicate again; the others ask it for every
+    /// statement anyway.
+    fn rls_refresh(&mut self, bound: &[(String, String)]) -> SqlResult<()> {
+        self.rls_create_tables()?;
+        let target = self.rls_target(bound)?;
+        let Some(mut stored) = self.rls_stored(&target)? else {
+            return Err(rls_error(
+                POLICY_MISSING,
+                "policy does not exist".to_owned(),
+            ));
+        };
+        if stored.dynamic || stored.options.function.is_empty() {
+            return Ok(());
+        }
+        stored.predicate = text_of(&self.text_value(&format!(
+            "{}({}, {})",
+            stored.options.function,
+            quoted(&target.schema),
+            quoted(&target.object)
+        ))?)
+        .filter(|predicate| !predicate.trim().is_empty());
+        let predicate = stored
+            .predicate
+            .as_deref()
+            .map_or_else(|| "NULL".to_owned(), quoted);
+        let enabled = self.rls_sql(&format!(
+            "UPDATE {POLICIES_TABLE} SET predicate = {predicate} WHERE {} RETURNING enabled",
+            Self::rls_key(&target)
+        ))?;
+        let is_enabled = enabled
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .is_some_and(|value| truth(value, false));
+        match is_enabled {
+            true => self.rls_install(&target, &stored),
+            false => Ok(()),
+        }
+    }
+
     pub(super) fn dbms_rls_call(&mut self, text: &str) -> SqlResult<Option<Flow>> {
-        let Some(call) = RlsCall::of(text) else {
+        let Some(call) = RlsCall::of(text, PACKAGE) else {
             return Ok(None);
         };
         let names: &[&str] = match call.member.as_str() {
             "add_policy" => &ADD_POLICY,
-            "drop_policy" => &DROP_POLICY,
+            "drop_policy" | "refresh_policy" => &DROP_POLICY,
             "enable_policy" => &ENABLE_POLICY,
+            "alter_policy" => &ALTER_POLICY,
+            "add_grouped_policy" => &ADD_GROUPED_POLICY,
+            "drop_grouped_policy" | "disable_grouped_policy" | "refresh_grouped_policy" => {
+                &GROUPED_POLICY
+            }
+            "enable_grouped_policy" => &ENABLE_GROUPED_POLICY,
+            "alter_grouped_policy" => &ALTER_GROUPED_POLICY,
+            "create_policy_group" | "delete_policy_group" => &POLICY_GROUP,
+            "add_policy_context" | "drop_policy_context" => &POLICY_CONTEXT,
             other => {
                 return Err(SqlError::new(
                     SqlState::UNDEFINED_FUNCTION,
@@ -585,9 +978,25 @@ impl Run<'_> {
         };
         let bound = Self::rls_bound(&call.arguments, names, &call.member)?;
         match call.member.as_str() {
-            "add_policy" => self.rls_add_policy(&bound)?,
-            "drop_policy" => self.rls_drop_policy(&bound)?,
-            _ => self.rls_enable_policy(&bound)?,
+            "add_policy" | "add_grouped_policy" => self.rls_add_policy(&bound)?,
+            "drop_policy" | "drop_grouped_policy" => self.rls_drop_policy(&bound)?,
+            "refresh_policy" | "refresh_grouped_policy" => self.rls_refresh(&bound)?,
+            "create_policy_group" => self.rls_change_group(&bound, true)?,
+            "delete_policy_group" => self.rls_change_group(&bound, false)?,
+            "add_policy_context" => self.rls_change_context(&bound, true)?,
+            "drop_policy_context" => self.rls_change_context(&bound, false)?,
+            "alter_policy" | "alter_grouped_policy" => {
+                let target = self.rls_target(&bound)?;
+                self.rls_create_tables()?;
+                if self.rls_stored(&target)?.is_none() {
+                    return Err(rls_error(
+                        POLICY_MISSING,
+                        "policy does not exist".to_owned(),
+                    ));
+                }
+            }
+            "disable_grouped_policy" => self.rls_enable_policy(&bound, false)?,
+            _ => self.rls_enable_policy(&bound, true)?,
         }
         Ok(Some(Flow::Next))
     }
@@ -596,6 +1005,10 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn policy_call(text: &str) -> Option<RlsCall> {
+        RlsCall::of(text, PACKAGE)
+    }
 
     #[test]
     fn statement_types_default_to_every_guarded_statement() {
@@ -625,8 +1038,8 @@ mod tests {
 
     #[test]
     fn rls_calls_name_the_package() {
-        let call = RlsCall::of("CALL sys.dbms_rls.add_policy(object_name => 'T')").unwrap();
+        let call = policy_call("CALL sys.dbms_rls.add_policy(object_name => 'T')").unwrap();
         assert_eq!(call.member, "add_policy");
-        assert!(RlsCall::of("CALL dbms_scheduler.run_job('x')").is_none());
+        assert!(policy_call("CALL dbms_scheduler.run_job('x')").is_none());
     }
 }

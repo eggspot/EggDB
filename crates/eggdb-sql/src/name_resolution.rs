@@ -45,6 +45,8 @@ pub(crate) struct Resolver<'a> {
     stack: Vec<String>,
     invoker_views: Vec<String>,
     view_owners: Vec<Option<Box<Settings>>>,
+    /// The columns the innermost query or write names; `None` when it may use any.
+    used_columns: Option<HashSet<String>>,
     base_path: Arc<[String]>,
     view_paths: Vec<Arc<[String]>>,
     resolution: Resolution,
@@ -125,6 +127,7 @@ impl<'a> Resolver<'a> {
             stack: Vec::new(),
             invoker_views: Vec::new(),
             view_owners: Vec::new(),
+            used_columns: None,
             base_path: path,
             view_paths: Vec::new(),
             resolution: Resolution::default(),
@@ -529,6 +532,7 @@ impl<'a> Resolver<'a> {
             table,
             command,
             reads_rows,
+            self.used_columns.as_ref(),
         )?
         else {
             return Ok(None);
@@ -618,6 +622,7 @@ impl<'a> Resolver<'a> {
                     table,
                     command,
                     returns_rows,
+                    self.used_columns.as_ref(),
                 )?
                 .map(|text| crate::row_security::condition_expression(&text, settings))
                 .transpose()
@@ -700,8 +705,9 @@ impl<'a> Resolver<'a> {
         let Some(settings) = self.settings else {
             return Ok(None);
         };
-        crate::row_security::visible_rows(self.reader, settings, table, command)?
-            .map(|text| crate::row_security::condition_expression(&text, settings))
+        let used = self.used_columns.as_ref();
+        crate::row_security::visible_table(self.reader, settings, table, command, used)?
+            .map(|visible| crate::row_security::condition_expression(&visible.rows, settings))
             .transpose()
     }
 
@@ -716,14 +722,37 @@ impl<'a> Resolver<'a> {
         if self.stack.contains(&table.name) {
             return Ok(false);
         }
-        let Some(text) = crate::row_security::visible_rows(
+        let Some(visible) = crate::row_security::visible_table(
             self.reader,
             settings,
             &table.name,
             crate::row_security::PolicyCommand::Select,
+            self.used_columns.as_ref(),
         )?
         else {
             return Ok(false);
+        };
+        let text = &visible.rows;
+        let selected = match visible.hidden.is_empty() {
+            true => "*".to_owned(),
+            false => table
+                .columns
+                .iter()
+                .map(|column| {
+                    let name = crate::schema::quoted(&column.name);
+                    let hidden = visible
+                        .hidden
+                        .iter()
+                        .find(|(hidden, _)| *hidden == column.name);
+                    match hidden {
+                        Some((_, shows)) => {
+                            format!("CASE WHEN {shows} THEN {name} END AS {name}")
+                        }
+                        None => name,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
         };
         let shown: Vec<String> = display(&table.name)
             .split('.')
@@ -733,7 +762,7 @@ impl<'a> Resolver<'a> {
             name: table.name.clone(),
             dialect: Dialect::PostgreSql,
             query: format!(
-                "SELECT * FROM {}{} WHERE {text}",
+                "SELECT {selected} FROM {}{} WHERE {text}",
                 if reference.only { "ONLY " } else { "" },
                 shown.join(".")
             ),
@@ -942,6 +971,29 @@ impl<'a> Resolver<'a> {
         if self.selects > MAX_QUERIES {
             return Err(too_many_queries(0));
         }
+        let outer_used = std::mem::replace(
+            &mut self.used_columns,
+            match self.checks_policies() {
+                true => crate::row_security::columns_used_by(select, query_order),
+                false => None,
+            },
+        );
+        let walked = self.walk_select_parts(select, ctes, query_order);
+        self.used_columns = outer_used;
+        walked
+    }
+
+    fn checks_policies(&self) -> bool {
+        self.settings
+            .is_some_and(|settings| settings.checked_role.is_some())
+    }
+
+    fn walk_select_parts(
+        &mut self,
+        select: &mut Select,
+        ctes: &mut Vec<String>,
+        query_order: &mut [crate::ast::OrderItem],
+    ) -> SqlResult<()> {
         {
             let named = matches!(
                 crate::constraints::current_dialect(),
@@ -2256,6 +2308,18 @@ impl Binding<'_> {
         tables: &mut TableCache,
         select: &mut Select,
     ) -> SqlResult<()> {
+        self.unmasked_select(reader, tables, select)?;
+        crate::masked_outputs::mask_select(reader, tables, self.settings, select)
+    }
+
+    /// Resolves the names of a query whose output goes on to the statement around it, which masks
+    /// what leaves it.
+    fn unmasked_select(
+        &self,
+        reader: &dyn KeyValueRead,
+        tables: &mut TableCache,
+        select: &mut Select,
+    ) -> SqlResult<()> {
         self.resolver(reader, tables)?.select(select)
     }
 
@@ -2265,7 +2329,8 @@ impl Binding<'_> {
         tables: &mut TableCache,
         query: &mut Query,
     ) -> SqlResult<()> {
-        self.resolver(reader, tables)?.query(query)
+        self.resolver(reader, tables)?.query(query)?;
+        crate::masked_outputs::mask_query(reader, tables, self.settings, query)
     }
 
     pub(crate) fn names(
@@ -2380,6 +2445,9 @@ impl Binding<'_> {
             reads,
             &conflict_columns,
         )?;
+        drop(resolver);
+        crate::masked_outputs::mask_insert(reader, tables, self.settings, insert)?;
+        let mut resolver = self.resolver(reader, tables)?;
         let returns_rows = insert.returning.is_some();
         let updates = matches!(insert.on_duplicate, OnDuplicate::Update(..));
         if updates || invoked.is_some() {
@@ -2461,6 +2529,7 @@ impl Binding<'_> {
             }
         }
         let reads_rows = update_reads_rows(update);
+        let used = crate::row_security::columns_written_by(update);
         let mut exprs: Vec<&mut Expr> = update
             .assignments
             .iter_mut()
@@ -2471,6 +2540,10 @@ impl Binding<'_> {
             .collect();
         exprs.extend(update.filter.iter_mut());
         resolver.walk_in_target_scope(&update.table, &mut update.returning, exprs, &[])?;
+        drop(resolver);
+        crate::masked_outputs::mask_update(reader, tables, self.settings, update)?;
+        let mut resolver = self.resolver(reader, tables)?;
+        resolver.used_columns = used;
         if let Some(base) = invoked {
             let command = crate::row_security::PolicyCommand::Update;
             update.row_security = resolver.security_under_view(&base, command, reads_rows)?;
@@ -2498,7 +2571,7 @@ impl Binding<'_> {
         tables: &mut TableCache,
         merge: &mut MergeStatement,
     ) -> SqlResult<()> {
-        self.select(reader, tables, &mut merge.source)?;
+        self.unmasked_select(reader, tables, &mut merge.source)?;
         let mut resolver = self.resolver(reader, tables)?;
         let checked = resolver.target_privilege.take();
         resolver.target(&mut merge.target)?;
@@ -2548,11 +2621,12 @@ impl Binding<'_> {
         merge.row_security = resolver
             .merge_row_security(&secured, merge.output.is_some(), checked.is_some())?
             .map(Box::new);
-        if !self.walk_expressions {
-            return Ok(());
+        if self.walk_expressions {
+            resolver.expressions(merge.clause_exprs_mut())?;
+            resolver.expressions(returning_exprs(&mut merge.output).collect())?;
         }
-        resolver.expressions(merge.clause_exprs_mut())?;
-        resolver.expressions(returning_exprs(&mut merge.output).collect())
+        drop(resolver);
+        crate::masked_outputs::mask_merge(reader, tables, self.settings, merge)
     }
 
     pub(crate) fn delete(
@@ -2588,6 +2662,9 @@ impl Binding<'_> {
         let reads_rows = delete.filter.is_some() || delete.returning.is_some();
         let exprs: Vec<&mut Expr> = delete.filter.iter_mut().collect();
         resolver.walk_in_target_scope(&delete.table, &mut delete.returning, exprs, &[])?;
+        drop(resolver);
+        crate::masked_outputs::mask_delete(reader, tables, self.settings, delete)?;
+        let mut resolver = self.resolver(reader, tables)?;
         if let Some(base) = invoked {
             let command = crate::row_security::PolicyCommand::Delete;
             delete.row_security = resolver.security_under_view(&base, command, reads_rows)?;
@@ -2966,7 +3043,7 @@ impl Binding<'_> {
             grouping_sets: None,
             distinct_on: Vec::new(),
         };
-        self.select(reader, tables, &mut select)?;
+        self.unmasked_select(reader, tables, &mut select)?;
         let mut resolved = select.items.into_iter();
         for expr in exprs {
             if let Some(SelectItem::Expr {
@@ -3078,6 +3155,7 @@ impl Binding<'_> {
                 .collect();
             self.joined_reads(reader, tables, table, joined, exprs, returning, filter)?;
         }
+        crate::masked_outputs::mask_update(reader, tables, self.settings, update)?;
         self.written_tables(reader, tables, update, &written)?;
         let Some(joined) = &update.from else {
             return Ok(());

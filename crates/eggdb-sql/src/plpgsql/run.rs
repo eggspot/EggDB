@@ -1,6 +1,7 @@
 mod collections;
 mod dbms_lob;
 mod dbms_output;
+mod dbms_redact;
 mod dbms_rls;
 mod dbms_scheduler;
 mod dbms_session;
@@ -1438,6 +1439,11 @@ impl<'r> Run<'r> {
         }
         if self.oracle
             && let Some(flow) = self.dbms_rls_call(text)?
+        {
+            return Ok(flow);
+        }
+        if self.oracle
+            && let Some(flow) = self.dbms_redact_call(text)?
         {
             return Ok(flow);
         }
