@@ -237,7 +237,9 @@ fn matrix(rho: &[u8; 32]) -> [[Polynomial; K]; K] {
 }
 
 fn decode_vector(bytes: &[u8]) -> [Polynomial; K] {
-    std::array::from_fn(|i| byte_decode(&bytes[i * POLYNOMIAL_BYTES..(i + 1) * POLYNOMIAL_BYTES], 12))
+    std::array::from_fn(|i| {
+        byte_decode(&bytes[i * POLYNOMIAL_BYTES..(i + 1) * POLYNOMIAL_BYTES], 12)
+    })
 }
 
 fn pke_key_generation(d: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
@@ -358,7 +360,9 @@ fn encapsulation_key_valid(encapsulation: &[u8]) -> bool {
     encapsulation.len() == MLKEM768_ENCAPSULATION_KEY_BYTES
         && (0..K).all(|i| {
             let bytes = &encapsulation[i * POLYNOMIAL_BYTES..(i + 1) * POLYNOMIAL_BYTES];
-            byte_decode(bytes, 12).iter().all(|coefficient| u32::from(*coefficient) < Q)
+            byte_decode(bytes, 12)
+                .iter()
+                .all(|coefficient| u32::from(*coefficient) < Q)
         })
 }
 
@@ -393,7 +397,8 @@ pub fn mlkem768_decapsulate(
     let pke_bytes = K * POLYNOMIAL_BYTES;
     let pke_decapsulation = &decapsulation[..pke_bytes];
     let encapsulation = &decapsulation[pke_bytes..pke_bytes + MLKEM768_ENCAPSULATION_KEY_BYTES];
-    let hash = &decapsulation[pke_bytes + MLKEM768_ENCAPSULATION_KEY_BYTES..pke_bytes + MLKEM768_ENCAPSULATION_KEY_BYTES + 32];
+    let hash = &decapsulation[pke_bytes + MLKEM768_ENCAPSULATION_KEY_BYTES
+        ..pke_bytes + MLKEM768_ENCAPSULATION_KEY_BYTES + 32];
     let z = &decapsulation[pke_bytes + MLKEM768_ENCAPSULATION_KEY_BYTES + 32..];
     if sha3_256(&[encapsulation]) != *hash {
         return Err(MlKemInvalidKey);
@@ -458,6 +463,55 @@ mod tests {
         assert_eq!(byte_decode(&bytes, 12), polynomial);
     }
 
+    fn bytes_of(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn digest_of(bytes: &[u8]) -> Vec<u8> {
+        crate::sha256(bytes).to_vec()
+    }
+
+    #[test]
+    fn nist_s_vectors_for_ml_kem_768_are_met() {
+        let mut met = std::collections::BTreeMap::new();
+        for line in include_str!("../tests/data/mlkem768_acvp.txt").lines() {
+            let words: Vec<&str> = line.split(' ').collect();
+            match words[..] {
+                ["keygen", seed, encapsulation, decapsulation] => {
+                    let (made, kept) = mlkem768_key_pair(&bytes_of(seed).try_into().unwrap());
+                    assert_eq!(digest_of(&made), bytes_of(encapsulation));
+                    assert_eq!(digest_of(&kept), bytes_of(decapsulation));
+                }
+                ["encapsulate", key, message, ciphertext, shared] => {
+                    let message = bytes_of(message).try_into().unwrap();
+                    let (sent, secret) = mlkem768_encapsulate(&bytes_of(key), &message).unwrap();
+                    assert_eq!(digest_of(&sent), bytes_of(ciphertext));
+                    assert_eq!(secret.to_vec(), bytes_of(shared));
+                }
+                ["decapsulate", key, ciphertext, shared] => {
+                    let secret =
+                        mlkem768_decapsulate(&bytes_of(key), &bytes_of(ciphertext)).unwrap();
+                    assert_eq!(secret.to_vec(), bytes_of(shared));
+                }
+                ["ekcheck", key, verdict] => {
+                    let accepted = mlkem768_encapsulate(&bytes_of(key), &[7; 32]).is_ok();
+                    assert_eq!(accepted, verdict == "valid");
+                }
+                ["dkcheck", key, verdict] => {
+                    let ciphertext = [0; MLKEM768_CIPHERTEXT_BYTES];
+                    let accepted = mlkem768_decapsulate(&bytes_of(key), &ciphertext).is_ok();
+                    assert_eq!(accepted, verdict == "valid");
+                }
+                _ => panic!("a line of the vectors is not known: {}", words[0]),
+            }
+            *met.entry(words[0].to_owned()).or_insert(0) += 1;
+        }
+        assert_eq!(met.len(), 5, "{met:?}");
+    }
+
     #[test]
     fn encapsulation_and_decapsulation_agree_and_tampering_is_rejected() {
         let seed: [u8; 64] = std::array::from_fn(|index| index as u8);
@@ -467,14 +521,23 @@ mod tests {
         let message = [7u8; 32];
         let (ciphertext, shared) = mlkem768_encapsulate(&encapsulation, &message).unwrap();
         assert_eq!(ciphertext.len(), MLKEM768_CIPHERTEXT_BYTES);
-        assert_eq!(mlkem768_decapsulate(&decapsulation, &ciphertext).unwrap(), shared);
+        assert_eq!(
+            mlkem768_decapsulate(&decapsulation, &ciphertext).unwrap(),
+            shared
+        );
         let mut tampered = ciphertext.clone();
         tampered[0] ^= 1;
-        assert_ne!(mlkem768_decapsulate(&decapsulation, &tampered).unwrap(), shared);
+        assert_ne!(
+            mlkem768_decapsulate(&decapsulation, &tampered).unwrap(),
+            shared
+        );
         let mut bad_key = encapsulation.clone();
         bad_key[0] = 0xff;
         bad_key[1] = 0xff;
-        assert_eq!(mlkem768_encapsulate(&bad_key, &message), Err(MlKemInvalidKey));
+        assert_eq!(
+            mlkem768_encapsulate(&bad_key, &message),
+            Err(MlKemInvalidKey)
+        );
         assert!(mlkem768_decapsulate(&decapsulation, &ciphertext[1..]).is_err());
     }
 }

@@ -665,7 +665,8 @@ workflow on the release libraries of the Linux and macOS targets its runners can
   SHAKE256 are also compared with Python's hashlib for every message length up to 300 bytes, and
   the private set intersection blinding with Python's own big integers. The cases are kept in
   `crates/eggdb-crypto/tests/data`; `scripts/crypto-vectors/convert.py` rebuilds them from
-  Wycheproof's JSON. `crates/eggdb-tls/tests/all/hybrid_kem.rs` checks both sides of the
+  Wycheproof's JSON. ML-KEM-768 is also checked against NIST's own ACVP cases (`mlkem768_acvp.txt`).
+  `crates/eggdb-tls/tests/all/hybrid_kem.rs` checks both sides of the
   X25519MLKEM768 key exchange against a vector composed from OpenSSL 4.1's ML-KEM-768 and
   RFC 7748's keys.
 - **Sign-in parsers.** `eggdb-fuzz` has a target for every parser of what a client, an identity
