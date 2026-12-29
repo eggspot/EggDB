@@ -38,6 +38,13 @@ pub(crate) const PREDEFINED_ROLES: [(u32, &str); 14] = [
     (6304, "pg_create_subscription"),
 ];
 
+/// Whether `name` is one of the roles PostgreSQL defines itself.
+pub(crate) fn is_predefined_role(name: &str) -> bool {
+    PREDEFINED_ROLES
+        .iter()
+        .any(|(_, predefined)| *predefined == name)
+}
+
 pub(crate) const ARRAY_IN: u32 = 750;
 pub(crate) const ARRAY_OUT: u32 = 751;
 pub(crate) const ARRAY_RECV: u32 = 2400;
@@ -2610,7 +2617,14 @@ pub(crate) struct ListedType {
     pub(crate) storage: char,
 }
 
-const fn varying(oid: u32, typname: &'static str, category: char, array: u32, align: char, storage: char) -> ListedType {
+const fn varying(
+    oid: u32,
+    typname: &'static str,
+    category: char,
+    array: u32,
+    align: char,
+    storage: char,
+) -> ListedType {
     let kind = match category {
         'R' => 'r',
         'P' => 'p',
@@ -2735,15 +2749,22 @@ pub(crate) fn listed_type_named(name: &str) -> Option<u32> {
             .iter()
             .find(|listed| listed.typname == element && listed.array != 0)
             .map(|listed| listed.array),
-        None => LISTED_TYPES.iter().find(|listed| listed.typname == name).map(|listed| listed.oid),
+        None => LISTED_TYPES
+            .iter()
+            .find(|listed| listed.typname == name)
+            .map(|listed| listed.oid),
     }
 }
 
 /// The type of an array of values of the built-in type `oid`; 0 when it has none.
 pub(crate) fn array_of(oid: u32) -> u32 {
-    builtin_type(oid).map(|found| found.array).unwrap_or_else(|| {
-        listed_type(oid).filter(|(_, is_array)| !is_array).map_or(0, |(listed, _)| listed.array)
-    })
+    builtin_type(oid)
+        .map(|found| found.array)
+        .unwrap_or_else(|| {
+            listed_type(oid)
+                .filter(|(_, is_array)| !is_array)
+                .map_or(0, |(listed, _)| listed.array)
+        })
 }
 
 /// The type of the elements of the built-in array type `oid`; 0 when it is not one.
@@ -2751,7 +2772,9 @@ pub(crate) fn element_of(oid: u32) -> u32 {
     match builtin_type(oid) {
         Some(found) if found.category == 'A' => found.element,
         Some(_) => 0,
-        None => listed_type(oid).filter(|(_, is_array)| *is_array).map_or(0, |(listed, _)| listed.oid),
+        None => listed_type(oid)
+            .filter(|(_, is_array)| *is_array)
+            .map_or(0, |(listed, _)| listed.oid),
     }
 }
 

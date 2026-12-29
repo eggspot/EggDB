@@ -5,15 +5,7 @@ use std::cmp::Ordering;
 
 const MAX_DEPTH: usize = 100;
 
-const UNSUPPORTED: [&str; 6] = ["$ref", "$schema", "default", "definitions", "format", "id"]; 7] = [
-    "$ref",
-    "$schema",
-    "default",
-    "definitions",
-    "format",
-    "id",
-    "integer",
-];
+const UNSUPPORTED: [&str; 6] = ["$ref", "$schema", "default", "definitions", "format", "id"];
 
 fn failed(message: impl Into<String>) -> DocumentError {
     DocumentError::failed_to_parse(message)

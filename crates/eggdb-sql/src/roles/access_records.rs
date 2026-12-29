@@ -1,6 +1,7 @@
 use super::{
-    COLUMN_DENY_SPACE, COLUMN_GRANT_SPACE, DENY_SPACE, GRANT_OPTION_SPACE, GRANT_SPACE, OBJECT_GRANT_SPACE,
-    OWNER_SPACE, ROLE_SETTING_SPACE, ROLE_SPACE, decode_role, encode_role,
+    COLUMN_DENY_SPACE, COLUMN_GRANT_SPACE, DEFAULT_PRIVILEGE_SPACE, DENY_SPACE, GRANT_OPTION_SPACE,
+    GRANT_SPACE, GRANTOR_SPACE, OBJECT_GRANT_SPACE, OBJECT_OWNER_SPACE, OWNER_SPACE,
+    ROLE_SETTING_SPACE, ROLE_SPACE, decode_role, encode_role,
 };
 use crate::encoding::{NAMESPACE, prefix_end};
 use crate::error::SqlResult;
@@ -8,7 +9,10 @@ use crate::row_security::{POLICY_SPACE, ROW_SECURITY_SPACE};
 use crate::store::{EntryVisitor, KeyValueRead, ScanDirection};
 use std::collections::BTreeMap;
 
-const ACCESS_SPACES: [u8; 11] = [
+const ACCESS_SPACES: [u8; 14] = [
+    OBJECT_OWNER_SPACE,
+    GRANTOR_SPACE,
+    DEFAULT_PRIVILEGE_SPACE,
     COLUMN_DENY_SPACE,
     OBJECT_GRANT_SPACE,
     OWNER_SPACE,

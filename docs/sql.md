@@ -1340,7 +1340,7 @@ SELECT id, name FROM dbo.in_stock(5)
   not exist, 2010 for the other kind), and `DROP {PROCEDURE | PROC | FUNCTION} [IF EXISTS] name,
   ...` (Msg 3701, 3705). `CREATE` must start its batch (Msg 111); a procedure's body runs to the
   end of the batch. `WITH RETURNS NULL ON NULL INPUT` skips a scalar function's body for a NULL
-  argument; `EXECUTE AS`, `RECOMPILE`, `ENCRYPTION`, `SCHEMABINDING` and `CALLED ON NULL INPUT`
+  argument; `EXECUTE AS` says whose rights it runs with ([Roles and privileges](#roles-and-privileges)); `RECOMPILE`, `ENCRYPTION`, `SCHEMABINDING` and `CALLED ON NULL INPUT`
   are accepted and change nothing. Procedures, functions, tables and views share one name space
   per schema (Msg 2714), and a name has one routine: Transact-SQL has no overloads.
 - **Bodies are compiled at `CREATE`** with the batch compiler, so the errors a batch reports
@@ -2791,9 +2791,8 @@ them. Channels are up to 63 bytes and payloads under 8,000 bytes, as in PostgreS
 
 ## Roles and privileges
 
-Superusers (embedded use and the server's own user) can create roles and grant them table
-privileges; a role that logs in through `eggdb serve` then reads and writes only what it holds
-(D183):
+Superusers (embedded use and the server's own user) create roles; a role that logs in through
+`eggdb serve` then reads, writes and creates only what it owns or was granted (D183):
 
 ```sql
 CREATE ROLE readers;
@@ -2805,13 +2804,57 @@ REVOKE readers FROM clerk;
 
 `psql -U clerk` then logs in with SCRAM-SHA-256 against the stored verifier, and a statement on a
 table the role holds no privilege for fails with `42501 permission denied for table audit`. Roles
-are listed in `pg_roles`. `GRANT` and `REVOKE` on schemas, sequences, functions and the other
-objects EggDB does not check yet are accepted with a `WARNING` and change nothing; on `ALL TABLES
-IN SCHEMA` they are refused (`0A000`) rather than ignored, so a `REVOKE` never seems to work when
-it did not. An upsert (`ON CONFLICT DO UPDATE`) also needs `UPDATE`, and `REPLACE` also needs
-`DELETE`. Only a superuser creates, changes or drops objects, and turns triggers on or off. Not
-yet: logins of stored roles over MySQL's and SQL Server's protocols, schema privileges, object
-owners and `SET ROLE`.
+are listed in `pg_roles`. An upsert (`ON CONFLICT DO UPDATE`) also needs `UPDATE`, and `REPLACE`
+also needs `DELETE`.
+
+**Owners.** The role that creates an object owns it: a table, view, materialized view, sequence, type,
+domain, routine, package or schema. Its owner, and the roles that belong to the owner, hold every
+privilege on it, may grant them on, and are the only ones besides superusers that may change or drop it
+(`42501 must be owner of table accounts`). `ALTER ... OWNER TO role` moves it (the caller must own it, be
+a member of the new owner, and the new owner must be allowed to create where the object lives; a name
+the server has no role for leaves the owner as it was, so dumps of other servers load), `REASSIGN OWNED
+BY a TO b` moves everything a role owns and `DROP OWNED BY a` drops it, with its grants. `DROP ROLE` is
+refused (`2BP01`) while the role owns something, holds a grant or granted one. SQL Server's `ALTER
+AUTHORIZATION ON [OBJECT:: | SCHEMA:: | TYPE::]name TO role` is the same.
+
+**What a role may create.** A schema's owner and the roles with `CREATE` on it create objects there;
+`GRANT CREATE ON DATABASE` lets a role create schemas, and `TEMPORARY` (which `PUBLIC` holds) temporary
+tables. A foreign key needs `REFERENCES` on the table it points to and a trigger `TRIGGER` on its table.
+Event triggers, extensions, publications, foreign servers and the other server-wide objects stay with
+superusers. `REVOKE CONNECT ON DATABASE app FROM PUBLIC` keeps a database for the roles granted
+`CONNECT`.
+
+**Grants.** Besides tables: `GRANT ... ON {SCHEMA | DATABASE | SEQUENCE | FUNCTION | PROCEDURE | ROUTINE |
+TYPE | DOMAIN | TABLESPACE | PARAMETER}`, `ON ALL {TABLES | SEQUENCES | FUNCTIONS | PROCEDURES |
+ROUTINES} IN SCHEMA s`, `WITH GRANT OPTION` (on columns too) and `GRANTED BY role`. Each grant remembers
+who made it. A `REVOKE` takes back only what the owner (or, for a role that is not the owner, that role)
+granted; when the grantee passed the privilege on, it fails with `2BP01 dependent privileges exist`
+unless it says `CASCADE`, which takes those grants back too. `pg_class.relacl` and the other ACL columns
+show each grantor. MySQL and Oracle keep no grantor, so there a `REVOKE` takes the privilege back whoever
+granted it. `ALTER DEFAULT PRIVILEGES [FOR ROLE r] [IN SCHEMA s] GRANT ... ON {TABLES | SEQUENCES |
+ROUTINES | TYPES | SCHEMAS} TO x` grants on what those roles create later, listed in `pg_default_acl`. A
+member of `pg_read_all_data` reads, and one of `pg_write_all_data` writes, every table. `GRANT` on a
+language, a foreign server or a large object is accepted with a `WARNING` and changes nothing.
+
+MySQL's `GRANT ... ON shop.*`, `ON *.*` and `ON PROCEDURE shop.p`, SQL Server's `GRANT ... ON
+SCHEMA::shop`, `GRANT SELECT TO x` (the whole database), `GRANT EXECUTE ON p` and `DENY ... ON SCHEMA::shop`
+and Oracle's `GRANT EXECUTE ON p` and `GRANT CREATE TABLE TO x` work as there: a grant on a whole schema or
+database covers the tables made in it later. `CREATE` and `ALL` on one let the role create objects there;
+MySQL's administrative privileges (`PROCESS`, `RELOAD`, `SUPER` and the like) are read and grant nothing.
+
+**Whose rights a routine runs with.** A routine created with `SECURITY DEFINER` (PostgreSQL), without `SQL
+SECURITY INVOKER` (MySQL), without `AUTHID CURRENT_USER` (Oracle) or with `EXECUTE AS OWNER` or `EXECUTE AS
+'user'` (SQL Server) runs with its owner's rights: inside it `current_user` is the owner and `session_user`
+the caller, and both come back when it ends, also by an error. Triggers and packages do the same. Give such a
+routine a `SET search_path` of its own, so that the caller's cannot change what its names mean. In PostgreSQL
+every role may run a routine until `EXECUTE` is revoked from `PUBLIC`; MySQL's, Oracle's and SQL Server's
+routines with definer rights need a `GRANT EXECUTE`, as there. A Transact-SQL routine that runs as its caller
+uses the tables its owner also owns without the caller holding privileges on them (ownership chaining), once
+the caller was granted `EXECUTE` on it; dynamic SQL in it is checked for the caller. `EXECUTE AS USER = 'x'`
+and `REVERT` are `SET ROLE x` and `RESET ROLE`, and end with the procedure that ran them.
+
+A view reads its tables with the rights of the role that owns it, and with the caller's when it is
+`security_invoker`. A view a superuser owns reads everything.
 
 PostgreSQL's privilege inquiry functions answer from the same grants the statements are checked
 against (D326), for the current user or any role named (a name, an OID or `public`):
@@ -2826,11 +2869,9 @@ SELECT has_column_privilege('clerk', 'staff', 'name', 'UPDATE');
 `has_sequence_privilege`, `has_schema_privilege`, `has_database_privilege`,
 `has_function_privilege` and `pg_has_role` take the object by name or OID and a comma-separated
 list of privileges in any case, each optionally `WITH GRANT OPTION` (and `WITH ADMIN OPTION` for
-roles), and are true when any of them is held. A superuser holds everything; a checked role never
-holds a grant option, since only superusers grant. Schemas give every role `USAGE` and only
-superusers `CREATE`, databases `CONNECT` to the current one and `CREATE` and `TEMPORARY` to
-superusers, sequences `USAGE` and `UPDATE` to every role (`nextval` and `setval` are not checked
-yet) and `SELECT` by the table grants, and functions `EXECUTE` to every role, which is what the
+roles), and are true when any of them is held. A superuser holds everything and an owner everything
+on its own objects. The rest is what was granted, and before any grant `PUBLIC` holds `USAGE` on the
+`public` schema, `CONNECT` and `TEMPORARY` on databases and `EXECUTE` on routines, which is what the
 engine enforces. An unknown role is `42704`, table `42P01`, column `42703`, schema `3F000`,
 database `3D000`, function `42883`, a relation that is not a sequence `42809` and an unknown
 privilege `22023 unrecognized privilege type`, as on PostgreSQL; an object named by an OID that
@@ -2841,8 +2882,8 @@ standard defines them; a superuser sees every grant.
 
 The rest of PostgreSQL's privilege catalog answers from the same model (D344):
 `has_type_privilege` (every role uses every type), `has_tablespace_privilege` (`pg_default` and
-`pg_global`, `CREATE` for superusers), `has_parameter_privilege` (`SET` and `ALTER SYSTEM` for
-superusers, as no parameter grants are stored), and `has_server_privilege` and
+`pg_global`, `CREATE` for superusers and those granted it), `has_parameter_privilege` (`SET` and
+`ALTER SYSTEM`), and `has_server_privilege` and
 `has_foreign_data_wrapper_privilege` (there are no foreign servers, so a name is `42704`).
 `aclexplode`, `acldefault` and `makeaclitem` read and build ACLs as pgAdmin and DBeaver use them,
 and a cast to `aclitem` reads PostgreSQL's item text with its errors:
@@ -2854,7 +2895,8 @@ SELECT makeaclitem(0, 10, 'SELECT, INSERT', false); -- =ar/eggdb
 ```
 
 `pg_namespace.nspacl` shows what every schema allows (its owner `USAGE` and `CREATE`, `PUBLIC`
-`USAGE`), and `information_schema.enabled_roles`, `applicable_roles`, `routine_privileges` and
+`USAGE`), `pg_proc.proacl` and `pg_type.typacl` what was granted on a routine or a type (NULL before any
+grant), and `information_schema.enabled_roles`, `applicable_roles`, `routine_privileges` and
 `udt_privileges` list the current user's roles, their memberships and the default `EXECUTE` and
 `TYPE USAGE` held by `PUBLIC` (and by the owner, for a superuser session).
 
@@ -2896,9 +2938,8 @@ proposed row against the `INSERT` policies, the row in its way against the `UPDA
 the table's `INSERT` triggers, as PostgreSQL's does: a `BEFORE` row trigger may change a row or leave it out.
 
 `ALTER TABLE [ONLY] t FORCE ROW LEVEL SECURITY` and `NO FORCE ROW LEVEL SECURITY` (D326) make the
-table's owner subject to its policies too, as on PostgreSQL. Every table's owner is a superuser
-until object owners land, and superusers bypass row security even when it is forced, as they do
-on PostgreSQL, so the switch is kept for `pg_dump` and tools and takes effect with owners.
+table's owner subject to its policies too, as on PostgreSQL. Superusers bypass row security even when
+it is forced. A table's owner, or a superuser, creates and drops its policies and turns the switches.
 `pg_class.relrowsecurity`, `relforcerowsecurity` and `pg_tables.rowsecurity` show the switches,
 and `pg_policy` and `pg_policies` list the policies with their roles, command and conditions in
 `pg_get_expr`'s form, so psql's `\d` and `\dp` show them.
@@ -3305,7 +3346,7 @@ again. `eggdb check` checks the file's pages and keys and does not run it.
 `CREATE SEQUENCE [IF NOT EXISTS] name [AS smallint | integer | bigint] [INCREMENT [BY] n]
 [MINVALUE n | NO MINVALUE] [MAXVALUE n | NO MAXVALUE] [START [WITH] n] [CACHE n] [[NO] CYCLE]
 [OWNED BY table.column | NONE]`, `ALTER SEQUENCE [IF EXISTS] name` with the same options and
-`RESTART [[WITH] n]`, `OWNER TO` (accepted) or `RENAME TO`, and `DROP SEQUENCE`. The defaults and
+`RESTART [[WITH] n]`, `OWNER TO` or `RENAME TO`, and `DROP SEQUENCE`. The defaults and
 checks are PostgreSQL's: `bigint`, increment 1, an ascending sequence from 1 to the type's
 maximum, a descending one from -1 down to the type's minimum, `INCREMENT must not be zero`,
 `MINVALUE (x) must be less than MAXVALUE (y)`, `START value (x) cannot be less than MINVALUE
@@ -3410,7 +3451,7 @@ and `CHECK constraint failed: name` (an unnamed check is named by its text); MyS
   adding it) and marks it valid. `RENAME CONSTRAINT a TO b` renames a check, foreign key, unique
   constraint or primary key (and the index of a key), `42704` when there is none, `42710` when
   the new name is taken.
-- `OWNER TO role` is accepted and does nothing, as `pg_dump` writes it.
+- `OWNER TO role` makes a role the table's owner ([Roles and privileges](#roles-and-privileges)).
 
 In MySQL a `REFERENCES` clause on a column is parsed and ignored, as MySQL does; write `FOREIGN
 KEY (column) REFERENCES ...`. MySQL's spellings: `ADD [COLUMN]`, `DROP [COLUMN]`, `MODIFY [COLUMN] definition` and `CHANGE
@@ -4745,7 +4786,10 @@ value copied into another secret's row does not open there. A NULL is sealed and
 bound parameter rather than in the statement's text, so it does not reach statement logs. `rotate_key` reseals every
 version under a new key. `issue_credentials(role, ttl)` creates a login role with a
 random password, a member of the given role and valid until the lease ends; `renew_credentials`,
-`revoke_credentials` and `expire_credentials` (for a pg_cron job) manage the leases. `gen_random_bytes(n)` gives
+`revoke_credentials` and `expire_credentials` (for a pg_cron job) manage the leases. The functions run with
+their owner's rights and only superusers may call them until you grant one, as with `GRANT EXECUTE ON FUNCTION
+eggdb_secrets.get TO app`, so an application reads a secret without any right on the tables; whoever may issue
+credentials issues them only for roles they belong to. `gen_random_bytes(n)` gives
 random bytes from the secure source.
 
 To search a sealed column, store beside it `eggdb_blind_index(value, index_key [, bits])` (D752): HMAC-SHA-256 of the
@@ -4823,9 +4867,11 @@ SELECT * FROM eggdb_cleanroom.run('retail', 'spend by country');
   `double_set(room, other_member, key)` on the other's set; `intersection(room, other_member)` returns the caller's
   tags (the first column) whose values both hold, if there are at least `minimum_group` of them. Keys are never
   stored.
-- The room's functions run as their caller for now, so members need rights on the `eggdb_cleanroom` tables and a
-  member who uses those tables directly can get around the approvals and the minimum group size. Until definer
-  rights are enforced (#354), give clean-room members only to parties trusted to go through the functions.
+- A member is the user that logged in. The room's functions run with their owner's rights and members hold none on
+  the `eggdb_cleanroom` tables, so nobody can approve for another member, run an analysis that was not approved or
+  read the sets directly. `proposals(room)` shows a member every analysis, its text and who has not approved it yet.
+- An approved analysis reads only what the members shared with the rooms: each owner runs `GRANT SELECT ON visits TO
+  eggdb_cleanroom_reader` on its own tables. `publish_set` reads with its caller's own rights.
 
 ## Metering, chargeback and showback (eggdb_metering)
 
@@ -5316,7 +5362,7 @@ In the PostgreSQL dialect (D158), users create and call their own functions and 
   `CREATE [OR REPLACE] PROCEDURE` the same without `RETURNS`; overloads by input types;
   `DROP {FUNCTION | PROCEDURE | ROUTINE} [IF EXISTS] name[(types)], ... [CASCADE]` (`CASCADE`
   drops the triggers using a function); `ALTER {FUNCTION | PROCEDURE} ... RENAME TO | SET SCHEMA`
-  (owner and attribute changes are accepted and change nothing).
+  `| OWNER TO` (attribute changes are accepted and change nothing).
 - Calls: `SELECT f(...)` and `f(...)` anywhere in an expression, `SELECT * FROM f(...) [WITH
   ORDINALITY] [AS alias(columns)]` for set-returning functions, `CALL p(...)` (its result row is
   the `OUT` and `INOUT` values), `DO [LANGUAGE plpgsql] $$...$$` (another dialect's name runs a script of that dialect, below),
@@ -5455,7 +5501,7 @@ RENAME TO new | RENAME [COLUMN] a TO b | SET (option [= value], ...) | RESET (op
 c {SET DEFAULT expression | DROP DEFAULT} | SET SCHEMA s | OWNER TO role`. Its options, also given as `CREATE VIEW name WITH (option [= value], ...) AS query`,
 are `security_barrier` (only comparisons that cannot fail are tested on rows the view hides),
 `security_invoker` (its tables are read and changed with the privileges and row policies of the role
-using the view, not only the view's own) and `check_option` (`local` or `cascaded`). A view may use joins, groups, subqueries, `WITH`,
+using the view, instead of its owner's) and `check_option` (`local` or `cascaded`). A view may use joins, groups, subqueries, `WITH`,
 set operations and other views. Its query is checked when it is created and expanded where it is
 used, as a derived table.
 
@@ -5493,8 +5539,7 @@ PostgreSQL restores the settings a rolled-back transaction changed. In PostgreSQ
 ignored), `SHOW CREATE VIEW` and `SHOW FULL TABLES` (`VIEW`); SQLite's `CREATE VIEW [IF NOT
 EXISTS] [main.]name`; Oracle's `CREATE [OR REPLACE] [[NO] FORCE] VIEW ... [WITH READ ONLY]` and
 `USER_VIEWS`/`ALL_VIEWS`. In MySQL, SQLite and Oracle a table dropped or changed under a view
-leaves the view, which fails when used, as those databases do. Views have no privileges yet
-(EggDB has no roles).
+leaves the view, which fails when used, as those databases do.
 
 **Comments**: `COMMENT ON TABLE | VIEW | SEQUENCE | INDEX | SCHEMA name IS 'text'`, `COMMENT ON
 COLUMN table.column IS 'text'`, `COMMENT ON CONSTRAINT name ON table IS 'text'` and `COMMENT ON
@@ -5505,8 +5550,8 @@ CREATE TABLE` and `SHOW FULL COLUMNS`. The shell's `.schema` prints them as `COM
 statements. A comment goes with its object when the object is dropped or renamed.
 `obj_description` and `col_description` come with item 37.
 
-**What `pg_dump` writes.** Besides the above, `GRANT`, `REVOKE` and `ALTER DEFAULT PRIVILEGES`
-are accepted with a warning and ignored (EggDB has no roles yet), `CREATE EXTENSION [IF NOT
+**What `pg_dump` writes.** Besides the above, `GRANT`, `REVOKE`, `ALTER DEFAULT PRIVILEGES` and `OWNER
+TO` run ([Roles and privileges](#roles-and-privileges)), `CREATE EXTENSION [IF NOT
 EXISTS] plpgsql [WITH SCHEMA ...]` does nothing (another extension is `0A000`), the `SET`
 parameters of its scripts are accepted, and view text with parenthesized joins (`FROM ((a JOIN
 b ON ...) JOIN c ON ...)`) runs, `WITH CHECK OPTION` included. `CREATE MATERIALIZED VIEW` is

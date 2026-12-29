@@ -551,8 +551,13 @@ fn save(writer: &mut dyn KeyValueWrite, name: &str, routines: &[StoredRoutine]) 
     let key = routine_key(name);
     if routines.is_empty() {
         writer.delete(&key)?;
-    } else {
-        writer.put(&key, &encode_routines(routines))?;
+        return crate::roles::forget_object(writer, crate::roles::ObjectKind::Routine, name);
+    }
+    let is_new = writer.get(&key)?.is_none();
+    writer.put(&key, &encode_routines(routines))?;
+    if is_new {
+        crate::roles::forget_object(writer, crate::roles::ObjectKind::Routine, name)?;
+        crate::roles::record_creator(writer, crate::roles::ObjectKind::Routine, name)?;
     }
     Ok(())
 }
@@ -1139,8 +1144,18 @@ pub(crate) fn alter_routine(
         from.len(),
     )?;
     to.push(from.remove(at));
+    let moves_owner = from.is_empty() && to.len() == 1;
+    writer.put(&routine_key(&new_name), &encode_routines(&to))?;
+    if moves_owner {
+        crate::roles::forget_object(writer, crate::roles::ObjectKind::Routine, &new_name)?;
+        crate::roles::move_object(
+            writer,
+            crate::roles::ObjectKind::Routine,
+            &located.name,
+            &new_name,
+        )?;
+    }
     save(writer, &located.name, &from)?;
-    save(writer, &new_name, &to)?;
     crate::operator_classes::rename_function(writer, &classes, &located.name, &new_name)?;
     if located.identity.is_empty() {
         crate::triggers::rename_function(writer, &located.name, &new_name)?;

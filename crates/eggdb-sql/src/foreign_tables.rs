@@ -542,9 +542,7 @@ pub(crate) fn with_default_user(source: &str, user: &str) -> String {
 
 /// The role a statement runs as.
 pub(crate) fn current_user() -> String {
-    crate::pg_catalog::statement_settings()
-        .get("session_authorization")
-        .unwrap_or_default()
+    crate::pg_catalog::statement_settings().current_user()
 }
 
 fn registry_rows(reader: &dyn KeyValueRead, table: &str) -> SqlResult<Vec<Vec<String>>> {

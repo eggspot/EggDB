@@ -379,6 +379,7 @@ pub(super) fn rows(
         ),
         "pg_shdepend" => shared_dependency_rows(snapshot, columns),
         "pg_shseclabel" => shared_label_rows(snapshot),
+        "pg_default_acl" => default_acl_rows(snapshot, columns),
         "pg_transform" => transform_rows(snapshot, columns),
         _ => Vec::new(),
     })
@@ -1001,6 +1002,27 @@ fn shared_dependency_rows(
         "refobjid" => oid(*owner),
         _ => text("o"),
     })
+}
+
+const DEFAULT_ACL_OIDS: u32 = 0x3700_0000;
+
+fn default_acl_rows(snapshot: &CatalogSnapshot, columns: &[CatalogColumn]) -> Vec<Vec<Value>> {
+    let rows = super::acl::default_acl_rows(snapshot);
+    each(
+        columns,
+        rows.iter(),
+        |(creator, schema, kind, list), column| match column {
+            "oid" => oid(super::hashed_oid(
+                DEFAULT_ACL_OIDS,
+                &format!("{creator}\0{schema}\0{kind}"),
+            )),
+            "defaclrole" => oid(*creator),
+            "defaclnamespace" => oid(snapshot.schema_named(schema).map_or(0, |found| found.oid)),
+            "defaclobjtype" => text(kind),
+            "defaclacl" => list.clone(),
+            _ => Value::Null,
+        },
+    )
 }
 
 fn shared_label_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {

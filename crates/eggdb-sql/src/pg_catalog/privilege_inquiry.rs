@@ -1,5 +1,5 @@
-use super::builtin_functions;
 use super::RegKind;
+use super::builtin_functions;
 use super::oids;
 use super::snapshot::{self, CatalogSnapshot, RelationEntry, RelationSource};
 use super::types::{oid_number, split_object_name};
@@ -30,7 +30,6 @@ const FOREIGN_DATA_WRAPPER: &str = "foreign-data wrapper";
 const SERVER: &str = "server";
 const ADMIN_OPTION: &str = " WITH ADMIN OPTION";
 const SEQUENCE_COLUMNS: [&str; 3] = ["last_value", "log_cnt", "is_called"];
-const EVERY_ROLE_USES_EVERY_SEQUENCE: bool = true;
 const EVERY_ROLE_EXECUTES_EVERY_ROUTINE: bool = true;
 const EVERY_ROLE_USES_EVERY_SCHEMA: bool = true;
 const EVERY_ROLE_USES_EVERY_TYPE: bool = true;
@@ -329,14 +328,14 @@ impl Inquiry<'_> {
         };
         if wanted.with_option {
             return match &entry.source {
-                RelationSource::Table(_) | RelationSource::View(_) | RelationSource::Sequence(_) => {
-                    crate::roles::holds_grant_option(
-                        &self.snapshot.access,
-                        Some(role),
-                        &entry.internal,
-                        privilege,
-                    )
-                }
+                RelationSource::Table(_)
+                | RelationSource::View(_)
+                | RelationSource::Sequence(_) => crate::roles::holds_grant_option(
+                    &self.snapshot.access,
+                    Some(role),
+                    &entry.internal,
+                    privilege,
+                ),
                 _ => Ok(false),
             };
         }
@@ -505,23 +504,37 @@ impl Inquiry<'_> {
         entry: &RelationEntry,
         wanted: Wanted,
     ) -> SqlResult<bool> {
-        match (holder, wanted) {
-            (Holder::Superuser, _) => Ok(true),
-            (
-                _,
-                Wanted {
-                    with_option: true, ..
-                },
-            ) => Ok(false),
-            (
-                _,
-                Wanted {
-                    asked: Asked::Table(Privilege::Select),
-                    ..
-                },
-            ) => self.table_privilege(holder, entry, wanted),
-            (_, _) => Ok(EVERY_ROLE_USES_EVERY_SEQUENCE),
+        let Holder::Role(role) = holder else {
+            return Ok(true);
+        };
+        let RelationSource::Sequence(sequence) = &entry.source else {
+            return Ok(false);
+        };
+        let privilege = match wanted.asked {
+            Asked::Usage => ObjectPrivilege::Usage,
+            Asked::Table(Privilege::Select) => ObjectPrivilege::Select,
+            Asked::Table(Privilege::Update) => ObjectPrivilege::Update,
+            _ => return Ok(false),
+        };
+        if wanted.with_option {
+            return crate::roles::holds_object_grant(
+                &self.snapshot.access,
+                role,
+                ObjectKind::Sequence,
+                &entry.internal,
+                privilege,
+                true,
+            );
         }
+        let held = crate::roles::role_closure(&self.snapshot.access, role)?;
+        let table = sequence.owned_by.as_ref().map(|(table, _)| table.as_str());
+        let bits = crate::roles::sequence_privileges(
+            &self.snapshot.access,
+            &held,
+            &entry.internal,
+            table,
+        )?;
+        Ok(bits & privilege.bit() != 0)
     }
 
     fn has_schema_privilege(
@@ -549,11 +562,11 @@ impl Inquiry<'_> {
                 let open_to_every_role = wanted.asked == Asked::Usage
                     && !wanted.with_option
                     && crate::schemas::used_by_every_role(schema);
-                let held_without_grant = match wanted.asked {
-                    Asked::Usage => open_to_every_role,
-                    _ => holds_object_privilege(holder, *wanted, false),
-                };
-                if held_without_grant || self.granted(holder, ObjectKind::Schema, schema, *wanted)? {
+                let held_without_grant =
+                    open_to_every_role || self.owns(holder, ObjectKind::Schema, schema)?;
+                if held_without_grant
+                    || self.granted(holder, ObjectKind::Schema, schema, *wanted)?
+                {
                     return Ok(true);
                 }
             }
@@ -596,11 +609,15 @@ impl Inquiry<'_> {
             ));
         }
         let wanted = parse_privileges(&written_name(list), &DATABASE_PRIVILEGES, &[GRANT_OPTION])?;
-        let current = database.as_deref() == Some(self.snapshot.database.as_str());
-        answer(database.as_ref(), |_| {
-            Ok(wanted
-                .iter()
-                .any(|wanted| holds_object_privilege(holder, *wanted, current)))
+        answer(database.as_ref(), |database| {
+            for wanted in &wanted {
+                if self.owns(holder, ObjectKind::Database, database)?
+                    || self.granted(holder, ObjectKind::Database, database, *wanted)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -638,7 +655,8 @@ impl Inquiry<'_> {
             .as_deref()
             .is_none_or(|schema| schema == crate::schemas::CATALOG_SCHEMA);
         let builtin = in_catalog
-            && builtin_functions::named(&name).any(|function| function.argument_types.len() == count);
+            && builtin_functions::named(&name)
+                .any(|function| function.argument_types.len() == count);
         let routine = self
             .snapshot
             .routines_named(schema.as_deref(), &name)
@@ -668,10 +686,7 @@ impl Inquiry<'_> {
         let (exists, granted_object) = match object_oid(object) {
             Some(oid) => match self.snapshot.routine(oid) {
                 Some(routine) => (true, Some(format!("{}.{}", routine.schema, routine.name))),
-                None => (
-                    builtin_functions::with_oid(oid).is_some(),
-                    None,
-                ),
+                None => (builtin_functions::with_oid(oid).is_some(), None),
             },
             None => {
                 let written = written_name(object);
@@ -683,17 +698,29 @@ impl Inquiry<'_> {
         answer(exists.then_some(()), |()| {
             for wanted in &wanted {
                 let held = match (holder, &granted_object) {
-                    (Holder::Role(role), Some(object)) if !wanted.with_option => crate::roles::holds_object_grant(
-                        &self.snapshot.access,
-                        role,
-                        ObjectKind::Routine,
-                        object,
-                        crate::roles::ObjectPrivilege::Execute,
-                        false,
-                    )?,
-                    _ => holds_object_privilege(holder, *wanted, false),
+                    (Holder::Role(role), Some(object)) if !wanted.with_option => {
+                        crate::roles::holds_object_grant(
+                            &self.snapshot.access,
+                            role,
+                            ObjectKind::Routine,
+                            object,
+                            crate::roles::ObjectPrivilege::Execute,
+                            false,
+                        )?
+                    }
+                    _ => holds_object_privilege(holder, *wanted),
                 };
-                if held {
+                let owned = match &granted_object {
+                    Some(object) => match object.split_once('.') {
+                        Some((schema, name)) => {
+                            let internal = crate::schemas::qualified(schema, name);
+                            self.owns(holder, ObjectKind::Routine, &internal)?
+                        }
+                        None => false,
+                    },
+                    None => false,
+                };
+                if held || owned {
                     return Ok(true);
                 }
             }
@@ -804,9 +831,7 @@ impl Inquiry<'_> {
             None => Some(written_name(object)),
         };
         answer(exists.then_some(()), |()| {
-            if held_without_option(holder, &wanted, |_| {
-                crate::roles::may_define_objects(holder.checked_role())
-            }) {
+            if *holder == Holder::Superuser {
                 return Ok(true);
             }
             match &name {
@@ -855,25 +880,57 @@ impl Inquiry<'_> {
             SERVER => (MonitoringRelation::ForeignServer, "srvname"),
             _ => (MonitoringRelation::ForeignDataWrapper, "fdwname"),
         };
-        let exists = self.exists_in(super::CatalogRelation::Monitoring(relation), name_column, kind, object)?;
+        let exists = self.exists_in(
+            super::CatalogRelation::Monitoring(relation),
+            name_column,
+            kind,
+            object,
+        )?;
         let wanted = parse_privileges(&written_name(list), &FOREIGN_PRIVILEGES, &[GRANT_OPTION])?;
         answer(exists.then_some(()), |()| {
-            Ok(held_without_option(holder, &wanted, |_| CHECKED_ROLES_USE_FOREIGN_SERVERS))
+            Ok(held_without_option(holder, &wanted, |_| {
+                CHECKED_ROLES_USE_FOREIGN_SERVERS
+            }))
         })
     }
 
-    fn has_language_privilege(&self, holder: &Holder, object: &Value, list: &Value) -> SqlResult<Value> {
-        let exists = self.exists_in(super::CatalogRelation::Language, "lanname", "language", object)?;
+    fn has_language_privilege(
+        &self,
+        holder: &Holder,
+        object: &Value,
+        list: &Value,
+    ) -> SqlResult<Value> {
+        let exists = self.exists_in(
+            super::CatalogRelation::Language,
+            "lanname",
+            "language",
+            object,
+        )?;
         let wanted = parse_privileges(&written_name(list), &LANGUAGE_PRIVILEGES, &[GRANT_OPTION])?;
         answer(exists.then_some(()), |()| {
-            Ok(held_without_option(holder, &wanted, |_| EVERY_ROLE_USES_EVERY_LANGUAGE))
+            Ok(held_without_option(holder, &wanted, |_| {
+                EVERY_ROLE_USES_EVERY_LANGUAGE
+            }))
         })
     }
 
-    fn has_large_object_privilege(&self, holder: &Holder, object: &Value, list: &Value) -> SqlResult<Value> {
-        let found = object_oid(object)
-            .and_then(|oid| self.snapshot.large_objects.iter().find(|large_object| large_object.oid == oid));
-        let wanted = parse_privileges(&written_name(list), &LARGE_OBJECT_PRIVILEGES, &[GRANT_OPTION])?;
+    fn has_large_object_privilege(
+        &self,
+        holder: &Holder,
+        object: &Value,
+        list: &Value,
+    ) -> SqlResult<Value> {
+        let found = object_oid(object).and_then(|oid| {
+            self.snapshot
+                .large_objects
+                .iter()
+                .find(|large_object| large_object.oid == oid)
+        });
+        let wanted = parse_privileges(
+            &written_name(list),
+            &LARGE_OBJECT_PRIVILEGES,
+            &[GRANT_OPTION],
+        )?;
         answer(found, |found| {
             Ok(match holder {
                 Holder::Superuser => true,
@@ -912,6 +969,8 @@ impl Inquiry<'_> {
             Asked::Create => ObjectPrivilege::Create,
             Asked::Set => ObjectPrivilege::Set,
             Asked::AlterSystem => ObjectPrivilege::AlterSystem,
+            Asked::Connect => ObjectPrivilege::Connect,
+            Asked::Temporary => ObjectPrivilege::Temporary,
             _ => return Ok(false),
         };
         crate::roles::holds_object_grant(
@@ -922,6 +981,14 @@ impl Inquiry<'_> {
             privilege,
             wanted.with_option,
         )
+    }
+
+    fn owns(&self, holder: &Holder, kind: ObjectKind, internal: &str) -> SqlResult<bool> {
+        let Holder::Role(role) = holder else {
+            return Ok(true);
+        };
+        let held = crate::roles::role_closure(&self.snapshot.access, role)?;
+        crate::roles::owns_object(&self.snapshot.access, &held, kind, internal)
     }
 
     fn any_granted(
@@ -949,19 +1016,20 @@ fn held_without_option(holder: &Holder, wanted: &[Wanted], held: impl Fn(Asked) 
     }
 }
 
-fn holds_object_privilege(holder: &Holder, wanted: Wanted, connected_here: bool) -> bool {
-    let Holder::Role(role) = holder else {
+fn holds_object_privilege(holder: &Holder, wanted: Wanted) -> bool {
+    let Holder::Role(_) = holder else {
         return true;
     };
     if wanted.with_option {
         return false;
     }
     match wanted.asked {
-        Asked::Create | Asked::Temporary => crate::roles::may_define_objects(Some(role)),
-        Asked::Connect => connected_here,
         Asked::Usage => EVERY_ROLE_USES_EVERY_SCHEMA,
         Asked::Execute => EVERY_ROLE_EXECUTES_EVERY_ROUTINE,
         Asked::Table(_)
+        | Asked::Create
+        | Asked::Temporary
+        | Asked::Connect
         | Asked::Maintain
         | Asked::Rule
         | Asked::Member
@@ -973,8 +1041,14 @@ fn holds_object_privilege(holder: &Holder, wanted: Wanted, connected_here: bool)
 fn routine_grant_object(written: &str) -> String {
     let name = written.split('(').next().unwrap_or_default().trim();
     match name.split_once('.') {
-        Some((schema, routine)) => format!("{}.{}", schema.trim_matches('"'), routine.trim_matches('"')),
-        None => format!("{}.{}", crate::schemas::DEFAULT_SCHEMA, name.trim_matches('"')),
+        Some((schema, routine)) => {
+            format!("{}.{}", schema.trim_matches('"'), routine.trim_matches('"'))
+        }
+        None => format!(
+            "{}.{}",
+            crate::schemas::DEFAULT_SCHEMA,
+            name.trim_matches('"')
+        ),
     }
 }
 

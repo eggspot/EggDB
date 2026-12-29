@@ -545,26 +545,41 @@ pub(crate) fn schema_acl(snapshot: &CatalogSnapshot, schema: &SchemaEntry) -> Va
         return Value::Null;
     }
     let roles = Roles { snapshot };
+    let owner =
+        super::relations::object_owner(snapshot, crate::roles::ObjectKind::Schema, &schema.name);
     let mut items = vec![AclItem {
-        grantee: schema.owner,
-        grantor: schema.owner,
+        grantee: owner,
+        grantor: owner,
         rights: USAGE | CREATE,
         grant_options: NO_RIGHTS,
     }];
     if crate::schemas::used_by_every_role(&schema.name) {
         items.push(AclItem {
             grantee: PUBLIC_GRANTEE,
-            grantor: schema.owner,
+            grantor: owner,
             rights: USAGE,
             grant_options: NO_RIGHTS,
         });
     }
-    let stored = crate::roles::object_grants_on(
-        &snapshot.access,
+    add_stored_grants(
+        &roles,
+        &mut items,
+        owner,
         crate::roles::ObjectKind::Schema,
         &schema.name,
-    )
-    .unwrap_or_default();
+    );
+    acl_array(&roles, &items)
+}
+
+fn add_stored_grants(
+    roles: &Roles<'_>,
+    items: &mut Vec<AclItem>,
+    owner: u32,
+    kind: crate::roles::ObjectKind,
+    stored_name: &str,
+) {
+    let stored = crate::roles::object_grants_on(&roles.snapshot.access, kind, stored_name)
+        .unwrap_or_default();
     for grant in stored {
         let rights = object_rights(grant.privileges);
         let grant_options = object_rights(grant.grantable);
@@ -572,23 +587,133 @@ pub(crate) fn schema_acl(snapshot: &CatalogSnapshot, schema: &SchemaEntry) -> Va
             true => Some(PUBLIC_GRANTEE),
             false => roles.oid_named(&grant.grantee),
         };
-        let Some(grantee) = grantee else {
+        let grantor = match grant.grantor.is_empty() {
+            true => Some(owner),
+            false => roles.oid_named(&grant.grantor),
+        };
+        let (Some(grantee), Some(grantor)) = (grantee, grantor) else {
             continue;
         };
-        match items.iter_mut().find(|item| item.grantee == grantee) {
+        match items
+            .iter_mut()
+            .find(|item| item.grantee == grantee && item.grantor == grantor)
+        {
             Some(item) => {
                 item.rights |= rights;
                 item.grant_options |= grant_options;
             }
             None => items.push(AclItem {
                 grantee,
-                grantor: schema.owner,
+                grantor,
                 rights,
                 grant_options,
             }),
         }
     }
+}
+
+/// `pg_proc.proacl` and `pg_type.typacl`: NULL while nothing was granted or revoked, as
+/// PostgreSQL shows an object with its default privileges, else every grant after the owner's
+/// own rights and what `PUBLIC` still holds by default.
+pub(crate) fn object_acl(
+    snapshot: &CatalogSnapshot,
+    kind: crate::roles::ObjectKind,
+    internal: &str,
+) -> Value {
+    let stored_name = crate::roles::stored_object_name(kind, internal);
+    let stored =
+        crate::roles::object_grants_on(&snapshot.access, kind, &stored_name).unwrap_or_default();
+    if stored.is_empty() {
+        return Value::Null;
+    }
+    let rights = match kind {
+        crate::roles::ObjectKind::Routine => EXECUTE,
+        _ => USAGE,
+    };
+    let roles = Roles { snapshot };
+    let owner = super::relations::object_owner(snapshot, kind, internal);
+    let mut items = Vec::new();
+    let public_changed = stored
+        .iter()
+        .any(|grant| grant.grantee == crate::roles::PUBLIC);
+    if !public_changed {
+        items.push(AclItem {
+            grantee: PUBLIC_GRANTEE,
+            grantor: owner,
+            rights,
+            grant_options: NO_RIGHTS,
+        });
+    }
+    items.push(AclItem {
+        grantee: owner,
+        grantor: owner,
+        rights,
+        grant_options: NO_RIGHTS,
+    });
+    add_stored_grants(&roles, &mut items, owner, kind, &stored_name);
+    items.retain(|item| item.rights != NO_RIGHTS);
     acl_array(&roles, &items)
+}
+
+/// `pg_default_acl`'s rows, one for each creator, schema and kind of object: its owner's OID,
+/// the schema's name (empty for every schema), the kind's letter and the list.
+pub(crate) fn default_acl_rows(
+    snapshot: &CatalogSnapshot,
+) -> Vec<(u32, String, &'static str, Value)> {
+    let roles = Roles { snapshot };
+    let mut rows: Vec<(u32, String, &'static str, Vec<AclItem>)> = Vec::new();
+    for default in crate::roles::every_default_privilege(&snapshot.access).unwrap_or_default() {
+        let letter = match default.kind {
+            crate::roles::ObjectKind::Relation => "r",
+            crate::roles::ObjectKind::Sequence => "S",
+            crate::roles::ObjectKind::Routine => "f",
+            crate::roles::ObjectKind::Type => "T",
+            crate::roles::ObjectKind::Schema => "n",
+            _ => continue,
+        };
+        let creator = match default.creator.is_empty() {
+            true => oids::SESSION_USER,
+            false => crate::roles::role_oid(&default.creator),
+        };
+        let grantee = match default.grantee == crate::roles::PUBLIC {
+            true => PUBLIC_GRANTEE,
+            false => crate::roles::role_oid(&default.grantee),
+        };
+        let bits = |held: u8| match default.kind {
+            crate::roles::ObjectKind::Relation => relation_rights(held),
+            _ => object_rights(held),
+        };
+        let item = AclItem {
+            grantee,
+            grantor: creator,
+            rights: bits(default.held),
+            grant_options: bits(default.grantable),
+        };
+        match rows.iter_mut().find(|(known, schema, kind, _)| {
+            *known == creator && *schema == default.schema && *kind == letter
+        }) {
+            Some((_, _, _, items)) => items.push(item),
+            None => rows.push((creator, default.schema, letter, vec![item])),
+        }
+    }
+    rows.into_iter()
+        .map(|(creator, schema, kind, items)| (creator, schema, kind, acl_array(&roles, &items)))
+        .collect()
+}
+
+fn relation_rights(bits: u8) -> u16 {
+    [
+        (crate::roles::Privilege::Insert, INSERT),
+        (crate::roles::Privilege::Select, SELECT),
+        (crate::roles::Privilege::Update, UPDATE),
+        (crate::roles::Privilege::Delete, DELETE),
+        (crate::roles::Privilege::Truncate, TRUNCATE),
+        (crate::roles::Privilege::References, REFERENCES),
+        (crate::roles::Privilege::Trigger, TRIGGER),
+    ]
+    .into_iter()
+    .filter(|(privilege, _)| bits & privilege.bit() != 0)
+    .fold(NO_RIGHTS, |rights, (_, right)| rights | right)
 }
 
 fn object_rights(bits: u8) -> u16 {
@@ -597,6 +722,9 @@ fn object_rights(bits: u8) -> u16 {
         (crate::roles::ObjectPrivilege::Create, CREATE),
         (crate::roles::ObjectPrivilege::Set, SET),
         (crate::roles::ObjectPrivilege::AlterSystem, ALTER_SYSTEM),
+        (crate::roles::ObjectPrivilege::Execute, EXECUTE),
+        (crate::roles::ObjectPrivilege::Select, SELECT),
+        (crate::roles::ObjectPrivilege::Update, UPDATE),
     ]
     .into_iter()
     .filter(|(privilege, _)| bits & privilege.bit() != 0)

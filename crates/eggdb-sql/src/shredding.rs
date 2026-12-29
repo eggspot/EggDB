@@ -6,8 +6,8 @@ pub(crate) const SHREDDING_SCRIPT: &str = r#"
 CREATE SCHEMA eggdb_shredding;
 CREATE TABLE eggdb_shredding.subject_keys (subject text PRIMARY KEY, wrapped_key bytea, created_at timestamptz NOT NULL DEFAULT now(), shredded_at timestamptz, CHECK ((wrapped_key IS NULL) = (shredded_at IS NOT NULL)));
 CREATE TABLE eggdb_shredding.holds (hold_name text NOT NULL, subject text NOT NULL, reason text NOT NULL, placed_at timestamptz NOT NULL DEFAULT now(), lifted_at timestamptz, PRIMARY KEY (hold_name, subject));
-CREATE TABLE eggdb_shredding.shred_log (subject text NOT NULL, requested_at timestamptz NOT NULL DEFAULT now(), requested_by text NOT NULL DEFAULT current_user, outcome text NOT NULL);
-CREATE FUNCTION eggdb_shredding.wrapping_key() RETURNS bytea LANGUAGE plpgsql AS $$
+CREATE TABLE eggdb_shredding.shred_log (subject text NOT NULL, requested_at timestamptz NOT NULL DEFAULT now(), requested_by text NOT NULL DEFAULT session_user, outcome text NOT NULL);
+CREATE FUNCTION eggdb_shredding.wrapping_key() RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     given text := current_setting('eggdb_shredding.wrapping_key', true);
 BEGIN
@@ -17,7 +17,7 @@ BEGIN
     RETURN decode(given, 'hex');
 END
 $$;
-CREATE FUNCTION eggdb_shredding.subject_key(wanted text, create_missing boolean) RETURNS bytea LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_shredding.subject_key(wanted text, create_missing boolean) RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     stored record;
     fresh bytea;
@@ -37,7 +37,7 @@ BEGIN
     RETURN fresh;
 END
 $$;
-CREATE FUNCTION eggdb_shredding.seal(subject text, plaintext text) RETURNS bytea LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_shredding.seal(subject text, plaintext text) RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     key bytea := eggdb_shredding.subject_key(subject, true);
 BEGIN
@@ -47,7 +47,7 @@ BEGIN
     RETURN eggdb_seal(convert_to(plaintext, 'UTF8'), key);
 END
 $$;
-CREATE FUNCTION eggdb_shredding.unseal(subject text, sealed bytea) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_shredding.unseal(subject text, sealed bytea) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     key bytea := eggdb_shredding.subject_key(subject, false);
 BEGIN
@@ -57,12 +57,12 @@ BEGIN
     RETURN convert_from(eggdb_unseal(sealed, key), 'UTF8');
 END
 $$;
-CREATE FUNCTION eggdb_shredding.place_hold(hold_name text, subject text, reason text) RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_shredding.place_hold(hold_name text, subject text, reason text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     INSERT INTO eggdb_shredding.holds (hold_name, subject, reason) VALUES (place_hold.hold_name, place_hold.subject, place_hold.reason);
 END
 $$;
-CREATE FUNCTION eggdb_shredding.lift_hold(lifted text, subject text) RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_shredding.lift_hold(lifted text, subject text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     UPDATE eggdb_shredding.holds h SET lifted_at = now() WHERE h.hold_name = lifted AND h.subject = lift_hold.subject AND h.lifted_at IS NULL;
     IF NOT FOUND THEN
@@ -70,7 +70,7 @@ BEGIN
     END IF;
 END
 $$;
-CREATE FUNCTION eggdb_shredding.shred(subject text) RETURNS boolean LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_shredding.shred(subject text) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     hold text;
     changed bigint;
@@ -86,6 +86,7 @@ BEGIN
     RETURN changed > 0;
 END
 $$;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA eggdb_shredding FROM PUBLIC;
 "#;
 
 #[cfg(test)]
@@ -117,6 +118,12 @@ mod tests {
         assert_eq!(run(&mut session, "SELECT eggdb_shredding.unseal(subject, name) AS name FROM profiles ORDER BY subject").unwrap(), "name\nAda\nBo\nSELECT 2");
         assert_eq!(run(&mut session, "SELECT eggdb_shredding.shred('user-1') AS one, eggdb_shredding.shred('user-2') AS two").unwrap(), "one|two\nt|f\nSELECT 1");
         assert_eq!(run(&mut session, "SELECT eggdb_shredding.unseal(subject, name) AS name FROM profiles ORDER BY subject").unwrap(), "name\nNULL\nBo\nSELECT 2");
-        assert!(run(&mut session, "SELECT eggdb_shredding.seal('user-1', 'again')").is_err());
+        assert!(
+            run(
+                &mut session,
+                "SELECT eggdb_shredding.seal('user-1', 'again')"
+            )
+            .is_err()
+        );
     }
 }

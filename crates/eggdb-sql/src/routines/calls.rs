@@ -539,7 +539,7 @@ pub(crate) fn call_procedure_outputs(
     crate::roles::check_execute(
         &*writer,
         settings.checked_role.as_deref(),
-        &chosen.definition.name,
+        &chosen.definition,
     )
     .map_err(|error| error.at_if_unplaced(call.name.position))?;
     let returned = crate::plpgsql::invoke(
@@ -566,7 +566,7 @@ pub(crate) fn call_procedure_nonatomic(
     crate::roles::check_execute(
         &*control,
         settings.checked_role.as_deref(),
-        &chosen.definition.name,
+        &chosen.definition,
     )
     .map_err(|error| error.at_if_unplaced(call.name.position))?;
     let returned = crate::plpgsql::invoke_nonatomic(
@@ -1833,7 +1833,7 @@ fn call_function(
     crate::roles::check_execute(
         &*writer,
         settings.checked_role.as_deref(),
-        &chosen.definition.name,
+        &chosen.definition,
     )?;
     let returned = crate::plpgsql::invoke(
         writer,

@@ -519,6 +519,7 @@ fn acl_items_quote_role_names_as_postgresql_does() {
             grantee: grantee.to_owned(),
             privileges: 1,
             grantable: 0,
+            grantor: String::new(),
         }
         .acl_item("eggdb")
     };

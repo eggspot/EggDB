@@ -291,6 +291,9 @@ pub(crate) fn create_view(
         )));
     }
     writer.put(&table_key(&internal), &bytes)?;
+    if existing.is_none() {
+        crate::roles::record_creator(writer, crate::roles::ObjectKind::Relation, &internal)?;
+    }
     for reference in &view.references {
         writer.put(&dependency_key(reference, &internal), DEPENDENCY_VALUE)?;
     }

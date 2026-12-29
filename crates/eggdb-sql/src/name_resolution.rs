@@ -44,6 +44,7 @@ pub(crate) struct Resolver<'a> {
     recorded_at: Option<usize>,
     stack: Vec<String>,
     invoker_views: Vec<String>,
+    view_owners: Vec<Option<Box<Settings>>>,
     base_path: Arc<[String]>,
     view_paths: Vec<Arc<[String]>>,
     resolution: Resolution,
@@ -123,6 +124,7 @@ impl<'a> Resolver<'a> {
             recorded_at: None,
             stack: Vec::new(),
             invoker_views: Vec::new(),
+            view_owners: Vec::new(),
             base_path: path,
             view_paths: Vec::new(),
             resolution: Resolution::default(),
@@ -249,8 +251,8 @@ impl<'a> Resolver<'a> {
         privilege: crate::roles::Privilege,
         written: &[String],
     ) -> SqlResult<()> {
-        match self.settings {
-            Some(settings) if self.acts_as_caller() => crate::roles::check_columns(
+        match self.checked_settings() {
+            Some(settings) => crate::roles::check_columns(
                 self.reader,
                 settings,
                 table,
@@ -278,7 +280,7 @@ impl<'a> Resolver<'a> {
             crate::roles::Privilege::Update => crate::triggers::TriggerEvent::Update,
             _ => crate::triggers::TriggerEvent::Delete,
         };
-        let used = crate::updatable_views::tables_used_by_invoker(
+        let used = crate::updatable_views::tables_used_under_views(
             self.reader,
             self.tables,
             target,
@@ -286,8 +288,15 @@ impl<'a> Resolver<'a> {
             written,
             read,
         )?;
-        let base = used.last().map(|used| used.table.clone());
+        let base = used
+            .last()
+            .filter(|used| used.owner.is_none())
+            .map(|used| used.table.clone());
         for used in used {
+            if let Some(owner) = &used.owner {
+                self.check_owner_changes(owner, &used, privilege)?;
+                continue;
+            }
             if event == crate::triggers::TriggerEvent::Delete {
                 self.check_privilege(&used.table, privilege)?;
             } else {
@@ -302,6 +311,41 @@ impl<'a> Resolver<'a> {
             }
         }
         Ok(base)
+    }
+
+    /// Checks what a statement changes and reads under a view against the privileges of the role
+    /// that owns the view.
+    fn check_owner_changes(
+        &self,
+        owner: &str,
+        used: &crate::updatable_views::UsedUnderView,
+        privilege: crate::roles::Privilege,
+    ) -> SqlResult<()> {
+        let Some(settings) = self.settings else {
+            return Ok(());
+        };
+        let settings = crate::roles::settings_of_owner(self.reader, settings, Some(owner))?;
+        if privilege == crate::roles::Privilege::Delete {
+            crate::roles::check_table(self.reader, &settings, &used.table, privilege)?;
+        } else {
+            crate::roles::check_columns(
+                self.reader,
+                &settings,
+                &used.table,
+                privilege,
+                used.written.iter().map(String::as_str),
+            )?;
+        }
+        if used.read.is_empty() {
+            return Ok(());
+        }
+        crate::roles::check_columns(
+            self.reader,
+            &settings,
+            &used.table,
+            crate::roles::Privilege::Select,
+            used.read.iter().map(String::as_str),
+        )
     }
 
     fn open_target_scope(&mut self, reference: &TableReference) -> SqlResult<()> {
@@ -717,10 +761,8 @@ impl<'a> Resolver<'a> {
     }
 
     fn check_privilege(&self, table: &str, privilege: crate::roles::Privilege) -> SqlResult<()> {
-        match self.settings {
-            Some(settings) if self.acts_as_caller() => {
-                crate::roles::check_table(self.reader, settings, table, privilege)
-            }
+        match self.checked_settings() {
+            Some(settings) => crate::roles::check_table(self.reader, settings, table, privilege),
             _ => Ok(()),
         }
     }
@@ -1101,11 +1143,33 @@ impl<'a> Resolver<'a> {
             .is_none_or(|innermost| self.invoker_views.contains(innermost))
     }
 
+    /// Whose privileges what is being read is checked against: the caller's where it acts as the
+    /// caller, and the owner's under a view that a role without a superuser's rights owns. `None`
+    /// under a superuser's view, which reads everything.
+    fn checked_settings(&self) -> Option<&Settings> {
+        match self.acts_as_caller() {
+            true => self.settings,
+            false => self.view_owners.last().and_then(Option::as_deref),
+        }
+    }
+
     fn checks_columns(&self) -> bool {
-        self.acts_as_caller()
-            && self
-                .settings
-                .is_some_and(|settings| settings.checked_role.is_some())
+        self.checked_settings()
+            .is_some_and(|settings| settings.checked_role.is_some())
+    }
+
+    /// The settings the owner of `view` reads its tables with, when that is not a superuser.
+    fn owner_settings(&self, view: &ViewDefinition) -> SqlResult<Option<Box<Settings>>> {
+        let stands_for_its_table = view.references.first() == Some(&view.name);
+        let Some(settings) = self.settings.filter(|_| !stands_for_its_table) else {
+            return Ok(None);
+        };
+        let Some(owner) = crate::roles::owner_of(self.reader, &view.name)? else {
+            return Ok(None);
+        };
+        let settings =
+            crate::roles::settings_of_owner(self.reader, settings, Some(owner.as_str()))?;
+        Ok(settings.checked_role.is_some().then(|| Box::new(settings)))
     }
 
     fn opaque_item(&self, reference: &TableReference) -> ScopeItem {
@@ -1138,8 +1202,8 @@ impl<'a> Resolver<'a> {
                 .map(|column| column.name.clone())
                 .collect(),
         };
-        let unreadable = match self.settings {
-            Some(settings) if self.acts_as_caller() => {
+        let unreadable = match self.checked_settings() {
+            Some(settings) => {
                 let reach = crate::roles::column_reach(
                     self.reader,
                     settings,
@@ -1751,7 +1815,9 @@ impl<'a> Resolver<'a> {
                 path.push(schema.clone());
             }
         }
+        let owner = self.owner_settings(&view)?;
         self.stack.push(view.name.clone());
+        self.view_owners.push(owner);
         if view.security_invoker && !self.invoker_views.contains(&view.name) {
             self.invoker_views.push(view.name.clone());
         }
@@ -1768,6 +1834,7 @@ impl<'a> Resolver<'a> {
         self.walk_expressions = walk_expressions;
         self.view_paths.pop();
         self.stack.pop();
+        self.view_owners.pop();
         walked?;
         let column_names: Vec<Name> = view
             .columns

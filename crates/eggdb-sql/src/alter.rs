@@ -166,7 +166,14 @@ fn apply(
         | AlterAction::SystemPeriod { .. }
         | AlterAction::SystemVersioningOn { .. } => Ok(None),
         AlterAction::OwnerTo(owner) => {
-            crate::roles::set_owner(writer, name, owner)?;
+            let role = crate::constraints::checked_role();
+            crate::roles::change_owner(
+                writer,
+                role.as_deref(),
+                crate::roles::ObjectKind::Relation,
+                name,
+                owner,
+            )?;
             Ok(None)
         }
         AlterAction::AddColumn {

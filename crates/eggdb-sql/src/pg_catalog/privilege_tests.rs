@@ -101,7 +101,7 @@ fn the_manual_examples_of_the_inquiry_functions_answer_from_the_grants() {
              has_function_privilege('joe', 'add_one(integer)', 'execute') AS execute, \
              has_function_privilege('joe', 'add_one(integer)', 'EXECUTE WITH GRANT OPTION') AS execute_option"
         ),
-        "usage|read|schema_usage|schema_create|connect|temp|execute|execute_option\nt|f|t|f|t|f|t|f\nSELECT 1"
+        "usage|read|schema_usage|schema_create|connect|temp|execute|execute_option\nf|f|t|f|t|t|t|f\nSELECT 1"
     );
     assert_eq!(
         shown(
@@ -142,7 +142,7 @@ fn a_checked_role_is_told_exactly_what_its_statements_may_do() {
              has_database_privilege(current_database(), 'TEMPORARY') AS temp, \
              pg_has_role('staff', 'MEMBER') AS staff"
         ),
-        "usage|create|connect|temp|staff\nt|f|t|f|f\nSELECT 1"
+        "usage|create|connect|temp|staff\nt|f|t|t|f\nSELECT 1"
     );
     fails_with(
         &mut joe,
@@ -156,11 +156,7 @@ fn a_checked_role_is_told_exactly_what_its_statements_may_do() {
         "CREATE TABLE mine (id integer)",
         SqlState::INSUFFICIENT_PRIVILEGE,
     );
-    fails_with(
-        &mut joe,
-        "CREATE TEMPORARY TABLE scratch (id integer)",
-        SqlState::INSUFFICIENT_PRIVILEGE,
-    );
+    shown(&mut joe, "CREATE TEMPORARY TABLE scratch (id integer)");
     let mut carol = as_role(&store, "carol");
     assert_eq!(
         shown(
@@ -484,8 +480,7 @@ fn usage_privileges_list_what_every_role_may_use() {
              FROM information_schema.usage_privileges ORDER BY object_name"
         ),
         "grantee|object_name|object_type|privilege_type\n\
-         PUBLIC|positive|DOMAIN|USAGE\n\
-         PUBLIC|serial|SEQUENCE|USAGE\nSELECT 2"
+         PUBLIC|positive|DOMAIN|USAGE\nSELECT 1"
     );
 }
 
@@ -969,7 +964,10 @@ fn schema_type_parameter_and_tablespace_grants_are_stored_and_answered() {
     );
     shown(&mut admin, "REVOKE CREATE ON SCHEMA myschema FROM joe");
     assert_eq!(
-        shown(&mut joe, "SELECT has_schema_privilege('myschema', 'CREATE')"),
+        shown(
+            &mut joe,
+            "SELECT has_schema_privilege('myschema', 'CREATE')"
+        ),
         "has_schema_privilege\nf\nSELECT 1"
     );
     fails_with(
@@ -1006,7 +1004,10 @@ fn role_routine_and_udt_grants_list_what_was_granted_to_enabled_roles() {
         "routine_schema|routine_name|grantee|is_grantable\npublic|add_one|joe|YES\nSELECT 1"
     );
     assert_eq!(
-        shown(&mut joe, "SELECT count(*) FROM information_schema.role_udt_grants"),
+        shown(
+            &mut joe,
+            "SELECT count(*) FROM information_schema.role_udt_grants"
+        ),
         "count\n0\nSELECT 1"
     );
     let mut carol = as_role(&store, "carol");
@@ -1017,9 +1018,15 @@ fn role_routine_and_udt_grants_list_what_was_granted_to_enabled_roles() {
         ),
         "udt_name|grantee|privilege_type\npair|staff|TYPE USAGE\nSELECT 1"
     );
-    shown(&mut admin, "REVOKE EXECUTE ON FUNCTION public.add_one(integer) FROM joe");
+    shown(
+        &mut admin,
+        "REVOKE EXECUTE ON FUNCTION public.add_one(integer) FROM joe",
+    );
     assert_eq!(
-        shown(&mut joe, "SELECT count(*) FROM information_schema.role_routine_grants"),
+        shown(
+            &mut joe,
+            "SELECT count(*) FROM information_schema.role_routine_grants"
+        ),
         "count\n0\nSELECT 1"
     );
 }

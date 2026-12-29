@@ -52,6 +52,7 @@ pub(crate) use monitoring::{server_owner, user_mappings};
 pub(crate) use object_functions::{
     changed_by_triggers, function as object_function, updatable_and_insertable, updatable_columns,
 };
+pub(crate) use oids::is_predefined_role;
 pub(crate) use oids::{
     DATABASE as DATABASE_OID, DEFAULT_TABLESPACE, SESSION_USER as SESSION_USER_OID,
 };
@@ -70,6 +71,7 @@ pub(crate) use routines::{
     definition_text as routine_definition_text, dollar_quote_tag, setting_value,
 };
 pub(crate) use server_relations::function_rows as server_relation_rows;
+pub(crate) use snapshot::EnteredStatement;
 pub(crate) use snapshot::{
     CatalogSnapshot, ConstraintSource, IndexSource, PackageEntry, RelationEntry, RelationKind,
     RelationSource, RoutineEntry, TriggerEntry, current as current_snapshot, enter_statement,

@@ -1275,8 +1275,10 @@ impl<'t> Parser<'t> {
                     && self.is_word_at(1, "default")
                     && self.is_word_at(2, "privileges") =>
             {
-                self.grant_or_revoke("ALTER DEFAULT PRIVILEGES")
+                self.alter_default_privileges()
             }
+            "reassign" if self.postgresql() && self.is_word_at(1, "owned") => self.reassign_owned(),
+            "drop" if self.postgresql() && self.is_word_at(1, "owned") => self.drop_owned(),
             "grant" if !self.sqlite() => self.grant_or_revoke_privileges(true),
             "deny" if self.sqlserver() => self.sqlserver_deny(),
             "revoke" if !self.sqlite() => self.grant_or_revoke_privileges(false),
@@ -1912,10 +1914,7 @@ impl<'t> Parser<'t> {
             ),
             "current_database" | "current_catalog" => settings.database.clone(),
             "current_schema" => "public".to_owned(),
-            "current_user" => match settings.set_role() {
-                Some(role) => role.to_owned(),
-                None => settings.get("session_authorization")?,
-            },
+            "current_user" => settings.current_user(),
             _ => settings.get("session_authorization")?,
         };
         Ok(Expr {

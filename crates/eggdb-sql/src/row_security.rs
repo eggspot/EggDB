@@ -408,12 +408,6 @@ pub(crate) fn run(
     settings: &Settings,
     statement: &RowSecurityStatement,
 ) -> SqlResult<QueryResult> {
-    if settings.checked_role.is_some() {
-        return Err(SqlError::new(
-            SqlState::INSUFFICIENT_PRIVILEGE,
-            "permission denied: only a superuser may change row security",
-        ));
-    }
     let table = match statement {
         RowSecurityStatement::CreatePolicy { table, .. }
         | RowSecurityStatement::DropPolicy { table, .. }
@@ -425,6 +419,13 @@ pub(crate) fn run(
         .is_none()
     {
         return Err(missing_table(table));
+    }
+    if let Some(role) = settings.checked_role.as_deref() {
+        let held = crate::roles::role_closure(writer, role)?;
+        let kind = crate::roles::ObjectKind::Relation;
+        if !crate::roles::owns_object(writer, &held, kind, &table.text)? {
+            return Err(crate::roles::must_be_owner(kind, &table.text).at(table.position));
+        }
     }
     match statement {
         RowSecurityStatement::CreatePolicy { table, policy } => {

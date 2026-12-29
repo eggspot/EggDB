@@ -136,13 +136,16 @@ pub(crate) enum RoleStatement {
         privileges: Vec<Privilege>,
         columns: Vec<(Privilege, Vec<Name>)>,
         tables: Vec<Name>,
+        reach: SchemaReach,
         grantees: Vec<String>,
         grant_option: bool,
+        terms: GrantTerms,
     },
     Deny {
         privileges: Vec<Privilege>,
         columns: Vec<(Privilege, Vec<Name>)>,
         tables: Vec<Name>,
+        reach: SchemaReach,
         grantees: Vec<String>,
     },
     ObjectPrivileges {
@@ -151,7 +154,24 @@ pub(crate) enum RoleStatement {
         kind: ObjectKind,
         privileges: Vec<ObjectPrivilege>,
         objects: Vec<String>,
+        reach: SchemaReach,
         grantees: Vec<String>,
+        terms: GrantTerms,
+    },
+    DefaultPrivileges(DefaultPrivilegeChange),
+    OwnerTo {
+        kind: ObjectKind,
+        name: Name,
+        owner: String,
+        if_exists: bool,
+        tag: &'static str,
+    },
+    ReassignOwned {
+        from: Vec<String>,
+        to: String,
+    },
+    DropOwned {
+        roles: Vec<String>,
     },
     Membership {
         granting: bool,
@@ -163,6 +183,20 @@ pub(crate) enum RoleStatement {
         reset: bool,
     },
     Settings(RoleSettingStatement),
+}
+
+/// The objects a `GRANT` reaches without naming them.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct SchemaReach {
+    /// `ON ALL TABLES IN SCHEMA`: those the schemas hold now.
+    pub(crate) existing_in: Vec<String>,
+    /// MySQL's `ON shop.*` and `*.*` and SQL Server's `ON SCHEMA::shop`: every one of the schema,
+    /// now and later; an empty name is every schema.
+    pub(crate) whole: Vec<String>,
+    /// Whether the privileges on whole schemas include creating objects there.
+    pub(crate) creates: bool,
+    /// Whether they include running the routines there.
+    pub(crate) executes: bool,
 }
 
 impl RoleStatement {
@@ -180,6 +214,10 @@ impl RoleStatement {
                 "REVOKE"
             }
             Self::Deny { .. } => "DENY",
+            Self::DefaultPrivileges(_) => "ALTER DEFAULT PRIVILEGES",
+            Self::OwnerTo { tag, .. } => *tag,
+            Self::ReassignOwned { .. } => "REASSIGN OWNED",
+            Self::DropOwned { .. } => "DROP OWNED",
             Self::SetRole { reset: true, .. } => "RESET",
             Self::SetRole { .. } => "SET",
         }
@@ -187,7 +225,7 @@ impl RoleStatement {
 
     pub(crate) fn tables_mut(&mut self) -> &mut [Name] {
         match self {
-            Self::Privileges { tables, .. } => tables,
+            Self::Privileges { tables, .. } | Self::Deny { tables, .. } => tables,
             _ => &mut [],
         }
     }
@@ -277,12 +315,14 @@ pub(crate) fn role_limits(reader: &dyn KeyValueRead, role: &str) -> SqlResult<Ro
             .map_or(0, u32::from_be_bytes)
     };
     match reader.get(&role_limit_key(role))?.as_deref() {
-        Some([RECORD_VERSION, rest @ ..]) if rest.len() == 8 || rest.len() == 16 => Ok(RoleLimits {
-            queries_per_hour: count(rest, 0),
-            updates_per_hour: count(rest, 4),
-            connections: count(rest, 8),
-            connections_per_hour: count(rest, 12),
-        }),
+        Some([RECORD_VERSION, rest @ ..]) if rest.len() == 8 || rest.len() == 16 => {
+            Ok(RoleLimits {
+                queries_per_hour: count(rest, 0),
+                updates_per_hour: count(rest, 4),
+                connections: count(rest, 8),
+                connections_per_hour: count(rest, 12),
+            })
+        }
         Some(_) => Err(crate::encoding::corrupt("role limits")),
         None => Ok(RoleLimits::default()),
     }
@@ -327,6 +367,19 @@ fn owner_key(table: &str) -> Vec<u8> {
     key
 }
 
+/// The name grants on every table of `schema`, or of every schema when it is empty, are stored
+/// under. No table can have it: an identifier never holds the character it begins with.
+pub(crate) fn wide_name(schema: &str) -> String {
+    format!("{WIDE_MARK}{schema}")
+}
+
+/// The schema a grant stored under `name` reaches as a whole; empty for every schema.
+pub(crate) fn wide_schema(name: &str) -> Option<&str> {
+    name.strip_prefix(WIDE_MARK)
+}
+
+const WIDE_MARK: char = '\u{1}';
+
 /// The stored role that owns `table` (`ALTER TABLE ... OWNER TO`, D1192); None while the
 /// session's user, a superuser, owns it.
 pub(crate) fn owner_of(reader: &dyn KeyValueRead, table: &str) -> SqlResult<Option<String>> {
@@ -337,22 +390,6 @@ pub(crate) fn owner_of(reader: &dyn KeyValueRead, table: &str) -> SqlResult<Opti
         Some(_) => Err(crate::encoding::corrupt("owner")),
         None => Ok(None),
     }
-}
-
-/// Makes stored role `owner` the owner of `table`: it then holds every privilege on it and may
-/// grant them. A name that is no stored role (a dump's `OWNER TO postgres`) leaves the owner as
-/// it was, as EggDB's superusers own what they create.
-pub(crate) fn set_owner(writer: &mut dyn KeyValueWrite, table: &str, owner: &str) -> SqlResult<()> {
-    let Some(role) = stored_role(writer, owner)? else {
-        return Ok(());
-    };
-    if role.superuser {
-        writer.delete(&owner_key(table))?;
-        return Ok(());
-    }
-    let mut value = vec![RECORD_VERSION];
-    value.extend_from_slice(owner.as_bytes());
-    writer.put(&owner_key(table), &value)
 }
 
 /// Moves `from`'s owner, grant options and denials to `to`, when a table is renamed.
@@ -441,9 +478,12 @@ pub(crate) fn denied(
     table: &str,
     privilege: Privilege,
 ) -> SqlResult<bool> {
+    let wide = [wide_name(crate::schemas::schema_of(table)), wide_name("")];
     for role in held {
-        if privilege_bits(reader, &deny_key(table, role), "deny")? & privilege.bit() != 0 {
-            return Ok(true);
+        for name in std::iter::once(table).chain(wide.iter().map(String::as_str)) {
+            if privilege_bits(reader, &deny_key(name, role), "deny")? & privilege.bit() != 0 {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -614,11 +654,17 @@ fn missing_role(name: &str) -> SqlError {
 
 /// What passwordcheck asks of a new password, when a preload library setting names it.
 fn check_password(settings: &Settings, role: &str, password: &str) -> SqlResult<()> {
-    let is_loaded = ["shared_preload_libraries", "session_preload_libraries", "local_preload_libraries"].iter().any(|list| {
+    let is_loaded = [
+        "shared_preload_libraries",
+        "session_preload_libraries",
+        "local_preload_libraries",
+    ]
+    .iter()
+    .any(|list| {
         settings.replaced_value(list).is_some_and(|names| {
-            names
-                .split(',')
-                .any(|name| name.trim().trim_matches('"').rsplit('/').next() == Some("passwordcheck"))
+            names.split(',').any(|name| {
+                name.trim().trim_matches('"').rsplit('/').next() == Some("passwordcheck")
+            })
         })
     });
     if !is_loaded {
@@ -628,7 +674,11 @@ fn check_password(settings: &Settings, role: &str, password: &str) -> SqlResult<
     if password.starts_with("SCRAM-SHA-256$") {
         let is_role_name = eggdb_auth::scram::ScramVerifier::from_stored(password)
             .is_some_and(|verifier| verifier.matches_password(role.as_bytes()));
-        return if is_role_name { refused("password must not equal user name") } else { Ok(()) };
+        return if is_role_name {
+            refused("password must not equal user name")
+        } else {
+            Ok(())
+        };
     }
     let least = settings
         .replaced_value("passwordcheck.min_password_length")
@@ -653,7 +703,11 @@ fn check_password(settings: &Settings, role: &str, password: &str) -> SqlResult<
 pub fn failed_sign_in_delay(reader: &dyn KeyValueRead) -> std::time::Duration {
     let millis = role_settings::server_settings(reader)
         .ok()
-        .and_then(|settings| settings.into_iter().find(|(name, _)| name == "auth_delay.milliseconds"))
+        .and_then(|settings| {
+            settings
+                .into_iter()
+                .find(|(name, _)| name == "auth_delay.milliseconds")
+        })
         .and_then(|(_, value)| crate::session::milliseconds_setting(&value))
         .unwrap_or(0);
     std::time::Duration::from_millis(millis.unsigned_abs())
@@ -661,7 +715,11 @@ pub fn failed_sign_in_delay(reader: &dyn KeyValueRead) -> std::time::Duration {
 
 const LEAST_CHECKED_PASSWORD: usize = 8;
 
-fn apply_options(settings: &Settings, role: &mut StoredRole, options: &RoleOptions) -> SqlResult<()> {
+fn apply_options(
+    settings: &Settings,
+    role: &mut StoredRole,
+    options: &RoleOptions,
+) -> SqlResult<()> {
     if let Some(login) = options.login {
         role.login = login;
     }
@@ -694,67 +752,104 @@ fn require_superuser(settings: &Settings, what: &str) -> SqlResult<()> {
     Ok(())
 }
 
-/// Whether `role`, or a role it belongs to, may grant every one of `privileges` on to others on
-/// every one of `tables`: it holds each with `WITH GRANT OPTION` and is not denied it.
-pub(crate) fn may_grant_on(
+/// Who the session grants `bits` on `place` as: the owner for a superuser, else itself or a role
+/// it belongs to that may. `GRANTED BY` names one of those roles.
+fn session_grantor(
     reader: &dyn KeyValueRead,
-    role: &str,
-    privileges: &[Privilege],
-    tables: &[Name],
-    granting: bool,
-) -> SqlResult<bool> {
+    settings: &Settings,
+    owner: Option<&str>,
+    place: Place<'_>,
+    bits: u8,
+    terms: &GrantTerms,
+) -> SqlResult<String> {
+    let grantor = match (settings.checked_role.as_deref(), &terms.granted_by) {
+        (None, None) => Some(grantors::OWNER_GRANTS.to_owned()),
+        (None, Some(by)) => {
+            let is_superuser = stored_role(reader, by)?.is_none_or(|role| role.superuser);
+            match is_superuser {
+                true => Some(grantors::OWNER_GRANTS.to_owned()),
+                false => grantors::grantor_of(reader, by, owner, place, bits)?,
+            }
+        }
+        (Some(role), Some(by)) if !role_closure(reader, role)?.contains(by) => None,
+        (Some(_), Some(by)) => grantors::grantor_of(reader, by, owner, place, bits)?,
+        (Some(role), None) => grantors::grantor_of(reader, role, owner, place, bits)?,
+    };
+    grantor.ok_or_else(|| match place {
+        Place::Relation(name) | Place::Column(name, _) => permission_denied(name),
+        Place::Object(kind, name) => SqlError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!(
+                "permission denied for {} {}",
+                kind.keyword(),
+                crate::schemas::display(name)
+            ),
+        ),
+    })
+}
+
+/// The tables and views `schemas` hold now.
+fn relations_in(reader: &dyn KeyValueRead, schemas: &[String]) -> SqlResult<Vec<Name>> {
+    let mut found = Vec::new();
+    for schema in schemas {
+        if !crate::schemas::schema_exists(reader, schema)? {
+            return Err(crate::schemas::missing_schema(
+                schema,
+                crate::dialect::Dialect::PostgreSql,
+            ));
+        }
+        found.extend(
+            crate::schemas::contents(reader, schema, usize::MAX)?
+                .relations
+                .into_iter()
+                .map(|text| Name { text, position: 0 }),
+        );
+    }
+    Ok(found)
+}
+
+/// Checks what a schema-wide `GRANT` or `REVOKE` asks: only a superuser, or the owner of the
+/// schema, may reach tables that do not exist yet.
+fn check_whole_schemas(
+    reader: &dyn KeyValueRead,
+    settings: &Settings,
+    schemas: &[String],
+) -> SqlResult<()> {
+    let Some(role) = settings.checked_role.as_deref() else {
+        return Ok(());
+    };
     let held = role_closure(reader, role)?;
-    for table in tables {
-        if owned_by(reader, &held, &table.text)? {
-            continue;
-        }
-        if !granting {
-            return Ok(false);
-        }
-        for privilege in privileges {
-            if denied(reader, &held, &table.text, *privilege)? {
-                return Ok(false);
-            }
-            let mut holds = false;
-            for member in &held {
-                if grant_option_bits(reader, &table.text, member)? & privilege.bit() != 0 {
-                    holds = true;
-                    break;
-                }
-            }
-            if !holds {
-                return Ok(false);
-            }
+    for schema in schemas {
+        if schema.is_empty() || !owns_object(reader, &held, ObjectKind::Schema, schema)? {
+            return Err(must_be_owner(ObjectKind::Schema, schema));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 pub(crate) fn run(
     writer: &mut dyn KeyValueWrite,
+    tables: &mut crate::execute::TableCache,
     settings: &Settings,
     statement: &RoleStatement,
 ) -> SqlResult<QueryResult> {
     let tag = statement.tag();
-    let granted_on = match (statement, settings.checked_role.as_deref()) {
+    let decides_itself = match (statement, settings.checked_role.as_deref()) {
         (
-            RoleStatement::Privileges {
-                granting,
-                privileges,
-                columns,
-                tables,
-                ..
-            },
-            Some(role),
-        ) if columns.is_empty() && !privileges.is_empty() => {
-            may_grant_on(writer, role, privileges, tables, *granting)?
-        }
+            RoleStatement::Privileges { .. }
+            | RoleStatement::ObjectPrivileges { .. }
+            | RoleStatement::DefaultPrivileges(_)
+            | RoleStatement::OwnerTo { .. }
+            | RoleStatement::ReassignOwned { .. }
+            | RoleStatement::DropOwned { .. },
+            _,
+        ) => true,
         (RoleStatement::Settings(statement), Some(role)) => {
             role_settings::may_change(writer, statement, role)?
         }
         _ => false,
     };
-    if !granted_on {
+    if !decides_itself {
         require_superuser(settings, &tag.to_ascii_lowercase())?;
     }
     match statement {
@@ -803,19 +898,71 @@ pub(crate) fn run(
             change_role_limits(writer, &role.name, options.limits)?;
         }
         RoleStatement::Drop { names, if_exists } => drop_roles(writer, names, *if_exists)?,
+        RoleStatement::DefaultPrivileges(change) => {
+            default_privileges::change(writer, settings.checked_role.as_deref(), change)?;
+        }
+        RoleStatement::OwnerTo {
+            kind,
+            name,
+            owner,
+            if_exists,
+            ..
+        } => {
+            let Some(internal) = resolved_object(writer, *kind, &name.text)? else {
+                let missing = missing_object(*kind, &name.text);
+                if *if_exists {
+                    return Ok(QueryResult::command(tag)
+                        .with_notice(format!("NOTICE:  {}, skipping", missing.message())));
+                }
+                return Err(missing.at(name.position));
+            };
+            owners::change_owner(
+                writer,
+                settings.checked_role.as_deref(),
+                *kind,
+                &internal,
+                owner,
+            )
+            .map_err(|error| error.at_if_unplaced(name.position))?;
+        }
+        RoleStatement::ReassignOwned { from, to } => {
+            owners::reassign_owned(writer, settings.checked_role.as_deref(), from, to)?;
+        }
+        RoleStatement::DropOwned { roles } => {
+            owners::require_membership(
+                writer,
+                settings.checked_role.as_deref(),
+                roles,
+                "drop objects",
+            )?;
+            return drop_owned::run(writer, tables, settings, roles);
+        }
         RoleStatement::Settings(statement) => role_settings::change(writer, statement)?,
         RoleStatement::Deny {
             privileges,
             columns: denied_columns,
             tables,
+            reach,
             grantees,
         } => {
             columns::deny_columns(writer, denied_columns, tables, grantees)?;
             let bits = privileges
                 .iter()
                 .fold(0u8, |bits, privilege| bits | privilege.bit());
-            for table in tables {
-                if writer.get(&crate::encoding::table_key(&table.text))?.is_none() {
+            let whole: Vec<Name> = reach
+                .whole
+                .iter()
+                .map(|schema| Name {
+                    text: wide_name(schema),
+                    position: 0,
+                })
+                .collect();
+            for table in tables.iter().chain(&whole) {
+                if wide_schema(&table.text).is_none()
+                    && writer
+                        .get(&crate::encoding::table_key(&table.text))?
+                        .is_none()
+                {
                     return Err(SqlError::new(
                         SqlState::UNDEFINED_TABLE,
                         format!("relation \"{}\" does not exist", table.text),
@@ -829,33 +976,53 @@ pub(crate) fn run(
                     let key = deny_key(&table.text, grantee);
                     let current = privilege_bits(writer, &key, "deny")?;
                     store_bits(writer, &key, current | bits)?;
-                    let granted_key = grant_key(&table.text, grantee);
-                    let granted = privilege_bits(writer, &granted_key, "grant")?;
-                    store_bits(writer, &granted_key, granted & !bits)?;
+                    let terms = GrantTerms {
+                        cascade: true,
+                        every_grantor: true,
+                        ..GrantTerms::default()
+                    };
+                    grantors::apply(
+                        writer,
+                        GrantChange {
+                            place: Place::Relation(&table.text),
+                            bits,
+                            granting: false,
+                            grant_option: false,
+                            grantor: grantors::OWNER_GRANTS,
+                            terms: &terms,
+                        },
+                        grantee,
+                    )?;
                 }
             }
-            Ok(QueryResult::command(tag))
         }
         RoleStatement::Privileges {
             granting,
             privileges,
             columns: column_privileges,
-            tables,
+            tables: named,
+            reach,
             grantees,
             grant_option,
+            terms,
         } => {
+            check_whole_schemas(writer, settings, &reach.whole)?;
+            let mut targets = named.clone();
+            targets.extend(relations_in(writer, &reach.existing_in)?);
+            targets.extend(reach.whole.iter().map(|schema| Name {
+                text: wide_name(schema),
+                position: 0,
+            }));
             let change = PrivilegeChange {
                 granting: *granting,
                 grant_option: *grant_option,
+                terms,
             };
-            change_privileges(writer, change, privileges, tables, grantees)?;
-            columns::change_column_privileges(
-                writer,
-                *granting,
-                column_privileges,
-                tables,
-                grantees,
-            )?;
+            for table in &targets {
+                change_privileges(writer, settings, change, privileges, table, grantees)?;
+                change_named_columns(writer, settings, change, column_privileges, table, grantees)?;
+            }
+            change_whole_schemas(writer, change, reach, grantees)?;
         }
         RoleStatement::Membership {
             granting,
@@ -868,23 +1035,142 @@ pub(crate) fn run(
             kind,
             privileges,
             objects,
+            reach,
             grantees,
-        } => object_grants::change(
-            writer,
-            &ObjectChange {
-                granting: *granting,
-                grant_option: *grant_option,
-                kind: *kind,
-                privileges,
-                objects,
-                grantees,
-            },
-        )?,
+            terms,
+        } => {
+            check_whole_schemas(writer, settings, &reach.whole)?;
+            let mut stored: Vec<(String, Option<String>)> = Vec::with_capacity(objects.len());
+            for object in objects {
+                let internal = resolved_object(writer, *kind, object)?
+                    .ok_or_else(|| missing_object(*kind, object))?;
+                let owner = object_owner(writer, *kind, &internal)?;
+                stored.push((object_grants::stored_name(*kind, &internal), owner));
+            }
+            for internal in objects_in(writer, *kind, &reach.existing_in)? {
+                let owner = object_owner(writer, *kind, &internal)?;
+                stored.push((object_grants::stored_name(*kind, &internal), owner));
+            }
+            stored.extend(reach.whole.iter().map(|schema| (wide_name(schema), None)));
+            let bits = privileges
+                .iter()
+                .fold(0, |bits, privilege| bits | privilege.bit());
+            for (object, owner) in stored {
+                let grantor = match wide_schema(&object) {
+                    Some(_) => grantors::OWNER_GRANTS.to_owned(),
+                    None => session_grantor(
+                        writer,
+                        settings,
+                        owner.as_deref(),
+                        Place::Object(*kind, &object),
+                        bits,
+                        terms,
+                    )?,
+                };
+                object_grants::change(
+                    writer,
+                    &ObjectChange {
+                        granting: *granting,
+                        grant_option: *grant_option,
+                        terms,
+                        grantor: &grantor,
+                        kind: *kind,
+                        privileges,
+                        objects: std::slice::from_ref(&object),
+                        grantees,
+                    },
+                )?;
+            }
+        }
         RoleStatement::SetRole { .. } => {
-            return Err(SqlError::new(SqlState::INTERNAL_ERROR, "SET ROLE reached the catalog writer"));
+            return Err(SqlError::new(
+                SqlState::INTERNAL_ERROR,
+                "SET ROLE reached the catalog writer",
+            ));
         }
     }
     Ok(QueryResult::command(tag))
+}
+
+/// The internal name of the object `written` names, as `GRANT` and `OWNER TO` find it: along the
+/// search path when it has no schema. `None` when there is none.
+fn resolved_object(
+    reader: &dyn KeyValueRead,
+    kind: ObjectKind,
+    written: &str,
+) -> SqlResult<Option<String>> {
+    Ok(match kind {
+        ObjectKind::Relation | ObjectKind::Sequence => {
+            let internal = crate::schemas::resolve_relation(reader, written)?;
+            let is_sequence = crate::sequences::read(reader, &internal)?.is_some();
+            let is_table = kind == ObjectKind::Relation
+                && reader
+                    .get(&crate::encoding::table_key(&internal))?
+                    .is_some();
+            (is_sequence || is_table).then_some(internal)
+        }
+        ObjectKind::Routine => definitions::routine_on_path(reader, written)?,
+        ObjectKind::Type => Some(
+            crate::user_types::every_type(reader)?
+                .resolve_written(written)
+                .map_or_else(|| written.to_owned(), |found| found.name.clone()),
+        ),
+        ObjectKind::Schema => {
+            crate::schemas::schema_exists(reader, written)?.then(|| written.to_owned())
+        }
+        ObjectKind::Database | ObjectKind::Parameter | ObjectKind::Tablespace => {
+            Some(written.to_owned())
+        }
+    })
+}
+
+fn missing_object(kind: ObjectKind, written: &str) -> SqlError {
+    let shown = crate::schemas::display(written);
+    let (state, message) = match kind {
+        ObjectKind::Relation | ObjectKind::Sequence => (
+            SqlState::UNDEFINED_TABLE,
+            format!("relation \"{shown}\" does not exist"),
+        ),
+        ObjectKind::Routine => (
+            SqlState::UNDEFINED_FUNCTION,
+            format!("function {shown} does not exist"),
+        ),
+        ObjectKind::Schema => (
+            SqlState::INVALID_SCHEMA_NAME,
+            format!("schema \"{shown}\" does not exist"),
+        ),
+        _ => (
+            SqlState::UNDEFINED_OBJECT,
+            format!("{} \"{shown}\" does not exist", kind.keyword()),
+        ),
+    };
+    SqlError::new(state, message)
+}
+
+/// The routines or sequences `schemas` hold now (`ON ALL ROUTINES IN SCHEMA`).
+fn objects_in(
+    reader: &dyn KeyValueRead,
+    kind: ObjectKind,
+    schemas: &[String],
+) -> SqlResult<Vec<String>> {
+    let mut found = Vec::new();
+    for schema in schemas {
+        if !crate::schemas::schema_exists(reader, schema)? {
+            return Err(missing_object(ObjectKind::Schema, schema));
+        }
+        match kind {
+            ObjectKind::Sequence => {
+                found.extend(crate::schemas::contents(reader, schema, usize::MAX)?.sequences)
+            }
+            _ => found.extend(
+                crate::routines::every_routine(reader)?
+                    .into_iter()
+                    .map(|named| named.name)
+                    .filter(|name| crate::schemas::schema_of(name) == schema),
+            ),
+        }
+    }
+    Ok(found)
 }
 
 /// What `SET ROLE` changes: the role checked from now on, and whether it is a superuser.
@@ -920,6 +1206,18 @@ pub(crate) fn choose_role(
     })
 }
 
+fn role_still_used(name: &Name, detail: String) -> SqlError {
+    SqlError::new(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        format!(
+            "role \"{}\" cannot be dropped because some objects depend on it",
+            name.text
+        ),
+    )
+    .with_detail(detail)
+    .at(name.position)
+}
+
 fn drop_roles(writer: &mut dyn KeyValueWrite, names: &[Name], if_exists: bool) -> SqlResult<()> {
     for name in names {
         if stored_role(writer, &name.text)?.is_none() {
@@ -928,21 +1226,45 @@ fn drop_roles(writer: &mut dyn KeyValueWrite, names: &[Name], if_exists: bool) -
             }
             return Err(missing_role(&name.text).at(name.position));
         }
+        if let Some((kind, object)) = owners::owned_objects(writer, &name.text)?.first() {
+            return Err(role_still_used(
+                name,
+                format!(
+                    "owner of {} {}",
+                    kind.keyword(),
+                    crate::schemas::display(object)
+                ),
+            ));
+        }
+        let on_objects = every_object_grant(writer)?
+            .into_iter()
+            .find(|(_, _, grant)| grant.grantee == name.text || grant.grantor == name.text);
+        if let Some((kind, object, _)) = on_objects {
+            return Err(role_still_used(
+                name,
+                format!(
+                    "privileges for {} {}",
+                    kind.keyword(),
+                    crate::schemas::display(&object)
+                ),
+            ));
+        }
+        if grantors::names_role(writer, &name.text)? {
+            return Err(role_still_used(
+                name,
+                "grantor of privileges other roles hold".to_owned(),
+            ));
+        }
         let granted = granted_tables(writer, &name.text)?;
         if let Some(table) = granted.first() {
-            return Err(SqlError::new(
-                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                format!(
-                    "role \"{}\" cannot be dropped because some objects depend on it",
-                    name.text
-                ),
-            )
-            .with_detail(format!(
-                "privileges for table {}",
-                crate::schemas::display(table)
-            ))
-            .at(name.position));
+            let detail = match wide_schema(table) {
+                Some("") => "privileges for every table".to_owned(),
+                Some(schema) => format!("privileges for every table of schema {schema}"),
+                None => format!("privileges for table {}", crate::schemas::display(table)),
+            };
+            return Err(role_still_used(name, detail));
         }
+        default_privileges::forget_role(writer, &name.text)?;
         writer.delete(&role_key(&name.text))?;
         writer.delete(&role_limit_key(&name.text))?;
         role_settings::forget_role(writer, &name.text)?;
@@ -1052,12 +1374,18 @@ pub(crate) struct TableGrant {
     pub(crate) grantee: String,
     pub(crate) privileges: u8,
     pub(crate) grantable: u8,
+    /// Who granted it; empty for the table's owner.
+    pub(crate) grantor: String,
 }
 
 impl TableGrant {
     /// The grant in PostgreSQL's `aclitem` text form, `grantee=privileges/grantor`, with an
     /// empty grantee for `PUBLIC`.
-    pub(crate) fn acl_item(&self, grantor: &str) -> String {
+    pub(crate) fn acl_item(&self, owner: &str) -> String {
+        let grantor = match self.grantor.is_empty() {
+            true => owner,
+            false => &self.grantor,
+        };
         acl_text(&self.grantee, self.privileges, self.grantable, grantor)
     }
 }
@@ -1101,7 +1429,7 @@ pub(crate) fn acl_role_name(name: &str) -> String {
     }
 }
 
-/// Every stored table grant, in table and then grantee order.
+/// Every stored table grant, in table, grantee and then grantor order.
 pub(crate) fn every_grant(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableGrant>> {
     let mut prefix = NAMESPACE.to_vec();
     prefix.push(GRANT_SPACE);
@@ -1121,16 +1449,24 @@ pub(crate) fn every_grant(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableGrant
                     grantee: String::from_utf8_lossy(grantee).into_owned(),
                     privileges: *held,
                     grantable: 0,
+                    grantor: String::new(),
                 });
             }
             Ok(true)
         },
     )?;
-    for grant in &mut grants {
-        grant.grantable =
-            grant_option_bits(reader, &grant.table, &grant.grantee)? & grant.privileges;
+    let mut listed = Vec::with_capacity(grants.len());
+    for grant in grants {
+        for source in grantors::sources(reader, Place::Relation(&grant.table), &grant.grantee)? {
+            listed.push(TableGrant {
+                privileges: source.held,
+                grantable: source.grantable & source.held,
+                grantor: source.grantor,
+                ..grant.clone()
+            });
+        }
     }
-    Ok(grants)
+    Ok(listed)
 }
 
 /// Every table denial (SQL Server's `DENY`), its `privileges` the denied ones.
@@ -1138,22 +1474,28 @@ pub(crate) fn every_denial(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableGran
     let mut prefix = NAMESPACE.to_vec();
     prefix.push(DENY_SPACE);
     let mut denials = Vec::new();
-    reader.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |key, value| {
-        let rest = key.get(prefix.len()..).unwrap_or_default();
-        let Some(split) = rest.iter().rposition(|byte| *byte == 0) else {
-            return Err(crate::encoding::corrupt("denied privileges"));
-        };
-        let [RECORD_VERSION, denied] = value else {
-            return Err(crate::encoding::corrupt("denied privileges"));
-        };
-        denials.push(TableGrant {
-            table: String::from_utf8_lossy(&rest[..split]).into_owned(),
-            grantee: String::from_utf8_lossy(&rest[split + 1..]).into_owned(),
-            privileges: *denied,
-            grantable: 0,
-        });
-        Ok(true)
-    })?;
+    reader.scan(
+        &prefix,
+        &prefix_end(&prefix),
+        ScanDirection::Forward,
+        &mut |key, value| {
+            let rest = key.get(prefix.len()..).unwrap_or_default();
+            let Some(split) = rest.iter().rposition(|byte| *byte == 0) else {
+                return Err(crate::encoding::corrupt("denied privileges"));
+            };
+            let [RECORD_VERSION, denied] = value else {
+                return Err(crate::encoding::corrupt("denied privileges"));
+            };
+            denials.push(TableGrant {
+                table: String::from_utf8_lossy(&rest[..split]).into_owned(),
+                grantee: String::from_utf8_lossy(&rest[split + 1..]).into_owned(),
+                privileges: *denied,
+                grantable: 0,
+                grantor: String::new(),
+            });
+            Ok(true)
+        },
+    )?;
     Ok(denials)
 }
 
@@ -1161,73 +1503,196 @@ pub(crate) fn every_denial(reader: &dyn KeyValueRead) -> SqlResult<Vec<TableGran
 /// them on when `grant_option`), revokes them, or (`REVOKE GRANT OPTION FOR`) revokes only the
 /// right to grant them on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PrivilegeChange {
-    pub(crate) granting: bool,
-    pub(crate) grant_option: bool,
+struct PrivilegeChange<'a> {
+    granting: bool,
+    grant_option: bool,
+    terms: &'a GrantTerms,
 }
 
 fn change_privileges(
     writer: &mut dyn KeyValueWrite,
-    change: PrivilegeChange,
+    settings: &Settings,
+    change: PrivilegeChange<'_>,
     privileges: &[Privilege],
-    tables: &[Name],
+    table: &Name,
     grantees: &[String],
 ) -> SqlResult<()> {
-    let granting = change.granting;
     let bits = privileges
         .iter()
         .fold(0u8, |bits, privilege| bits | privilege.bit());
-    for table in tables {
-        if writer
+    if bits == 0 {
+        return Ok(());
+    }
+    let is_wide = wide_schema(&table.text).is_some();
+    if !is_wide
+        && writer
             .get(&crate::encoding::table_key(&table.text))?
             .is_none()
-        {
-            return Err(SqlError::new(
-                SqlState::UNDEFINED_TABLE,
-                format!("relation \"{}\" does not exist", table.text),
-            )
-            .at(table.position));
+    {
+        return Err(SqlError::new(
+            SqlState::UNDEFINED_TABLE,
+            format!("relation \"{}\" does not exist", table.text),
+        )
+        .at(table.position));
+    }
+    let owner = owner_of(writer, &table.text)?;
+    if let Some(role) = settings.checked_role.as_deref()
+        && change.granting
+    {
+        let held = role_closure(writer, role)?;
+        for privilege in privileges {
+            if !owned_by(writer, &held, &table.text)?
+                && denied(writer, &held, &table.text, *privilege)?
+            {
+                return Err(permission_denied(&table.text).at(table.position));
+            }
         }
-        for grantee in grantees {
-            if grantee != PUBLIC && stored_role(writer, grantee)?.is_none() {
-                return Err(missing_role(grantee));
-            }
-            let option_key = grant_option_key(&table.text, grantee);
-            let options = privilege_bits(writer, &option_key, "grant option")?;
-            let options = match (granting, change.grant_option) {
-                (true, true) => options | bits,
-                (true, false) => options,
-                (false, _) => options & !bits,
-            };
-            store_bits(writer, &option_key, options)?;
-            if !granting && change.grant_option {
-                continue;
-            }
-            let key = grant_key(&table.text, grantee);
-            let current = match writer.get(&key)?.as_deref() {
-                Some([RECORD_VERSION, held]) => *held,
-                Some(_) => return Err(crate::encoding::corrupt("grant")),
-                None => 0,
-            };
-            let changed = if granting {
-                current | bits
-            } else {
-                current & !bits
-            };
-            if changed == 0 {
-                writer.delete(&key)?;
-            } else {
-                writer.put(&key, &[RECORD_VERSION, changed])?;
-            }
-            let denial = deny_key(&table.text, grantee);
-            let denied_bits = privilege_bits(writer, &denial, "deny")?;
-            store_bits(writer, &denial, denied_bits & !bits)?;
-            if !granting {
-                columns::revoke_from_every_column(writer, &table.text, grantee, bits)?;
+    }
+    let grantor = match is_wide {
+        true => grantors::OWNER_GRANTS.to_owned(),
+        false => session_grantor(
+            writer,
+            settings,
+            owner.as_deref(),
+            Place::Relation(&table.text),
+            bits,
+            change.terms,
+        )
+        .map_err(|error| error.at_if_unplaced(table.position))?,
+    };
+    for grantee in grantees {
+        if grantee != PUBLIC && stored_role(writer, grantee)?.is_none() {
+            return Err(missing_role(grantee));
+        }
+        grantors::apply(
+            writer,
+            GrantChange {
+                place: Place::Relation(&table.text),
+                bits,
+                granting: change.granting,
+                grant_option: change.grant_option,
+                grantor: &grantor,
+                terms: change.terms,
+            },
+            grantee,
+        )?;
+        if !change.granting && change.grant_option {
+            continue;
+        }
+        let denial = deny_key(&table.text, grantee);
+        let denied_bits = privilege_bits(writer, &denial, "deny")?;
+        store_bits(writer, &denial, denied_bits & !bits)?;
+        if !change.granting {
+            columns::revoke_from_every_column(
+                writer,
+                ColumnChange {
+                    granting: false,
+                    grant_option: false,
+                    terms: change.terms,
+                    grantor: &grantor,
+                },
+                &table.text,
+                grantee,
+                bits,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The privileges beside those on tables that a `GRANT` on whole schemas carries: creating objects
+/// in them and running their routines.
+fn change_whole_schemas(
+    writer: &mut dyn KeyValueWrite,
+    change: PrivilegeChange<'_>,
+    reach: &SchemaReach,
+    grantees: &[String],
+) -> SqlResult<()> {
+    let creates = ObjectPrivilege::Usage.bit() | ObjectPrivilege::Create.bit();
+    let executes = ObjectPrivilege::Execute.bit();
+    for schema in &reach.whole {
+        let home = match schema.is_empty() {
+            true => crate::schemas::DEFAULT_SCHEMA,
+            false => schema,
+        };
+        let routines = wide_name(schema);
+        let changed = [
+            (reach.creates, ObjectKind::Schema, home, creates),
+            (
+                reach.executes,
+                ObjectKind::Routine,
+                routines.as_str(),
+                executes,
+            ),
+        ];
+        for (_, kind, object, bits) in changed.into_iter().filter(|(applies, ..)| *applies) {
+            for grantee in grantees {
+                if grantee != PUBLIC && stored_role(writer, grantee)?.is_none() {
+                    return Err(missing_role(grantee));
+                }
+                grantors::apply(
+                    writer,
+                    GrantChange {
+                        place: Place::Object(kind, object),
+                        bits,
+                        granting: change.granting,
+                        grant_option: change.grant_option,
+                        grantor: grantors::OWNER_GRANTS,
+                        terms: change.terms,
+                    },
+                    grantee,
+                )?;
             }
         }
     }
     Ok(())
+}
+
+/// `GRANT` or `REVOKE` of privileges on single columns of `table`.
+fn change_named_columns(
+    writer: &mut dyn KeyValueWrite,
+    settings: &Settings,
+    change: PrivilegeChange<'_>,
+    columns: &[(Privilege, Vec<Name>)],
+    table: &Name,
+    grantees: &[String],
+) -> SqlResult<()> {
+    if columns.is_empty() {
+        return Ok(());
+    }
+    let owner = owner_of(writer, &table.text)?;
+    for (privilege, names) in columns {
+        for name in names {
+            let grantor = session_grantor(
+                writer,
+                settings,
+                owner.as_deref(),
+                Place::Column(&table.text, &name.text),
+                privilege.bit(),
+                change.terms,
+            )
+            .map_err(|error| error.at_if_unplaced(table.position))?;
+            columns::change_column_privileges(
+                writer,
+                ColumnChange {
+                    granting: change.granting,
+                    grant_option: change.grant_option,
+                    terms: change.terms,
+                    grantor: &grantor,
+                },
+                &[(*privilege, vec![name.clone()])],
+                table,
+                grantees,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `name` is a stored role or one of PostgreSQL's predefined ones, which a role may be
+/// made a member of without creating it.
+fn is_known_role(reader: &dyn KeyValueRead, name: &str) -> SqlResult<bool> {
+    Ok(crate::pg_catalog::is_predefined_role(name) || stored_role(reader, name)?.is_some())
 }
 
 fn change_membership(
@@ -1237,7 +1702,7 @@ fn change_membership(
     members: &[String],
 ) -> SqlResult<()> {
     for parent in roles {
-        if stored_role(writer, parent)?.is_none() {
+        if !is_known_role(writer, parent)? {
             return Err(missing_role(parent));
         }
         for member in members {
@@ -1312,9 +1777,23 @@ pub(crate) fn check_schema_usage(
         return Ok(());
     };
     let schema = crate::schemas::schema_of(table);
-    if crate::temporary::is_temporary_name(table)
-        || crate::schemas::used_by_every_role(schema)
-        || holds_object_grant(reader, role, ObjectKind::Schema, schema, ObjectPrivilege::Usage, false)?
+    if crate::temporary::is_temporary_name(table) || crate::schemas::used_by_every_role(schema) {
+        return Ok(());
+    }
+    let held = role_closure(reader, role)?;
+    let reads_everything = held.contains(READ_ALL_DATA) || held.contains(WRITE_ALL_DATA);
+    if reads_everything
+        || owns_object(reader, &held, ObjectKind::Schema, schema)?
+        || definer::is_in_ownership_chain(reader, table)?
+        || holds_whole_schema(reader, &held, schema)?
+        || holds_object_grant(
+            reader,
+            role,
+            ObjectKind::Schema,
+            schema,
+            ObjectPrivilege::Usage,
+            false,
+        )?
     {
         return Ok(());
     }
@@ -1324,9 +1803,23 @@ pub(crate) fn check_schema_usage(
     ))
 }
 
-/// Whether `checked_role` holds `privilege` on the whole of `table`, by the rule every statement
-/// is checked with: always when it is `None` (a superuser session), on temporary tables, and
-/// otherwise when the role, a role it belongs to or `PUBLIC` holds it.
+/// Whether one of the `held` roles was granted anything on every table of `schema`, or of every
+/// schema: MySQL's `GRANT ... ON shop.*` asks for no privilege on the schema itself.
+fn holds_whole_schema(
+    reader: &dyn KeyValueRead,
+    held: &BTreeSet<String>,
+    schema: &str,
+) -> SqlResult<bool> {
+    for role in held {
+        for name in [wide_name(schema), wide_name("")] {
+            if privilege_bits(reader, &grant_key(&name, role), "grant")? != 0 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether `checked_role` may grant `privilege` on `table` on to others: always for a
 /// superuser session (None), else when it or a role it belongs to holds it `WITH GRANT
 /// OPTION` and none of them is denied it.
@@ -1354,6 +1847,9 @@ pub(crate) fn holds_grant_option(
     Ok(false)
 }
 
+/// Whether `checked_role` holds `privilege` on the whole of `table`, by the rule every statement
+/// is checked with: always when it is `None` (a superuser session), on temporary tables, and
+/// otherwise when the role, a role it belongs to or `PUBLIC` holds it.
 pub(crate) fn holds_table_privilege(
     reader: &dyn KeyValueRead,
     checked_role: Option<&str>,
@@ -1369,30 +1865,31 @@ pub(crate) fn holds_table_privilege(
     table_level_held(reader, &role_closure(reader, role)?, table, privilege)
 }
 
-/// Whether `checked_role` may create, change or drop objects (schemas, tables, temporary
-/// tables, routines): only a superuser session may until object ownership lands.
-pub(crate) fn may_define_objects(checked_role: Option<&str>) -> bool {
-    checked_role.is_none()
-}
-
 fn table_level_held(
     reader: &dyn KeyValueRead,
     held: &BTreeSet<String>,
     table: &str,
     privilege: Privilege,
 ) -> SqlResult<bool> {
-    if owned_by(reader, held, table)? {
+    if owned_by(reader, held, table)? || definer::is_in_ownership_chain(reader, table)? {
         return Ok(true);
     }
     if denied(reader, held, table, privilege)? {
         return Ok(false);
     }
+    let predefined = match privilege {
+        Privilege::Select => READ_ALL_DATA,
+        Privilege::Insert | Privilege::Update | Privilege::Delete => WRITE_ALL_DATA,
+        _ => "",
+    };
+    if held.contains(predefined) {
+        return Ok(true);
+    }
+    let wide = [wide_name(crate::schemas::schema_of(table)), wide_name("")];
     for role in held {
-        if let Some(bytes) = reader.get(&grant_key(table, role))? {
-            match bytes.as_slice() {
-                [RECORD_VERSION, bits] if bits & privilege.bit() != 0 => return Ok(true),
-                [RECORD_VERSION, _] => {}
-                _ => return Err(crate::encoding::corrupt("grant")),
+        for name in std::iter::once(table).chain(wide.iter().map(String::as_str)) {
+            if privilege_bits(reader, &grant_key(name, role), "grant")? & privilege.bit() != 0 {
+                return Ok(true);
             }
         }
     }
@@ -1419,113 +1916,6 @@ pub(crate) fn target_privilege(statement: &Statement) -> Privilege {
         Statement::Truncate(_) => Privilege::Truncate,
         _ => Privilege::Select,
     }
-}
-
-/// Whether `statement` creates, changes or drops an object, which a session whose privileges
-/// are checked may run only as a superuser, or as D1193 allows.
-pub(crate) fn defines_objects(statement: &Statement) -> bool {
-    matches!(
-        statement,
-        Statement::CreateTable(_)
-            | Statement::CreateTableAs(_)
-            | Statement::CreateTableLike(_)
-            | Statement::AlterTable(_)
-            | Statement::CreateIndex(_)
-            | Statement::Reindex(_)
-            | Statement::CreateView(_)
-            | Statement::AlterView(_)
-            | Statement::CreateSequence(_)
-            | Statement::AlterSequence(_)
-            | Statement::CreateSchema { .. }
-            | Statement::RenameSchema { .. }
-            | Statement::CreateType(_)
-            | Statement::CreateDomain(_)
-            | Statement::AlterType(_)
-            | Statement::AlterDomain(_)
-            | Statement::DropTable { .. }
-            | Statement::DropIndex(_)
-            | Statement::DropView { .. }
-            | Statement::DropSequence { .. }
-            | Statement::DropSchema { .. }
-            | Statement::DropType { .. }
-            | Statement::Comment(_)
-            | Statement::CreateTrigger(_)
-            | Statement::AlterTrigger(_)
-            | Statement::DropTrigger(_)
-            | Statement::EnableTrigger(_)
-            | Statement::CreateRoutine(_)
-            | Statement::AlterRoutine(_)
-            | Statement::DropRoutine(_)
-            | Statement::CreatePackage(_)
-            | Statement::AlterPackage(_)
-            | Statement::DropPackage(_)
-            | Statement::EventTrigger(_)
-            | Statement::Analyze(_)
-    )
-}
-
-/// Whether `role` may run `statement` that defines objects (D1193): `CREATE TABLE` in a schema
-/// it holds `CREATE` on (stored, D1190), and `ALTER TABLE` (other than `OWNER TO`) and `DROP
-/// TABLE` of tables it, or a role it belongs to, owns (D1192).
-pub(crate) fn may_define_as(
-    reader: &dyn KeyValueRead,
-    role: &str,
-    statement: &Statement,
-) -> SqlResult<bool> {
-    let held = role_closure(reader, role)?;
-    let owns = |name: &str| -> SqlResult<bool> { owned_by(reader, &held, name) };
-    match statement {
-        Statement::CreateTable(create) if create.temporary.is_none() => {
-            let schema = match create.name.text.split_once('.') {
-                Some((schema, _)) => schema,
-                None => crate::schemas::DEFAULT_SCHEMA,
-            };
-            holds_object_grant(
-                reader,
-                role,
-                ObjectKind::Schema,
-                schema,
-                ObjectPrivilege::Create,
-                false,
-            )
-        }
-        Statement::AlterTable(alter) => {
-            if alter
-                .actions
-                .iter()
-                .any(|action| matches!(action, crate::ast::AlterAction::OwnerTo(_)))
-            {
-                return Ok(false);
-            }
-            owns(&alter.name.text)
-        }
-        Statement::DropTable { names, .. } => {
-            for name in names {
-                if !owns(&name.text)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
-}
-
-/// Refuses statements that change the schema for a session whose privileges are checked: only
-/// superusers define objects until object ownership lands.
-pub(crate) fn check_statement(settings: &Settings, statement: &Statement) -> SqlResult<()> {
-    if may_define_objects(settings.checked_role.as_deref()) {
-        return Ok(());
-    }
-    let defines = defines_objects(statement);
-    if defines {
-        return Err(SqlError::new(
-            SqlState::INSUFFICIENT_PRIVILEGE,
-            "permission denied for schema public",
-        )
-        .with_hint("Only a superuser may create, change or drop objects until ownership lands."));
-    }
-    Ok(())
 }
 
 const STORED_ROLE_OIDS: std::ops::Range<u32> = 0x4000_0000..0x7fff_ffff;
@@ -1580,22 +1970,47 @@ pub fn login_verifier(reader: &dyn KeyValueRead, user: &str) -> SqlResult<Option
 
 mod access_records;
 mod columns;
+mod default_privileges;
+mod definer;
+mod definitions;
+mod drop_owned;
+mod grantors;
 mod object_grants;
+mod owners;
 mod role_settings;
 
+use columns::ColumnChange;
+use grantors::{GrantChange, Place};
+
+pub(crate) use default_privileges::{
+    DEFAULT_PRIVILEGE_SPACE, DefaultPrivilegeChange, every as every_default_privilege,
+    forget_schema as forget_schema_defaults,
+};
+pub(crate) use definer::{
+    DefinerRights, IMPERSONATED, OwnershipChain, break_ownership_chain, definer_settings,
+    enter_ownership_chain, settings_of_owner,
+};
+pub(crate) use definitions::{check_database, check_statement, defines_objects};
+pub(crate) use grantors::{GRANTOR_SPACE, GrantTerms};
+pub(crate) use owners::{
+    ActingRole, OBJECT_OWNER_SPACE, change_owner, every_object_owner, forget_object, move_object,
+    must_be_owner, object_owner, owns_object, record_creator,
+};
+
 pub(crate) use access_records::AccessRecords;
+pub(crate) use columns::{
+    COLUMN_DENY_SPACE, COLUMN_GRANT_SPACE, COLUMN_PRIVILEGES, ColumnGrant, ColumnReach,
+    check_columns, column_grant_target, column_privilege_reach, column_reach, every_column_denial,
+    every_column_grant, forget_column, move_column, move_table, relation_columns,
+};
+pub(crate) use object_grants::{
+    OBJECT_GRANT_SPACE, ObjectChange, ObjectKind, ObjectPrivilege, check_execute,
+    every_object_grant, grants_on as object_grants_on, holds as holds_object_grant,
+    sequence_privileges, stored_name as stored_object_name,
+};
 pub(crate) use role_settings::{
     ROLE_SETTING_SPACE, RoleSettingStatement, SettingChange, database_settings,
     every_setting as every_role_setting, login_settings, server_settings,
-};
-pub(crate) use object_grants::{
-    OBJECT_GRANT_SPACE, ObjectChange, ObjectKind, ObjectPrivilege, forget as forget_object_grants,
-    check_execute, every_object_grant, grants_on as object_grants_on, holds as holds_object_grant, sequence_privileges,
-};
-pub(crate) use columns::{
-    COLUMN_DENY_SPACE, COLUMN_GRANT_SPACE, COLUMN_PRIVILEGES, ColumnGrant, ColumnReach, check_columns,
-    column_grant_target, column_privilege_reach, column_reach, every_column_denial, every_column_grant, forget_column,
-    move_column, move_table, relation_columns,
 };
 
 #[cfg(test)]

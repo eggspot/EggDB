@@ -670,6 +670,18 @@ pub(super) fn relation_owner(snapshot: &CatalogSnapshot, internal: &str) -> u32 
     }
 }
 
+/// The OID of the role that owns an object: the session's own user for one the server's owns.
+pub(super) fn object_owner(
+    snapshot: &CatalogSnapshot,
+    kind: crate::roles::ObjectKind,
+    internal: &str,
+) -> u32 {
+    match crate::roles::object_owner(&snapshot.access, kind, internal) {
+        Ok(Some(owner)) => crate::roles::role_oid(&owner),
+        _ => oids::SESSION_USER,
+    }
+}
+
 fn view_options(view: &crate::encoding::ViewDefinition) -> Value {
     let shown = view.written_options();
     if shown.is_empty() {
@@ -962,11 +974,15 @@ fn attribute_row(attribute: AttributeRow<'_>) -> Vec<Value> {
 }
 
 fn column_acl(snapshot: &CatalogSnapshot, internal: &str, column: &str) -> Value {
+    let owner = crate::roles::owner_of(&snapshot.access, internal)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| snapshot.user.clone());
     let items: Vec<Value> = snapshot
         .column_grants
         .iter()
         .filter(|grant| grant.table == internal && grant.column == column)
-        .map(|grant| Value::Text(grant.acl_item(&snapshot.user)))
+        .map(|grant| Value::Text(grant.acl_item(&owner)))
         .collect();
     if items.is_empty() {
         return Value::Null;
@@ -1146,7 +1162,18 @@ fn user_type_row(snapshot: &CatalogSnapshot, found: &crate::user_types::UserType
         .set("oid", oid(found.oid))
         .set("typname", text(crate::schemas::base_name(&found.name)))
         .set("typnamespace", oid(namespace))
-        .set("typowner", oid(oids::SESSION_USER))
+        .set(
+            "typowner",
+            oid(object_owner(
+                snapshot,
+                crate::roles::ObjectKind::Type,
+                &found.name,
+            )),
+        )
+        .set(
+            "typacl",
+            super::acl::object_acl(snapshot, crate::roles::ObjectKind::Type, &found.name),
+        )
         .set("typlen", small(i64::from(length)))
         .set("typbyval", flag(by_value))
         .set("typtype", Value::Text(kind.to_string()))
@@ -1593,7 +1620,14 @@ fn routine_proc_row(snapshot: &CatalogSnapshot, routine: &RoutineEntry) -> Vec<V
         .set("oid", oid(routine.oid))
         .set("proname", text(&routine.name))
         .set("pronamespace", oid(routine.namespace))
-        .set("proowner", oid(oids::SESSION_USER))
+        .set(
+            "proowner",
+            oid(object_owner(
+                snapshot,
+                crate::roles::ObjectKind::Routine,
+                &definition.name,
+            )),
+        )
         .set("prolang", oid(routines::language_oid(definition.language)))
         .set("procost", Value::Real(routines::ROUTINE_COST))
         .set("prorows", Value::Real(routines::estimated_rows(definition)))
@@ -1623,6 +1657,14 @@ fn routine_proc_row(snapshot: &CatalogSnapshot, routine: &RoutineEntry) -> Vec<V
         )
         .set("proargtypes", vector(ArrayElement::OidVector, inputs))
         .set("prosrc", text(&definition.body))
+        .set(
+            "proacl",
+            super::acl::object_acl(
+                snapshot,
+                crate::roles::ObjectKind::Routine,
+                &definition.name,
+            ),
+        )
         .set(
             "prosqlbody",
             definition.sql_body().map_or(Value::Null, Value::Text),
@@ -1775,7 +1817,14 @@ fn namespace_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value>> {
             Row::new(CatalogRelation::Namespace)
                 .set("oid", oid(schema.oid))
                 .set("nspname", text(&schema.name))
-                .set("nspowner", oid(schema.owner))
+                .set(
+                    "nspowner",
+                    oid(object_owner(
+                        snapshot,
+                        crate::roles::ObjectKind::Schema,
+                        &schema.name,
+                    )),
+                )
                 .set("nspacl", super::acl::schema_acl(snapshot, schema))
                 .done()
         })

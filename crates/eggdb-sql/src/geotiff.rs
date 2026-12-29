@@ -11,7 +11,10 @@ const GEOGRAPHIC_CRS_KEY: u16 = 2_048;
 const RASTER_TYPE_KEY: u16 = 1_025;
 
 fn invalid(message: impl std::fmt::Display) -> SqlError {
-    SqlError::new(SqlState::INVALID_TEXT_REPRESENTATION, format!("invalid TIFF file: {message}"))
+    SqlError::new(
+        SqlState::INVALID_TEXT_REPRESENTATION,
+        format!("invalid TIFF file: {message}"),
+    )
 }
 
 struct Reader<'b> {
@@ -24,7 +27,12 @@ impl Reader<'_> {
         let start = usize::try_from(at).map_err(|_| invalid("an offset is too large"))?;
         let count = usize::try_from(count).map_err(|_| invalid("a field is too large"))?;
         self.bytes
-            .get(start..start.checked_add(count).ok_or_else(|| invalid("a field is too large"))?)
+            .get(
+                start
+                    ..start
+                        .checked_add(count)
+                        .ok_or_else(|| invalid("a field is too large"))?,
+            )
             .ok_or_else(|| invalid("a field runs past the end"))
     }
 
@@ -73,40 +81,68 @@ fn values(reader: &Reader<'_>, kind: u16, count: u64, at: u64) -> SqlResult<Opti
     }
     let raw = reader.slice(at, width * count)?;
     Ok(Some(match kind {
-        2 => Values::Text(String::from_utf8_lossy(raw).trim_end_matches('\\0').to_owned()),
+        2 => Values::Text(
+            String::from_utf8_lossy(raw)
+                .trim_end_matches('\0')
+                .to_owned(),
+        ),
         5 | 10 => Values::Reals(
             raw.chunks_exact(8)
                 .map(|pair| {
                     let numerator = reader.unsigned(&pair[..4]) as f64;
                     let denominator = reader.unsigned(&pair[4..]) as f64;
-                    if denominator == 0.0 { 0.0 } else { numerator / denominator }
+                    if denominator == 0.0 {
+                        0.0
+                    } else {
+                        numerator / denominator
+                    }
                 })
                 .collect(),
         ),
-        11 => Values::Reals(raw.chunks_exact(4).map(|chunk| f64::from(f32::from_bits(reader.unsigned(chunk) as u32))).collect()),
-        12 => Values::Reals(raw.chunks_exact(8).map(|chunk| f64::from_bits(reader.unsigned(chunk))).collect()),
-        _ => Values::Integers(raw.chunks_exact(width as usize).map(|chunk| reader.unsigned(chunk)).collect()),
+        11 => Values::Reals(
+            raw.chunks_exact(4)
+                .map(|chunk| f64::from(f32::from_bits(reader.unsigned(chunk) as u32)))
+                .collect(),
+        ),
+        12 => Values::Reals(
+            raw.chunks_exact(8)
+                .map(|chunk| f64::from_bits(reader.unsigned(chunk)))
+                .collect(),
+        ),
+        _ => Values::Integers(
+            raw.chunks_exact(width as usize)
+                .map(|chunk| reader.unsigned(chunk))
+                .collect(),
+        ),
     }))
 }
 
 fn first_integer(tags: &[(u16, Values)], tag: u16) -> Option<u64> {
-    tags.iter().find(|(found, _)| *found == tag).and_then(|(_, values)| match values {
-        Values::Integers(list) => list.first().copied(),
-        Values::Reals(list) => list.first().map(|value| *value as u64),
-        Values::Text(_) => None,
-    })
+    tags.iter()
+        .find(|(found, _)| *found == tag)
+        .and_then(|(_, values)| match values {
+            Values::Integers(list) => list.first().copied(),
+            Values::Reals(list) => list.first().map(|value| *value as u64),
+            Values::Text(_) => None,
+        })
 }
 
 fn reals(tags: &[(u16, Values)], tag: u16) -> Option<Vec<f64>> {
-    tags.iter().find(|(found, _)| *found == tag).and_then(|(_, values)| match values {
-        Values::Reals(list) => Some(list.clone()),
-        Values::Integers(list) => Some(list.iter().map(|value| *value as f64).collect()),
-        Values::Text(_) => None,
-    })
+    tags.iter()
+        .find(|(found, _)| *found == tag)
+        .and_then(|(_, values)| match values {
+            Values::Reals(list) => Some(list.clone()),
+            Values::Integers(list) => Some(list.iter().map(|value| *value as f64).collect()),
+            Values::Text(_) => None,
+        })
 }
 
 fn json_number(value: f64) -> String {
-    if value.is_finite() { format!("{value}") } else { "null".to_owned() }
+    if value.is_finite() {
+        format!("{value}")
+    } else {
+        "null".to_owned()
+    }
 }
 
 fn directory(bytes: &[u8]) -> SqlResult<(Vec<(u16, Values)>, bool)> {
@@ -137,7 +173,11 @@ fn directory(bytes: &[u8]) -> SqlResult<(Vec<(u16, Values)>, bool)> {
             continue;
         };
         let inline_at = at + 4 + value_width;
-        let location = if width.saturating_mul(count) <= value_width { inline_at } else { reader.number(inline_at, value_width)? };
+        let location = if width.saturating_mul(count) <= value_width {
+            inline_at
+        } else {
+            reader.number(inline_at, value_width)?
+        };
         if let Some(found) = values(&reader, kind, count, location)? {
             tags.push((tag, found));
         }
@@ -158,7 +198,10 @@ pub(crate) fn info(bytes: &[u8]) -> SqlResult<String> {
         format!("\"width\":{width}"),
         format!("\"height\":{height}"),
         format!("\"bands\":{}", first_integer(&tags, 277).unwrap_or(1)),
-        format!("\"bits_per_sample\":{}", first_integer(&tags, 258).unwrap_or(1)),
+        format!(
+            "\"bits_per_sample\":{}",
+            first_integer(&tags, 258).unwrap_or(1)
+        ),
         format!(
             "\"sample_format\":\"{}\"",
             match first_integer(&tags, 339).unwrap_or(1) {
@@ -185,7 +228,9 @@ pub(crate) fn info(bytes: &[u8]) -> SqlResult<String> {
         members.push(format!("\"photometric\":{photometric}"));
     }
     match (first_integer(&tags, 322), first_integer(&tags, 323)) {
-        (Some(tile_width), Some(tile_height)) => members.push(format!("\"tiles\":[{tile_width},{tile_height}]")),
+        (Some(tile_width), Some(tile_height)) => {
+            members.push(format!("\"tiles\":[{tile_width},{tile_height}]"))
+        }
         _ => {
             if let Some(rows) = first_integer(&tags, 278) {
                 members.push(format!("\"rows_per_strip\":{rows}"));
@@ -195,20 +240,46 @@ pub(crate) fn info(bytes: &[u8]) -> SqlResult<String> {
     let scale = reals(&tags, PIXEL_SCALE);
     let tie = reals(&tags, TIE_POINT);
     if let Some(scale) = &scale {
-        members.push(format!("\"pixel_scale\":[{}]", scale.iter().map(|value| json_number(*value)).collect::<Vec<_>>().join(",")));
+        members.push(format!(
+            "\"pixel_scale\":[{}]",
+            scale
+                .iter()
+                .map(|value| json_number(*value))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
     }
     if let Some(tie) = &tie {
-        members.push(format!("\"tie_point\":[{}]", tie.iter().map(|value| json_number(*value)).collect::<Vec<_>>().join(",")));
+        members.push(format!(
+            "\"tie_point\":[{}]",
+            tie.iter()
+                .map(|value| json_number(*value))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
     }
-    if let Some(Values::Integers(keys)) = tags.iter().find(|(tag, _)| *tag == GEO_KEYS).map(|(_, values)| values) {
+    if let Some(Values::Integers(keys)) = tags
+        .iter()
+        .find(|(tag, _)| *tag == GEO_KEYS)
+        .map(|(_, values)| values)
+    {
         let key = |wanted: u16| {
-            keys.chunks_exact(4).skip(1).find(|entry| entry[0] == u64::from(wanted) && entry[1] == 0).map(|entry| entry[3])
+            keys.chunks_exact(4)
+                .skip(1)
+                .find(|entry| entry[0] == u64::from(wanted) && entry[1] == 0)
+                .map(|entry| entry[3])
         };
-        if let Some(epsg) = key(PROJECTED_CRS_KEY).or_else(|| key(GEOGRAPHIC_CRS_KEY)).filter(|code| *code != 32_767) {
+        if let Some(epsg) = key(PROJECTED_CRS_KEY)
+            .or_else(|| key(GEOGRAPHIC_CRS_KEY))
+            .filter(|code| *code != 32_767)
+        {
             members.push(format!("\"epsg\":{epsg}"));
         }
         if let Some(raster) = key(RASTER_TYPE_KEY) {
-            members.push(format!("\"raster_type\":\"{}\"", if raster == 2 { "point" } else { "area" }));
+            members.push(format!(
+                "\"raster_type\":\"{}\"",
+                if raster == 2 { "point" } else { "area" }
+            ));
         }
     }
     if let Some((_, Values::Text(no_data))) = tags.iter().find(|(tag, _)| *tag == NO_DATA) {
@@ -216,7 +287,10 @@ pub(crate) fn info(bytes: &[u8]) -> SqlResult<String> {
         crate::json::write_string(no_data.trim(), &mut out);
         members.push(format!("\"no_data\":{out}"));
     }
-    if let (Some(scale), Some(tie)) = (scale.filter(|scale| scale.len() >= 2), tie.filter(|tie| tie.len() >= 5)) {
+    if let (Some(scale), Some(tie)) = (
+        scale.filter(|scale| scale.len() >= 2),
+        tie.filter(|tie| tie.len() >= 5),
+    ) {
         let west = tie[3] - tie[0] * scale[0];
         let north = tie[4] + tie[1] * scale[1];
         let east = west + width as f64 * scale[0];
@@ -235,10 +309,12 @@ pub(crate) fn info(bytes: &[u8]) -> SqlResult<String> {
 const MOST_PIXEL_VALUES: usize = 50_000_000;
 
 fn integers(tags: &[(u16, Values)], tag: u16) -> Option<Vec<u64>> {
-    tags.iter().find(|(found, _)| *found == tag).and_then(|(_, values)| match values {
-        Values::Integers(list) => Some(list.clone()),
-        _ => None,
-    })
+    tags.iter()
+        .find(|(found, _)| *found == tag)
+        .and_then(|(_, values)| match values {
+            Values::Integers(list) => Some(list.clone()),
+            _ => None,
+        })
 }
 
 fn lzw_decode(data: &[u8], most: usize) -> SqlResult<Vec<u8>> {
@@ -316,15 +392,25 @@ pub(crate) struct Raster {
 pub(crate) fn raster(bytes: &[u8]) -> SqlResult<Raster> {
     let (tags, _) = directory(bytes)?;
     let big_endian = bytes.get(..2) == Some(b"MM");
-    let width = usize::try_from(first_integer(&tags, 256).ok_or_else(|| invalid("the image has no width"))?).map_err(|_| invalid("too wide"))?;
-    let height = usize::try_from(first_integer(&tags, 257).ok_or_else(|| invalid("the image has no height"))?).map_err(|_| invalid("too tall"))?;
-    let bands = usize::try_from(first_integer(&tags, 277).unwrap_or(1)).map_err(|_| invalid("too many bands"))?.max(1);
+    let width = usize::try_from(
+        first_integer(&tags, 256).ok_or_else(|| invalid("the image has no width"))?,
+    )
+    .map_err(|_| invalid("too wide"))?;
+    let height = usize::try_from(
+        first_integer(&tags, 257).ok_or_else(|| invalid("the image has no height"))?,
+    )
+    .map_err(|_| invalid("too tall"))?;
+    let bands = usize::try_from(first_integer(&tags, 277).unwrap_or(1))
+        .map_err(|_| invalid("too many bands"))?
+        .max(1);
     let bits = first_integer(&tags, 258).unwrap_or(8);
     let format = first_integer(&tags, 339).unwrap_or(1);
     let compression = first_integer(&tags, 259).unwrap_or(1);
     let predictor = first_integer(&tags, 317).unwrap_or(1);
     if first_integer(&tags, 284).unwrap_or(1) != 1 {
-        return Err(invalid("planar (band-separate) images are not supported yet"));
+        return Err(invalid(
+            "planar (band-separate) images are not supported yet",
+        ));
     }
     if !matches!(bits, 8 | 16 | 32 | 64) || (format == 3 && !matches!(bits, 32 | 64)) {
         return Err(invalid(format!("{bits}-bit samples are not supported yet")));
@@ -332,23 +418,33 @@ pub(crate) fn raster(bytes: &[u8]) -> SqlResult<Raster> {
     if !matches!(predictor, 1 | 2) {
         return Err(invalid("the floating-point predictor is not supported yet"));
     }
-    let total = width.checked_mul(height).and_then(|pixels| pixels.checked_mul(bands)).filter(|total| *total <= MOST_PIXEL_VALUES)
-        .ok_or_else(|| invalid(format!("an image may hold at most {MOST_PIXEL_VALUES} values")))?;
+    let total = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(bands))
+        .filter(|total| *total <= MOST_PIXEL_VALUES)
+        .ok_or_else(|| {
+            invalid(format!(
+                "an image may hold at most {MOST_PIXEL_VALUES} values"
+            ))
+        })?;
     let sample_bytes = (bits / 8) as usize;
-    let (block_width, block_height, offsets, counts) = match (first_integer(&tags, 322), first_integer(&tags, 323)) {
-        (Some(tile_width), Some(tile_height)) => (
-            tile_width as usize,
-            tile_height as usize,
-            integers(&tags, 324).ok_or_else(|| invalid("tiles without offsets"))?,
-            integers(&tags, 325).ok_or_else(|| invalid("tiles without byte counts"))?,
-        ),
-        _ => (
-            width,
-            first_integer(&tags, 278).map_or(height, |rows| rows as usize).max(1),
-            integers(&tags, 273).ok_or_else(|| invalid("strips without offsets"))?,
-            integers(&tags, 279).ok_or_else(|| invalid("strips without byte counts"))?,
-        ),
-    };
+    let (block_width, block_height, offsets, counts) =
+        match (first_integer(&tags, 322), first_integer(&tags, 323)) {
+            (Some(tile_width), Some(tile_height)) => (
+                tile_width as usize,
+                tile_height as usize,
+                integers(&tags, 324).ok_or_else(|| invalid("tiles without offsets"))?,
+                integers(&tags, 325).ok_or_else(|| invalid("tiles without byte counts"))?,
+            ),
+            _ => (
+                width,
+                first_integer(&tags, 278)
+                    .map_or(height, |rows| rows as usize)
+                    .max(1),
+                integers(&tags, 273).ok_or_else(|| invalid("strips without offsets"))?,
+                integers(&tags, 279).ok_or_else(|| invalid("strips without byte counts"))?,
+            ),
+        };
     if block_width == 0 || block_height == 0 {
         return Err(invalid("a tile has no size"));
     }
@@ -358,11 +454,20 @@ pub(crate) fn raster(bytes: &[u8]) -> SqlResult<Raster> {
     for (index, (offset, count)) in offsets.iter().zip(&counts).enumerate() {
         let start = usize::try_from(*offset).map_err(|_| invalid("an offset is too large"))?;
         let length = usize::try_from(*count).map_err(|_| invalid("a block is too large"))?;
-        let raw = bytes.get(start..start.checked_add(length).ok_or_else(|| invalid("a block is too large"))?).ok_or_else(|| invalid("a block runs past the end"))?;
+        let raw = bytes
+            .get(
+                start
+                    ..start
+                        .checked_add(length)
+                        .ok_or_else(|| invalid("a block is too large"))?,
+            )
+            .ok_or_else(|| invalid("a block runs past the end"))?;
         let mut block = match compression {
             1 => raw.to_vec(),
             5 => lzw_decode(raw, block_bytes)?,
-            8 | 32_946 => eggdb_content::zlib_inflate(raw, block_bytes).map_err(|error| invalid(error))?,
+            8 | 32_946 => {
+                eggdb_content::zlib_inflate(raw, block_bytes).map_err(|error| invalid(error))?
+            }
             other => return Err(invalid(format!("compression {other} is not supported yet"))),
         };
         block.resize(block_bytes, 0);
@@ -404,7 +509,11 @@ pub(crate) fn raster(bytes: &[u8]) -> SqlResult<Raster> {
                         let modulus = 1i128 << bits;
                         let summed = (previous[band] + value as i128).rem_euclid(modulus);
                         previous[band] = summed;
-                        value = if format == 2 && summed >= modulus / 2 { (summed - modulus) as f64 } else { summed as f64 };
+                        value = if format == 2 && summed >= modulus / 2 {
+                            (summed - modulus) as f64
+                        } else {
+                            summed as f64
+                        };
                     }
                     if x < width {
                         values[(y * width + x) * bands + band] = value;
@@ -414,12 +523,21 @@ pub(crate) fn raster(bytes: &[u8]) -> SqlResult<Raster> {
         }
     }
     let origin = match (reals(&tags, PIXEL_SCALE), reals(&tags, TIE_POINT)) {
-        (Some(scale), Some(tie)) if scale.len() >= 2 && tie.len() >= 5 => {
-            Some((tie[3] - tie[0] * scale[0], tie[4] + tie[1] * scale[1], scale[0], scale[1]))
-        }
+        (Some(scale), Some(tie)) if scale.len() >= 2 && tie.len() >= 5 => Some((
+            tie[3] - tie[0] * scale[0],
+            tie[4] + tie[1] * scale[1],
+            scale[0],
+            scale[1],
+        )),
         _ => None,
     };
-    Ok(Raster { width, height, bands, values, origin })
+    Ok(Raster {
+        width,
+        height,
+        bands,
+        values,
+        origin,
+    })
 }
 
 #[cfg(test)]

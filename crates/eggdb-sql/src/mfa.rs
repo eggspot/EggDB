@@ -9,7 +9,7 @@ use crate::types::Value;
 pub(crate) const MFA_SCRIPT: &str = r#"
 CREATE SCHEMA eggdb_mfa;
 CREATE TABLE eggdb_mfa.totp (role_name text PRIMARY KEY, secret bytea NOT NULL, last_step bigint, enrolled_at timestamptz NOT NULL DEFAULT now());
-CREATE FUNCTION eggdb_mfa.enroll_totp(role_name text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_mfa.enroll_totp(role_name text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     secret bytea := gen_random_bytes(20);
 BEGIN
@@ -21,7 +21,7 @@ BEGIN
     RETURN eggdb_totp_uri('EggDB', enroll_totp.role_name, secret);
 END
 $$;
-CREATE FUNCTION eggdb_mfa.remove_totp(role_name text) RETURNS boolean LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_mfa.remove_totp(role_name text) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     DELETE FROM eggdb_mfa.totp t WHERE t.role_name = remove_totp.role_name;
     RETURN FOUND;
@@ -29,6 +29,7 @@ END
 $$;
 CREATE VIEW eggdb_mfa.enrolled AS SELECT role_name, enrolled_at FROM eggdb_mfa.totp;
 REVOKE ALL ON eggdb_mfa.totp FROM PUBLIC;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA eggdb_mfa FROM PUBLIC;
 "#;
 
 /// The SQL functions this module answers.
@@ -51,13 +52,21 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
         return None;
     }
     let [issuer, account, secret] = values else {
-        return Some(Err(SqlError::new(SqlState::UNDEFINED_FUNCTION, "eggdb_totp_uri takes an issuer, an account and a secret")));
+        return Some(Err(SqlError::new(
+            SqlState::UNDEFINED_FUNCTION,
+            "eggdb_totp_uri takes an issuer, an account and a secret",
+        )));
     };
     if values.iter().any(Value::is_null) {
         return Some(Ok(Value::Null));
     }
-    let (Some(issuer), Some(account), Value::Bytea(secret)) = (issuer.to_text(), account.to_text(), secret) else {
-        return Some(Err(SqlError::new(SqlState::DATATYPE_MISMATCH, "eggdb_totp_uri takes text, text and bytea")));
+    let (Some(issuer), Some(account), Value::Bytea(secret)) =
+        (issuer.to_text(), account.to_text(), secret)
+    else {
+        return Some(Err(SqlError::new(
+            SqlState::DATATYPE_MISMATCH,
+            "eggdb_totp_uri takes text, text and bytea",
+        )));
     };
     Some(Ok(Value::Text(format!(
         "otpauth://totp/{}:{}?secret={}&issuer={}&algorithm=SHA1&digits={}&period={}",
@@ -82,12 +91,18 @@ pub fn check_totp<S: crate::KeyValueStore>(store: &S, role: &str, code: &str, no
     let mut session = crate::Session::new(store);
     let mut found: Option<(Vec<u8>, Option<u64>)> = None;
     let read = session.execute(
-        &format!("SELECT secret, last_step FROM eggdb_mfa.totp WHERE role_name = {}", quoted(role)),
+        &format!(
+            "SELECT secret, last_step FROM eggdb_mfa.totp WHERE role_name = {}",
+            quoted(role)
+        ),
         &mut |result| {
             if let Some(row) = result.rows.first()
                 && let Some(Value::Bytea(secret)) = row.first()
             {
-                let last = row.get(1).and_then(Value::as_integer).and_then(|step| u64::try_from(step).ok());
+                let last = row
+                    .get(1)
+                    .and_then(Value::as_integer)
+                    .and_then(|step| u64::try_from(step).ok());
                 found = Some((secret.clone(), last));
             }
         },
@@ -130,22 +145,37 @@ mod tests {
                 }
             })
             .unwrap();
-        assert!(uri.starts_with("otpauth://totp/EggDB:erin?secret="), "{uri}");
+        assert!(
+            uri.starts_with("otpauth://totp/EggDB:erin?secret="),
+            "{uri}"
+        );
         let mut secret = Vec::new();
         session
-            .execute("SELECT secret FROM eggdb_mfa.totp WHERE role_name = 'erin'", &mut |result| {
-                if let Some(Value::Bytea(bytes)) = result.rows.first().and_then(|row| row.first()) {
-                    secret = bytes.clone();
-                }
-            })
+            .execute(
+                "SELECT secret FROM eggdb_mfa.totp WHERE role_name = 'erin'",
+                &mut |result| {
+                    if let Some(Value::Bytea(bytes)) =
+                        result.rows.first().and_then(|row| row.first())
+                    {
+                        secret = bytes.clone();
+                    }
+                },
+            )
             .unwrap();
         assert!(uri.contains(&eggdb_auth::totp::base32(&secret)));
         let now = 1_900_000_000;
-        let code = format!("{:06}", eggdb_auth::totp::hotp(&secret, eggdb_auth::totp::step_at(now), 6));
+        let code = format!(
+            "{:06}",
+            eggdb_auth::totp::hotp(&secret, eggdb_auth::totp::step_at(now), 6)
+        );
         assert!(check_totp(&store, "erin", &code, now));
         assert!(!check_totp(&store, "erin", &code, now + 1));
         assert!(!check_totp(&store, "erin", "000000", now + 300));
         assert!(!check_totp(&store, "nobody", &code, now));
-        assert!(session.execute("SELECT eggdb_mfa.enroll_totp('missing')", &mut |_| {}).is_err());
+        assert!(
+            session
+                .execute("SELECT eggdb_mfa.enroll_totp('missing')", &mut |_| {})
+                .is_err()
+        );
     }
 }

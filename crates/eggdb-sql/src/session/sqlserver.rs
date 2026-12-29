@@ -554,7 +554,9 @@ impl<'s> Session<'s> {
             }
             SqlServerStatement::SecurityPolicy(command) => self.run_security_policy(command),
             SqlServerStatement::DdlTrigger(command) => self.run_ddl_trigger_command(command),
-            SqlServerStatement::PartitionScheme(command) => self.run_partition_scheme_command(command),
+            SqlServerStatement::PartitionScheme(command) => {
+                self.run_partition_scheme_command(command)
+            }
             SqlServerStatement::InsertBulk(_) => Err(SqlError::new(
                 SqlState::INTERNAL_ERROR,
                 "an INSERT BULK statement reached the statement runner",
@@ -891,7 +893,7 @@ impl Session<'_> {
         }
         self.refresh_database_names();
         let settings = Arc::clone(&self.settings);
-        crate::roles::check_statement(&settings, statement)?;
+        self.read(|reader, _| crate::roles::check_statement(reader, &settings, statement))?;
         let binding = Binding {
             settings: &settings,
             walk_expressions: self.statement_walks_expressions,

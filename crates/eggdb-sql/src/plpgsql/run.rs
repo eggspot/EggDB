@@ -179,7 +179,28 @@ pub(crate) fn usage_name(definition: &RoutineDefinition) -> String {
     format!("{}\0{}", definition.name, definition.signature())
 }
 
+/// Runs a routine with the rights it was created to run with: its owner's for `SECURITY
+/// DEFINER`, else its caller's. The caller's come back however the routine ends.
 fn invoke_in(
+    mut writer: RoutineWriter<'_>,
+    tables: &mut TableCache,
+    settings: &Settings,
+    call: Call<'_>,
+) -> SqlResult<Returned> {
+    let definer = match crate::incremental_views::keeps_a_view(call.definition) {
+        true => None,
+        false => crate::roles::definer_settings(writer.read(), settings, call.definition)?,
+    };
+    let Some(definer) = definer else {
+        return invoke_with(writer, tables, settings, call);
+    };
+    let rights = crate::roles::DefinerRights::enter(writer.read(), &definer)?;
+    let outcome = invoke_with(writer.reborrow(), tables, &definer, call);
+    rights.leave(writer.read())?;
+    outcome
+}
+
+fn invoke_with(
     mut writer: RoutineWriter<'_>,
     tables: &mut TableCache,
     settings: &Settings,
@@ -229,6 +250,11 @@ fn invoke_in(
             );
         }
         RoutineLanguage::Tsql => {
+            let _chain = crate::roles::enter_ownership_chain(
+                writer.read(),
+                settings.checked_role.as_deref(),
+                &definition,
+            )?;
             return crate::tsql::invoke_function(
                 writer.get(),
                 tables,

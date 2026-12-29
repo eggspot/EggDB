@@ -16,12 +16,12 @@ CREATE TABLE eggdb_app_auth.failures (email text NOT NULL, failed_at timestamptz
 INSERT INTO eggdb_app_auth.settings VALUES ('relying_party_id', 'localhost'), ('origin', 'http://localhost'), ('passkey_user_verification', 'true');
 CREATE TABLE eggdb_app_auth.passkeys (credential_id text PRIMARY KEY, user_id bigint NOT NULL REFERENCES eggdb_app_auth.users (user_id), public_key bytea NOT NULL, sign_count bigint NOT NULL DEFAULT 0, aaguid text, created_at timestamptz NOT NULL DEFAULT now(), last_used_at timestamptz);
 CREATE TABLE eggdb_app_auth.passkey_challenges (challenge bytea PRIMARY KEY, purpose text NOT NULL CHECK (purpose IN ('register', 'sign_in')), user_id bigint REFERENCES eggdb_app_auth.users (user_id), expires_at timestamptz NOT NULL, used_at timestamptz);
-CREATE FUNCTION eggdb_app_auth.setting(wanted text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.setting(wanted text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     RETURN (SELECT s.value FROM eggdb_app_auth.settings s WHERE s.setting = wanted);
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.rotate_signing_key() RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.rotate_signing_key() RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     candidate bytea;
     public_key jsonb;
@@ -40,14 +40,14 @@ BEGIN
     RETURN public_key ->> 'kid';
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.jwks() RETURNS jsonb LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.jwks() RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     RETURN jsonb_build_object('keys', coalesce((SELECT jsonb_agg(eggdb_jwt_public_jwk(k.private_key) ORDER BY k.created_at DESC)
         FROM eggdb_app_auth.signing_keys k
         WHERE k.retired_at IS NULL OR k.retired_at > now() - (eggdb_app_auth.setting('session_minutes') || ' minutes')::interval), '[]'::jsonb));
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.setup(app_role text DEFAULT 'app_user') RETURNS jsonb LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.setup(app_role text DEFAULT 'app_user') RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles r WHERE r.rolname = app_role) THEN
         EXECUTE format('CREATE ROLE %I LOGIN', app_role);
@@ -61,7 +61,7 @@ BEGIN
     RETURN eggdb_app_auth.jwks();
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.issue_session(signed_in_user bigint, sign_in_method text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.issue_session(signed_in_user bigint, sign_in_method text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     signing bytea;
     session_key text := encode(gen_random_bytes(16), 'hex');
@@ -89,14 +89,14 @@ BEGIN
         'exp', floor(extract(epoch FROM now() + lifetime))::bigint)::text, signing);
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.too_many_failures(wanted_email text) RETURNS boolean LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.too_many_failures(wanted_email text) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     RETURN (SELECT count(*) FROM eggdb_app_auth.failures f
         WHERE f.email = lower(wanted_email) AND f.failed_at > now() - (eggdb_app_auth.setting('failure_window_minutes') || ' minutes')::interval)
         >= eggdb_app_auth.setting('most_failures')::bigint;
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.sign_up(new_email text, new_password text) RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.sign_up(new_email text, new_password text) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     created bigint;
 BEGIN
@@ -110,7 +110,7 @@ BEGIN
     RETURN created;
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.sign_in(given_email text, given_password text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.sign_in(given_email text, given_password text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     account record;
 BEGIN
@@ -125,7 +125,7 @@ BEGIN
     RETURN eggdb_app_auth.issue_session(account.user_id, 'pwd');
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.request_magic_link(wanted_email text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.request_magic_link(wanted_email text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     secret text := encode(gen_random_bytes(32), 'hex');
 BEGIN
@@ -137,7 +137,7 @@ BEGIN
     RETURN secret;
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.sign_in_with_magic_link(secret text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.sign_in_with_magic_link(secret text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     linked_email text;
     account bigint;
@@ -157,7 +157,7 @@ BEGIN
     RETURN eggdb_app_auth.issue_session(account, 'otp');
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.sign_in_with_id_token(provider_name text, id_token text) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.sign_in_with_id_token(provider_name text, id_token text) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     trusted record;
     claims jsonb;
@@ -186,7 +186,7 @@ BEGIN
     RETURN eggdb_app_auth.issue_session(account, 'oidc');
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.passkey_challenge(purpose text, for_user bigint DEFAULT NULL) RETURNS bytea LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.passkey_challenge(purpose text, for_user bigint DEFAULT NULL) RETURNS bytea LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     challenge bytea := gen_random_bytes(32);
 BEGIN
@@ -197,7 +197,7 @@ BEGIN
     RETURN challenge;
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.used_challenge(given bytea, purpose text) RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.used_challenge(given bytea, purpose text) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     owner bigint;
 BEGIN
@@ -210,7 +210,7 @@ BEGIN
     RETURN owner;
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.register_passkey(challenge bytea, attestation_object bytea, client_data_json bytea) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.register_passkey(challenge bytea, attestation_object bytea, client_data_json bytea) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     owner bigint;
     registered jsonb;
@@ -222,7 +222,7 @@ BEGIN
     RETURN registered ->> 'credential_id';
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.sign_in_with_passkey(challenge bytea, credential_id bytea, authenticator_data bytea, client_data_json bytea, signature bytea) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.sign_in_with_passkey(challenge bytea, credential_id bytea, authenticator_data bytea, client_data_json bytea, signature bytea) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     stored record;
     counted bigint;
@@ -237,7 +237,7 @@ BEGIN
     RETURN eggdb_app_auth.issue_session(stored.user_id, 'hwk');
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.sign_out(ended_session text) RETURNS boolean LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.sign_out(ended_session text) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     changed bigint;
 BEGIN
@@ -246,7 +246,7 @@ BEGIN
     RETURN changed > 0;
 END
 $$;
-CREATE FUNCTION eggdb_app_auth.current_user_id() RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_app_auth.current_user_id() RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     claims jsonb := nullif(current_setting('request.jwt.claims', true), '')::jsonb;
 BEGIN
@@ -256,6 +256,8 @@ BEGIN
     RETURN (claims ->> 'user_id')::bigint;
 END
 $$;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA eggdb_app_auth FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION eggdb_app_auth.current_user_id TO PUBLIC;
 "#;
 
 #[cfg(test)]
@@ -282,17 +284,48 @@ mod tests {
         ] {
             run(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        assert_eq!(run(&mut session, "SELECT eggdb_app_auth.sign_in('ada@example.com', 'wrong horse') IS NULL AS refused").unwrap(), "refused\nt\nSELECT 1");
+        assert_eq!(
+            run(
+                &mut session,
+                "SELECT eggdb_app_auth.sign_in('ada@example.com', 'wrong horse') IS NULL AS refused"
+            )
+            .unwrap(),
+            "refused\nt\nSELECT 1"
+        );
         assert_eq!(
             run(&mut session, "SELECT c ->> 'user_id' AS user_id, c ->> 'sub' AS role FROM (SELECT eggdb_jwt_verify(eggdb_app_auth.sign_in('ada@example.com', 'correct horse'), eggdb_app_auth.jwks()::text, 'eggdb', 'eggdb-app') AS c) t").unwrap(),
             "user_id|role\n1|app_user\nSELECT 1"
         );
-        let link = run(&mut session, "SELECT eggdb_app_auth.request_magic_link('bo@example.com') AS link").unwrap();
+        let link = run(
+            &mut session,
+            "SELECT eggdb_app_auth.request_magic_link('bo@example.com') AS link",
+        )
+        .unwrap();
         let secret = link.lines().nth(1).unwrap().to_owned();
-        let token = run(&mut session, &format!("SELECT eggdb_app_auth.sign_in_with_magic_link('{secret}') AS token")).unwrap();
+        let token = run(
+            &mut session,
+            &format!("SELECT eggdb_app_auth.sign_in_with_magic_link('{secret}') AS token"),
+        )
+        .unwrap();
         let token = token.lines().nth(1).unwrap().to_owned();
-        assert_eq!(run(&mut session, &format!("SELECT eggdb_app_auth.sign_in_with_magic_link('{secret}') IS NULL AS used")).unwrap(), "used\nt\nSELECT 1");
+        assert_eq!(
+            run(
+                &mut session,
+                &format!(
+                    "SELECT eggdb_app_auth.sign_in_with_magic_link('{secret}') IS NULL AS used"
+                )
+            )
+            .unwrap(),
+            "used\nt\nSELECT 1"
+        );
         run(&mut session, &format!("SELECT set_config('request.jwt.claims', eggdb_jwt_verify('{token}', eggdb_app_auth.jwks()::text, 'eggdb', 'eggdb-app')::text, false)")).unwrap();
-        assert_eq!(run(&mut session, "SELECT eggdb_app_auth.current_user_id() AS me").unwrap(), "me\n2\nSELECT 1");
+        assert_eq!(
+            run(
+                &mut session,
+                "SELECT eggdb_app_auth.current_user_id() AS me"
+            )
+            .unwrap(),
+            "me\n2\nSELECT 1"
+        );
     }
 }

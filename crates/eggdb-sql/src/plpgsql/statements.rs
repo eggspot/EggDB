@@ -65,7 +65,7 @@ fn run_statement(
         crate::undo_marks::mark_procedure_statement();
     }
     crate::triggers::replace_transition_tables(&mut statement)?;
-    crate::roles::check_statement(settings, &statement)?;
+    crate::roles::check_statement(&*writer, settings, &statement)?;
     let binding = Binding {
         settings,
         walk_expressions: true,
@@ -195,17 +195,15 @@ fn run_statement(
         }
         Statement::Role(mut role) => {
             binding.names(&*writer, tables, role.tables_mut())?;
-            crate::roles::run(writer, settings, &role)
+            crate::roles::run(writer, tables, settings, &role)
         }
-        Statement::SetConstraints { names, deferred } => {
-            crate::set_constraints::run_in_routine(
-                writer,
-                tables,
-                settings,
-                names.as_deref(),
-                deferred,
-            )
-        }
+        Statement::SetConstraints { names, deferred } => crate::set_constraints::run_in_routine(
+            writer,
+            tables,
+            settings,
+            names.as_deref(),
+            deferred,
+        ),
         Statement::CreateSequence(mut create) => {
             create.name.text = crate::schemas::creation_name(&*writer, &create.name)?;
             crate::sequences::create_sequence(writer, tables, &create, dialect)

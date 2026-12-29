@@ -63,11 +63,15 @@ fn save_package(
     package: Option<&StoredPackage>,
 ) -> SqlResult<()> {
     let key = package_key(name);
-    match package {
-        Some(package) => writer.put(&key, &encode_package(package))?,
-        None => {
-            writer.delete(&key)?;
-        }
+    let Some(package) = package else {
+        writer.delete(&key)?;
+        return crate::roles::forget_object(writer, crate::roles::ObjectKind::Routine, name);
+    };
+    let is_new = writer.get(&key)?.is_none();
+    writer.put(&key, &encode_package(package))?;
+    if is_new {
+        crate::roles::forget_object(writer, crate::roles::ObjectKind::Routine, name)?;
+        crate::roles::record_creator(writer, crate::roles::ObjectKind::Routine, name)?;
     }
     Ok(())
 }

@@ -5,6 +5,7 @@ use crate::ast::{
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::lexer::TokenKind;
+use crate::roles::ObjectKind;
 use crate::schemas::{QUALIFIER, written_qualified};
 
 const MOST_NAMES: usize = 1024;
@@ -149,16 +150,30 @@ impl<'t> Parser<'t> {
     pub(super) fn create_schema(&mut self) -> SqlResult<Statement> {
         self.expect_word("schema")?;
         let if_not_exists = self.if_not_exists()?;
-        let name = if self.take_word("authorization") {
-            self.schema_name()?
+        let (name, owner) = if self.take_word("authorization") {
+            let owner = Name {
+                position: self.position(),
+                text: self.role_spec()?,
+            };
+            (owner.clone(), Some(owner.text))
         } else {
             let name = self.schema_name()?;
-            if self.take_word("authorization") {
-                self.name()?;
-            }
-            name
+            let owner = match self.take_word("authorization") {
+                true => Some(self.role_spec()?),
+                false => None,
+            };
+            (name, owner)
         };
         let mut elements = Vec::new();
+        let owned = owner.map(|owner| {
+            Statement::Role(crate::roles::RoleStatement::OwnerTo {
+                kind: ObjectKind::Schema,
+                name: name.clone(),
+                owner,
+                if_exists: false,
+                tag: "ALTER SCHEMA",
+            })
+        });
         while !matches!(self.peek_kind(), TokenKind::Semicolon | TokenKind::End) {
             if !self.postgresql() {
                 return Err(self.not_supported("CREATE SCHEMA with schema elements"));
@@ -175,6 +190,7 @@ impl<'t> Parser<'t> {
             elements.push(self.schema_element(&name)?);
         }
         elements.sort_by_key(schema_element_order);
+        elements.extend(owned);
         Ok(Statement::CreateSchema {
             name,
             if_not_exists,
@@ -306,12 +322,7 @@ impl<'t> Parser<'t> {
         self.expect_word("schema")?;
         let from = self.schema_name()?;
         if self.take_word("owner") {
-            self.expect_word("to")?;
-            self.label()?;
-            return Ok(Statement::Ignored {
-                tag: "ALTER SCHEMA",
-                notice: None,
-            });
+            return self.owner_to(ObjectKind::Schema, from, false, "ALTER SCHEMA");
         }
         self.expect_word("rename")?;
         self.expect_word("to")?;
@@ -580,9 +591,7 @@ impl<'t> Parser<'t> {
             self.at += 2;
             AlterViewAction::SetSchema(self.schema_name()?)
         } else if self.take_word("owner") {
-            self.expect_word("to")?;
-            self.label()?;
-            AlterViewAction::Accepted
+            return self.owner_to(ObjectKind::Relation, name, if_exists, "ALTER VIEW");
         } else {
             return Err(self.not_supported("this ALTER VIEW action"));
         };
@@ -713,16 +722,6 @@ impl<'t> Parser<'t> {
         Ok(Name {
             text: written_qualified(&schema.text, &table.text),
             position: schema.position,
-        })
-    }
-
-    pub(super) fn grant_or_revoke(&mut self, tag: &'static str) -> SqlResult<Statement> {
-        self.skip_statement();
-        Ok(Statement::Ignored {
-            tag,
-            notice: Some(format!(
-                "WARNING:  {tag} was accepted and ignored: EggDB does not apply default privileges yet"
-            )),
         })
     }
 

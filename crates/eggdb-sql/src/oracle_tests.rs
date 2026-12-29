@@ -36,7 +36,7 @@ fn a_text_constant_meets_a_date_through_the_nls_format_under_the_statement_guard
         String::new(),
         None,
         false,
-        None,
+        crate::roles::ActingRole::default(),
     );
     let _clock = crate::datetime::enter_statement(crate::time_zones::TimeZone::UTC);
     let _nls = enter(Arc::new(NlsParameters::default()));
@@ -420,7 +420,10 @@ fn generated_always_identities_refuse_given_values_with_oracle_numbers() {
     );
     rendered(&mut session, "INSERT INTO free (id, code) VALUES (7, 'c')");
     rendered(&mut session, "INSERT INTO free (code) VALUES ('d')");
-    rendered(&mut session, "INSERT INTO free (id, code) VALUES (NULL, 'e')");
+    rendered(
+        &mut session,
+        "INSERT INTO free (id, code) VALUES (NULL, 'e')",
+    );
     assert_eq!(
         rendered(&mut session, "SELECT id FROM free ORDER BY id"),
         "ID\n7\n8\n9\nSELECT 3"
@@ -785,8 +788,10 @@ fn cast_takes_a_default_on_conversion_error_and_validate_conversion_tests_it() {
         "SELECT CAST('abc' AS NUMBER DEFAULT 'xyz' ON CONVERSION ERROR) FROM dual",
     );
     assert!(both_bad.state().code().starts_with("22"), "{both_bad}");
-    let other = Session::with_dialect(&store, Dialect::PostgreSql)
-        .execute("SELECT CAST('1' AS int DEFAULT 0 ON CONVERSION ERROR)", &mut |_| {});
+    let other = Session::with_dialect(&store, Dialect::PostgreSql).execute(
+        "SELECT CAST('1' AS int DEFAULT 0 ON CONVERSION ERROR)",
+        &mut |_| {},
+    );
     assert!(other.is_err());
 }
 
@@ -794,9 +799,15 @@ fn cast_takes_a_default_on_conversion_error_and_validate_conversion_tests_it() {
 fn listagg_distinct_over_a_partition_lists_each_value_once() {
     let store = MemoryStore::default();
     let mut session = Session::with_dialect(&store, Dialect::Oracle);
-    values(&mut session, "CREATE TABLE staff (dept NUMBER, name VARCHAR2(10))");
+    values(
+        &mut session,
+        "CREATE TABLE staff (dept NUMBER, name VARCHAR2(10))",
+    );
     for (dept, name) in [(1, "b"), (1, "a"), (1, "b"), (2, "c")] {
-        values(&mut session, &format!("INSERT INTO staff VALUES ({dept}, '{name}')"));
+        values(
+            &mut session,
+            &format!("INSERT INTO staff VALUES ({dept}, '{name}')"),
+        );
     }
     let rows = values(
         &mut session,
@@ -862,8 +873,17 @@ fn scheduler_chains_run_their_steps_by_their_rules() {
             ),
         );
     }
-    values(&mut session, "BEGIN DBMS_SCHEDULER.CREATE_CHAIN(chain_name => 'load_chain'); END;");
-    for (step, program) in [("a", "p_a"), ("b", "p_b"), ("f", "p_fail"), ("c", "p_c"), ("n", "p_never")] {
+    values(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.CREATE_CHAIN(chain_name => 'load_chain'); END;",
+    );
+    for (step, program) in [
+        ("a", "p_a"),
+        ("b", "p_b"),
+        ("f", "p_fail"),
+        ("c", "p_c"),
+        ("n", "p_never"),
+    ] {
         values(
             &mut session,
             &format!(
@@ -889,12 +909,18 @@ fn scheduler_chains_run_their_steps_by_their_rules() {
         &mut session,
         "BEGIN DBMS_SCHEDULER.RUN_CHAIN(chain_name => 'load_chain', job_name => NULL); END;",
     );
-    values(&mut session, "BEGIN DBMS_SCHEDULER.ENABLE('load_chain'); END;");
+    values(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.ENABLE('load_chain'); END;",
+    );
     values(
         &mut session,
         "BEGIN DBMS_SCHEDULER.CREATE_JOB(job_name => 'chain_job', job_type => 'CHAIN', job_action => 'load_chain', enabled => TRUE); END;",
     );
-    values(&mut session, "BEGIN DBMS_SCHEDULER.RUN_JOB('chain_job'); END;");
+    values(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.RUN_JOB('chain_job'); END;",
+    );
     assert_eq!(
         values(&mut session, "SELECT step FROM trail ORDER BY step"),
         vec![vec![text("a")], vec![text("b")], vec![text("c")]]
@@ -907,8 +933,14 @@ fn scheduler_chains_run_their_steps_by_their_rules() {
         &mut session,
         "BEGIN DBMS_SCHEDULER.CREATE_JOB(job_name => 'lost', job_type => 'CHAIN', job_action => 'no_chain'); END;",
     );
-    values(&mut session, "BEGIN DBMS_SCHEDULER.DROP_CHAIN('load_chain'); END;");
-    failure(&mut session, "BEGIN DBMS_SCHEDULER.DROP_CHAIN('load_chain'); END;");
+    values(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.DROP_CHAIN('load_chain'); END;",
+    );
+    failure(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.DROP_CHAIN('load_chain'); END;",
+    );
 }
 
 #[test]
@@ -928,15 +960,27 @@ fn scheduler_jobs_take_their_action_from_a_program_and_their_timing_from_a_sched
         &mut session,
         "BEGIN DBMS_SCHEDULER.CREATE_JOB(job_name => 'tick_job', program_name => 'tick_program', schedule_name => 'nightly', enabled => TRUE); END;",
     );
-    values(&mut session, "BEGIN DBMS_SCHEDULER.RUN_JOB('tick_job'); END;");
-    assert_eq!(values(&mut session, "SELECT COUNT(*) FROM ticks"), vec![vec![number(1)]]);
+    values(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.RUN_JOB('tick_job'); END;",
+    );
+    assert_eq!(
+        values(&mut session, "SELECT COUNT(*) FROM ticks"),
+        vec![vec![number(1)]]
+    );
     let missing = failure(
         &mut session,
         "BEGIN DBMS_SCHEDULER.CREATE_JOB(job_name => 'orphan', program_name => 'no_such_program'); END;",
     );
     assert!(missing.message().contains("does not exist"), "{missing}");
-    values(&mut session, "BEGIN DBMS_SCHEDULER.DROP_PROGRAM('tick_program'); END;");
-    failure(&mut session, "BEGIN DBMS_SCHEDULER.DROP_PROGRAM('tick_program'); END;");
+    values(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.DROP_PROGRAM('tick_program'); END;",
+    );
+    failure(
+        &mut session,
+        "BEGIN DBMS_SCHEDULER.DROP_PROGRAM('tick_program'); END;",
+    );
     assert!(
         session
             .execute(
@@ -1000,17 +1044,32 @@ fn static_vpd_policies_filter_and_check_rows_for_every_user() {
         "BEGIN DBMS_RLS.ENABLE_POLICY(object_name => 'NOTES', policy_name => 'OWN', enable => FALSE); END;",
     );
     let mut grace = as_user("grace");
-    assert_eq!(values(&mut grace, "SELECT count(*) FROM notes"), vec![vec![number(4)]]);
+    assert_eq!(
+        values(&mut grace, "SELECT count(*) FROM notes"),
+        vec![vec![number(4)]]
+    );
     values(
         &mut oracle,
         "BEGIN DBMS_RLS.ENABLE_POLICY(object_name => 'NOTES', policy_name => 'OWN', enable => TRUE); END;",
     );
     let mut grace = as_user("grace");
-    assert_eq!(values(&mut grace, "SELECT count(*) FROM notes"), vec![vec![number(1)]]);
-    values(&mut oracle, "BEGIN DBMS_RLS.DROP_POLICY(NULL, 'NOTES', 'OWN'); END;");
-    failure(&mut oracle, "BEGIN DBMS_RLS.DROP_POLICY(NULL, 'NOTES', 'OWN'); END;");
+    assert_eq!(
+        values(&mut grace, "SELECT count(*) FROM notes"),
+        vec![vec![number(1)]]
+    );
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.DROP_POLICY(NULL, 'NOTES', 'OWN'); END;",
+    );
+    failure(
+        &mut oracle,
+        "BEGIN DBMS_RLS.DROP_POLICY(NULL, 'NOTES', 'OWN'); END;",
+    );
     let mut ada = as_user("ada");
-    assert_eq!(values(&mut ada, "SELECT count(*) FROM notes"), vec![vec![number(4)]]);
+    assert_eq!(
+        values(&mut ada, "SELECT count(*) FROM notes"),
+        vec![vec![number(4)]]
+    );
 }
 
 #[test]
@@ -1043,16 +1102,28 @@ fn a_dynamic_vpd_policy_asks_its_function_at_every_statement() {
         session
     };
     let mut ada = as_ada();
-    assert_eq!(values(&mut ada, "SELECT count(*) FROM notes"), vec![vec![number(3)]]);
+    assert_eq!(
+        values(&mut ada, "SELECT count(*) FROM notes"),
+        vec![vec![number(3)]]
+    );
     values(&mut admin, "UPDATE vpd_config SET min_id = 3");
-    assert_eq!(values(&mut ada, "SELECT count(*) FROM notes"), vec![vec![number(1)]]);
+    assert_eq!(
+        values(&mut ada, "SELECT count(*) FROM notes"),
+        vec![vec![number(1)]]
+    );
     values(
         &mut oracle,
         "BEGIN DBMS_RLS.ENABLE_POLICY(object_name => 'NOTES', policy_name => 'FLOOR', enable => FALSE); END;",
     );
     let mut ada = as_ada();
-    assert_eq!(values(&mut ada, "SELECT count(*) FROM notes"), vec![vec![number(3)]]);
-    values(&mut oracle, "BEGIN DBMS_RLS.DROP_POLICY(NULL, 'NOTES', 'FLOOR'); END;");
+    assert_eq!(
+        values(&mut ada, "SELECT count(*) FROM notes"),
+        vec![vec![number(3)]]
+    );
+    values(
+        &mut oracle,
+        "BEGIN DBMS_RLS.DROP_POLICY(NULL, 'NOTES', 'FLOOR'); END;",
+    );
 }
 
 #[test]
@@ -1105,10 +1176,16 @@ fn application_contexts_are_set_only_by_their_trusted_package() {
     failure(&mut session, "BEGIN tenant_ctx.choose('acme'); END;");
     values(&mut session, "CREATE CONTEXT app_ctx USING tenant_ctx");
     failure(&mut session, "CREATE CONTEXT app_ctx USING tenant_ctx");
-    values(&mut session, "CREATE OR REPLACE CONTEXT app_ctx USING tenant_ctx");
+    values(
+        &mut session,
+        "CREATE OR REPLACE CONTEXT app_ctx USING tenant_ctx",
+    );
     values(&mut session, "BEGIN tenant_ctx.choose('acme'); END;");
     assert_eq!(
-        values(&mut session, "SELECT SYS_CONTEXT('APP_CTX', 'TENANT'), SYS_CONTEXT('app_ctx', 'other') FROM dual"),
+        values(
+            &mut session,
+            "SELECT SYS_CONTEXT('APP_CTX', 'TENANT'), SYS_CONTEXT('app_ctx', 'other') FROM dual"
+        ),
         vec![vec![text("acme"), Value::Null]]
     );
     failure(
@@ -1116,12 +1193,18 @@ fn application_contexts_are_set_only_by_their_trusted_package() {
         "BEGIN DBMS_SESSION.SET_CONTEXT('app_ctx', 'tenant', 'spoofed'); END;",
     );
     assert_eq!(
-        values(&mut session, "SELECT SYS_CONTEXT('app_ctx', 'tenant') FROM dual"),
+        values(
+            &mut session,
+            "SELECT SYS_CONTEXT('app_ctx', 'tenant') FROM dual"
+        ),
         vec![vec![text("acme")]]
     );
     values(&mut session, "BEGIN tenant_ctx.forget; END;");
     assert_eq!(
-        values(&mut session, "SELECT SYS_CONTEXT('app_ctx', 'tenant') FROM dual"),
+        values(
+            &mut session,
+            "SELECT SYS_CONTEXT('app_ctx', 'tenant') FROM dual"
+        ),
         vec![vec![Value::Null]]
     );
     values(&mut session, "DROP CONTEXT app_ctx");
@@ -1136,56 +1219,119 @@ fn dbms_metadata_get_ddl_writes_tables_and_views_in_oracle_form() {
         &mut session,
         "CREATE TABLE emp (id NUMBER(6) PRIMARY KEY, name VARCHAR2(20) NOT NULL)",
     );
-    values(&mut session, "CREATE VIEW emp_names AS SELECT name FROM emp");
-    let table = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('TABLE', 'EMP') FROM dual");
+    values(
+        &mut session,
+        "CREATE VIEW emp_names AS SELECT name FROM emp",
+    );
+    let table = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('TABLE', 'EMP') FROM dual",
+    );
     let Value::Text(table) = &table[0][0] else {
         panic!("text DDL: {table:?}");
     };
     assert!(table.starts_with("CREATE TABLE"), "{table}");
     assert!(table.contains("EMP"), "{table}");
     assert!(table.contains("NAME"), "{table}");
-    let view = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('VIEW', 'EMP_NAMES') FROM dual");
+    let view = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('VIEW', 'EMP_NAMES') FROM dual",
+    );
     let Value::Text(view) = &view[0][0] else {
         panic!("text DDL: {view:?}");
     };
-    assert!(view.starts_with("CREATE OR REPLACE FORCE VIEW EMP_NAMES AS"), "{view}");
-    let missing = failure(&mut session, "SELECT DBMS_METADATA.GET_DDL('TABLE', 'NOPE') FROM dual");
+    assert!(
+        view.starts_with("CREATE OR REPLACE FORCE VIEW EMP_NAMES AS"),
+        "{view}"
+    );
+    let missing = failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('TABLE', 'NOPE') FROM dual",
+    );
     assert!(missing.message().starts_with("ORA-31603"), "{missing}");
-    let wrong = failure(&mut session, "SELECT DBMS_METADATA.GET_DDL('SYNONYMISH', 'EMP') FROM dual");
+    let wrong = failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('SYNONYMISH', 'EMP') FROM dual",
+    );
     assert!(wrong.message().starts_with("ORA-31600"), "{wrong}");
-    failure(&mut session, "SELECT DBMS_METADATA.GET_DDL('VIEW', 'EMP') FROM dual");
-    values(&mut session, "CREATE UNIQUE INDEX emp_name_ix ON emp (name)");
-    values(&mut session, "CREATE SEQUENCE emp_seq START WITH 10 INCREMENT BY 5 CACHE 20");
-    let index = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('INDEX', 'EMP_NAME_IX') FROM dual");
+    failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('VIEW', 'EMP') FROM dual",
+    );
+    values(
+        &mut session,
+        "CREATE UNIQUE INDEX emp_name_ix ON emp (name)",
+    );
+    values(
+        &mut session,
+        "CREATE SEQUENCE emp_seq START WITH 10 INCREMENT BY 5 CACHE 20",
+    );
+    let index = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('INDEX', 'EMP_NAME_IX') FROM dual",
+    );
     assert_eq!(
         index[0][0],
         Value::Text("CREATE UNIQUE INDEX \"EMP_NAME_IX\" ON \"EMP\" (\"NAME\");".to_owned())
     );
-    let sequence = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('SEQUENCE', 'EMP_SEQ') FROM dual");
+    let sequence = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('SEQUENCE', 'EMP_SEQ') FROM dual",
+    );
     let Value::Text(sequence) = &sequence[0][0] else {
         panic!("text DDL: {sequence:?}");
     };
-    assert!(sequence.starts_with("CREATE SEQUENCE \"EMP_SEQ\" MINVALUE 1 "), "{sequence}");
-    assert!(sequence.contains("INCREMENT BY 5 START WITH 10 CACHE 20 NOCYCLE;"), "{sequence}");
-    failure(&mut session, "SELECT DBMS_METADATA.GET_DDL('INDEX', 'EMP_SEQ') FROM dual");
+    assert!(
+        sequence.starts_with("CREATE SEQUENCE \"EMP_SEQ\" MINVALUE 1 "),
+        "{sequence}"
+    );
+    assert!(
+        sequence.contains("INCREMENT BY 5 START WITH 10 CACHE 20 NOCYCLE;"),
+        "{sequence}"
+    );
+    failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('INDEX', 'EMP_SEQ') FROM dual",
+    );
     values(&mut session, "CREATE USER scott IDENTIFIED BY tiger");
     values(&mut session, "GRANT SELECT, UPDATE ON emp TO scott");
-    let user = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('USER', 'SCOTT') FROM dual");
+    let user = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('USER', 'SCOTT') FROM dual",
+    );
     let Value::Text(user) = &user[0][0] else {
         panic!("text DDL: {user:?}");
     };
-    assert!(user.starts_with("CREATE USER \"SCOTT\" IDENTIFIED BY VALUES"), "{user}");
-    let granted = values(&mut session, "SELECT DBMS_METADATA.GET_GRANTED_DDL('OBJECT_GRANT', 'SCOTT') FROM dual");
+    assert!(
+        user.starts_with("CREATE USER \"SCOTT\" IDENTIFIED BY VALUES"),
+        "{user}"
+    );
+    let granted = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_GRANTED_DDL('OBJECT_GRANT', 'SCOTT') FROM dual",
+    );
     let Value::Text(granted) = &granted[0][0] else {
         panic!("text DDL: {granted:?}");
     };
-    assert!(granted.contains("GRANT SELECT ON \"EMP\" TO \"SCOTT\""), "{granted}");
-    assert!(granted.contains("GRANT UPDATE ON \"EMP\" TO \"SCOTT\""), "{granted}");
-    let none = failure(&mut session, "SELECT DBMS_METADATA.GET_GRANTED_DDL('OBJECT_GRANT', 'NOBODY') FROM dual");
+    assert!(
+        granted.contains("GRANT SELECT ON \"EMP\" TO \"SCOTT\""),
+        "{granted}"
+    );
+    assert!(
+        granted.contains("GRANT UPDATE ON \"EMP\" TO \"SCOTT\""),
+        "{granted}"
+    );
+    let none = failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_GRANTED_DDL('OBJECT_GRANT', 'NOBODY') FROM dual",
+    );
     assert!(none.message().starts_with("ORA-31603"), "{none}");
     values(&mut session, "CREATE ROLE clerk");
     values(&mut session, "GRANT clerk TO scott");
-    let roles = values(&mut session, "SELECT DBMS_METADATA.GET_GRANTED_DDL('ROLE_GRANT', 'SCOTT') FROM dual");
+    let roles = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_GRANTED_DDL('ROLE_GRANT', 'SCOTT') FROM dual",
+    );
     let Value::Text(roles) = &roles[0][0] else {
         panic!("text DDL: {roles:?}");
     };
@@ -1193,55 +1339,115 @@ fn dbms_metadata_get_ddl_writes_tables_and_views_in_oracle_form() {
     assert!(!roles.contains(" ON "), "{roles}");
     values(&mut session, "CREATE SYNONYM staff FOR emp");
     values(&mut session, "CREATE PUBLIC SYNONYM everyone FOR emp");
-    let private = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('SYNONYM', 'STAFF') FROM dual");
+    let private = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('SYNONYM', 'STAFF') FROM dual",
+    );
     let Value::Text(private) = &private[0][0] else {
         panic!("text DDL: {private:?}");
     };
-    assert!(private.starts_with("CREATE OR REPLACE EDITIONABLE SYNONYM "), "{private}");
-    assert!(private.contains(".\"STAFF\" FOR ") && private.ends_with(".\"EMP\";"), "{private}");
-    let public = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('SYNONYM', 'EVERYONE', 'PUBLIC') FROM dual");
+    assert!(
+        private.starts_with("CREATE OR REPLACE EDITIONABLE SYNONYM "),
+        "{private}"
+    );
+    assert!(
+        private.contains(".\"STAFF\" FOR ") && private.ends_with(".\"EMP\";"),
+        "{private}"
+    );
+    let public = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('SYNONYM', 'EVERYONE', 'PUBLIC') FROM dual",
+    );
     let Value::Text(public) = &public[0][0] else {
         panic!("text DDL: {public:?}");
     };
-    assert!(public.starts_with("CREATE OR REPLACE PUBLIC SYNONYM \"EVERYONE\" FOR "), "{public}");
-    failure(&mut session, "SELECT DBMS_METADATA.GET_DDL('SYNONYM', 'EVERYONE') FROM dual");
-    let indexes = values(&mut session, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('INDEX', 'EMP') FROM dual");
+    assert!(
+        public.starts_with("CREATE OR REPLACE PUBLIC SYNONYM \"EVERYONE\" FOR "),
+        "{public}"
+    );
+    failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('SYNONYM', 'EVERYONE') FROM dual",
+    );
+    let indexes = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('INDEX', 'EMP') FROM dual",
+    );
     let Value::Text(indexes) = &indexes[0][0] else {
         panic!("text DDL: {indexes:?}");
     };
-    assert!(indexes.contains("CREATE UNIQUE INDEX \"EMP_NAME_IX\" ON \"EMP\" (\"NAME\");"), "{indexes}");
-    let grants = values(&mut session, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('OBJECT_GRANT', 'EMP') FROM dual");
+    assert!(
+        indexes.contains("CREATE UNIQUE INDEX \"EMP_NAME_IX\" ON \"EMP\" (\"NAME\");"),
+        "{indexes}"
+    );
+    let grants = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('OBJECT_GRANT', 'EMP') FROM dual",
+    );
     let Value::Text(grants) = &grants[0][0] else {
         panic!("text DDL: {grants:?}");
     };
-    assert!(grants.contains("GRANT SELECT ON \"EMP\" TO \"SCOTT\";"), "{grants}");
-    values(&mut session, "ALTER TABLE emp ADD CONSTRAINT emp_name_long CHECK (LENGTH(name) > 1)");
+    assert!(
+        grants.contains("GRANT SELECT ON \"EMP\" TO \"SCOTT\";"),
+        "{grants}"
+    );
+    values(
+        &mut session,
+        "ALTER TABLE emp ADD CONSTRAINT emp_name_long CHECK (LENGTH(name) > 1)",
+    );
     values(&mut session, "COMMENT ON TABLE emp IS 'People''s rows'");
-    let checks = values(&mut session, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('CONSTRAINT', 'EMP') FROM dual");
+    let checks = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('CONSTRAINT', 'EMP') FROM dual",
+    );
     let Value::Text(checks) = &checks[0][0] else {
         panic!("text DDL: {checks:?}");
     };
-    assert!(checks.contains("ALTER TABLE \"EMP\" ADD CONSTRAINT \"EMP_NAME_LONG\" CHECK"), "{checks}");
-    let comments = values(&mut session, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('COMMENT', 'EMP') FROM dual");
+    assert!(
+        checks.contains("ALTER TABLE \"EMP\" ADD CONSTRAINT \"EMP_NAME_LONG\" CHECK"),
+        "{checks}"
+    );
+    let comments = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('COMMENT', 'EMP') FROM dual",
+    );
     let Value::Text(comments) = &comments[0][0] else {
         panic!("text DDL: {comments:?}");
     };
-    assert!(comments.contains("COMMENT ON TABLE \"EMP\" IS 'People''s rows';"), "{comments}");
-    let no_keys = failure(&mut session, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('REF_CONSTRAINT', 'EMP') FROM dual");
+    assert!(
+        comments.contains("COMMENT ON TABLE \"EMP\" IS 'People''s rows';"),
+        "{comments}"
+    );
+    let no_keys = failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('REF_CONSTRAINT', 'EMP') FROM dual",
+    );
     assert!(no_keys.message().starts_with("ORA-31608"), "{no_keys}");
-    let none = failure(&mut session, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('OBJECT_GRANT', 'EMP_NAMES') FROM dual");
+    let none = failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('OBJECT_GRANT', 'EMP_NAMES') FROM dual",
+    );
     assert!(none.message().starts_with("ORA-31603"), "{none}");
     values(
         &mut session,
         "CREATE OR REPLACE FUNCTION double_it(n NUMBER) RETURN NUMBER IS BEGIN RETURN n * 2; END;",
     );
-    let function = values(&mut session, "SELECT DBMS_METADATA.GET_DDL('FUNCTION', 'DOUBLE_IT') FROM dual");
+    let function = values(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('FUNCTION', 'DOUBLE_IT') FROM dual",
+    );
     let Value::Text(function) = &function[0][0] else {
         panic!("text DDL: {function:?}");
     };
-    assert!(function.to_ascii_uppercase().contains("FUNCTION DOUBLE_IT"), "{function}");
+    assert!(
+        function.to_ascii_uppercase().contains("FUNCTION DOUBLE_IT"),
+        "{function}"
+    );
     assert!(function.contains("RETURN n * 2"), "{function}");
-    failure(&mut session, "SELECT DBMS_METADATA.GET_DDL('PROCEDURE', 'DOUBLE_IT') FROM dual");
+    failure(
+        &mut session,
+        "SELECT DBMS_METADATA.GET_DDL('PROCEDURE', 'DOUBLE_IT') FROM dual",
+    );
 }
 
 #[test]

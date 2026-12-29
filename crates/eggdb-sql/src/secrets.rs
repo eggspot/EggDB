@@ -3,9 +3,9 @@
 /// login roles that expire, in Vault's style (D54).
 pub(crate) const SECRETS_SCRIPT: &str = r#"
 CREATE SCHEMA eggdb_secrets;
-CREATE TABLE eggdb_secrets.secrets (path text NOT NULL, version integer NOT NULL, sealed bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), created_by text NOT NULL DEFAULT current_user, expires_at timestamptz, PRIMARY KEY (path, version));
-CREATE TABLE eggdb_secrets.leases (username text PRIMARY KEY, template_role text NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), issued_by text NOT NULL DEFAULT current_user, expires_at timestamptz NOT NULL, revoked_at timestamptz);
-CREATE FUNCTION eggdb_secrets.put(secret_path text, secret_value text, sealing_key bytea, ttl interval DEFAULT NULL) RETURNS integer LANGUAGE plpgsql AS $$
+CREATE TABLE eggdb_secrets.secrets (path text NOT NULL, version integer NOT NULL, sealed bytea NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), created_by text NOT NULL DEFAULT session_user, expires_at timestamptz, PRIMARY KEY (path, version));
+CREATE TABLE eggdb_secrets.leases (username text PRIMARY KEY, template_role text NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), issued_by text NOT NULL DEFAULT session_user, expires_at timestamptz NOT NULL, revoked_at timestamptz);
+CREATE FUNCTION eggdb_secrets.put(secret_path text, secret_value text, sealing_key bytea, ttl interval DEFAULT NULL) RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     next_version integer;
 BEGIN
@@ -15,7 +15,7 @@ BEGIN
     RETURN next_version;
 END
 $$;
-CREATE FUNCTION eggdb_secrets.get(secret_path text, sealing_key bytea, wanted_version integer DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_secrets.get(secret_path text, sealing_key bytea, wanted_version integer DEFAULT NULL) RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     stored bytea;
     stored_version integer;
@@ -29,7 +29,7 @@ BEGIN
     RETURN convert_from(eggdb_unseal(stored, sealing_key, convert_to(secret_path || '#' || stored_version::text, 'UTF8')), 'UTF8');
 END
 $$;
-CREATE FUNCTION eggdb_secrets.destroy(secret_path text) RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_secrets.destroy(secret_path text) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     removed bigint;
 BEGIN
@@ -38,7 +38,7 @@ BEGIN
     RETURN removed;
 END
 $$;
-CREATE FUNCTION eggdb_secrets.rotate_key(old_key bytea, new_key bytea) RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_secrets.rotate_key(old_key bytea, new_key bytea) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     found record;
     rotated bigint := 0;
@@ -52,7 +52,7 @@ BEGIN
     RETURN rotated;
 END
 $$;
-CREATE FUNCTION eggdb_secrets.issue_credentials(template_role text, ttl interval DEFAULT interval '1 hour') RETURNS TABLE (username text, password text, expires_at timestamptz) LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_secrets.issue_credentials(template_role text, ttl interval DEFAULT interval '1 hour') RETURNS TABLE (username text, password text, expires_at timestamptz) LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     made_user text := 'v_' || left(template_role, 40) || '_' || substr(replace(gen_random_uuid()::text, '-', ''), 1, 12);
     made_password text := encode(gen_random_bytes(24), 'hex');
@@ -60,6 +60,9 @@ DECLARE
 BEGIN
     IF ttl <= interval '0' OR ttl > interval '31 days' THEN
         RAISE EXCEPTION 'credentials live from a second to 31 days' USING ERRCODE = '22023';
+    END IF;
+    IF NOT pg_has_role(session_user, template_role, 'MEMBER') THEN
+        RAISE EXCEPTION 'only a member of role % may issue credentials for it', template_role USING ERRCODE = '42501';
     END IF;
     EXECUTE format('CREATE ROLE %I WITH LOGIN PASSWORD %L VALID UNTIL %L IN ROLE %I', made_user, made_password, until::text, template_role);
     INSERT INTO eggdb_secrets.leases (username, template_role, expires_at) VALUES (made_user, template_role, until);
@@ -69,7 +72,7 @@ BEGIN
     RETURN NEXT;
 END
 $$;
-CREATE FUNCTION eggdb_secrets.renew_credentials(lease_user text, ttl interval DEFAULT interval '1 hour') RETURNS timestamptz LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_secrets.renew_credentials(lease_user text, ttl interval DEFAULT interval '1 hour') RETURNS timestamptz LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     until timestamptz := now() + ttl;
 BEGIN
@@ -81,7 +84,7 @@ BEGIN
     RETURN until;
 END
 $$;
-CREATE FUNCTION eggdb_secrets.revoke_credentials(lease_user text) RETURNS boolean LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_secrets.revoke_credentials(lease_user text) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM eggdb_secrets.leases l WHERE l.username = lease_user AND l.revoked_at IS NULL) THEN
         RETURN false;
@@ -91,7 +94,7 @@ BEGIN
     RETURN true;
 END
 $$;
-CREATE FUNCTION eggdb_secrets.expire_credentials() RETURNS bigint LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_secrets.expire_credentials() RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     expired text;
     dropped bigint := 0;
@@ -104,4 +107,5 @@ BEGIN
     RETURN dropped;
 END
 $$;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA eggdb_secrets FROM PUBLIC;
 "#;

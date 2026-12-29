@@ -314,7 +314,7 @@ impl Registry {
         }
     }
 
-    fn resolve_written(&self, name: &str) -> Option<&UserType> {
+    pub(crate) fn resolve_written(&self, name: &str) -> Option<&UserType> {
         let normalized = crate::schemas::normalized(name);
         match normalized.split_once(crate::schemas::QUALIFIER) {
             Some((schema, base)) => self.resolve(Some(schema), base),
@@ -1335,10 +1335,14 @@ fn check_member_type(sql_type: SqlType, position: usize, what: &str) -> SqlResul
 }
 
 fn save(writer: &mut dyn KeyValueWrite, user_type: &UserType) -> SqlResult<()> {
-    writer.put(
-        &user_type_key(&user_type.name),
-        &encode_user_type(user_type),
-    )
+    let key = user_type_key(&user_type.name);
+    let is_new = writer.get(&key)?.is_none();
+    writer.put(&key, &encode_user_type(user_type))?;
+    if is_new {
+        crate::roles::forget_object(writer, crate::roles::ObjectKind::Type, &user_type.name)?;
+        crate::roles::record_creator(writer, crate::roles::ObjectKind::Type, &user_type.name)?;
+    }
+    Ok(())
 }
 
 fn type_function(
@@ -1925,6 +1929,7 @@ pub(crate) fn drop_types(
             }
         }
         writer.delete(&user_type_key(&found.name))?;
+        crate::roles::forget_object(writer, crate::roles::ObjectKind::Type, &found.name)?;
     }
     forget();
     Ok(result)
@@ -2338,7 +2343,13 @@ fn renamed(
     let moved =
         moved_name(writer, registry, found, internal).map_err(|error| error.at(to.position))?;
     writer.delete(&user_type_key(&found.name))?;
-    save(writer, &moved)?;
+    writer.put(&user_type_key(&moved.name), &encode_user_type(&moved))?;
+    crate::roles::move_object(
+        writer,
+        crate::roles::ObjectKind::Type,
+        &found.name,
+        &moved.name,
+    )?;
     crate::renamed_objects::rewrite_uses(
         writer,
         &crate::renamed_objects::RenamedObject {

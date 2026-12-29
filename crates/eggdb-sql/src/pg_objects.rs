@@ -505,9 +505,7 @@ pub(crate) fn every_label(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredLabe
 }
 
 fn current_user() -> String {
-    crate::pg_catalog::statement_settings()
-        .get("session_authorization")
-        .unwrap_or_default()
+    crate::pg_catalog::statement_settings().current_user()
 }
 
 fn undefined(what: &str, name: &str) -> SqlError {

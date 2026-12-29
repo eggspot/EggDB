@@ -257,7 +257,10 @@ impl<'t> Parser<'t> {
             Some((position, named @ (RoutineLanguage::Sql | RoutineLanguage::Wasm))) => {
                 return Err(SqlError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
-                    format!("language \"{}\" does not support inline code execution", named.name()),
+                    format!(
+                        "language \"{}\" does not support inline code execution",
+                        named.name()
+                    ),
                 )
                 .at(position));
             }
@@ -267,7 +270,12 @@ impl<'t> Parser<'t> {
         let Some((code, position)) = code else {
             return Err(SqlError::syntax("no inline code specified", start));
         };
-        Ok(Statement::Do(DoBlock { code, dialect, language, position }))
+        Ok(Statement::Do(DoBlock {
+            code,
+            dialect,
+            language,
+            position,
+        }))
     }
 
     fn script_dialect(&mut self) -> Option<Dialect> {
@@ -833,6 +841,14 @@ impl<'t> Parser<'t> {
         self.at += 1;
         let kind = self.routine_kind_word()?;
         let target = self.routine_target()?;
+        if self.take_word("owner") {
+            let tag = match kind {
+                Some(crate::routines::RoutineKind::Function) => "ALTER FUNCTION",
+                Some(crate::routines::RoutineKind::Procedure) => "ALTER PROCEDURE",
+                None => "ALTER ROUTINE",
+            };
+            return self.owner_to(crate::roles::ObjectKind::Routine, target.name, false, tag);
+        }
         let action = if self.take_word("rename") {
             self.expect_word("to")?;
             AlterRoutineAction::RenameTo(self.name()?)

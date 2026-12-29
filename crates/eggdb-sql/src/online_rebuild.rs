@@ -7,7 +7,8 @@
 //! which no definition names any more.
 
 use crate::encoding::{
-    IndexDefinition, TableDefinition, decode_row, encode_row, index_prefix, prefix_end, rows_prefix, table_key,
+    IndexDefinition, TableDefinition, decode_row, encode_row, index_prefix, prefix_end,
+    rows_prefix, table_key,
 };
 use crate::error::{SqlError, SqlResult, SqlState};
 use crate::execute::TableCache;
@@ -59,7 +60,12 @@ fn converted(shadow: &TableDefinition, row: &[Value]) -> SqlResult<Vec<Value>> {
         .collect()
 }
 
-fn shadow_key(table: &TableDefinition, shadow: &TableDefinition, row: &[Value], key: &[u8]) -> Vec<u8> {
+fn shadow_key(
+    table: &TableDefinition,
+    shadow: &TableDefinition,
+    row: &[Value],
+    key: &[u8],
+) -> Vec<u8> {
     if table.primary_key.is_empty() {
         let mut moved = rows_prefix(shadow.id);
         moved.extend_from_slice(key.get(rows_prefix(table.id).len()..).unwrap_or_default());
@@ -69,7 +75,11 @@ fn shadow_key(table: &TableDefinition, shadow: &TableDefinition, row: &[Value], 
     }
 }
 
-fn remove_shadow_row(writer: &mut dyn KeyValueWrite, shadow: &TableDefinition, key: &[u8]) -> SqlResult<()> {
+fn remove_shadow_row(
+    writer: &mut dyn KeyValueWrite,
+    shadow: &TableDefinition,
+    key: &[u8],
+) -> SqlResult<()> {
     if let Some(bytes) = writer.get(key)? {
         let stored = decode_row(&bytes, &shadow.columns)?;
         indexes::delete_entries(writer, shadow, &stored, key)?;
@@ -90,7 +100,11 @@ fn waits_in(
     if rebuilt.is_immediate() {
         return Ok(false);
     }
-    match table.indexes.iter().find(|index| index.name == rebuilt.name) {
+    match table
+        .indexes
+        .iter()
+        .find(|index| index.name == rebuilt.name)
+    {
         Some(index) => Ok(indexes::unique_conflict(reader, table, index, row, key)?.is_some()),
         None => Ok(false),
     }
@@ -117,7 +131,9 @@ pub(crate) fn mirror_write(
             continue;
         };
         if !waits_in(&*writer, table, index, written, key)? {
-            return Err(indexes::conflict_error(&*writer, shadow, index, &row, &other));
+            return Err(indexes::conflict_error(
+                &*writer, shadow, index, &row, &other,
+            ));
         }
     }
     writer.put(&target, &encode_row(&row))?;
@@ -147,7 +163,10 @@ pub(crate) fn refuse_while_rebuilding(table: &TableDefinition) -> SqlResult<()> 
     if table.rebuild.is_some() {
         return Err(SqlError::new(
             SqlState::OBJECT_IN_USE,
-            format!("table \"{}\" is being changed by an ALTER TABLE that runs in steps", table.name),
+            format!(
+                "table \"{}\" is being changed by an ALTER TABLE that runs in steps",
+                table.name
+            ),
         )
         .with_hint("Repeat that ALTER TABLE to finish it, then run this statement again."));
     }
@@ -166,10 +185,15 @@ pub(crate) fn begin(
     new.rebuild = None;
     let prefix = rows_prefix(new.id);
     let mut taken = false;
-    writer.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |_, _| {
-        taken = true;
-        Ok(false)
-    })?;
+    writer.scan(
+        &prefix,
+        &prefix_end(&prefix),
+        ScanDirection::Forward,
+        &mut |_, _| {
+            taken = true;
+            Ok(false)
+        },
+    )?;
     if taken {
         return Err(crate::encoding::corrupt("table numbering"));
     }
@@ -182,11 +206,17 @@ pub(crate) fn begin(
     })
 }
 
-fn rebuilding(reader: &dyn KeyValueRead, tables: &mut TableCache, name: &str) -> SqlResult<TableDefinition> {
+fn rebuilding(
+    reader: &dyn KeyValueRead,
+    tables: &mut TableCache,
+    name: &str,
+) -> SqlResult<TableDefinition> {
     let stopped = || {
         SqlError::new(
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            format!("the change of table \"{name}\" that ran in steps was stopped by another session"),
+            format!(
+                "the change of table \"{name}\" that ran in steps was stopped by another session"
+            ),
         )
     };
     let table = tables.table(reader, name)?.ok_or_else(stopped)?;
@@ -207,10 +237,15 @@ pub(crate) fn copy_step(
     let table = rebuilding(writer, tables, &rebuild.table)?;
     let end = prefix_end(&rows_prefix(table.id));
     let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
-    writer.scan(&rebuild.next_row, &end, ScanDirection::Forward, &mut |key, bytes| {
-        batch.push((key.to_vec(), decode_row(bytes, &table.columns)?));
-        Ok(batch.len() < REBUILD_STEP_ROWS)
-    })?;
+    writer.scan(
+        &rebuild.next_row,
+        &end,
+        ScanDirection::Forward,
+        &mut |key, bytes| {
+            batch.push((key.to_vec(), decode_row(bytes, &table.columns)?));
+            Ok(batch.len() < REBUILD_STEP_ROWS)
+        },
+    )?;
     let done = batch.len() < REBUILD_STEP_ROWS;
     for (key, row) in &batch {
         mirror_write(writer, &table, row, key)?;
@@ -260,24 +295,34 @@ pub(crate) fn abandon(
     Ok(Some(LeftoverData {
         definition: *new,
         next_index: 0,
-    })
+    }))
 }
 
 /// One commit of erasing leftover data: up to [`REBUILD_STEP_ROWS`] keys of its index entries,
 /// index by index with the labels of each, then of its rows. Says whether everything is erased.
-pub(crate) fn erase_step(writer: &mut dyn KeyValueWrite, leftover: &mut LeftoverData) -> SqlResult<bool> {
+pub(crate) fn erase_step(
+    writer: &mut dyn KeyValueWrite,
+    leftover: &mut LeftoverData,
+) -> SqlResult<bool> {
     let definition = &leftover.definition;
     let last = definition.indexes.len() * 2;
     let prefix = match definition.indexes.get(leftover.next_index / 2) {
-        Some(index) if leftover.next_index.is_multiple_of(2) => index_prefix(definition.id, index.id),
+        Some(index) if leftover.next_index.is_multiple_of(2) => {
+            index_prefix(definition.id, index.id)
+        }
         Some(index) => index_prefix(definition.id, crate::operator_classes::labels_id(index.id)),
         None => rows_prefix(definition.id),
     };
     let mut keys: Vec<Vec<u8>> = Vec::new();
-    writer.scan(&prefix, &prefix_end(&prefix), ScanDirection::Forward, &mut |key, _| {
-        keys.push(key.to_vec());
-        Ok(keys.len() < REBUILD_STEP_ROWS)
-    })?;
+    writer.scan(
+        &prefix,
+        &prefix_end(&prefix),
+        ScanDirection::Forward,
+        &mut |key, _| {
+            keys.push(key.to_vec());
+            Ok(keys.len() < REBUILD_STEP_ROWS)
+        },
+    )?;
     for key in &keys {
         writer.delete(key)?;
     }

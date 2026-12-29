@@ -84,7 +84,9 @@ impl HandlerCondition {
         let state = error.state();
         let code = state.code();
         match self {
-            Self::SqlException => !code.starts_with("00") && !code.starts_with("01") && !code.starts_with("02"),
+            Self::SqlException => {
+                !code.starts_with("00") && !code.starts_with("01") && !code.starts_with("02")
+            }
             Self::SqlWarning => code.starts_with("01"),
             Self::NotFound => code.starts_with("02"),
             Self::SqlState(wanted) => code == wanted,
@@ -443,7 +445,12 @@ impl Run<'_> {
             .handlers
             .iter()
             .rev()
-            .find(|handler| handler.conditions.iter().any(|condition| condition.catches(&error)))
+            .find(|handler| {
+                handler
+                    .conditions
+                    .iter()
+                    .any(|condition| condition.catches(&error))
+            })
             .cloned()
         else {
             return Err(error);
@@ -496,7 +503,12 @@ impl Run<'_> {
                 binding.query(&*self.writer, self.tables, &mut query)?;
                 execute::query(&*self.writer, self.tables, &query, false)?.rows
             }
-            _ => return Err(errors::not_in_trigger("a cursor that is not a SELECT", self.dialect)),
+            _ => {
+                return Err(errors::not_in_trigger(
+                    "a cursor that is not a SELECT",
+                    self.dialect,
+                ));
+            }
         };
         self.cursors[index].rows = Some(rows.into_iter());
         Ok(())
@@ -511,7 +523,10 @@ impl Run<'_> {
             return Err(no_data());
         };
         if row.len() != targets.len() {
-            return Err(cursor_error(1328, "Incorrect number of FETCH variables".to_owned()));
+            return Err(cursor_error(
+                1328,
+                "Incorrect number of FETCH variables".to_owned(),
+            ));
         }
         for (target, value) in targets.iter().zip(row) {
             self.assign(target, value)?;
@@ -519,7 +534,13 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn equal(&mut self, text: &str, tokens: &[Token<'_>], left: usize, right: usize) -> SqlResult<bool> {
+    fn equal(
+        &mut self,
+        text: &str,
+        tokens: &[Token<'_>],
+        left: usize,
+        right: usize,
+    ) -> SqlResult<bool> {
         let parse = |at: usize, frame: &TriggerFrame| {
             Parser::new(text, tokens)
                 .with_context(Parameters::Absent, self.settings)
@@ -653,10 +674,12 @@ impl Run<'_> {
             BodyStep::Iterate(label) => Ok(Flow::Iterate(label.clone())),
             BodyStep::Signal(signal) => self.signal(text, tokens, signal).map(|()| Flow::Next),
             BodyStep::Block(steps) => self.block(text, tokens, steps),
-            BodyStep::LabeledBlock { label, steps } => Ok(match self.block(text, tokens, steps)? {
-                Flow::Leave(wanted) if label.eq_ignore_ascii_case(&wanted) => Flow::Next,
-                other => other,
-            }),
+            BodyStep::LabeledBlock { label, steps } => {
+                Ok(match self.block(text, tokens, steps)? {
+                    Flow::Leave(wanted) if label.eq_ignore_ascii_case(&wanted) => Flow::Next,
+                    other => other,
+                })
+            }
             BodyStep::DeclareHandler {
                 exit,
                 conditions,
@@ -827,7 +850,7 @@ fn run_statement(
     statement: Statement,
     dialect: Dialect,
 ) -> SqlResult<()> {
-    crate::roles::check_statement(settings, &statement)?;
+    crate::roles::check_statement(&*writer, settings, &statement)?;
     let binding = Binding {
         settings,
         walk_expressions: true,

@@ -29,9 +29,9 @@ mod cursors;
 #[cfg(test)]
 mod cursors_tests;
 mod procedures;
-mod sequence_ranges;
 #[cfg(test)]
 mod procedures_tests;
+mod sequence_ranges;
 mod waitfor;
 
 const MAX_PRINT_CHARACTERS: usize = 8000;
@@ -554,6 +554,7 @@ impl<'s> Session<'s> {
             Ok(level) => level,
             Err(error) => return Ok(DynamicEnd::Failed(error)),
         };
+        let _own_rights = crate::roles::break_ownership_chain();
         let DynamicBatch {
             text,
             parameters: given,

@@ -65,25 +65,28 @@ impl ColumnsRead {
     }
 }
 
-/// A table or view under a `security_invoker` view, with the columns the statement writes and
-/// reads there.
-pub(crate) struct UsedByInvoker {
+/// A table or view under a view whose use is checked, with the columns the statement writes and
+/// reads there: under a `security_invoker` view for the caller, and under one a role owns for its
+/// owner.
+pub(crate) struct UsedUnderView {
+    /// The role whose privileges count; `None` for the caller's.
+    pub(crate) owner: Option<String>,
     pub(crate) table: String,
     pub(crate) written: Vec<String>,
     pub(crate) read: Vec<String>,
 }
 
-/// What a statement that changes `target` uses under each `security_invoker` view it goes
-/// through. Empty when an `INSTEAD OF` trigger does the work: the trigger's own statements are
+/// What a statement that changes `target` uses under each `security_invoker` view, and each view
+/// a role owns, that it goes through. Empty when an `INSTEAD OF` trigger does the work: the trigger's own statements are
 /// checked when they run.
-pub(crate) fn tables_used_by_invoker(
+pub(crate) fn tables_used_under_views(
     reader: &dyn KeyValueRead,
     tables: &mut TableCache,
     target: &TableReference,
     event: crate::triggers::TriggerEvent,
     written: &[String],
     read: &ColumnsRead,
-) -> SqlResult<Vec<UsedByInvoker>> {
+) -> SqlResult<Vec<UsedUnderView>> {
     if !is_view(reader, tables, target)?
         || crate::triggers::has_instead_of(reader, &target.name.text, event)?
     {
@@ -114,8 +117,13 @@ pub(crate) fn tables_used_by_invoker(
             .filter_map(|(_, base)| updatable_column(base, &level.base_label))
             .collect();
         read = below;
-        if level.invoker {
-            used.push(UsedByInvoker {
+        let owner = match level.invoker {
+            true => None,
+            false => crate::roles::owner_of(reader, &level.view)?,
+        };
+        if level.invoker || owner.is_some() {
+            used.push(UsedUnderView {
+                owner,
                 table: level.base.name.text.clone(),
                 written: written.clone(),
                 read: read.names.clone(),

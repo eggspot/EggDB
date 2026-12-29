@@ -11,7 +11,7 @@ D661	cryptography	AES decryption, DBMS_CRYPTO.ENCRYPT and DECRYPT	Wycheproof AES
 D737	authentication	MongoDB users and SCRAM sign-in	scram_sha1.rs tests, mongowire tests.rs SCRAM sign-in	passed 2026-12-09
 D751	cryptography	sealed secrets (AES-GCM) and dynamic credentials	privacy.rs seal context test, Wycheproof AES-GCM	passed 2026-12-09
 D752	cryptography	HMAC blind indexes	privacy.rs NULL blind index test, RFC 4231	passed 2026-12-09
-D759	cryptography	clean rooms and private set intersection	RFC 3526 prime, Python reference	findings: #354
+D759	cryptography	clean rooms and private set intersection	RFC 3526 prime, Python reference, cleanroom.rs member bypass test	passed 2026-12-29
 D771	authentication	end-user sign-in with JWT sessions	app_auth.rs tests, fuzz jwt	passed 2026-12-09
 D772	authentication	WebAuthn passkeys	webauthn.rs passkey test	passed 2026-12-09
 D773	cryptography	crypto-shredding with per-subject keys	shredding.rs shredded-subject test	passed 2026-12-09

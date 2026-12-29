@@ -73,6 +73,37 @@ fn function_name(name: &str) -> String {
     }
 }
 
+/// `grants` in an order that runs: a role's own grants on an object come after what gave it the
+/// right to make them. `parts` tells an object, its grantor and its grantee.
+fn owners_first<T>(grants: Vec<T>, parts: impl Fn(&T) -> (String, String, String)) -> Vec<T> {
+    let mut waiting = grants;
+    let mut ordered: Vec<T> = Vec::with_capacity(waiting.len());
+    let mut reached: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    while !waiting.is_empty() {
+        let before = waiting.len();
+        let mut left = Vec::new();
+        for grant in waiting {
+            let (object, grantor, grantee) = parts(&grant);
+            let base = object.split('\u{1}').next().unwrap_or_default().to_owned();
+            let is_ready = grantor.is_empty()
+                || reached.contains(&(object.clone(), grantor.clone()))
+                || reached.contains(&(base, grantor));
+            match is_ready {
+                true => {
+                    reached.insert((object, grantee));
+                    ordered.push(grant);
+                }
+                false => left.push(grant),
+            }
+        }
+        waiting = left;
+        if waiting.len() == before {
+            ordered.append(&mut waiting);
+        }
+    }
+    ordered
+}
+
 fn statement(text: &str) -> String {
     format!("{};", text.trim().trim_end_matches(';').trim_end())
 }
@@ -1973,11 +2004,96 @@ impl Catalog<'_> {
                 ));
             }
         }
+        for (kind, object, owner) in roles::every_object_owner(self.reader)? {
+            if !self.is_role(&owner) {
+                continue;
+            }
+            let target = match kind {
+                ObjectKind::Schema => format!("SCHEMA {}", quote_ident(&object)),
+                ObjectKind::Type => format!("TYPE {}", sql_name(&object)),
+                ObjectKind::Routine => format!("ROUTINE {}", function_name(&object)),
+                _ => continue,
+            };
+            script.line(&format!("ALTER {target} OWNER TO {};", quote_ident(&owner)));
+        }
+        Ok(())
+    }
+
+    /// `GRANT` statements run as the role that granted, so that its grants stay its own.
+    fn write_grant(&self, script: &mut Script, grantor: &str, statement: &str) {
+        let acts_as = Some(grantor).filter(|grantor| !grantor.is_empty() && self.is_role(grantor));
+        if let Some(grantor) = acts_as {
+            script.line(&format!("SET ROLE {};", quote_ident(grantor)));
+        }
+        script.line(statement);
+        if acts_as.is_some() {
+            script.line("RESET ROLE;");
+        }
+    }
+
+    fn write_default_privileges(&self, script: &mut Script) -> SqlResult<()> {
+        for default in roles::every_default_privilege(self.reader)? {
+            let Some(grantee) = self.grantee(&default.grantee) else {
+                continue;
+            };
+            let objects = match default.kind {
+                ObjectKind::Relation => "TABLES",
+                ObjectKind::Sequence => "SEQUENCES",
+                ObjectKind::Routine => "ROUTINES",
+                ObjectKind::Type => "TYPES",
+                ObjectKind::Schema => "SCHEMAS",
+                _ => continue,
+            };
+            let mut begins = "ALTER DEFAULT PRIVILEGES".to_owned();
+            if self.is_role(&default.creator) {
+                begins.push_str(&format!(" FOR ROLE {}", quote_ident(&default.creator)));
+            }
+            if !default.schema.is_empty() {
+                begins.push_str(&format!(" IN SCHEMA {}", quote_ident(&default.schema)));
+            }
+            if default.held == 0 {
+                script.line(&format!(
+                    "{begins} REVOKE EXECUTE ON {objects} FROM {grantee};"
+                ));
+                continue;
+            }
+            for (bits, option) in [
+                (default.held & !default.grantable, ""),
+                (default.grantable, " WITH GRANT OPTION"),
+            ] {
+                let words: Vec<String> = match default.kind {
+                    ObjectKind::Relation => Privilege::ALL
+                        .into_iter()
+                        .filter(|privilege| bits & privilege.bit() != 0)
+                        .map(|privilege| privilege.keyword().to_uppercase())
+                        .collect(),
+                    kind => kind
+                        .privileges()
+                        .iter()
+                        .filter(|privilege| bits & privilege.bit() != 0)
+                        .map(|privilege| privilege.name().to_owned())
+                        .collect(),
+                };
+                if !words.is_empty() {
+                    script.line(&format!(
+                        "{begins} GRANT {} ON {objects} TO {grantee}{option};",
+                        words.join(", ")
+                    ));
+                    script.report.grants += words.len() as u64;
+                }
+            }
+        }
         Ok(())
     }
 
     fn write_table_grants(&self, script: &mut Script) -> SqlResult<()> {
-        for grant in roles::every_grant(self.reader)? {
+        for grant in owners_first(roles::every_grant(self.reader)?, |grant| {
+            (
+                grant.table.clone(),
+                grant.grantor.clone(),
+                grant.grantee.clone(),
+            )
+        }) {
             let Some(grantee) = self
                 .grantee(&grant.grantee)
                 .filter(|_| self.is_dumped(&grant.table))
@@ -1992,16 +2108,24 @@ impl Catalog<'_> {
                     .map(|privilege| privilege.keyword().to_uppercase())
                     .collect();
                 if !words.is_empty() {
-                    script.line(&format!(
+                    let statement = format!(
                         "GRANT {} ON {} TO {grantee}{option};",
                         words.join(", "),
                         sql_name(&grant.table)
-                    ));
+                    );
+                    self.write_grant(script, &grant.grantor, &statement);
                     script.report.grants += words.len() as u64;
                 }
             }
         }
-        for grant in roles::every_column_grant(self.reader)? {
+        let column_grants = owners_first(roles::every_column_grant(self.reader)?, |grant| {
+            (
+                format!("{}\u{1}{}", grant.table, grant.column),
+                grant.grantor.clone(),
+                grant.grantee.clone(),
+            )
+        });
+        for grant in column_grants {
             let Some(grantee) = self
                 .grantee(&grant.grantee)
                 .filter(|_| self.is_dumped(&grant.table))
@@ -2009,29 +2133,48 @@ impl Catalog<'_> {
                 continue;
             };
             let column = quote_ident(&grant.column);
-            let words: Vec<String> = roles::COLUMN_PRIVILEGES
-                .into_iter()
-                .filter(|privilege| grant.holds(*privilege))
-                .map(|privilege| format!("{} ({column})", privilege.keyword().to_uppercase()))
-                .collect();
-            if !words.is_empty() {
-                script.line(&format!(
-                    "GRANT {} ON {} TO {grantee};",
-                    words.join(", "),
-                    sql_name(&grant.table)
-                ));
-                script.report.grants += words.len() as u64;
+            for (grantable, option) in [(false, ""), (true, " WITH GRANT OPTION")] {
+                let words: Vec<String> = roles::COLUMN_PRIVILEGES
+                    .into_iter()
+                    .filter(|privilege| grant.holds(*privilege))
+                    .filter(|privilege| (grant.grantable & privilege.bit() != 0) == grantable)
+                    .map(|privilege| format!("{} ({column})", privilege.keyword().to_uppercase()))
+                    .collect();
+                if !words.is_empty() {
+                    let statement = format!(
+                        "GRANT {} ON {} TO {grantee}{option};",
+                        words.join(", "),
+                        sql_name(&grant.table)
+                    );
+                    self.write_grant(script, &grant.grantor, &statement);
+                    script.report.grants += words.len() as u64;
+                }
             }
         }
         Ok(())
     }
 
     fn write_object_grants(&self, script: &mut Script) -> SqlResult<()> {
-        for (kind, object, grant) in roles::every_object_grant(self.reader)? {
+        let grants = owners_first(
+            roles::every_object_grant(self.reader)?,
+            |(kind, object, grant)| {
+                (
+                    format!("{}\u{1}{object}", kind.keyword()),
+                    grant.grantor.clone(),
+                    grant.grantee.clone(),
+                )
+            },
+        );
+        for (kind, object, grant) in grants {
+            if roles::wide_schema(&object).is_some() {
+                continue;
+            }
             let Some(grantee) = self.grantee(&grant.grantee) else {
                 continue;
             };
             let target = match kind {
+                ObjectKind::Relation => continue,
+                ObjectKind::Database => format!("DATABASE {}", quote_ident(&object)),
                 ObjectKind::Schema => format!("SCHEMA {}", quote_ident(&object)),
                 ObjectKind::Type => format!("TYPE {}", function_name(&object)),
                 ObjectKind::Parameter => format!("PARAMETER {object}"),
@@ -2042,8 +2185,8 @@ impl Catalog<'_> {
                 }
                 ObjectKind::Sequence => format!("SEQUENCE {}", sql_name(&object)),
             };
-            if kind == ObjectKind::Routine && grant.privileges == 0 {
-                script.line(&format!("REVOKE EXECUTE ON {target} FROM {grantee};"));
+            if grant.privileges == 0 {
+                script.line(&format!("REVOKE ALL ON {target} FROM {grantee};"));
                 continue;
             }
             for (grantable, option) in [(false, ""), (true, " WITH GRANT OPTION")] {
@@ -2055,10 +2198,11 @@ impl Catalog<'_> {
                     .map(|privilege| privilege.name().to_uppercase())
                     .collect();
                 if !words.is_empty() {
-                    script.line(&format!(
+                    let statement = format!(
                         "GRANT {} ON {target} TO {grantee}{option};",
                         words.join(", ")
-                    ));
+                    );
+                    self.write_grant(script, &grant.grantor, &statement);
                     script.report.grants += words.len() as u64;
                 }
             }
@@ -2076,6 +2220,41 @@ impl Catalog<'_> {
             }
         };
         let mut statements = Vec::new();
+        let whole = |schema: &str| match schema {
+            "" => String::new(),
+            DEFAULT_SCHEMA => " ON SCHEMA::dbo".to_owned(),
+            schema => format!(" ON SCHEMA::{}", name_in(Dialect::SqlServer, schema)),
+        };
+        let wide_grants = roles::every_grant(self.reader)?
+            .into_iter()
+            .map(|grant| ("GRANT", grant));
+        let wide_denials = roles::every_denial(self.reader)?
+            .into_iter()
+            .map(|grant| ("DENY", grant));
+        for (verb, grant) in wide_grants.chain(wide_denials) {
+            let (Some(schema), Some(role)) =
+                (roles::wide_schema(&grant.table), role_name(&grant.grantee))
+            else {
+                continue;
+            };
+            let words: Vec<String> = Privilege::ALL
+                .into_iter()
+                .filter(|privilege| grant.privileges & privilege.bit() != 0)
+                .map(|privilege| privilege.keyword().to_uppercase())
+                .collect();
+            statements.push(format!(
+                "{verb} {}{} TO {role};",
+                words.join(", "),
+                whole(schema)
+            ));
+        }
+        for (kind, object, grant) in roles::every_object_grant(self.reader)? {
+            if let (ObjectKind::Routine, Some(schema), Some(role)) =
+                (kind, roles::wide_schema(&object), role_name(&grant.grantee))
+            {
+                statements.push(format!("GRANT EXECUTE{} TO {role};", whole(schema)));
+            }
+        }
         for denial in roles::every_denial(self.reader)? {
             let Some(role) = role_name(&denial.grantee).filter(|_| self.is_dumped(&denial.table))
             else {
@@ -2337,6 +2516,7 @@ fn plan(
     catalog.write_owners(&mut after)?;
     catalog.write_table_grants(&mut after)?;
     catalog.write_object_grants(&mut after)?;
+    catalog.write_default_privileges(&mut after)?;
     catalog.write_sqlserver_access(&mut after)?;
     catalog.write_table_settings(&mut after)?;
     write_event_triggers(&mut after, event_triggers);

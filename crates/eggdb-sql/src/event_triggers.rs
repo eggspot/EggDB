@@ -142,9 +142,7 @@ pub(crate) fn ddl_tag(statement: &Statement) -> Option<&'static str> {
         Statement::MaterializedView(MaterializedViewCommand::Create { .. }) => {
             "CREATE MATERIALIZED VIEW"
         }
-        Statement::MaterializedView(MaterializedViewCommand::Alter(_)) => {
-            "ALTER MATERIALIZED VIEW"
-        }
+        Statement::MaterializedView(MaterializedViewCommand::Alter(_)) => "ALTER MATERIALIZED VIEW",
         Statement::MaterializedView(MaterializedViewCommand::Refresh { .. }) => {
             "REFRESH MATERIALIZED VIEW"
         }
@@ -154,17 +152,16 @@ pub(crate) fn ddl_tag(statement: &Statement) -> Option<&'static str> {
         Statement::RowSecurity(crate::row_security::RowSecurityStatement::CreatePolicy {
             ..
         }) => "CREATE POLICY",
-        Statement::RowSecurity(crate::row_security::RowSecurityStatement::DropPolicy { .. }) => {
-            "DROP POLICY"
-        }
+        Statement::RowSecurity(crate::row_security::RowSecurityStatement::DropPolicy {
+            ..
+        }) => "DROP POLICY",
         Statement::RowSecurity(_) => "ALTER TABLE",
-        Statement::Role(crate::roles::RoleStatement::Privileges { granting, .. }) => {
-            if *granting {
-                "GRANT"
-            } else {
-                "REVOKE"
-            }
-        }
+        Statement::Role(
+            role @ (crate::roles::RoleStatement::Privileges { .. }
+            | crate::roles::RoleStatement::ObjectPrivileges { .. }
+            | crate::roles::RoleStatement::OwnerTo { .. }
+            | crate::roles::RoleStatement::DefaultPrivileges(_)),
+        ) => role.tag(),
         Statement::PgObject(command) => command.tag(),
         _ => return None,
     })
@@ -260,7 +257,10 @@ impl EventTrigger {
     pub(crate) fn fires_on(&self, event: &str, tag: &str) -> bool {
         self.event == event
             && matches!(
-                (self.enabled, crate::postgresql_settings::applies_replicated_changes()),
+                (
+                    self.enabled,
+                    crate::postgresql_settings::applies_replicated_changes()
+                ),
                 ('A', _) | ('O', false) | ('R', true)
             )
             && !crate::pg_catalog::statement_settings().is_switched_off("event_triggers")
@@ -436,10 +436,8 @@ pub(crate) fn fire(
                 format!("function {}() does not exist", trigger.function),
             ));
         };
-        let (object_type, object_identity, schema) = fired
-            .object
-            .clone()
-            .unwrap_or(("", String::new(), None));
+        let (object_type, object_identity, schema) =
+            fired.object.clone().unwrap_or(("", String::new(), None));
         FIRING.with(|firing| {
             *firing.borrow_mut() = Some(Firing {
                 event: event.to_owned(),
@@ -470,20 +468,35 @@ pub(crate) const DDL_COMMANDS: &str = "pg_event_trigger_ddl_commands";
 pub(crate) const DROPPED_OBJECTS: &str = "pg_event_trigger_dropped_objects";
 
 pub(crate) const DDL_COMMANDS_COLUMNS: [(&str, SqlType); 9] = [
-    ("classid", SqlType::Catalog(crate::pg_catalog::CatalogType::Oid)),
-    ("objid", SqlType::Catalog(crate::pg_catalog::CatalogType::Oid)),
+    (
+        "classid",
+        SqlType::Catalog(crate::pg_catalog::CatalogType::Oid),
+    ),
+    (
+        "objid",
+        SqlType::Catalog(crate::pg_catalog::CatalogType::Oid),
+    ),
     ("objsubid", SqlType::Integer),
     ("command_tag", SqlType::Text),
     ("object_type", SqlType::Text),
     ("schema_name", SqlType::Text),
     ("object_identity", SqlType::Text),
     ("in_extension", SqlType::Boolean),
-    ("command", SqlType::Catalog(crate::pg_catalog::CatalogType::Oid)),
+    (
+        "command",
+        SqlType::Catalog(crate::pg_catalog::CatalogType::Oid),
+    ),
 ];
 
 pub(crate) const DROPPED_OBJECTS_COLUMNS: [(&str, SqlType); 12] = [
-    ("classid", SqlType::Catalog(crate::pg_catalog::CatalogType::Oid)),
-    ("objid", SqlType::Catalog(crate::pg_catalog::CatalogType::Oid)),
+    (
+        "classid",
+        SqlType::Catalog(crate::pg_catalog::CatalogType::Oid),
+    ),
+    (
+        "objid",
+        SqlType::Catalog(crate::pg_catalog::CatalogType::Oid),
+    ),
     ("objsubid", SqlType::Integer),
     ("original", SqlType::Boolean),
     ("normal", SqlType::Boolean),
@@ -492,8 +505,14 @@ pub(crate) const DROPPED_OBJECTS_COLUMNS: [(&str, SqlType); 12] = [
     ("schema_name", SqlType::Text),
     ("object_name", SqlType::Text),
     ("object_identity", SqlType::Text),
-    ("address_names", SqlType::Array(crate::arrays::ArrayElement::Text)),
-    ("address_args", SqlType::Array(crate::arrays::ArrayElement::Text)),
+    (
+        "address_names",
+        SqlType::Array(crate::arrays::ArrayElement::Text),
+    ),
+    (
+        "address_args",
+        SqlType::Array(crate::arrays::ArrayElement::Text),
+    ),
 ];
 
 fn outside_event(function: &str, event: &str) -> SqlError {

@@ -27,7 +27,7 @@ struct Context {
     owner: String,
     identity_insert_table: Option<String>,
     keeps_identity_values: bool,
-    checked_role: Option<String>,
+    acting: crate::roles::ActingRole,
 }
 
 thread_local! {
@@ -50,7 +50,7 @@ pub(crate) fn enter(
     owner: String,
     identity_insert_table: Option<String>,
     keeps_identity_values: bool,
-    checked_role: Option<String>,
+    acting: crate::roles::ActingRole,
 ) -> ContextGuard {
     let context = Context {
         dialect,
@@ -59,7 +59,7 @@ pub(crate) fn enter(
         owner,
         identity_insert_table,
         keeps_identity_values,
-        checked_role,
+        acting,
     };
     ContextGuard(CONTEXT.with(|current| current.borrow_mut().replace(context)))
 }
@@ -73,8 +73,25 @@ pub(crate) fn enter_with_dialect(dialect: Dialect) -> ContextGuard {
 /// Runs what follows with a superuser's rights until the guard drops.
 pub(crate) fn enter_with_every_right() -> ContextGuard {
     let mut context = context();
-    context.checked_role = None;
+    context.acting.checked = None;
     ContextGuard(CONTEXT.with(|current| current.borrow_mut().replace(context)))
+}
+
+/// Runs what follows as `acting` until the guard drops.
+pub(crate) fn enter_as(acting: crate::roles::ActingRole) -> ContextGuard {
+    let mut context = context();
+    context.acting = acting;
+    ContextGuard(CONTEXT.with(|current| current.borrow_mut().replace(context)))
+}
+
+/// The stored role that owns what the running statement creates.
+pub(crate) fn creator() -> Option<String> {
+    CONTEXT.with(|context| {
+        context
+            .borrow()
+            .as_ref()
+            .and_then(|context| context.acting.creator.clone())
+    })
 }
 
 fn context() -> Context {
@@ -86,7 +103,10 @@ fn context() -> Context {
             owner: String::new(),
             identity_insert_table: None,
             keeps_identity_values: false,
-            checked_role: Some(String::new()),
+            acting: crate::roles::ActingRole {
+                checked: Some(String::new()),
+                creator: None,
+            },
         })
     })
 }
@@ -96,13 +116,13 @@ pub(crate) fn role_is_checked() -> bool {
         context
             .borrow()
             .as_ref()
-            .is_none_or(|context| context.checked_role.is_some())
+            .is_none_or(|context| context.acting.checked.is_some())
     })
 }
 
 pub(crate) fn checked_role() -> Option<String> {
     CONTEXT.with(|context| match context.borrow().as_ref() {
-        Some(context) => context.checked_role.clone(),
+        Some(context) => context.acting.checked.clone(),
         None => Some(String::new()),
     })
 }

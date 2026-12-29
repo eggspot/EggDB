@@ -462,7 +462,47 @@ impl<'s> Session<'s> {
         sqlserver.xact_abort = options.xact_abort;
     }
 
+    /// Runs a procedure with the rights it was created to run with. What `EXECUTE AS` in its body
+    /// changed ends with it.
     pub(super) fn run_procedure(
+        &mut self,
+        procedure: ProcedureRun,
+        statement_start: usize,
+        in_try: bool,
+        on_step: &mut dyn FnMut(BatchStep) -> bool,
+    ) -> SqlResult<DynamicEnd> {
+        let caller = Arc::clone(&self.settings);
+        let definition = Arc::clone(&procedure.definition);
+        let entered = self.read(|reader, _| {
+            let role = caller.checked_role.as_deref();
+            crate::roles::check_execute(reader, role, &definition)?;
+            let chain = crate::roles::enter_ownership_chain(reader, role, &definition)?;
+            Ok((
+                chain,
+                crate::roles::definer_settings(reader, &caller, &definition)?,
+            ))
+        });
+        let (_chain, definer) = match entered {
+            Ok(entered) => entered,
+            Err(error) => return Ok(DynamicEnd::Failed(error.without_position())),
+        };
+        if let Some(definer) = definer {
+            Arc::make_mut(&mut self.settings).take_rights_of(&definer);
+        }
+        let ended = self.run_procedure_body(procedure, statement_start, in_try, on_step);
+        if self.settings.checked_role != caller.checked_role
+            || self.settings.set_role() != caller.set_role()
+        {
+            let settings = Arc::make_mut(&mut self.settings);
+            settings.take_rights_of(&caller);
+            settings
+                .role_before_set_role
+                .clone_from(&caller.role_before_set_role);
+        }
+        ended
+    }
+
+    fn run_procedure_body(
         &mut self,
         procedure: ProcedureRun,
         statement_start: usize,

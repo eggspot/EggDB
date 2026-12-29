@@ -579,6 +579,13 @@ impl Default for Settings {
     }
 }
 
+/// The server's own user, which owns what no stored role does.
+pub(crate) fn server_user() -> String {
+    Settings::default()
+        .get("session_authorization")
+        .unwrap_or_default()
+}
+
 impl Settings {
     pub(crate) fn get(&self, name: &str) -> SqlResult<String> {
         if let Some(value) = self.values.get(name) {
@@ -850,16 +857,38 @@ impl Settings {
         self.values.insert("is_superuser", shown.to_owned());
     }
 
-    /// Acts with a superuser's rights from now on.
+    /// Acts as the server's own user from now on, with every right.
     pub(crate) fn take_every_right(&mut self) {
         self.checked_role = None;
+        self.login_role = None;
+        self.choose_role(None);
         self.set_superuser(true);
     }
 
-    /// Acts with the rights `other` acts with, whoever's settings these are.
+    /// Acts with the rights and the name `other` acts with, whoever's settings these are.
     pub(crate) fn take_rights_of(&mut self, other: &Self) {
         self.checked_role.clone_from(&other.checked_role);
         self.set_superuser(other.is_superuser());
+        self.choose_role(other.set_role());
+    }
+
+    /// Makes `role` the current user, with its own rights, while the session's user stays.
+    pub(crate) fn act_as(&mut self, role: &str, superuser: bool) {
+        self.checked_role = (!superuser).then(|| role.to_owned());
+        self.set_superuser(superuser);
+        let is_session_user = self
+            .get("session_authorization")
+            .is_ok_and(|user| user == role);
+        self.choose_role((!is_session_user).then_some(role));
+    }
+
+    /// The role statements run as: the one `SET ROLE` or a routine's definer chose, else the
+    /// session's user.
+    pub(crate) fn current_user(&self) -> String {
+        match self.set_role() {
+            Some(role) => role.to_owned(),
+            None => self.get("session_authorization").unwrap_or_default(),
+        }
     }
 
     pub(crate) fn set_session_user(&mut self, user: &str) {

@@ -374,9 +374,30 @@ pub(crate) fn is_reserved(word: &str) -> bool {
 }
 
 const OTHER_STATEMENT_WORDS: [&str; 24] = [
-    "abort", "analyze", "call", "cluster", "comment", "copy", "disable", "discard", "do",
-    "enable", "explain", "listen", "lock", "notify", "pragma", "prepare", "refresh", "reindex",
-    "release", "reset", "savepoint", "show", "start", "values",
+    "abort",
+    "analyze",
+    "call",
+    "cluster",
+    "comment",
+    "copy",
+    "disable",
+    "discard",
+    "do",
+    "enable",
+    "explain",
+    "listen",
+    "lock",
+    "notify",
+    "pragma",
+    "prepare",
+    "refresh",
+    "reindex",
+    "release",
+    "reset",
+    "savepoint",
+    "show",
+    "start",
+    "values",
 ];
 
 pub(crate) fn starts_statement(word: &str) -> bool {
@@ -568,8 +589,20 @@ fn rowversion_counter(after_last: i64, position: usize) -> Expr {
         position,
     };
     let hex = call("to_hex", vec![counter], position);
-    let padded = call("lpad", vec![hex, integer(16, position), session_text("0".to_owned(), position)], position);
-    call("decode", vec![padded, session_text("hex".to_owned(), position)], position)
+    let padded = call(
+        "lpad",
+        vec![
+            hex,
+            integer(16, position),
+            session_text("0".to_owned(), position),
+        ],
+        position,
+    );
+    call(
+        "decode",
+        vec![padded, session_text("hex".to_owned(), position)],
+        position,
+    )
 }
 
 fn integer(value: i64, position: usize) -> Expr {
@@ -806,8 +839,15 @@ impl<'t> Parser<'t> {
             word if BATCH_LOGIC_STATEMENTS.contains(&word) => {
                 return Err(outside_a_batch(&self.keyword_text()).at(position));
             }
-            "create" | "alter" | "drop" if self.is_word_at(1, "endpoint") => self.sqlserver_endpoint()?,
+            "create" | "alter" | "drop" if self.is_word_at(1, "endpoint") => {
+                self.sqlserver_endpoint()?
+            }
+            "exec" | "execute" if self.is_word_at(1, "as") => self.sqlserver_execute_as()?,
             "exec" | "execute" => self.sqlserver_execute()?,
+            "revert" => self.sqlserver_revert(),
+            "alter" if self.is_word_at(1, "authorization") => {
+                self.sqlserver_alter_authorization()?
+            }
             "declare" if self.at_cursor_declaration() => self.tsql_declare_cursor()?,
             "declare" => self.sqlserver_declare()?,
             "open" => self.tsql_open_cursor()?,
@@ -1056,7 +1096,9 @@ impl<'t> Parser<'t> {
         self.at += 1;
         let position = self.position();
         if matches!(self.peek_kind(), TokenKind::Variable(_)) {
-            if matches!(self.peek_kind_at(1), TokenKind::Operator("=")) && self.is_word_at(2, "cursor") {
+            if matches!(self.peek_kind_at(1), TokenKind::Operator("="))
+                && self.is_word_at(2, "cursor")
+            {
                 return self.tsql_set_cursor_variable();
             }
             return self.sqlserver_set_variable();
@@ -1818,7 +1860,9 @@ impl<'t> Parser<'t> {
         self.storage_clause().map(drop)
     }
 
-    pub(super) fn sqlserver_table_tail(&mut self) -> SqlResult<Option<(crate::ast::Name, crate::ast::Name)>> {
+    pub(super) fn sqlserver_table_tail(
+        &mut self,
+    ) -> SqlResult<Option<(crate::ast::Name, crate::ast::Name)>> {
         let mut scheme = None;
         loop {
             let position = self.position();
@@ -2159,7 +2203,10 @@ fn agent_view(database: &Name, object: &Name) -> Option<Name> {
     (database.text.eq_ignore_ascii_case("msdb")
         && crate::session::sqlserver_agent::AGENT_VIEWS.contains(&wanted.as_str()))
     .then(|| Name {
-        text: crate::schemas::written_qualified("eggdb_internal", &format!("sqlserver_agent_{wanted}")),
+        text: crate::schemas::written_qualified(
+            "eggdb_internal",
+            &format!("sqlserver_agent_{wanted}"),
+        ),
         position: object.position,
     })
 }
@@ -2515,7 +2562,9 @@ impl Parser<'_> {
                 TokenKind::Integer(digits) if !name.is_empty() && name != "listener_ip" => {
                     options.push((std::mem::take(&mut name), digits.to_string()));
                 }
-                TokenKind::Word(word) if name == "listener_ip" && word.eq_ignore_ascii_case("all") => {
+                TokenKind::Word(word)
+                    if name == "listener_ip" && word.eq_ignore_ascii_case("all") =>
+                {
                     name.clear();
                     options.push(("listener_ip".to_owned(), String::new()));
                 }
@@ -2532,9 +2581,15 @@ impl Parser<'_> {
         self.expect_word("endpoint")?;
         let name = self.name()?;
         if verb == "drop" {
-            return Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::DropEndpoint { name }));
+            return Ok(Statement::PgObject(
+                crate::pg_objects::ObjectCommand::DropEndpoint { name },
+            ));
         }
-        let owner = if self.take_word("authorization") { Some(self.label()?) } else { None };
+        let owner = if self.take_word("authorization") {
+            Some(self.label()?)
+        } else {
+            None
+        };
         let mut state = self.endpoint_state()?;
         let mut protocol = String::new();
         let mut port = None;
@@ -2549,7 +2604,9 @@ impl Parser<'_> {
                             port = Some(value.parse::<u16>().map_err(|_| {
                                 SqlError::new(
                                     crate::error::SqlState::INVALID_PARAMETER_VALUE,
-                                    format!("LISTENER_PORT {value} is not a TCP port from 1 to 65535"),
+                                    format!(
+                                        "LISTENER_PORT {value} is not a TCP port from 1 to 65535"
+                                    ),
                                 )
                             })?);
                         }
@@ -2567,24 +2624,28 @@ impl Parser<'_> {
             }
         }
         if verb == "alter" {
-            return Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::AlterEndpoint {
-                name,
-                state,
-                port,
-                address,
-            }));
+            return Ok(Statement::PgObject(
+                crate::pg_objects::ObjectCommand::AlterEndpoint {
+                    name,
+                    state,
+                    port,
+                    address,
+                },
+            ));
         }
         if protocol.is_empty() || payload.is_empty() {
             return Err(self.unexpected());
         }
-        Ok(Statement::PgObject(crate::pg_objects::ObjectCommand::CreateEndpoint {
-            name,
-            state: state.unwrap_or_else(|| "STOPPED".to_owned()),
-            protocol,
-            port,
-            payload,
-            owner,
-            address,
-        }))
+        Ok(Statement::PgObject(
+            crate::pg_objects::ObjectCommand::CreateEndpoint {
+                name,
+                state: state.unwrap_or_else(|| "STOPPED".to_owned()),
+                protocol,
+                port,
+                payload,
+                owner,
+                address,
+            },
+        ))
     }
 }

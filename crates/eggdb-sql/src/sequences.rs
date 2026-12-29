@@ -185,6 +185,52 @@ pub(crate) fn leave() -> (SessionSequences, Vec<SequenceAdvance>) {
     (session, advances)
 }
 
+/// What the running statement's sequence privileges were before a routine's definer took over.
+pub(crate) struct CallerRights(Option<String>);
+
+/// Checks sequences for `role` until [`leave_rights`].
+pub(crate) fn enter_rights(
+    reader: &dyn KeyValueRead,
+    role: Option<String>,
+) -> SqlResult<CallerRights> {
+    change_rights(reader, role).map(CallerRights)
+}
+
+pub(crate) fn leave_rights(reader: &dyn KeyValueRead, caller: CallerRights) -> SqlResult<()> {
+    change_rights(reader, caller.0).map(drop)
+}
+
+fn change_rights(reader: &dyn KeyValueRead, role: Option<String>) -> SqlResult<Option<String>> {
+    let loaded = STATEMENT.with(|state| {
+        state.borrow().last().map(|state| {
+            state
+                .loaded
+                .iter()
+                .filter_map(|(name, sequence)| {
+                    let owned_by = sequence.as_ref()?.owned_by.as_ref();
+                    Some((name.clone(), owned_by.map(|(table, _)| table.clone())))
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let Some(loaded) = loaded else {
+        return Ok(None);
+    };
+    let mut usable = HashMap::new();
+    if let Some(role) = &role {
+        let held = crate::roles::role_closure(reader, role)?;
+        for (name, table) in loaded {
+            let privileges =
+                crate::roles::sequence_privileges(reader, &held, &name, table.as_deref())?;
+            usable.insert(name, privileges);
+        }
+    }
+    with_state(|state| {
+        state.usable = usable;
+        Ok(std::mem::replace(&mut state.checked_role, role))
+    })
+}
+
 fn with_state<T>(body: impl FnOnce(&mut StatementSequences) -> SqlResult<T>) -> SqlResult<T> {
     STATEMENT.with(|state| match state.borrow_mut().last_mut() {
         Some(state) => body(state),
@@ -915,7 +961,10 @@ pub(crate) fn create_sequence(
         sequence.owned_by = owner_of(writer, tables, owned_by)?;
     }
     crate::comments::forget_owner(writer, name)?;
+    crate::roles::forget_relation_access(writer, name)?;
+    crate::roles::forget_object(writer, crate::roles::ObjectKind::Sequence, name)?;
     writer.put(&sequence_key(name), &sequence.encode())?;
+    crate::roles::record_creator(writer, crate::roles::ObjectKind::Sequence, name)?;
     forget_loaded();
     if let Some((owner, _)) = &sequence.owned_by {
         crate::constraints::refresh_flags(writer, tables, owner)?;
@@ -952,6 +1001,7 @@ pub(crate) fn alter_sequence(
         crate::comments::move_owner(writer, name, &to.text)?;
         crate::roles::forget_relation_access(writer, &to.text)?;
         crate::roles::move_table(writer, name, &to.text)?;
+        crate::roles::move_object(writer, crate::roles::ObjectKind::Sequence, name, &to.text)?;
         crate::renamed_objects::rewrite_uses(
             writer,
             &crate::renamed_objects::RenamedObject {
@@ -1186,7 +1236,8 @@ pub(crate) fn drop_sequences(
         let owner = read(writer, &name.text)?.and_then(|sequence| sequence.owned_by);
         writer.delete(&sequence_key(&name.text))?;
         crate::comments::forget_owner(writer, &name.text)?;
-        crate::roles::forget_object_grants(writer, crate::roles::ObjectKind::Sequence, &name.text)?;
+        crate::roles::forget_relation_access(writer, &name.text)?;
+        crate::roles::forget_object(writer, crate::roles::ObjectKind::Sequence, &name.text)?;
         if let Some((owner, _)) = owner {
             crate::constraints::refresh_flags(writer, tables, &owner)?;
         }
@@ -1207,7 +1258,8 @@ pub(crate) fn drop_owned_by(
             && column.is_none_or(|column| column == owner_column)
         {
             writer.delete(&sequence_key(&name))?;
-            crate::roles::forget_object_grants(writer, crate::roles::ObjectKind::Sequence, &name)?;
+            crate::roles::forget_relation_access(writer, &name)?;
+            crate::roles::forget_object(writer, crate::roles::ObjectKind::Sequence, &name)?;
         }
     }
     forget_loaded();
@@ -1245,6 +1297,8 @@ pub(crate) fn move_sequence(writer: &mut dyn KeyValueWrite, from: &str, to: &str
     writer.delete(&sequence_key(from))?;
     writer.put(&sequence_key(to), &bytes)?;
     crate::comments::move_owner(writer, from, to)?;
+    crate::roles::move_table(writer, from, to)?;
+    crate::roles::move_object(writer, crate::roles::ObjectKind::Sequence, from, to)?;
     forget_loaded();
     Ok(())
 }

@@ -3,7 +3,7 @@ CREATE SCHEMA eggdb_retention;
 CREATE TABLE eggdb_retention.rules (schema_name text NOT NULL, table_name text NOT NULL, time_column text NOT NULL, retain interval NOT NULL, PRIMARY KEY (schema_name, table_name));
 CREATE TABLE eggdb_retention.holds (hold_name text PRIMARY KEY, schema_name text NOT NULL, table_name text NOT NULL, reason text NOT NULL, placed_at timestamptz NOT NULL DEFAULT now(), lifted_at timestamptz, row_condition text);
 CREATE TABLE eggdb_retention.erasure_requests (request_id bigserial PRIMARY KEY, schema_name text NOT NULL, table_name text NOT NULL, row_condition text NOT NULL, requested_at timestamptz NOT NULL DEFAULT now(), waiting_for text, erased_at timestamptz, erased_rows bigint);
-CREATE FUNCTION eggdb_retention.guard() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_retention.guard() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     held record;
     covered boolean;
@@ -36,7 +36,7 @@ BEGIN
     RETURN NEW;
 END
 $$;
-CREATE FUNCTION eggdb_retention.guard_truncate() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_retention.guard_truncate() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 BEGIN
     IF EXISTS (SELECT 1 FROM eggdb_retention.holds h WHERE h.schema_name = TG_TABLE_SCHEMA AND h.table_name = TG_TABLE_NAME AND h.lifted_at IS NULL)
         OR EXISTS (SELECT 1 FROM eggdb_retention.rules r WHERE r.schema_name = TG_TABLE_SCHEMA AND r.table_name = TG_TABLE_NAME) THEN
@@ -438,12 +438,41 @@ mod tests {
             run(&mut session, "SELECT record_class, disposition, due_rows FROM eggdb_retention.due_for_disposition()").unwrap(),
             "record_class|disposition|due_rows\ntrade records|delete|1\nSELECT 1"
         );
-        assert_eq!(run(&mut session, "DELETE FROM trades WHERE id = 3").unwrap_err().state().code(), "55000");
-        assert_eq!(run(&mut session, "SELECT eggdb_retention.dispose('public', 'trades') AS disposed").unwrap(), "disposed\n1\nSELECT 1");
-        assert_eq!(run(&mut session, "SELECT id FROM trades ORDER BY id").unwrap(), "id\n2\n3\nSELECT 2");
+        assert_eq!(
+            run(&mut session, "DELETE FROM trades WHERE id = 3")
+                .unwrap_err()
+                .state()
+                .code(),
+            "55000"
+        );
+        assert_eq!(
+            run(
+                &mut session,
+                "SELECT eggdb_retention.dispose('public', 'trades') AS disposed"
+            )
+            .unwrap(),
+            "disposed\n1\nSELECT 1"
+        );
+        assert_eq!(
+            run(&mut session, "SELECT id FROM trades ORDER BY id").unwrap(),
+            "id\n2\n3\nSELECT 2"
+        );
         let exported = run(&mut session, "SELECT eggdb_retention.export_ediscovery('case-7', 'public', 'trades', 'client = ''bob''', 'id') AS xml").unwrap();
-        assert!(exported.contains("<Document DocID=\"public.trades-3\""), "{exported}");
-        assert!(exported.contains("<Tag TagName=\"client\" TagDataType=\"Text\" TagValue=\"bob\"/>"), "{exported}");
-        assert_eq!(run(&mut session, "SELECT documents, length(sha256) AS digest FROM eggdb_retention.ediscovery_exports").unwrap(), "documents|digest\n1|64\nSELECT 1");
+        assert!(
+            exported.contains("<Document DocID=\"public.trades-3\""),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("<Tag TagName=\"client\" TagDataType=\"Text\" TagValue=\"bob\"/>"),
+            "{exported}"
+        );
+        assert_eq!(
+            run(
+                &mut session,
+                "SELECT documents, length(sha256) AS digest FROM eggdb_retention.ediscovery_exports"
+            )
+            .unwrap(),
+            "documents|digest\n1|64\nSELECT 1"
+        );
     }
 }

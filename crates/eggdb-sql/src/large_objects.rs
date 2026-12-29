@@ -118,15 +118,24 @@ fn page_key(oid: u32, page: u32) -> Vec<u8> {
 }
 
 fn missing(oid: u32) -> SqlError {
-    SqlError::new(SqlState::UNDEFINED_OBJECT, format!("large object {oid} does not exist"))
+    SqlError::new(
+        SqlState::UNDEFINED_OBJECT,
+        format!("large object {oid} does not exist"),
+    )
 }
 
 fn bad_descriptor(fd: i64) -> SqlError {
-    SqlError::new(SqlState::UNDEFINED_OBJECT, format!("invalid large-object descriptor: {fd}"))
+    SqlError::new(
+        SqlState::UNDEFINED_OBJECT,
+        format!("invalid large-object descriptor: {fd}"),
+    )
 }
 
 fn negative(what: &str) -> SqlError {
-    SqlError::new(SqlState::INVALID_PARAMETER_VALUE, format!("{what} must not be negative"))
+    SqlError::new(
+        SqlState::INVALID_PARAMETER_VALUE,
+        format!("{what} must not be negative"),
+    )
 }
 
 fn exists(reader: &dyn KeyValueRead, oid: u32) -> SqlResult<bool> {
@@ -143,11 +152,16 @@ fn decode_number(bytes: &[u8], at: usize) -> u32 {
 fn size(reader: &dyn KeyValueRead, oid: u32) -> SqlResult<i64> {
     let start = pages_prefix(oid);
     let mut found = 0;
-    reader.scan(&start, &prefix_end(&start), ScanDirection::Backward, &mut |key, value| {
-        let page = decode_number(key, start.len());
-        found = i64::from(page) * PAGE_BYTES as i64 + value.len() as i64;
-        Ok(false)
-    })?;
+    reader.scan(
+        &start,
+        &prefix_end(&start),
+        ScanDirection::Backward,
+        &mut |key, value| {
+            let page = decode_number(key, start.len());
+            found = i64::from(page) * PAGE_BYTES as i64 + value.len() as i64;
+            Ok(false)
+        },
+    )?;
     Ok(found)
 }
 
@@ -177,7 +191,10 @@ fn read(reader: &dyn KeyValueRead, oid: u32, offset: i64, length: i64) -> SqlRes
 
 fn write(writer: &mut dyn KeyValueWrite, oid: u32, offset: i64, bytes: &[u8]) -> SqlResult<()> {
     if offset.saturating_add(bytes.len() as i64) > LARGEST_OFFSET {
-        return Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "large object write request is too large"));
+        return Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "large object write request is too large",
+        ));
     }
     let mut written = 0;
     while written < bytes.len() {
@@ -213,7 +230,10 @@ fn truncate(writer: &mut dyn KeyValueWrite, oid: u32, length: i64) -> SqlResult<
         return Err(negative("large object length"));
     }
     if length > LARGEST_OFFSET {
-        return Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "large object truncation request is too large"));
+        return Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "large object truncation request is too large",
+        ));
     }
     let current = size(&*writer, oid)?;
     if length >= current {
@@ -244,26 +264,41 @@ fn truncate(writer: &mut dyn KeyValueWrite, oid: u32, length: i64) -> SqlResult<
 fn next_oid(reader: &dyn KeyValueRead) -> SqlResult<u32> {
     let start = prefix(METADATA);
     let mut last = None;
-    reader.scan(&start, &prefix_end(&start), ScanDirection::Backward, &mut |key, _| {
-        last = Some(decode_number(key, start.len()));
-        Ok(false)
-    })?;
+    reader.scan(
+        &start,
+        &prefix_end(&start),
+        ScanDirection::Backward,
+        &mut |key, _| {
+            last = Some(decode_number(key, start.len()));
+            Ok(false)
+        },
+    )?;
     match last {
-        Some(oid) if oid >= FIRST_OID => oid
-            .checked_add(1)
-            .ok_or_else(|| SqlError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "no large object OIDs are left")),
+        Some(oid) if oid >= FIRST_OID => oid.checked_add(1).ok_or_else(|| {
+            SqlError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "no large object OIDs are left",
+            )
+        }),
         _ => Ok(FIRST_OID),
     }
 }
 
 fn current_user() -> String {
-    crate::pg_catalog::statement_settings().get("session_authorization").unwrap_or_default()
+    crate::pg_catalog::statement_settings().current_user()
 }
 
 fn create(writer: &mut dyn KeyValueWrite, wanted: u32) -> SqlResult<u32> {
-    let oid = if wanted == 0 { next_oid(&*writer)? } else { wanted };
+    let oid = if wanted == 0 {
+        next_oid(&*writer)?
+    } else {
+        wanted
+    };
     if exists(&*writer, oid)? {
-        return Err(SqlError::new(SqlState::DUPLICATE_OBJECT, format!("large object {oid} already exists")));
+        return Err(SqlError::new(
+            SqlState::DUPLICATE_OBJECT,
+            format!("large object {oid} already exists"),
+        ));
     }
     let mut record = vec![RECORD_VERSION];
     record.extend_from_slice(current_user().as_bytes());
@@ -292,7 +327,9 @@ fn unlink(writer: &mut dyn KeyValueWrite, oid: u32) -> SqlResult<()> {
 fn descriptor(fd: i64) -> SqlResult<Descriptor> {
     usize::try_from(fd)
         .ok()
-        .and_then(|at| DESCRIPTORS.with(|descriptors| descriptors.borrow().get(at).copied().flatten()))
+        .and_then(|at| {
+            DESCRIPTORS.with(|descriptors| descriptors.borrow().get(at).copied().flatten())
+        })
         .ok_or_else(|| bad_descriptor(fd))
 }
 
@@ -311,7 +348,10 @@ fn open(reader: &dyn KeyValueRead, oid: u32, mode: i64) -> SqlResult<i64> {
         return Err(missing(oid));
     }
     if mode & (READ_MODE | WRITE_MODE) == 0 {
-        return Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid flags for opening a large object: {mode}")));
+        return Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("invalid flags for opening a large object: {mode}"),
+        ));
     }
     let opened = Descriptor {
         oid,
@@ -344,27 +384,47 @@ fn oid_of(value: &Value) -> SqlResult<u32> {
     match value {
         Value::Oid(oid) => Ok(*oid),
         other => number_of(other)
-            .and_then(|number| u32::try_from(number).ok().or_else(|| i32::try_from(number).ok().map(|signed| signed as u32)))
-            .ok_or_else(|| SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "a large object OID was expected")),
+            .and_then(|number| {
+                u32::try_from(number)
+                    .ok()
+                    .or_else(|| i32::try_from(number).ok().map(|signed| signed as u32))
+            })
+            .ok_or_else(|| {
+                SqlError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "a large object OID was expected",
+                )
+            }),
     }
 }
 
 fn integer(value: &Value) -> SqlResult<i64> {
-    number_of(value).ok_or_else(|| SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "an integer argument was expected"))
+    number_of(value).ok_or_else(|| {
+        SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "an integer argument was expected",
+        )
+    })
 }
 
 fn bytes(value: &Value) -> SqlResult<Vec<u8>> {
     match value {
         Value::Bytea(bytes) => Ok(bytes.clone()),
         Value::Text(text) => crate::bytea::from_text(text),
-        _ => Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "a bytea argument was expected")),
+        _ => Err(SqlError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "a bytea argument was expected",
+        )),
     }
 }
 
 fn fits_int(value: i64, what: &str) -> SqlResult<Value> {
-    i32::try_from(value)
-        .map(Value::Integer)
-        .map_err(|_| SqlError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, format!("{what} out of range: {value}")))
+    i32::try_from(value).map(Value::Integer).map_err(|_| {
+        SqlError::new(
+            SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
+            format!("{what} out of range: {value}"),
+        )
+    })
 }
 
 /// The type each large object function returns.
@@ -388,8 +448,17 @@ pub(crate) fn declared_function(name: &str, values: &[Value]) -> Option<SqlResul
 }
 
 /// Runs a large object function with write access, as a statement is prepared.
-pub(crate) fn call(writer: &mut dyn KeyValueWrite, name: &str, values: &[Value]) -> SqlResult<Value> {
-    let name = function_named(name).ok_or_else(|| SqlError::new(SqlState::UNDEFINED_FUNCTION, format!("function {name} does not exist")))?;
+pub(crate) fn call(
+    writer: &mut dyn KeyValueWrite,
+    name: &str,
+    values: &[Value],
+) -> SqlResult<Value> {
+    let name = function_named(name).ok_or_else(|| {
+        SqlError::new(
+            SqlState::UNDEFINED_FUNCTION,
+            format!("function {name} does not exist"),
+        )
+    })?;
     if values.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
@@ -450,13 +519,19 @@ pub(crate) fn call(writer: &mut dyn KeyValueWrite, name: &str, values: &[Value])
 }
 
 /// Runs a large object function that only reads, inside a row.
-pub(crate) fn read_call(reader: &dyn KeyValueRead, name: &str, values: &[Value]) -> SqlResult<Value> {
+pub(crate) fn read_call(
+    reader: &dyn KeyValueRead,
+    name: &str,
+    values: &[Value],
+) -> SqlResult<Value> {
     let name = function_named(name).unwrap_or(name);
     if values.iter().any(Value::is_null) {
         return Ok(Value::Null);
     }
     match (name, values) {
-        ("lo_open", [oid, mode]) => open(reader, oid_of(oid)?, integer(mode)?).map(|fd| Value::Integer(fd as i32)),
+        ("lo_open", [oid, mode]) => {
+            open(reader, oid_of(oid)?, integer(mode)?).map(|fd| Value::Integer(fd as i32))
+        }
         ("lo_close", [fd]) => {
             let fd = integer(fd)?;
             descriptor(fd)?;
@@ -486,19 +561,35 @@ pub(crate) fn read_call(reader: &dyn KeyValueRead, name: &str, values: &[Value])
                 1 => opened.position,
                 2 => size(reader, opened.oid)?,
                 other => {
-                    return Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid whence setting: {other}")));
+                    return Err(SqlError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid whence setting: {other}"),
+                    ));
                 }
             };
-            let position = base.checked_add(integer(offset)?).filter(|position| (0..=LARGEST_OFFSET).contains(position));
+            let position = base
+                .checked_add(integer(offset)?)
+                .filter(|position| (0..=LARGEST_OFFSET).contains(position));
             let Some(position) = position else {
-                return Err(SqlError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid seek offset"));
+                return Err(SqlError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    "invalid seek offset",
+                ));
             };
             set_position(fd, position);
-            if name == "lo_lseek64" { Ok(Value::BigInt(position)) } else { fits_int(position, "lo_lseek result") }
+            if name == "lo_lseek64" {
+                Ok(Value::BigInt(position))
+            } else {
+                fits_int(position, "lo_lseek result")
+            }
         }
         ("lo_tell" | "lo_tell64", [fd]) => {
             let position = descriptor(integer(fd)?)?.position;
-            if name == "lo_tell64" { Ok(Value::BigInt(position)) } else { fits_int(position, "lo_tell result") }
+            if name == "lo_tell64" {
+                Ok(Value::BigInt(position))
+            } else {
+                fits_int(position, "lo_tell result")
+            }
         }
         ("lo_get", [oid, rest @ ..]) if rest.len() != 1 && rest.len() <= 2 => {
             let oid = oid_of(oid)?;
@@ -516,7 +607,9 @@ pub(crate) fn read_call(reader: &dyn KeyValueRead, name: &str, values: &[Value])
         }
         _ => Err(SqlError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
-            format!("{name} with these arguments writes to the database, so it takes values that do not depend on the row"),
+            format!(
+                "{name} with these arguments writes to the database, so it takes values that do not depend on the row"
+            ),
         )),
     }
 }
@@ -525,13 +618,18 @@ pub(crate) fn read_call(reader: &dyn KeyValueRead, name: &str, values: &[Value])
 pub(crate) fn every_large_object(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredLargeObject>> {
     let start = prefix(METADATA);
     let mut found = Vec::new();
-    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, value| {
-        found.push(StoredLargeObject {
-            oid: decode_number(key, start.len()),
-            owner: String::from_utf8_lossy(value.get(1..).unwrap_or_default()).into_owned(),
-        });
-        Ok(true)
-    })?;
+    reader.scan(
+        &start,
+        &prefix_end(&start),
+        ScanDirection::Forward,
+        &mut |key, value| {
+            found.push(StoredLargeObject {
+                oid: decode_number(key, start.len()),
+                owner: String::from_utf8_lossy(value.get(1..).unwrap_or_default()).into_owned(),
+            });
+            Ok(true)
+        },
+    )?;
     Ok(found)
 }
 
@@ -539,7 +637,11 @@ pub(crate) fn every_large_object(reader: &dyn KeyValueRead) -> SqlResult<Vec<Sto
 pub(crate) fn every_page(reader: &dyn KeyValueRead) -> SqlResult<Vec<StoredPage>> {
     let mut found = Vec::new();
     visit_pages(reader, &mut |oid, page, bytes| {
-        found.push(StoredPage { oid, page, bytes: bytes.to_vec() });
+        found.push(StoredPage {
+            oid,
+            page,
+            bytes: bytes.to_vec(),
+        });
         Ok(())
     })?;
     Ok(found)
@@ -552,7 +654,17 @@ pub(crate) fn visit_pages(
     visit: &mut dyn FnMut(u32, u32, &[u8]) -> SqlResult<()>,
 ) -> SqlResult<()> {
     let start = prefix(PAGE);
-    reader.scan(&start, &prefix_end(&start), ScanDirection::Forward, &mut |key, value| {
-        visit(decode_number(key, start.len()), decode_number(key, start.len() + 4), value).map(|()| true)
-    })
+    reader.scan(
+        &start,
+        &prefix_end(&start),
+        ScanDirection::Forward,
+        &mut |key, value| {
+            visit(
+                decode_number(key, start.len()),
+                decode_number(key, start.len() + 4),
+                value,
+            )
+            .map(|()| true)
+        },
+    )
 }

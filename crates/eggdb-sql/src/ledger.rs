@@ -7,7 +7,7 @@ CREATE TABLE eggdb_ledger.chains (
     last_seq bigint NOT NULL DEFAULT 0,
     PRIMARY KEY (table_schema, table_name)
 );
-CREATE FUNCTION eggdb_ledger.append() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE FUNCTION eggdb_ledger.append() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
 DECLARE
     previous text;
     sequence bigint;
@@ -208,12 +208,29 @@ mod tests {
         ] {
             run(&mut session, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        assert_eq!(run(&mut session, "SELECT eggdb_ledger.protect('public', 'payments') AS adopted").unwrap(), "adopted\n3\nSELECT 1");
-        run(&mut session, "INSERT INTO payments (id, amount) VALUES (4, 7)").unwrap();
+        assert_eq!(
+            run(
+                &mut session,
+                "SELECT eggdb_ledger.protect('public', 'payments') AS adopted"
+            )
+            .unwrap(),
+            "adopted\n3\nSELECT 1"
+        );
+        run(
+            &mut session,
+            "INSERT INTO payments (id, amount) VALUES (4, 7)",
+        )
+        .unwrap();
         assert_eq!(
             run(&mut session, "SELECT eggdb_ledger.verify('public', 'payments') AS broken, max(ledger_seq) AS last FROM payments").unwrap(),
             "broken|last\n0|4\nSELECT 1"
         );
-        assert_eq!(run(&mut session, "UPDATE payments SET amount = 0 WHERE id = 1").unwrap_err().state().code(), "55000");
+        assert_eq!(
+            run(&mut session, "UPDATE payments SET amount = 0 WHERE id = 1")
+                .unwrap_err()
+                .state()
+                .code(),
+            "55000"
+        );
     }
 }

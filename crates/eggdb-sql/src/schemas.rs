@@ -81,7 +81,11 @@ pub(crate) fn display(internal: &str) -> String {
 /// How SQL names the relation `internal` whatever the search path is.
 pub(crate) fn sql_name(internal: &str) -> String {
     use crate::pg_keywords::quote_ident;
-    format!("{}.{}", quote_ident(schema_of(internal)), quote_ident(base_name(internal)))
+    format!(
+        "{}.{}",
+        quote_ident(schema_of(internal)),
+        quote_ident(base_name(internal))
+    )
 }
 
 fn is_name_character(character: char) -> bool {
@@ -512,6 +516,8 @@ pub(crate) fn create_schema(
     }
     writer.delete(&schema_comment_key(&name.text))?;
     writer.put(&schema_key(&name.text), &encode_schema())?;
+    crate::roles::forget_object(writer, crate::roles::ObjectKind::Schema, &name.text)?;
+    crate::roles::record_creator(writer, crate::roles::ObjectKind::Schema, &name.text)?;
     Ok(QueryResult::command(tag))
 }
 
@@ -526,8 +532,9 @@ pub(crate) fn create_schema_with(
     elements: Vec<crate::ast::Statement>,
     dialect: Dialect,
 ) -> SqlResult<QueryResult> {
+    let existed = schema_exists(writer, &name.text)?;
     let mut result = create_schema(writer, name, if_not_exists, dialect)?;
-    if elements.is_empty() {
+    if elements.is_empty() || existed {
         return Ok(result);
     }
     let mut inside = settings.clone();
@@ -676,7 +683,8 @@ pub(crate) fn drop_schemas(
         }
         writer.delete(&schema_comment_key(&name.text))?;
         writer.delete(&schema_key(&name.text))?;
-        crate::roles::forget_object_grants(writer, crate::roles::ObjectKind::Schema, &name.text)?;
+        crate::roles::forget_object(writer, crate::roles::ObjectKind::Schema, &name.text)?;
+        crate::roles::forget_schema_defaults(writer, &name.text)?;
     }
     Ok(result)
 }
@@ -793,5 +801,11 @@ pub(crate) fn rename_schema(
     }
     crate::comments::move_schema_comment(writer, &from.text, &to.text)?;
     writer.delete(&schema_key(&from.text))?;
+    crate::roles::move_object(
+        writer,
+        crate::roles::ObjectKind::Schema,
+        &from.text,
+        &to.text,
+    )?;
     Ok(QueryResult::command(command_tag(dialect, "ALTER")))
 }

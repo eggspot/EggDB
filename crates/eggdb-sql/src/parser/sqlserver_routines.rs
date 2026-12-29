@@ -107,6 +107,16 @@ fn stored_text(text: String, altered: bool) -> String {
     }
 }
 
+/// What follows `WITH` in a Transact-SQL routine's definition.
+#[derive(Debug, Default)]
+struct TsqlRoutineOptions {
+    strict: bool,
+    /// `EXECUTE AS OWNER` or `SELF`.
+    runs_as_owner: bool,
+    /// `EXECUTE AS 'user'`.
+    impersonated: Option<String>,
+}
+
 impl Parser<'_> {
     pub(super) fn at_sqlserver_routine(&self) -> bool {
         let ahead = if self.is_word("create") && self.is_word_at(1, "or") {
@@ -179,7 +189,7 @@ impl Parser<'_> {
             RoutineKind::Procedure => TsqlReturns::Status,
             RoutineKind::Function => self.sqlserver_function_returns()?,
         };
-        let strict = self.sqlserver_routine_options()?;
+        let options = self.sqlserver_routine_options()?;
         if kind == RoutineKind::Procedure && self.take_word("for") {
             self.expect_word("replication")?;
         }
@@ -223,9 +233,12 @@ impl Parser<'_> {
                 RoutineKind::Procedure => Volatility::Volatile,
                 RoutineKind::Function => Volatility::Stable,
             },
-            strict,
-            security_definer: false,
-            settings: Vec::new(),
+            strict: options.strict,
+            security_definer: options.runs_as_owner || options.impersonated.is_some(),
+            settings: options
+                .impersonated
+                .map(|user| vec![(crate::roles::IMPERSONATED.to_owned(), user)])
+                .unwrap_or_default(),
             body,
             text,
             tsql: Some(Box::new(TsqlRoutine { returns })),
@@ -351,10 +364,10 @@ impl Parser<'_> {
         Ok(TsqlReturns::Scalar(self.sqlserver_declared_type(false)?))
     }
 
-    fn sqlserver_routine_options(&mut self) -> SqlResult<bool> {
-        let mut strict = false;
+    fn sqlserver_routine_options(&mut self) -> SqlResult<TsqlRoutineOptions> {
+        let mut options = TsqlRoutineOptions::default();
         if !self.take_word("with") {
-            return Ok(strict);
+            return Ok(options);
         }
         loop {
             if self.take_word("returns") {
@@ -362,20 +375,23 @@ impl Parser<'_> {
                 self.expect_word("on")?;
                 self.expect_word("null")?;
                 self.expect_word("input")?;
-                strict = true;
+                options.strict = true;
             } else if self.take_word("called") {
                 self.expect_word("on")?;
                 self.expect_word("null")?;
                 self.expect_word("input")?;
             } else if self.take_word("execute") || self.take_word("exec") {
                 self.expect_word("as")?;
-                if matches!(
-                    self.peek_kind(),
-                    TokenKind::Word(_) | TokenKind::String(_) | TokenKind::QuotedIdentifier(_)
-                ) {
+                options.runs_as_owner = false;
+                options.impersonated = None;
+                if self.take_word("owner") || self.take_word("self") {
+                    options.runs_as_owner = true;
+                } else if !self.take_word("caller") {
+                    let TokenKind::String(user) = self.peek_kind() else {
+                        return Err(self.unexpected());
+                    };
+                    options.impersonated = Some(user.as_ref().to_owned());
                     self.at += 1;
-                } else {
-                    return Err(self.unexpected());
                 }
             } else if self.take_word("inline") {
                 if !self.take_operator("=") {
@@ -393,7 +409,7 @@ impl Parser<'_> {
                 break;
             }
         }
-        Ok(strict)
+        Ok(options)
     }
 
     fn inline_function_body(&mut self, parameters: &[RoutineParameter]) -> SqlResult<String> {

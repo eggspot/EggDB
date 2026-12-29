@@ -324,12 +324,7 @@ impl Parser<'_> {
         })
     }
 
-    fn owner_or_schema(&mut self) -> SqlResult<Option<AlterTypeAction>> {
-        if self.take_word("owner") {
-            self.expect_word("to")?;
-            self.label()?;
-            return Ok(Some(AlterTypeAction::Accepted));
-        }
+    fn schema_or_rename(&mut self) -> SqlResult<Option<AlterTypeAction>> {
         if self.is_word("set") && self.is_word_at(1, "schema") {
             self.at += 2;
             let schema = self.name()?;
@@ -412,7 +407,10 @@ impl Parser<'_> {
     pub(super) fn alter_type(&mut self) -> SqlResult<Statement> {
         self.expect_word("type")?;
         let name = self.table_name()?;
-        if let Some(action) = self.owner_or_schema()? {
+        if self.take_word("owner") {
+            return self.owner_to(crate::roles::ObjectKind::Type, name, false, "ALTER TYPE");
+        }
+        if let Some(action) = self.schema_or_rename()? {
             return Ok(Statement::AlterType(Box::new(AlterType { name, action })));
         }
         if self.is_word_at(1, "attribute")
@@ -472,7 +470,10 @@ impl Parser<'_> {
     pub(super) fn alter_domain(&mut self) -> SqlResult<Statement> {
         self.expect_word("domain")?;
         let name = self.table_name()?;
-        if let Some(action) = self.owner_or_schema()? {
+        if self.take_word("owner") {
+            return self.owner_to(crate::roles::ObjectKind::Type, name, false, "ALTER DOMAIN");
+        }
+        if let Some(action) = self.schema_or_rename()? {
             let action = match action {
                 AlterTypeAction::SetSchema(schema) => AlterDomainAction::SetSchema(schema),
                 AlterTypeAction::RenameTo(to) => AlterDomainAction::RenameTo(to),

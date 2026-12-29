@@ -1,3 +1,4 @@
+use super::grantors::{GrantChange, GrantTerms, Place, apply};
 use super::{
     PUBLIC, Privilege, acl_text, grant_key, missing_role, permission_denied, role_closure,
     stored_role, table_grant_records, table_level_held,
@@ -88,6 +89,26 @@ fn store_column_bits(writer: &mut dyn KeyValueWrite, key: &[u8], bits: u8) -> Sq
     }
 }
 
+/// The privileges `grantee` was granted on one column.
+pub(super) fn column_grant_bits(
+    reader: &dyn KeyValueRead,
+    table: &str,
+    grantee: &str,
+    column: &str,
+) -> SqlResult<u8> {
+    column_bits(reader, &column_grant_key(table, grantee, column))
+}
+
+pub(super) fn store_column_grant(
+    writer: &mut dyn KeyValueWrite,
+    table: &str,
+    grantee: &str,
+    column: &str,
+    bits: u8,
+) -> SqlResult<()> {
+    store_column_bits(writer, &column_grant_key(table, grantee, column), bits)
+}
+
 fn column_bits(reader: &dyn KeyValueRead, key: &[u8]) -> SqlResult<u8> {
     match reader.get(key)?.as_deref() {
         Some([COLUMN_RECORD_VERSION, bits]) => Ok(*bits),
@@ -139,7 +160,7 @@ fn check_column_names(
         let Some(existing) = relation_columns(reader, &table.text)? else {
             return Err(SqlError::new(
                 SqlState::UNDEFINED_TABLE,
-                format!("relation "{}" does not exist", table.text),
+                format!("relation \"{}\" does not exist", table.text),
             )
             .at(table.position));
         };
@@ -149,7 +170,7 @@ fn check_column_names(
                     return Err(SqlError::new(
                         SqlState::UNDEFINED_COLUMN,
                         format!(
-                            "column "{}" of relation "{}" does not exist",
+                            "column \"{}\" of relation \"{}\" does not exist",
                             name.text,
                             crate::schemas::display(&table.text)
                         ),
@@ -305,6 +326,9 @@ pub(crate) fn column_privilege_reach(
     if crate::temporary::is_temporary_name(table) {
         return Ok(Some(ColumnReach::Every));
     }
+    if super::definer::is_in_ownership_chain(reader, table)? {
+        return Ok(Some(ColumnReach::Every));
+    }
     let held = role_closure(reader, role)?;
     if super::denied(reader, &held, table, privilege)? {
         return Ok(None);
@@ -380,88 +404,73 @@ fn invalid_column_privilege(privilege: Privilege) -> SqlError {
     )
 }
 
+/// One `GRANT` or `REVOKE` of column privileges, as `grantor`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ColumnChange<'a> {
+    pub(super) granting: bool,
+    pub(super) grant_option: bool,
+    pub(super) terms: &'a GrantTerms,
+    pub(super) grantor: &'a str,
+}
+
 pub(super) fn change_column_privileges(
     writer: &mut dyn KeyValueWrite,
-    granting: bool,
+    change: ColumnChange<'_>,
     columns: &[(Privilege, Vec<Name>)],
-    tables: &[Name],
+    table: &Name,
     grantees: &[String],
 ) -> SqlResult<()> {
-    for (privilege, _) in columns {
-        if !COLUMN_PRIVILEGES.contains(privilege) {
-            return Err(invalid_column_privilege(*privilege));
+    check_column_names(writer, columns, std::slice::from_ref(table))?;
+    for grantee in grantees {
+        if grantee != PUBLIC && stored_role(writer, grantee)?.is_none() {
+            return Err(missing_role(grantee));
         }
-    }
-    for table in tables {
-        let Some(existing) = relation_columns(writer, &table.text)? else {
-            return Err(SqlError::new(
-                SqlState::UNDEFINED_TABLE,
-                format!("relation \"{}\" does not exist", table.text),
-            )
-            .at(table.position));
-        };
-        for (_, names) in columns {
+        for (privilege, names) in columns {
             for name in names {
-                if !existing.contains(&name.text) {
-                    return Err(SqlError::new(
-                        SqlState::UNDEFINED_COLUMN,
-                        format!(
-                            "column \"{}\" of relation \"{}\" does not exist",
-                            name.text,
-                            crate::schemas::display(&table.text)
-                        ),
-                    )
-                    .at(name.position));
-                }
-            }
-        }
-        for grantee in grantees {
-            if grantee != PUBLIC && stored_role(writer, grantee)?.is_none() {
-                return Err(missing_role(grantee));
-            }
-            for (privilege, names) in columns {
-                for name in names {
-                    let key = column_grant_key(&table.text, grantee, &name.text);
-                    let current = match writer.get(&key)?.as_deref() {
-                        Some([COLUMN_RECORD_VERSION, held]) => *held,
-                        Some(_) => return Err(damaged_grant()),
-                        None => 0,
-                    };
-                    let changed = if granting {
-                        current | privilege.bit()
-                    } else {
-                        current & !privilege.bit()
-                    };
-                    if changed == 0 {
-                        writer.delete(&key)?;
-                    } else {
-                        writer.put(&key, &[COLUMN_RECORD_VERSION, changed])?;
-                    }
-                    let denial = column_deny_key(&table.text, grantee, &name.text);
-                    let denied = column_bits(writer, &denial)?;
-                    store_column_bits(writer, &denial, denied & !privilege.bit())?;
-                }
+                apply(
+                    writer,
+                    GrantChange {
+                        place: Place::Column(&table.text, &name.text),
+                        bits: privilege.bit(),
+                        granting: change.granting,
+                        grant_option: change.grant_option,
+                        grantor: change.grantor,
+                        terms: change.terms,
+                    },
+                    grantee,
+                )?;
+                let denial = column_deny_key(&table.text, grantee, &name.text);
+                let denied = column_bits(writer, &denial)?;
+                store_column_bits(writer, &denial, denied & !privilege.bit())?;
             }
         }
     }
     Ok(())
 }
 
+/// Takes the privileges `bits` that `grantor` granted `grantee` on single columns of `table` back
+/// too, as a `REVOKE` on the whole table does.
 pub(super) fn revoke_from_every_column(
     writer: &mut dyn KeyValueWrite,
+    change: ColumnChange<'_>,
     table: &str,
     grantee: &str,
     bits: u8,
 ) -> SqlResult<()> {
     for grant in column_grants_of(writer, table)? {
-        if grant.grantee != grantee {
-            continue;
-        }
-        let changed = grant.privileges & !bits;
-        if changed == 0 {
-            writer.delete(&grant.key)?;
-        } else {
-            writer.put(&grant.key, &[COLUMN_RECORD_VERSION, changed])?;
+        if grant.grantee == grantee && grant.privileges & bits != 0 {
+            apply(
+                writer,
+                GrantChange {
+                    place: Place::Column(table, &grant.column),
+                    bits,
+                    granting: false,
+                    grant_option: false,
+                    grantor: change.grantor,
+                    terms: change.terms,
+                },
+                grantee,
+            )?;
         }
     }
     Ok(())
@@ -483,7 +492,7 @@ pub(crate) fn forget_column(
             writer.delete(&key)?;
         }
     }
-    Ok(())
+    super::grantors::forget_column(writer, table, column)
 }
 
 /// Moves the column grants on `from` of `table` to `to`, when the column is renamed.
@@ -512,7 +521,7 @@ pub(crate) fn move_column(
             store_column_bits(writer, &column_deny_key(table, &grantee, to), bits)?;
         }
     }
-    Ok(())
+    super::grantors::move_column(writer, table, from, to)
 }
 
 /// Moves every grant on `from`, on the table and on its columns, to `to`, when the table is
@@ -536,13 +545,15 @@ pub(crate) fn move_table(writer: &mut dyn KeyValueWrite, from: &str, to: &str) -
         writer.delete(&key)?;
         store_column_bits(writer, &column_deny_key(to, &grantee, &column), bits)?;
     }
+    super::grantors::move_relation(writer, from, to)?;
     super::move_table_records(writer, from, to)
 }
 
 /// Removes every column grant on `table`, when the table is dropped.
 pub(super) fn forget_table_columns(writer: &mut dyn KeyValueWrite, table: &str) -> SqlResult<()> {
     crate::store::delete_prefix(writer, &column_deny_prefix(table))?;
-    crate::store::delete_prefix(writer, &column_grant_prefix(table))
+    crate::store::delete_prefix(writer, &column_grant_prefix(table))?;
+    super::grantors::forget_relation(writer, table)
 }
 
 /// One grantee's privileges on one column, as `GRANT ... (column)` stored them.
@@ -552,12 +563,19 @@ pub(crate) struct ColumnGrant {
     pub(crate) grantee: String,
     pub(crate) column: String,
     pub(crate) privileges: u8,
+    pub(crate) grantable: u8,
+    /// Who granted it; empty for the table's owner.
+    pub(crate) grantor: String,
 }
 
 impl ColumnGrant {
     /// The grant in PostgreSQL's `aclitem` text form, as `pg_attribute.attacl` lists it.
-    pub(crate) fn acl_item(&self, grantor: &str) -> String {
-        acl_text(&self.grantee, self.privileges, 0, grantor)
+    pub(crate) fn acl_item(&self, owner: &str) -> String {
+        let grantor = match self.grantor.is_empty() {
+            true => owner,
+            false => &self.grantor,
+        };
+        acl_text(&self.grantee, self.privileges, self.grantable, grantor)
     }
 
     pub(crate) fn holds(&self, privilege: Privilege) -> bool {
@@ -565,9 +583,21 @@ impl ColumnGrant {
     }
 }
 
-/// Every stored column grant, in table, grantee and then column order.
+/// Every stored column grant, in table, grantee, column and then grantor order.
 pub(crate) fn every_column_grant(reader: &dyn KeyValueRead) -> SqlResult<Vec<ColumnGrant>> {
-    every_column_record(reader, COLUMN_GRANT_SPACE)
+    let mut listed = Vec::new();
+    for grant in every_column_record(reader, COLUMN_GRANT_SPACE)? {
+        let place = Place::Column(&grant.table, &grant.column);
+        for source in super::grantors::sources(reader, place, &grant.grantee)? {
+            listed.push(ColumnGrant {
+                privileges: source.held,
+                grantable: source.grantable,
+                grantor: source.grantor,
+                ..grant.clone()
+            });
+        }
+    }
+    Ok(listed)
 }
 
 /// Every stored column denial (SQL Server's `DENY`), its `privileges` the denied ones.
@@ -597,6 +627,8 @@ fn every_column_record(reader: &dyn KeyValueRead, space: u8) -> SqlResult<Vec<Co
                 grantee: String::from_utf8_lossy(parts.grantee).into_owned(),
                 column: String::from_utf8_lossy(parts.column).into_owned(),
                 privileges: *held,
+                grantable: 0,
+                grantor: String::new(),
             });
             Ok(true)
         },

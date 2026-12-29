@@ -4,6 +4,22 @@ use crate::roles::{COLUMN_PRIVILEGES, PUBLIC, Privilege};
 use crate::types::Value;
 use std::collections::{BTreeSet, HashMap};
 
+/// The role a grant names as its grantor: the owner of the object when it stores none.
+fn grantor_name(
+    snapshot: &CatalogSnapshot,
+    kind: crate::roles::ObjectKind,
+    internal: &str,
+    grantor: &str,
+) -> String {
+    if !grantor.is_empty() {
+        return grantor.to_owned();
+    }
+    crate::roles::object_owner(&snapshot.access, kind, internal)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| snapshot.user.clone())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Shown {
     WithPublic,
@@ -98,7 +114,15 @@ pub(super) fn table_privileges_rows(snapshot: &CatalogSnapshot, shown: Shown) ->
             }
             rows.push(
                 InformationRow::new(relation)
-                    .set("grantor", identifier(&snapshot.user))
+                    .set(
+                        "grantor",
+                        identifier(&grantor_name(
+                            snapshot,
+                            crate::roles::ObjectKind::Relation,
+                            &grant.table,
+                            &grant.grantor,
+                        )),
+                    )
                     .set("grantee", identifier(shown_grantee(&grant.grantee)))
                     .set("table_catalog", identifier(&snapshot.database))
                     .set("table_schema", identifier(&entry.schema))
@@ -238,7 +262,20 @@ pub(super) fn usage_privileges_rows(snapshot: &CatalogSnapshot) -> Vec<Vec<Value
     }
     for entry in &snapshot.relations {
         if matches!(entry.source, RelationSource::Sequence(_)) {
-            rows.push(usage_row(snapshot, &entry.schema, &entry.name, "SEQUENCE"));
+            let open_to_every_role = crate::roles::object_grants_on(
+                &snapshot.access,
+                crate::roles::ObjectKind::Sequence,
+                &entry.internal,
+            )
+            .unwrap_or_default()
+            .iter()
+            .any(|grant| {
+                grant.grantee == PUBLIC
+                    && grant.privileges & crate::roles::ObjectPrivilege::Usage.bit() != 0
+            });
+            if open_to_every_role {
+                rows.push(usage_row(snapshot, &entry.schema, &entry.name, "SEQUENCE"));
+            }
         }
     }
     rows
@@ -360,26 +397,37 @@ pub(super) fn routine_privileges_rows(snapshot: &CatalogSnapshot, shown: Shown) 
             &object,
         )
         .unwrap_or_default();
+        let internal = crate::schemas::qualified(&routine.schema, &routine.name);
+        let owner = grantor_name(snapshot, crate::roles::ObjectKind::Routine, &internal, "");
         let public_revoked = stored
             .iter()
             .any(|grant| grant.grantee == crate::roles::PUBLIC && grant.privileges == 0);
         let granted = defaults
             .iter()
             .filter(|grant| !(public_revoked && grant.grantee == "PUBLIC"))
-            .map(|grant| (grant.grantee.to_owned(), grant.is_grantable))
+            .map(|grant| (owner.clone(), grant.grantee.to_owned(), grant.is_grantable))
             .chain(
                 stored
                     .into_iter()
                     .filter(|grant| grant.privileges != 0 && viewer.sees(&grant.grantee, shown))
                     .map(|grant| {
-                        let grantable = grant.grantable & crate::roles::ObjectPrivilege::Execute.bit() != 0;
-                        (String::from(shown_grantee(&grant.grantee)), grantable)
+                        let grantable =
+                            grant.grantable & crate::roles::ObjectPrivilege::Execute.bit() != 0;
+                        let grantor = match grant.grantor.is_empty() {
+                            true => owner.clone(),
+                            false => grant.grantor.clone(),
+                        };
+                        (
+                            grantor,
+                            String::from(shown_grantee(&grant.grantee)),
+                            grantable,
+                        )
                     }),
             );
-        for (grantee, is_grantable) in granted {
+        for (grantor, grantee, is_grantable) in granted {
             rows.push(
                 InformationRow::new(relation)
-                    .set("grantor", identifier(&snapshot.user))
+                    .set("grantor", identifier(&grantor))
                     .set("grantee", identifier(&grantee))
                     .set("specific_catalog", identifier(&snapshot.database))
                     .set("specific_schema", identifier(&routine.schema))
@@ -419,7 +467,7 @@ pub(super) fn udt_privileges_rows(snapshot: &CatalogSnapshot, shown: Shown) -> V
         let stored = crate::roles::object_grants_on(
             &snapshot.access,
             crate::roles::ObjectKind::Type,
-            base,
+            &found.name,
         )
         .unwrap_or_default();
         let granted = defaults
@@ -430,14 +478,23 @@ pub(super) fn udt_privileges_rows(snapshot: &CatalogSnapshot, shown: Shown) -> V
                     .into_iter()
                     .filter(|grant| viewer.sees(&grant.grantee, shown))
                     .map(|grant| {
-                        let grantable = grant.grantable & crate::roles::ObjectPrivilege::Usage.bit() != 0;
+                        let grantable =
+                            grant.grantable & crate::roles::ObjectPrivilege::Usage.bit() != 0;
                         (String::from(shown_grantee(&grant.grantee)), grantable)
                     }),
             );
         for (grantee, is_grantable) in granted {
             rows.push(
                 InformationRow::new(relation)
-                    .set("grantor", identifier(&snapshot.user))
+                    .set(
+                        "grantor",
+                        identifier(&grantor_name(
+                            snapshot,
+                            crate::roles::ObjectKind::Type,
+                            &found.name,
+                            "",
+                        )),
+                    )
                     .set("grantee", identifier(&grantee))
                     .set("udt_catalog", identifier(&snapshot.database))
                     .set(

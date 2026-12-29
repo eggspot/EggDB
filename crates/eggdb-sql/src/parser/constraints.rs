@@ -813,14 +813,12 @@ impl Parser<'_> {
         };
         let name = self.table_name()?;
         if !self.oracle() && self.take_word("owner") {
-            self.expect_word("to")?;
-            self.label()?;
-            return Ok(Statement::AlterSequence(AlterSequence {
+            return self.owner_to(
+                crate::roles::ObjectKind::Sequence,
                 name,
                 if_exists,
-                options: SequenceOptions::default(),
-                rename: None,
-            }));
+                "ALTER SEQUENCE",
+            );
         }
         if !self.oracle() && self.take_word("rename") {
             self.expect_word("to")?;
@@ -1149,7 +1147,7 @@ impl Parser<'_> {
         }
         if self.postgresql() && self.take_word("owner") {
             self.expect_word("to")?;
-            let owner = self.label()?;
+            let owner = self.role_spec()?;
             actions.push(AlterAction::OwnerTo(owner));
             return Ok(());
         }

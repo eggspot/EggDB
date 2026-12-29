@@ -1282,6 +1282,15 @@ impl<'s> Session<'s> {
             ));
         };
         let limits = self.read(|reader, _| crate::roles::role_limits(reader, &role.name))?;
+        self.read(|reader, _| {
+            crate::roles::check_database(
+                reader,
+                (!role.superuser).then_some(role.name.as_str()),
+                database,
+                crate::roles::ObjectPrivilege::Connect,
+            )
+        })
+        .map_err(|error| error.with_detail("User does not have CONNECT privilege."))?;
         let login_settings =
             self.read(|reader, _| crate::roles::login_settings(reader, &role.name, database))?;
         let open_connection = crate::admission::connect(
@@ -2906,7 +2915,7 @@ impl<'s> Session<'s> {
             },
             self.identity_insert_table.clone(),
             self.keeps_identity_values,
-            self.settings.checked_role.clone(),
+            crate::roles::ActingRole::of(&self.settings),
         )
     }
 
@@ -4011,15 +4020,8 @@ impl<'s> Session<'s> {
                 std::time::Instant::now(),
             )?;
         }
-        let owns = match settings.checked_role.as_deref() {
-            Some(role) if crate::roles::defines_objects(statement) => {
-                let reader = self.store.begin_boxed_read()?;
-                crate::roles::may_define_as(&*reader, role, statement)?
-            }
-            _ => false,
-        };
-        if !owns {
-            crate::roles::check_statement(&settings, statement)?;
+        if settings.checked_role.is_some() && crate::roles::defines_objects(statement) {
+            self.read(|reader, _| crate::roles::check_statement(reader, &settings, statement))?;
         }
         if let Some(most_rows) = self.max_result_rows
             && !self.statement_uses_sequences
@@ -4122,7 +4124,7 @@ impl<'s> Session<'s> {
                 let tag = role.tag();
                 self.write(tag, |writer, tables| {
                     binding.names(writer, tables, role.tables_mut())?;
-                    crate::roles::run(writer, binding.settings, &role)
+                    crate::roles::run(writer, tables, binding.settings, &role)
                 })
             }
             Statement::ExtendedStatistics(command) => {
@@ -4439,17 +4441,9 @@ impl<'s> Session<'s> {
                     Some(scheme) => Some(self.partition_scheme_ranges(&scheme)?),
                     None => None,
                 };
-                let owner = binding.settings.checked_role.clone();
                 let created = self.write("CREATE TABLE", |writer, tables| {
                     binding.create_table(writer, tables, create)?;
-                    let answer =
-                        crate::sqlite_schema_text::create_table(writer, tables, create, dialect)?;
-                    if let Some(owner) = owner.as_deref()
-                        && !crate::temporary::is_temporary_name(&create.name.text)
-                    {
-                        crate::roles::set_owner(writer, &create.name.text, owner)?;
-                    }
-                    Ok(answer)
+                    crate::sqlite_schema_text::create_table(writer, tables, create, dialect)
                 });
                 let table = create.name.text.clone();
                 if created.is_ok() && self.in_block() {

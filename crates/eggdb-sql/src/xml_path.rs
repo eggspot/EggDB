@@ -15,10 +15,16 @@ const CURRENT: &str = "current()";
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
     Document,
-    Element { name: String, attributes: Vec<(String, String)> },
+    Element {
+        name: String,
+        attributes: Vec<(String, String)>,
+    },
     Text(String),
     Comment(String),
-    Instruction { target: String, data: String },
+    Instruction {
+        target: String,
+        data: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,7 +50,10 @@ fn is_name_start(character: char) -> bool {
 }
 
 fn is_name_part(character: char) -> bool {
-    is_name_start(character) || character.is_ascii_digit() || matches!(character, '-' | '.') || character.is_alphanumeric()
+    is_name_start(character)
+        || character.is_ascii_digit()
+        || matches!(character, '-' | '.')
+        || character.is_alphanumeric()
 }
 
 struct Reader<'t> {
@@ -104,7 +113,9 @@ fn unescaped(text: &str) -> SqlResult<String> {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         let tail = &rest[at + 1..];
-        let end = tail.find(';').ok_or_else(|| invalid("an entity reference is not closed"))?;
+        let end = tail
+            .find(';')
+            .ok_or_else(|| invalid("an entity reference is not closed"))?;
         let entity = &tail[..end];
         let character = match entity {
             "lt" => '<',
@@ -113,7 +124,10 @@ fn unescaped(text: &str) -> SqlResult<String> {
             "quot" => '"',
             "apos" => '\'',
             _ => {
-                let code = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                let code = if let Some(hex) = entity
+                    .strip_prefix("#x")
+                    .or_else(|| entity.strip_prefix("#X"))
+                {
                     u32::from_str_radix(hex, 16).ok()
                 } else if let Some(decimal) = entity.strip_prefix('#') {
                     decimal.parse().ok()
@@ -134,7 +148,9 @@ fn unescaped(text: &str) -> SqlResult<String> {
 impl Document {
     fn add(&mut self, kind: Kind, parent: usize) -> SqlResult<usize> {
         if self.nodes.len() >= MOST_NODES {
-            return Err(invalid(format!("an XML value may hold at most {MOST_NODES} nodes")));
+            return Err(invalid(format!(
+                "an XML value may hold at most {MOST_NODES} nodes"
+            )));
         }
         let id = self.nodes.len();
         self.nodes.push(Node {
@@ -197,7 +213,10 @@ impl Document {
     /// The value of element `id`'s attribute `name`.
     pub(crate) fn attribute(&self, id: usize, name: &str) -> Option<&str> {
         match &self.nodes.get(id)?.kind {
-            Kind::Element { attributes, .. } => attributes.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str()),
+            Kind::Element { attributes, .. } => attributes
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str()),
             _ => None,
         }
     }
@@ -219,7 +238,10 @@ impl Document {
             let start = reader.at;
             if reader.peek() != Some('<') {
                 let start = reader.at;
-                let end = reader.rest().find('<').map_or(text.len(), |found| start + found);
+                let end = reader
+                    .rest()
+                    .find('<')
+                    .map_or(text.len(), |found| start + found);
                 let content = unescaped(&text[start..end])?;
                 reader.at = end;
                 if parent == 0 && content.trim().is_empty() {
@@ -232,7 +254,13 @@ impl Document {
                 let target = reader.name()?;
                 let data = reader.until("?>")?;
                 if !target.eq_ignore_ascii_case("xml") {
-                    document.add(Kind::Instruction { target, data: data.trim().to_owned() }, parent)?;
+                    document.add(
+                        Kind::Instruction {
+                            target,
+                            data: data.trim().to_owned(),
+                        },
+                        parent,
+                    )?;
                 }
             } else if reader.eat("<!--") {
                 let comment = reader.until("-->")?;
@@ -262,8 +290,12 @@ impl Document {
                     return Err(invalid("an end tag is not closed"));
                 }
                 match open.pop() {
-                    Some((id, expected)) if expected == name => document.nodes[id].span.1 = reader.at,
-                    Some((_, expected)) => return Err(invalid(format!("expected </{expected}>, found </{name}>"))),
+                    Some((id, expected)) if expected == name => {
+                        document.nodes[id].span.1 = reader.at
+                    }
+                    Some((_, expected)) => {
+                        return Err(invalid(format!("expected </{expected}>, found </{name}>")));
+                    }
                     None => return Err(invalid(format!("</{name}> closes nothing"))),
                 }
             } else {
@@ -279,9 +311,17 @@ impl Document {
                     }
                     if reader.eat(">") {
                         if open.len() >= MOST_DEPTH {
-                            return Err(invalid(format!("XML may nest at most {MOST_DEPTH} elements")));
+                            return Err(invalid(format!(
+                                "XML may nest at most {MOST_DEPTH} elements"
+                            )));
                         }
-                        let id = document.add(Kind::Element { name: name.clone(), attributes }, parent)?;
+                        let id = document.add(
+                            Kind::Element {
+                                name: name.clone(),
+                                attributes,
+                            },
+                            parent,
+                        )?;
                         document.nodes[id].span = (start, reader.at);
                         open.push((id, name));
                         break;
@@ -294,7 +334,11 @@ impl Document {
                     reader.skip_space();
                     let quote = match reader.peek() {
                         Some(quote @ ('"' | '\'')) => quote,
-                        _ => return Err(invalid(format!("attribute {attribute}'s value is not quoted"))),
+                        _ => {
+                            return Err(invalid(format!(
+                                "attribute {attribute}'s value is not quoted"
+                            )));
+                        }
                     };
                     reader.at += 1;
                     let value = reader.until(&quote.to_string())?;
@@ -328,7 +372,10 @@ impl Document {
     fn string_value(&self, target: Target) -> String {
         match target {
             Target::Attribute(element, index) => match &self.nodes[element].kind {
-                Kind::Element { attributes, .. } => attributes.get(index).map(|(_, value)| value.clone()).unwrap_or_default(),
+                Kind::Element { attributes, .. } => attributes
+                    .get(index)
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_default(),
                 _ => String::new(),
             },
             Target::Node(id) => match &self.nodes[id].kind {
@@ -393,7 +440,8 @@ impl Document {
 
     fn direct_text(&self, target: Target) -> String {
         match target {
-            Target::Node(id) if matches!(self.nodes[id].kind, Kind::Element { .. }) => self.nodes[id]
+            Target::Node(id) if matches!(self.nodes[id].kind, Kind::Element { .. }) => self.nodes
+                [id]
                 .children
                 .iter()
                 .filter_map(|child| match &self.nodes[*child].kind {
@@ -446,7 +494,9 @@ enum Token {
     Operator(&'static str),
 }
 
-const SYMBOLS: [&str; 17] = ["//", "::", "..", "!=", "<=", ">=", "/", "@", ".", "(", ")", "[", "]", ",", "|", "=", "<"];
+const SYMBOLS: [&str; 17] = [
+    "//", "::", "..", "!=", "<=", ">=", "/", "@", ".", "(", ")", "[", "]", ",", "|", "=", "<",
+];
 
 fn tokens(text: &str) -> SqlResult<Vec<Token>> {
     let characters: Vec<char> = text.chars().collect();
@@ -454,7 +504,9 @@ fn tokens(text: &str) -> SqlResult<Vec<Token>> {
     let mut at = 0;
     let operator_position = |found: &[Token]| match found.last() {
         None => false,
-        Some(Token::Symbol("@" | "::" | "(" | "[" | "," | "/" | "//" | "|" | "=" | "!=" | "<" | "<=" | ">=")) => false,
+        Some(Token::Symbol(
+            "@" | "::" | "(" | "[" | "," | "/" | "//" | "|" | "=" | "!=" | "<" | "<=" | ">=",
+        )) => false,
         Some(Token::Operator(_)) => false,
         Some(_) => true,
     };
@@ -469,17 +521,27 @@ fn tokens(text: &str) -> SqlResult<Vec<Token>> {
                 .iter()
                 .position(|next| *next == character)
                 .ok_or_else(|| invalid_path("a string is not closed"))?;
-            found.push(Token::Text(characters[at + 1..at + 1 + end].iter().collect()));
+            found.push(Token::Text(
+                characters[at + 1..at + 1 + end].iter().collect(),
+            ));
             at += end + 2;
             continue;
         }
-        if character.is_ascii_digit() || (character == '.' && characters.get(at + 1).is_some_and(char::is_ascii_digit)) {
+        if character.is_ascii_digit()
+            || (character == '.' && characters.get(at + 1).is_some_and(char::is_ascii_digit))
+        {
             let start = at;
-            while at < characters.len() && (characters[at].is_ascii_digit() || characters[at] == '.') {
+            while at < characters.len()
+                && (characters[at].is_ascii_digit() || characters[at] == '.')
+            {
                 at += 1;
             }
             let number: String = characters[start..at].iter().collect();
-            found.push(Token::Number(number.parse().map_err(|_| invalid_path("a number is malformed"))?));
+            found.push(Token::Number(
+                number
+                    .parse()
+                    .map_err(|_| invalid_path("a number is malformed"))?,
+            ));
             continue;
         }
         if character == '$' {
@@ -495,14 +557,19 @@ fn tokens(text: &str) -> SqlResult<Vec<Token>> {
             continue;
         }
         if character == '*' {
-            found.push(if operator_position(&found) { Token::Operator("*") } else { Token::Star });
+            found.push(if operator_position(&found) {
+                Token::Operator("*")
+            } else {
+                Token::Star
+            });
             at += 1;
             continue;
         }
         if is_name_start(character) && character != ':' {
             let start = at;
             while at < characters.len()
-                && (is_name_part(characters[at]) && !(characters[at] == ':' && characters.get(at + 1) == Some(&':')))
+                && (is_name_part(characters[at])
+                    && !(characters[at] == ':' && characters.get(at + 1) == Some(&':')))
             {
                 at += 1;
             }
@@ -534,7 +601,9 @@ fn tokens(text: &str) -> SqlResult<Vec<Token>> {
             }
             continue;
         }
-        let rest: String = characters[at..(at + 2).min(characters.len())].iter().collect();
+        let rest: String = characters[at..(at + 2).min(characters.len())]
+            .iter()
+            .collect();
         let Some(symbol) = SYMBOLS.iter().find(|symbol| rest.starts_with(**symbol)) else {
             return Err(invalid_path(format!("unexpected {character}")));
         };
@@ -545,7 +614,10 @@ fn tokens(text: &str) -> SqlResult<Vec<Token>> {
 }
 
 fn invalid_path(message: impl Into<String>) -> SqlError {
-    SqlError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid XPath expression: {}", message.into()))
+    SqlError::new(
+        SqlState::INVALID_PARAMETER_VALUE,
+        format!("invalid XPath expression: {}", message.into()),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,7 +653,11 @@ struct Step {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Expr {
-    Path { absolute: bool, start: Option<Box<Expr>>, steps: Vec<Step> },
+    Path {
+        absolute: bool,
+        start: Option<Box<Expr>>,
+        steps: Vec<Step>,
+    },
     Filter(Box<Expr>, Vec<Expr>),
     Text(String),
     Number(f64),
@@ -696,11 +772,23 @@ impl Parser {
         if self.eat_symbol("//") {
             let mut steps = vec![descendant_step()];
             steps.extend(self.relative_steps()?);
-            return Ok(Expr::Path { absolute: true, start: None, steps });
+            return Ok(Expr::Path {
+                absolute: true,
+                start: None,
+                steps,
+            });
         }
         if self.eat_symbol("/") {
-            let steps = if self.starts_step() { self.relative_steps()? } else { Vec::new() };
-            return Ok(Expr::Path { absolute: true, start: None, steps });
+            let steps = if self.starts_step() {
+                self.relative_steps()?
+            } else {
+                Vec::new()
+            };
+            return Ok(Expr::Path {
+                absolute: true,
+                start: None,
+                steps,
+            });
         }
         if self.starts_primary() {
             let primary = self.primary()?;
@@ -709,7 +797,11 @@ impl Parser {
                 predicates.push(self.expression()?);
                 self.expect_symbol("]")?;
             }
-            let filtered = if predicates.is_empty() { primary } else { Expr::Filter(Box::new(primary), predicates) };
+            let filtered = if predicates.is_empty() {
+                primary
+            } else {
+                Expr::Filter(Box::new(primary), predicates)
+            };
             let mut steps = Vec::new();
             loop {
                 if self.eat_symbol("//") {
@@ -724,13 +816,24 @@ impl Parser {
             if steps.is_empty() {
                 return Ok(filtered);
             }
-            return Ok(Expr::Path { absolute: false, start: Some(Box::new(filtered)), steps });
+            return Ok(Expr::Path {
+                absolute: false,
+                start: Some(Box::new(filtered)),
+                steps,
+            });
         }
-        Ok(Expr::Path { absolute: false, start: None, steps: self.relative_steps()? })
+        Ok(Expr::Path {
+            absolute: false,
+            start: None,
+            steps: self.relative_steps()?,
+        })
     }
 
     fn starts_step(&self) -> bool {
-        matches!(self.peek(), Some(Token::Name(_) | Token::Star | Token::Symbol("@" | "." | "..")))
+        matches!(
+            self.peek(),
+            Some(Token::Name(_) | Token::Star | Token::Symbol("@" | "." | ".."))
+        )
     }
 
     fn starts_primary(&self) -> bool {
@@ -738,7 +841,10 @@ impl Parser {
             Some(Token::Text(_) | Token::Number(_) | Token::Symbol("(")) => true,
             Some(Token::Name(name)) => {
                 matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("(")))
-                    && !matches!(name.as_str(), "text" | "node" | "comment" | "processing-instruction")
+                    && !matches!(
+                        name.as_str(),
+                        "text" | "node" | "comment" | "processing-instruction"
+                    )
             }
             _ => false,
         }
@@ -798,15 +904,25 @@ impl Parser {
 
     fn step(&mut self) -> SqlResult<Step> {
         if self.eat_symbol(".") {
-            return Ok(Step { axis: Axis::SelfAxis, test: Test::Node, predicates: Vec::new() });
+            return Ok(Step {
+                axis: Axis::SelfAxis,
+                test: Test::Node,
+                predicates: Vec::new(),
+            });
         }
         if self.eat_symbol("..") {
-            return Ok(Step { axis: Axis::Parent, test: Test::Node, predicates: Vec::new() });
+            return Ok(Step {
+                axis: Axis::Parent,
+                test: Test::Node,
+                predicates: Vec::new(),
+            });
         }
         let mut axis = Axis::Child;
         if self.eat_symbol("@") {
             axis = Axis::Attribute;
-        } else if let (Some(Token::Name(name)), Some(Token::Symbol("::"))) = (self.peek().cloned(), self.tokens.get(self.at + 1)) {
+        } else if let (Some(Token::Name(name)), Some(Token::Symbol("::"))) =
+            (self.peek().cloned(), self.tokens.get(self.at + 1))
+        {
             axis = match name.as_str() {
                 "child" => Axis::Child,
                 "descendant" => Axis::Descendant,
@@ -827,10 +943,14 @@ impl Parser {
                 self.at += 1;
                 Test::Any
             }
-            Some(Token::Name(name)) if matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("("))) => {
+            Some(Token::Name(name))
+                if matches!(self.tokens.get(self.at + 1), Some(Token::Symbol("("))) =>
+            {
                 self.at += 2;
                 if !self.eat_symbol(")") {
-                    if name == "processing-instruction" && matches!(self.peek(), Some(Token::Text(_))) {
+                    if name == "processing-instruction"
+                        && matches!(self.peek(), Some(Token::Text(_)))
+                    {
                         self.at += 1;
                     }
                     self.expect_symbol(")")?;
@@ -847,19 +967,31 @@ impl Parser {
                 self.at += 1;
                 Test::Name(name)
             }
-            other => return Err(invalid_path(format!("expected a node test, found {other:?}"))),
+            other => {
+                return Err(invalid_path(format!(
+                    "expected a node test, found {other:?}"
+                )));
+            }
         };
         let mut predicates = Vec::new();
         while self.eat_symbol("[") {
             predicates.push(self.expression()?);
             self.expect_symbol("]")?;
         }
-        Ok(Step { axis, test, predicates })
+        Ok(Step {
+            axis,
+            test,
+            predicates,
+        })
     }
 }
 
 fn descendant_step() -> Step {
-    Step { axis: Axis::DescendantOrSelf, test: Test::Node, predicates: Vec::new() }
+    Step {
+        axis: Axis::DescendantOrSelf,
+        test: Test::Node,
+        predicates: Vec::new(),
+    }
 }
 
 /// A compiled XPath 1.0 expression.
@@ -870,7 +1002,11 @@ pub(crate) struct XPath {
 
 impl XPath {
     pub(crate) fn compile(text: &str) -> SqlResult<Self> {
-        let mut parser = Parser { tokens: tokens(text)?, at: 0, depth: 0 };
+        let mut parser = Parser {
+            tokens: tokens(text)?,
+            at: 0,
+            depth: 0,
+        };
         let expr = parser.expression()?;
         if parser.at < parser.tokens.len() {
             return Err(invalid_path(format!("unexpected {:?}", parser.peek())));
@@ -914,7 +1050,12 @@ fn number_text(number: f64) -> String {
     if number.is_nan() {
         "NaN".to_owned()
     } else if number.is_infinite() {
-        if number > 0.0 { "Infinity" } else { "-Infinity" }.to_owned()
+        if number > 0.0 {
+            "Infinity"
+        } else {
+            "-Infinity"
+        }
+        .to_owned()
     } else if number.fract() == 0.0 && number.abs() < 1e15 {
         format!("{}", number as i64)
     } else {
@@ -934,7 +1075,9 @@ impl Document {
                     && match test {
                         Test::Any | Test::Node => true,
                         Test::Name(name) => match &self.nodes[element].kind {
-                            Kind::Element { attributes, .. } => attributes.get(index).is_some_and(|(key, _)| key == name),
+                            Kind::Element { attributes, .. } => {
+                                attributes.get(index).is_some_and(|(key, _)| key == name)
+                            }
                             _ => false,
                         },
                         _ => false,
@@ -943,7 +1086,9 @@ impl Document {
             Target::Node(id) => match (&self.nodes[id].kind, test) {
                 (_, Test::Node) => true,
                 (Kind::Element { name, .. }, Test::Name(wanted)) => {
-                    name == wanted || (!wanted.contains(':') && name.rsplit(':').next() == Some(wanted.as_str()))
+                    name == wanted
+                        || (!wanted.contains(':')
+                            && name.rsplit(':').next() == Some(wanted.as_str()))
                 }
                 (Kind::Element { .. }, Test::Any) => true,
                 (Kind::Text(_), Test::Text) => true,
@@ -969,7 +1114,12 @@ impl Document {
         };
         match axis {
             Axis::SelfAxis => out.push(target),
-            Axis::Child if !is_attribute => out.extend(self.nodes[id].children.iter().map(|child| Target::Node(*child))),
+            Axis::Child if !is_attribute => out.extend(
+                self.nodes[id]
+                    .children
+                    .iter()
+                    .map(|child| Target::Node(*child)),
+            ),
             Axis::Descendant if !is_attribute => self.descendants(id, &mut out),
             Axis::DescendantOrSelf => {
                 out.push(target);
@@ -988,7 +1138,11 @@ impl Document {
                 if axis == Axis::AncestorOrSelf {
                     out.push(target);
                 }
-                let mut current = if is_attribute { Some(id) } else { self.nodes[id].parent };
+                let mut current = if is_attribute {
+                    Some(id)
+                } else {
+                    self.nodes[id].parent
+                };
                 while let Some(ancestor) = current {
                     out.push(Target::Node(ancestor));
                     current = self.nodes[ancestor].parent;
@@ -1003,9 +1157,16 @@ impl Document {
             Axis::FollowingSibling | Axis::PrecedingSibling if !is_attribute => {
                 if let Some(parent) = self.nodes[id].parent {
                     let siblings = &self.nodes[parent].children;
-                    let at = siblings.iter().position(|sibling| *sibling == id).unwrap_or(0);
+                    let at = siblings
+                        .iter()
+                        .position(|sibling| *sibling == id)
+                        .unwrap_or(0);
                     if axis == Axis::FollowingSibling {
-                        out.extend(siblings[at + 1..].iter().map(|sibling| Target::Node(*sibling)));
+                        out.extend(
+                            siblings[at + 1..]
+                                .iter()
+                                .map(|sibling| Target::Node(*sibling)),
+                        );
                     } else {
                         out.extend(siblings[..at].iter().map(|sibling| Target::Node(*sibling)));
                     }
@@ -1018,7 +1179,10 @@ impl Document {
 
     fn string_of(&self, outcome: &Outcome) -> String {
         match outcome {
-            Outcome::Nodes(nodes) => nodes.first().map(|node| self.string_value(*node)).unwrap_or_default(),
+            Outcome::Nodes(nodes) => nodes
+                .first()
+                .map(|node| self.string_value(*node))
+                .unwrap_or_default(),
             Outcome::Text(text) | Outcome::Fragment(text, _) => text.clone(),
             Outcome::Number(number) => number_text(*number),
             Outcome::Boolean(flag) => flag.to_string(),
@@ -1053,31 +1217,47 @@ impl Document {
             _ => left >= right,
         };
         match (left, right) {
-            (Outcome::Nodes(nodes), other) | (other, Outcome::Nodes(nodes)) if !matches!(other, Outcome::Nodes(_)) => {
-                let flipped = matches!(right, Outcome::Nodes(_)) && !matches!(left, Outcome::Nodes(_));
+            (Outcome::Nodes(nodes), other) | (other, Outcome::Nodes(nodes))
+                if !matches!(other, Outcome::Nodes(_)) =>
+            {
+                let flipped =
+                    matches!(right, Outcome::Nodes(_)) && !matches!(left, Outcome::Nodes(_));
                 nodes.iter().any(|node| {
                     let value = Outcome::Text(self.string_value(*node));
-                    let (left, right) = if flipped { (other, &value) } else { (&value, other) };
+                    let (left, right) = if flipped {
+                        (other, &value)
+                    } else {
+                        (&value, other)
+                    };
                     self.compare_atoms(left, operator, right, &numbers)
                 })
             }
-            (Outcome::Nodes(left_nodes), Outcome::Nodes(right_nodes)) => left_nodes.iter().any(|left_node| {
-                right_nodes.iter().any(|right_node| {
-                    self.compare_atoms(
-                        &Outcome::Text(self.string_value(*left_node)),
-                        operator,
-                        &Outcome::Text(self.string_value(*right_node)),
-                        &numbers,
-                    )
+            (Outcome::Nodes(left_nodes), Outcome::Nodes(right_nodes)) => {
+                left_nodes.iter().any(|left_node| {
+                    right_nodes.iter().any(|right_node| {
+                        self.compare_atoms(
+                            &Outcome::Text(self.string_value(*left_node)),
+                            operator,
+                            &Outcome::Text(self.string_value(*right_node)),
+                            &numbers,
+                        )
+                    })
                 })
-            }),
+            }
             (left, right) => self.compare_atoms(left, operator, right, &numbers),
         }
     }
 
-    fn compare_atoms(&self, left: &Outcome, operator: &str, right: &Outcome, numbers: &dyn Fn(f64, f64) -> bool) -> bool {
+    fn compare_atoms(
+        &self,
+        left: &Outcome,
+        operator: &str,
+        right: &Outcome,
+        numbers: &dyn Fn(f64, f64) -> bool,
+    ) -> bool {
         let equality = matches!(operator, "=" | "!=");
-        if equality && (matches!(left, Outcome::Boolean(_)) || matches!(right, Outcome::Boolean(_))) {
+        if equality && (matches!(left, Outcome::Boolean(_)) || matches!(right, Outcome::Boolean(_)))
+        {
             let equal = Self::boolean_of(left) == Self::boolean_of(right);
             return if operator == "=" { equal } else { !equal };
         }
@@ -1092,9 +1272,14 @@ impl Document {
         Ok(match expr {
             Expr::Text(text) => Outcome::Text(text.clone()),
             Expr::Number(number) => Outcome::Number(*number),
-            Expr::Negate(inner) => Outcome::Number(-self.number_of(&self.evaluate(inner, context)?)),
+            Expr::Negate(inner) => {
+                Outcome::Number(-self.number_of(&self.evaluate(inner, context)?))
+            }
             Expr::Union(left, right) => {
-                let (Outcome::Nodes(mut left), Outcome::Nodes(right)) = (self.evaluate(left, context)?, self.evaluate(right, context)?) else {
+                let (Outcome::Nodes(mut left), Outcome::Nodes(right)) = (
+                    self.evaluate(left, context)?,
+                    self.evaluate(right, context)?,
+                ) else {
                     return Err(invalid_path("| joins node sets only"));
                 };
                 left.extend(right);
@@ -1103,14 +1288,23 @@ impl Document {
             Expr::Binary(left, operator, right) => {
                 let left_value = self.evaluate(left, context)?;
                 match *operator {
-                    "or" => Outcome::Boolean(Self::boolean_of(&left_value) || Self::boolean_of(&self.evaluate(right, context)?)),
-                    "and" => Outcome::Boolean(Self::boolean_of(&left_value) && Self::boolean_of(&self.evaluate(right, context)?)),
+                    "or" => Outcome::Boolean(
+                        Self::boolean_of(&left_value)
+                            || Self::boolean_of(&self.evaluate(right, context)?),
+                    ),
+                    "and" => Outcome::Boolean(
+                        Self::boolean_of(&left_value)
+                            && Self::boolean_of(&self.evaluate(right, context)?),
+                    ),
                     "=" | "!=" | "<" | "<=" | ">" | ">=" => {
                         let right_value = self.evaluate(right, context)?;
                         Outcome::Boolean(self.compare(&left_value, operator, &right_value))
                     }
                     arithmetic => {
-                        let (left, right) = (self.number_of(&left_value), self.number_of(&self.evaluate(right, context)?));
+                        let (left, right) = (
+                            self.number_of(&left_value),
+                            self.number_of(&self.evaluate(right, context)?),
+                        );
                         Outcome::Number(match arithmetic {
                             "+" => left + right,
                             "-" => left - right,
@@ -1127,7 +1321,11 @@ impl Document {
                 };
                 Outcome::Nodes(self.filtered(nodes, predicates, context.variables)?)
             }
-            Expr::Path { absolute, start, steps } => {
+            Expr::Path {
+                absolute,
+                start,
+                steps,
+            } => {
                 let mut current = if *absolute {
                     vec![Target::Node(0)]
                 } else if let Some(start) = start {
@@ -1146,7 +1344,10 @@ impl Document {
                             .into_iter()
                             .filter(|candidate| self.matches(*candidate, &step.test, step.axis))
                             .collect();
-                        let reverse = matches!(step.axis, Axis::Ancestor | Axis::AncestorOrSelf | Axis::PrecedingSibling);
+                        let reverse = matches!(
+                            step.axis,
+                            Axis::Ancestor | Axis::AncestorOrSelf | Axis::PrecedingSibling
+                        );
                         let candidates = if reverse {
                             let mut reversed = candidates;
                             reversed.reverse();
@@ -1165,13 +1366,23 @@ impl Document {
         })
     }
 
-    fn filtered(&self, nodes: Vec<Target>, predicates: &[Expr], variables: &[Variable]) -> SqlResult<Vec<Target>> {
+    fn filtered(
+        &self,
+        nodes: Vec<Target>,
+        predicates: &[Expr],
+        variables: &[Variable],
+    ) -> SqlResult<Vec<Target>> {
         let mut current = nodes;
         for predicate in predicates {
             let size = current.len();
             let mut kept = Vec::new();
             for (index, node) in current.iter().enumerate() {
-                let context = Context { target: *node, position: index + 1, size, variables };
+                let context = Context {
+                    target: *node,
+                    position: index + 1,
+                    size,
+                    variables,
+                };
                 let keep = match self.evaluate(predicate, context)? {
                     Outcome::Number(number) => number == (index + 1) as f64,
                     other => Self::boolean_of(&other),
@@ -1186,11 +1397,21 @@ impl Document {
     }
 
     fn call(&self, name: &str, arguments: &[Expr], context: Context<'_>) -> SqlResult<Outcome> {
-        let values: Vec<Outcome> = arguments.iter().map(|argument| self.evaluate(argument, context)).collect::<SqlResult<_>>()?;
+        let values: Vec<Outcome> = arguments
+            .iter()
+            .map(|argument| self.evaluate(argument, context))
+            .collect::<SqlResult<_>>()?;
         let text = |at: usize| -> String {
-            values.get(at).map_or_else(|| self.string_value(context.target), |value| self.string_of(value))
+            values.get(at).map_or_else(
+                || self.string_value(context.target),
+                |value| self.string_of(value),
+            )
         };
-        let number = |at: usize| values.get(at).map_or(f64::NAN, |value| self.number_of(value));
+        let number = |at: usize| {
+            values
+                .get(at)
+                .map_or(f64::NAN, |value| self.number_of(value))
+        };
         Ok(match (name, values.len()) {
             ("current", 0) => context.variable(CURRENT)?,
             ("generate-id", 0 | 1) => {
@@ -1225,12 +1446,19 @@ impl Document {
                         _ => String::new(),
                     },
                     Target::Attribute(element, index) => match &self.nodes[element].kind {
-                        Kind::Element { attributes, .. } => attributes.get(index).map(|(key, _)| key.clone()).unwrap_or_default(),
+                        Kind::Element { attributes, .. } => attributes
+                            .get(index)
+                            .map(|(key, _)| key.clone())
+                            .unwrap_or_default(),
                         _ => String::new(),
                     },
                 });
                 let full = full.unwrap_or_default();
-                Outcome::Text(if name == "local-name" { full.rsplit(':').next().unwrap_or_default().to_owned() } else { full })
+                Outcome::Text(if name == "local-name" {
+                    full.rsplit(':').next().unwrap_or_default().to_owned()
+                } else {
+                    full
+                })
             }
             ("string", 0 | 1) => Outcome::Text(text(0)),
             ("concat", count) if count >= 2 => Outcome::Text((0..count).map(text).collect()),
@@ -1238,16 +1466,30 @@ impl Document {
             ("contains", 2) => Outcome::Boolean(text(0).contains(&text(1))),
             ("substring-before", 2) => {
                 let (whole, part) = (text(0), text(1));
-                Outcome::Text(whole.find(&part).map(|at| whole[..at].to_owned()).unwrap_or_default())
+                Outcome::Text(
+                    whole
+                        .find(&part)
+                        .map(|at| whole[..at].to_owned())
+                        .unwrap_or_default(),
+                )
             }
             ("substring-after", 2) => {
                 let (whole, part) = (text(0), text(1));
-                Outcome::Text(whole.find(&part).map(|at| whole[at + part.len()..].to_owned()).unwrap_or_default())
+                Outcome::Text(
+                    whole
+                        .find(&part)
+                        .map(|at| whole[at + part.len()..].to_owned())
+                        .unwrap_or_default(),
+                )
             }
             ("substring", 2 | 3) => {
                 let characters: Vec<char> = text(0).chars().collect();
                 let start = number(1).round();
-                let end = if values.len() == 3 { start + number(2).round() } else { f64::INFINITY };
+                let end = if values.len() == 3 {
+                    start + number(2).round()
+                } else {
+                    f64::INFINITY
+                };
                 Outcome::Text(
                     characters
                         .iter()
@@ -1261,15 +1503,20 @@ impl Document {
                 )
             }
             ("string-length", 0 | 1) => Outcome::Number(text(0).chars().count() as f64),
-            ("normalize-space", 0 | 1) => Outcome::Text(text(0).split_whitespace().collect::<Vec<_>>().join(" ")),
+            ("normalize-space", 0 | 1) => {
+                Outcome::Text(text(0).split_whitespace().collect::<Vec<_>>().join(" "))
+            }
             ("translate", 3) => {
-                let (from, to): (Vec<char>, Vec<char>) = (text(1).chars().collect(), text(2).chars().collect());
+                let (from, to): (Vec<char>, Vec<char>) =
+                    (text(1).chars().collect(), text(2).chars().collect());
                 Outcome::Text(
                     text(0)
                         .chars()
-                        .filter_map(|character| match from.iter().position(|known| *known == character) {
-                            Some(at) => to.get(at).copied(),
-                            None => Some(character),
+                        .filter_map(|character| {
+                            match from.iter().position(|known| *known == character) {
+                                Some(at) => to.get(at).copied(),
+                                None => Some(character),
+                            }
                         })
                         .collect(),
                 )
@@ -1278,20 +1525,37 @@ impl Document {
             ("true", 0) => Outcome::Boolean(true),
             ("false", 0) => Outcome::Boolean(false),
             ("boolean", 1) => Outcome::Boolean(Self::boolean_of(&values[0])),
-            ("number", 0 | 1) => Outcome::Number(values.first().map_or_else(|| text_number(&self.string_value(context.target)), |value| self.number_of(value))),
+            ("number", 0 | 1) => Outcome::Number(values.first().map_or_else(
+                || text_number(&self.string_value(context.target)),
+                |value| self.number_of(value),
+            )),
             ("sum", 1) => match &values[0] {
-                Outcome::Nodes(nodes) => Outcome::Number(nodes.iter().map(|node| text_number(&self.string_value(*node))).sum()),
+                Outcome::Nodes(nodes) => Outcome::Number(
+                    nodes
+                        .iter()
+                        .map(|node| text_number(&self.string_value(*node)))
+                        .sum(),
+                ),
                 _ => return Err(invalid_path("sum() takes a node set")),
             },
             ("floor", 1) => Outcome::Number(number(0).floor()),
             ("ceiling", 1) => Outcome::Number(number(0).ceil()),
             ("round", 1) => Outcome::Number((number(0) + 0.5).floor()),
-            (other, count) => return Err(invalid_path(format!("{other}() with {count} arguments is not supported"))),
+            (other, count) => {
+                return Err(invalid_path(format!(
+                    "{other}() with {count} arguments is not supported"
+                )));
+            }
         })
     }
 
     fn run(&self, path: &XPath) -> SqlResult<Outcome> {
-        let context = Context { target: Target::Node(0), position: 1, size: 1, variables: &[] };
+        let context = Context {
+            target: Target::Node(0),
+            position: 1,
+            size: 1,
+            variables: &[],
+        };
         self.evaluate(&path.expr, context)
     }
 }
@@ -1330,7 +1594,10 @@ pub(crate) const FUNCTIONS: [&str; 12] = [
 pub(crate) fn result_type(name: &str) -> Option<SqlType> {
     Some(match name {
         "xpath" => SqlType::Array(ArrayElement::Text),
-        "xpath_exists" | "xml_is_well_formed" | "xml_is_well_formed_document" | "xml_is_well_formed_content" => SqlType::Boolean,
+        "xpath_exists"
+        | "xml_is_well_formed"
+        | "xml_is_well_formed_document"
+        | "xml_is_well_formed_content" => SqlType::Boolean,
         "extractvalue" | "updatexml" | QUERY | VALUE | NODE_QUERY => SqlType::Text,
         NODE_EXIST => SqlType::Integer,
         "existsnode" => SqlType::Integer,
@@ -1364,7 +1631,15 @@ fn evaluated_from_node(xml: &str, path: &str) -> SqlResult<(Document, Outcome)> 
         return Ok((document, outcome));
     };
     let compiled = XPath::compile(path)?;
-    let retried = document.evaluate(&compiled.expr, Context { target: Target::Node(*only), position: 1, size: 1, variables: &[] })?;
+    let retried = document.evaluate(
+        &compiled.expr,
+        Context {
+            target: Target::Node(*only),
+            position: 1,
+            size: 1,
+            variables: &[],
+        },
+    )?;
     Ok((document, retried))
 }
 
@@ -1381,7 +1656,10 @@ pub(crate) enum Selected {
 impl Selected {
     pub(crate) fn text(&self) -> String {
         match self {
-            Self::Nodes(nodes) => nodes.first().map(|(text, _)| text.clone()).unwrap_or_default(),
+            Self::Nodes(nodes) => nodes
+                .first()
+                .map(|(text, _)| text.clone())
+                .unwrap_or_default(),
             Self::Text(text) => text.clone(),
             Self::Number(number) => number_text(*number),
             Self::Boolean(flag) => flag.to_string(),
@@ -1450,8 +1728,12 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
     }
     let texts: Vec<String> = values.iter().filter_map(text_argument).collect();
     Some(match (name, texts.as_slice()) {
-        ("xml_is_well_formed" | "xml_is_well_formed_content", [text]) => Ok(Value::Boolean(Document::parse(text, false).is_ok())),
-        ("xml_is_well_formed_document", [text]) => Ok(Value::Boolean(Document::parse(text, true).is_ok())),
+        ("xml_is_well_formed" | "xml_is_well_formed_content", [text]) => {
+            Ok(Value::Boolean(Document::parse(text, false).is_ok()))
+        }
+        ("xml_is_well_formed_document", [text]) => {
+            Ok(Value::Boolean(Document::parse(text, true).is_ok()))
+        }
         ("xpath", [path, xml, ..]) => evaluated(xml, path).and_then(|(document, outcome)| {
             let items: Vec<Value> = match outcome {
                 Outcome::Nodes(nodes) => nodes
@@ -1468,24 +1750,42 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
             crate::memory::check_value_bytes(crate::arrays::held_bytes(&array))?;
             Ok(Value::Array(Box::new(array)))
         }),
-        ("xpath_exists", [path, xml, ..]) => evaluated(xml, path).map(|(_, outcome)| Value::Boolean(Document::boolean_of(&outcome))),
-        ("extractvalue", [xml, path, ..]) => evaluated(xml, path).map(|(document, outcome)| match outcome {
-            Outcome::Nodes(nodes) if nodes.is_empty() => Value::Null,
-            Outcome::Nodes(nodes) => Value::Text(nodes.iter().map(|node| document.direct_text(*node)).collect::<Vec<_>>().join(" ")),
-            other => Value::Text(document.string_of(&other)),
-        }),
-        ("updatexml", [xml, path, replacement]) => evaluated(xml, path).map(|(document, outcome)| match outcome {
-            Outcome::Nodes(nodes) => match nodes.as_slice() {
-                [Target::Node(id)] if matches!(document.nodes[*id].kind, Kind::Element { .. }) => {
-                    let (start, end) = document.nodes[*id].span;
-                    Value::Text(format!("{}{replacement}{}", &xml[..start], &xml[end..]))
-                }
+        ("xpath_exists", [path, xml, ..]) => {
+            evaluated(xml, path).map(|(_, outcome)| Value::Boolean(Document::boolean_of(&outcome)))
+        }
+        ("extractvalue", [xml, path, ..]) => {
+            evaluated(xml, path).map(|(document, outcome)| match outcome {
+                Outcome::Nodes(nodes) if nodes.is_empty() => Value::Null,
+                Outcome::Nodes(nodes) => Value::Text(
+                    nodes
+                        .iter()
+                        .map(|node| document.direct_text(*node))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                other => Value::Text(document.string_of(&other)),
+            })
+        }
+        ("updatexml", [xml, path, replacement]) => {
+            evaluated(xml, path).map(|(document, outcome)| match outcome {
+                Outcome::Nodes(nodes) => match nodes.as_slice() {
+                    [Target::Node(id)]
+                        if matches!(document.nodes[*id].kind, Kind::Element { .. }) =>
+                    {
+                        let (start, end) = document.nodes[*id].span;
+                        Value::Text(format!("{}{replacement}{}", &xml[..start], &xml[end..]))
+                    }
+                    _ => Value::Text(xml.clone()),
+                },
                 _ => Value::Text(xml.clone()),
-            },
-            _ => Value::Text(xml.clone()),
-        }),
+            })
+        }
         (QUERY, [xml, path, ..]) => evaluated(xml, path).map(|(document, outcome)| match outcome {
-            Outcome::Nodes(nodes) if nodes.is_empty() && matches!(values.get(2), Some(Value::Boolean(true))) => Value::Null,
+            Outcome::Nodes(nodes)
+                if nodes.is_empty() && matches!(values.get(2), Some(Value::Boolean(true))) =>
+            {
+                Value::Null
+            }
             Outcome::Nodes(nodes) => {
                 let mut out = String::new();
                 for node in nodes {
@@ -1495,25 +1795,30 @@ pub(crate) fn function(name: &str, values: &[Value]) -> Option<SqlResult<Value>>
             }
             other => Value::Text(document.string_of(&other)),
         }),
-        (NODE_QUERY, [xml, path]) => evaluated_from_node(xml, path).map(|(document, outcome)| match outcome {
-            Outcome::Nodes(nodes) => {
-                let mut out = String::new();
-                for node in nodes {
-                    document.serialize(node, &mut out);
+        (NODE_QUERY, [xml, path]) => {
+            evaluated_from_node(xml, path).map(|(document, outcome)| match outcome {
+                Outcome::Nodes(nodes) => {
+                    let mut out = String::new();
+                    for node in nodes {
+                        document.serialize(node, &mut out);
+                    }
+                    Value::Text(out)
                 }
-                Value::Text(out)
-            }
-            other => Value::Text(document.string_of(&other)),
-        }),
+                other => Value::Text(document.string_of(&other)),
+            })
+        }
         (NODE_EXIST, [xml, path]) => evaluated_from_node(xml, path)
             .map(|(_, outcome)| Value::Integer(i32::from(Document::boolean_of(&outcome)))),
-        (VALUE, [xml, path]) => evaluated_from_node(xml, path).map(|(document, outcome)| match outcome {
-            Outcome::Nodes(nodes) => nodes.first().map_or(Value::Null, |node| Value::Text(document.string_value(*node))),
-            other => Value::Text(document.string_of(&other)),
-        }),
-        ("existsnode", [xml, path, ..]) => {
-            evaluated(xml, path).map(|(_, outcome)| Value::Integer(i32::from(Document::boolean_of(&outcome))))
+        (VALUE, [xml, path]) => {
+            evaluated_from_node(xml, path).map(|(document, outcome)| match outcome {
+                Outcome::Nodes(nodes) => nodes.first().map_or(Value::Null, |node| {
+                    Value::Text(document.string_value(*node))
+                }),
+                other => Value::Text(document.string_of(&other)),
+            })
         }
+        ("existsnode", [xml, path, ..]) => evaluated(xml, path)
+            .map(|(_, outcome)| Value::Integer(i32::from(Document::boolean_of(&outcome)))),
         _ => Err(SqlError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("function {name} does not exist with these arguments"),
@@ -1538,7 +1843,10 @@ impl Document {
         };
         let mut members: Vec<(String, Vec<String>)> = Vec::new();
         let mut text = String::new();
-        for (key, value) in attributes.iter().filter(|(key, _)| key != "xmlns" && !key.starts_with("xmlns:")) {
+        for (key, value) in attributes
+            .iter()
+            .filter(|(key, _)| key != "xmlns" && !key.starts_with("xmlns:"))
+        {
             members.push((format!("@{}", local_name(key)), vec![json_text(value)]));
         }
         for &child in &self.nodes[id].children {
@@ -1565,7 +1873,11 @@ impl Document {
         let fields: Vec<String> = members
             .into_iter()
             .map(|(key, values)| {
-                let value = if values.len() == 1 { values.into_iter().next().unwrap_or_default() } else { format!("[{}]", values.join(",")) };
+                let value = if values.len() == 1 {
+                    values.into_iter().next().unwrap_or_default()
+                } else {
+                    format!("[{}]", values.join(","))
+                };
                 format!("{}:{value}", json_text(&key))
             })
             .collect();
@@ -1588,9 +1900,17 @@ pub(crate) fn document_json(xml: &str) -> SqlResult<(String, Option<String>, Str
         return Err(invalid("an XML document has exactly one root element"));
     };
     let prefix = name.split_once(':').map(|(prefix, _)| prefix);
-    let namespace_attribute = prefix.map_or_else(|| "xmlns".to_owned(), |prefix| format!("xmlns:{prefix}"));
-    let namespace = attributes.iter().find(|(key, _)| *key == namespace_attribute).map(|(_, value)| value.clone());
-    Ok((local_name(name).to_owned(), namespace, document.element_json(root)))
+    let namespace_attribute =
+        prefix.map_or_else(|| "xmlns".to_owned(), |prefix| format!("xmlns:{prefix}"));
+    let namespace = attributes
+        .iter()
+        .find(|(key, _)| *key == namespace_attribute)
+        .map(|(_, value)| value.clone());
+    Ok((
+        local_name(name).to_owned(),
+        namespace,
+        document.element_json(root),
+    ))
 }
 
 /// The internal table function a parsed `XMLTABLE` becomes.
@@ -1613,7 +1933,10 @@ pub(crate) fn table_type(types: &[Option<SqlType>]) -> SqlResult<SqlType> {
 }
 
 /// `XMLTABLE`'s output columns: the declared names with their placeholders' types.
-pub(crate) fn columns(names: &[String], types: &[Option<SqlType>]) -> Vec<crate::session::OutputColumn> {
+pub(crate) fn columns(
+    names: &[String],
+    types: &[Option<SqlType>],
+) -> Vec<crate::session::OutputColumn> {
     names
         .iter()
         .zip(types.iter().skip(TABLE_FIXED_ARGUMENTS))
@@ -1667,7 +1990,9 @@ pub(crate) fn rows(
         return Err(invalid_path("an XMLTABLE row expression must select nodes"));
     };
     if nodes.len() > MOST_TABLE_ROWS {
-        return Err(invalid_path(format!("an XMLTABLE may make at most {MOST_TABLE_ROWS} rows")));
+        return Err(invalid_path(format!(
+            "an XMLTABLE may make at most {MOST_TABLE_ROWS} rows"
+        )));
     }
     let size = nodes.len();
     for (index, node) in nodes.iter().enumerate() {
@@ -1681,14 +2006,24 @@ pub(crate) fn rows(
                     Value::Text(out)
                 }
                 ColumnPlan::Path(path) => {
-                    let context = Context { target: *node, position: index + 1, size, variables: &[] };
+                    let context = Context {
+                        target: *node,
+                        position: index + 1,
+                        size,
+                        variables: &[],
+                    };
                     match parsed.evaluate(&path.expr, context)? {
                         Outcome::Nodes(found) if found.is_empty() => rest[width + column].clone(),
-                        Outcome::Nodes(found) if found.len() == 1 => Value::Text(parsed.string_value(found[0])),
+                        Outcome::Nodes(found) if found.len() == 1 => {
+                            Value::Text(parsed.string_value(found[0]))
+                        }
                         Outcome::Nodes(_) => {
                             return Err(SqlError::new(
                                 SqlState::CARDINALITY_VIOLATION,
-                                format!("more than one value returned by column XPath expression for {}", names[column]),
+                                format!(
+                                    "more than one value returned by column XPath expression for {}",
+                                    names[column]
+                                ),
                             ));
                         }
                         other => Value::Text(parsed.string_of(&other)),
@@ -1697,7 +2032,10 @@ pub(crate) fn rows(
             };
             let sql_type = types.get(TABLE_FIXED_ARGUMENTS + column).copied().flatten();
             row.push(match sql_type {
-                Some(sql_type) if !value.is_null() && !(sql_type.is_string() && matches!(value, Value::Text(_))) => {
+                Some(sql_type)
+                    if !value.is_null()
+                        && !(sql_type.is_string() && matches!(value, Value::Text(_))) =>
+                {
                     convert(value, sql_type, Conversion::Explicit)?
                 }
                 _ => value,
@@ -1713,14 +2051,21 @@ mod tests {
     use super::*;
 
     fn run(xml: &str, path: &str) -> Value {
-        function("xpath", &[Value::Text(path.to_owned()), Value::Text(xml.to_owned())])
-            .expect("known")
-            .expect("runs")
+        function(
+            "xpath",
+            &[Value::Text(path.to_owned()), Value::Text(xml.to_owned())],
+        )
+        .expect("known")
+        .expect("runs")
     }
 
     #[test]
     fn documents_parse_with_entities_cdata_and_attributes() {
-        let document = Document::parse("<?xml version=\\"1.0\\"?><a x='1'>t &amp; <![CDATA[<b>]]><!-- c --></a>", true).unwrap();
+        let document = Document::parse(
+            "<?xml version=\"1.0\"?><a x='1'>t &amp; <![CDATA[<b>]]><!-- c --></a>",
+            true,
+        )
+        .unwrap();
         assert_eq!(document.string_value(Target::Node(0)), "t & <b>");
         assert!(Document::parse("<a><b></a>", false).is_err());
         assert!(Document::parse("<a/><b/>", true).is_err());
@@ -1731,12 +2076,26 @@ mod tests {
     fn paths_predicates_and_functions_select_nodes() {
         let xml = "<shop><item id='1'><name>egg</name><price>2</price></item><item id='2'><name>milk</name><price>5</price></item></shop>";
         let extract = |path: &str| {
-            function("extractvalue", &[Value::Text(xml.to_owned()), Value::Text(path.to_owned())]).unwrap().unwrap()
+            function(
+                "extractvalue",
+                &[Value::Text(xml.to_owned()), Value::Text(path.to_owned())],
+            )
+            .unwrap()
+            .unwrap()
         };
-        assert_eq!(extract("/shop/item[@id='2']/name"), Value::Text("milk".to_owned()));
-        assert_eq!(extract("//item[price > 3]/name"), Value::Text("milk".to_owned()));
+        assert_eq!(
+            extract("/shop/item[@id='2']/name"),
+            Value::Text("milk".to_owned())
+        );
+        assert_eq!(
+            extract("//item[price > 3]/name"),
+            Value::Text("milk".to_owned())
+        );
         assert_eq!(extract("/shop/item[1]/name"), Value::Text("egg".to_owned()));
-        assert_eq!(extract("/shop/item[last()]/@id"), Value::Text("2".to_owned()));
+        assert_eq!(
+            extract("/shop/item[last()]/@id"),
+            Value::Text("2".to_owned())
+        );
         assert_eq!(extract("count(//item)"), Value::Text("2".to_owned()));
         assert_eq!(extract("sum(//price) div 2"), Value::Text("3.5".to_owned()));
         assert_eq!(extract("//name"), Value::Text("egg milk".to_owned()));
@@ -1744,7 +2103,10 @@ mod tests {
         let Value::Array(nodes) = run(xml, "//item[name='egg']/price") else {
             panic!("an array");
         };
-        assert_eq!(nodes.items, vec![Value::Text("<price>2</price>".to_owned())]);
+        assert_eq!(
+            nodes.items,
+            vec![Value::Text("<price>2</price>".to_owned())]
+        );
         let updated = function(
             "updatexml",
             &[
@@ -1756,7 +2118,15 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(updated, Value::Text("<a><b>1</b>  <c>2</c></a>".to_owned()));
-        let exists = function("xpath_exists", &[Value::Text("//item[@id=3]".to_owned()), Value::Text(xml.to_owned())]).unwrap().unwrap();
+        let exists = function(
+            "xpath_exists",
+            &[
+                Value::Text("//item[@id=3]".to_owned()),
+                Value::Text(xml.to_owned()),
+            ],
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(exists, Value::Boolean(false));
     }
 
@@ -1767,7 +2137,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(root, "Document");
-        assert_eq!(namespace.as_deref(), Some("urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08"));
-        assert_eq!(json, "{\"Amt\":{\"@Ccy\":\"EUR\",\"#text\":\"12.50\"},\"Nm\":[\"A\",\"B\"]}");
+        assert_eq!(
+            namespace.as_deref(),
+            Some("urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08")
+        );
+        assert_eq!(
+            json,
+            "{\"Amt\":{\"@Ccy\":\"EUR\",\"#text\":\"12.50\"},\"Nm\":[\"A\",\"B\"]}"
+        );
     }
 }
