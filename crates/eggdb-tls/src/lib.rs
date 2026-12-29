@@ -59,6 +59,7 @@ pub use config::{
     ClientAuthentication, ClientConfig, MaximumVersion, MinimumVersion, ServerConfig,
     ServerVerification,
 };
+pub use eggdb_platform::secure_random;
 pub use error::TlsError;
 pub use server_connection::ServerConnection;
 pub use session::SessionInfo;

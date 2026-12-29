@@ -390,16 +390,36 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
     directory: &D,
     database: &str,
 ) -> Outcome {
-    let method =
-        shared
-            .config
-            .auth_rules
-            .as_ref()
-            .map_or(eggdb_auth::AuthMethod::ScramSha256, |rules| {
-                rules
-                    .method_for_connection(&response.user, Some(database), wire.peer_ip())
-                    .clone()
+    let attached = directory
+        .matching_name(database)
+        .and_then(|name| directory.attach(&name));
+    let reader = attached
+        .as_ref()
+        .and_then(|attached| attached.begin_read().ok());
+    let mut refused = None;
+    let mut maps_to_user = None;
+    let method = match (&shared.config.auth_rules, &reader) {
+        (Some(rules), Some(reader)) => {
+            let choice = eggdb_sql::sign_in_rules::choice(
+                rules,
+                reader,
+                &response.user,
+                database,
+                wire.peer_ip(),
+                wire.tls().is_some(),
+            );
+            refused = choice.certificate_refused(rules, reader, wire.tls(), &response.user);
+            maps_to_user = wire.outside_name(&choice.method).map(|outside| {
+                outside.is_ok_and(|outside| choice.allows(rules, reader, &outside, &response.user))
             });
+            choice.method
+        }
+        (Some(rules), None) => rules
+            .method_for_connection(&response.user, Some(database), wire.peer_ip())
+            .clone(),
+        (None, _) => eggdb_auth::AuthMethod::ScramSha256,
+    };
+    drop(reader);
     let deny = |wire: &mut Wire<'_>, why: &str| {
         (shared.log)(&format!(
             "{}  login refused for user \"{}\": {why}",
@@ -422,8 +442,17 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
         );
         Outcome::Refused
     };
+    if let Some(why) = refused {
+        return deny(wire, why);
+    }
+    if maps_to_user == Some(false) {
+        return deny(
+            wire,
+            "the operating system names another user for the client",
+        );
+    }
     match &method {
-        eggdb_auth::AuthMethod::ScramSha256 => {
+        eggdb_auth::AuthMethod::ScramSha256 | eggdb_auth::AuthMethod::Password => {
             shared
                 .throttle
                 .wait_at_least(failed_sign_in_delay(directory, database));
@@ -450,19 +479,10 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
             wire,
             "oauth needs OAUTHBEARER, which MySQL clients do not have",
         ),
-        eggdb_auth::AuthMethod::Certificate => {
-            let named = wire
-                .tls()
-                .and_then(|info| info.peer_certificates.first())
-                .is_some_and(|leaf| {
-                    leaf.subject()
-                        .common_names()
-                        .iter()
-                        .any(|name| name == &response.user)
-                });
-            if !named {
-                return deny(wire, "no TLS client certificate names the user");
-            }
+        eggdb_auth::AuthMethod::Certificate
+        | eggdb_auth::AuthMethod::Trust
+        | eggdb_auth::AuthMethod::Peer
+        | eggdb_auth::AuthMethod::Ident => {
             if !may_log_in(directory, database, &response.user) {
                 return deny(wire, "no stored role with LOGIN has this name");
             }
@@ -471,7 +491,7 @@ fn authenticate_by_rule<D: DatabaseDirectory>(
                 database,
                 "mysql",
                 &wire.peer(),
-                "cert",
+                method.name(),
                 true,
             );
             Outcome::Accepted

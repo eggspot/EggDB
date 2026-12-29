@@ -2711,10 +2711,25 @@ impl Session<'_> {
         let Some(path) = &self.request.serve.auth_rules else {
             return Ok(None);
         };
+        let maps_file = self.request.serve.user_maps.as_deref();
+        let maps = match maps_file {
+            Some(file) => std::fs::read_to_string(file)
+                .map_err(|error| error.to_string())
+                .and_then(|text| {
+                    eggdb_auth::ident::UserMaps::parse(&text).map_err(|error| error.to_string())
+                })
+                .map_err(|error| {
+                    Failure::usage(
+                        format!("--user-maps {}: {error}", file.display()),
+                        Some(CommandName::Serve),
+                    )
+                })?,
+            None => eggdb_auth::ident::UserMaps::default(),
+        };
         eggdb_auth::AuthRules::load(path)
             .map(|rules| {
-                let rules = Arc::new(rules);
-                eggdb_sql::sign_in_rules::publish(path, Arc::clone(&rules));
+                let rules = Arc::new(rules.with_maps(maps));
+                eggdb_sql::sign_in_rules::publish(path, maps_file, Arc::clone(&rules));
                 Some(rules)
             })
             .map_err(|error| {

@@ -455,6 +455,7 @@ impl CommandName {
             | OptionName::TlsCertificate
             | OptionName::TlsClientCa
             | OptionName::AuthRules
+            | OptionName::UserMaps
             | OptionName::TlsKey
             | OptionName::TlsSelfSigned
             | OptionName::TlsMinVersion
@@ -740,6 +741,7 @@ enum OptionName {
     TlsCertificate,
     TlsClientCa,
     AuthRules,
+    UserMaps,
     TlsKey,
     TlsSelfSigned,
     TlsMinVersion,
@@ -963,6 +965,7 @@ impl OptionName {
             b"tls-certificate" => Self::TlsCertificate,
             b"tls-client-ca" => Self::TlsClientCa,
             b"auth-rules" => Self::AuthRules,
+            b"user-maps" => Self::UserMaps,
             b"tls-key" => Self::TlsKey,
             b"tls-self-signed" => Self::TlsSelfSigned,
             b"tls-min-version" => Self::TlsMinVersion,
@@ -1407,6 +1410,7 @@ pub(crate) struct ServeOptions {
     pub(crate) tls_certificate: Option<PathBuf>,
     pub(crate) tls_client_ca: Option<PathBuf>,
     pub(crate) auth_rules: Option<PathBuf>,
+    pub(crate) user_maps: Option<PathBuf>,
     pub(crate) tls_key: Option<PathBuf>,
     pub(crate) tls_self_signed: bool,
     pub(crate) tls_min_version: Option<eggdb_tls::MinimumVersion>,
@@ -2658,6 +2662,7 @@ fn build_request(command: CommandName, tokens: &Tokens<'_>) -> Result<Request, F
                 request.serve.tls_certificate = Some(PathBuf::from(value))
             }
             OptionName::AuthRules => request.serve.auth_rules = Some(PathBuf::from(value)),
+            OptionName::UserMaps => request.serve.user_maps = Some(PathBuf::from(value)),
             OptionName::TlsKey => request.serve.tls_key = Some(PathBuf::from(value)),
             OptionName::TlsMinVersion => {
                 request.serve.tls_min_version = Some(match value.as_encoded_bytes() {

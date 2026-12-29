@@ -131,6 +131,7 @@ mod os_terminal_windows;
     )
 ))]
 mod os_wait_status;
+pub mod peer_user;
 pub mod pkcs11;
 mod power;
 pub mod process;

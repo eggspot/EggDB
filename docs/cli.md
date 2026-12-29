@@ -1356,7 +1356,8 @@ compatibility gap: SQL Server and MySQL keep temporary tables and session locks 
 | `--log-batches` | log the first 200 characters of each TDS batch and RPC call (`sp_executesql` and the prepared-statement procedures) and each transaction manager request to stderr, to see what a client sends; never the login or its password. Off by default |
 | `--user <name>` | the one user clients log in as, with SCRAM-SHA-256 (and MySQL's methods on `--mysql-listen`). Default `eggdb` |
 | `--password-file <file>` | the password is the file's first line; `-` reads it from stdin. Without it, `EGGDB_PASSWORD`. Never on the command line. SCRAM prepares a password outside ASCII with SASLprep, as libpq does. Prefer the file: `EGGDB_PASSWORD` stays in the server's environment for as long as it runs, where the same user (and on some systems an administrator) can read it, for example through `/proc/<pid>/environ` on Linux |
-| `--auth-rules <file>` | how users other than `--user` log in: per user, their stored password (SCRAM-SHA-256, the default), an LDAP simple bind, an OpenID Connect token, a Kerberos ticket over GSSAPI (`gss keytab=<file> [krb_realm=<realm>] [include_realm=1]`, the PostgreSQL protocol only, D1184), the password and an authenticator app's one-time code as `password:code` (`password+totp`, after `CREATE EXTENSION eggdb_mfa`, D1187), a one-time ticket from a SAML sign-in at the REST listener's `/auth/saml/login` (`saml idp_entity=... idp_sso=... idp_certificate=<pem> sp_entity=... acs=...`, D1188), or never; LDAP and tokens only over TLS or the local socket ([sql.md](sql.md#roles-and-privileges), D185) |
+| `--auth-rules <file>` | how users other than `--user` log in: per user, their stored password (SCRAM-SHA-256, the default), an LDAP simple bind, an OpenID Connect token, a Kerberos ticket over GSSAPI (`gss keytab=<file> [krb_realm=<realm>] [include_realm=1]`, the PostgreSQL protocol only, D1184), the password and an authenticator app's one-time code as `password:code` (`password+totp`, after `CREATE EXTENSION eggdb_mfa`, D1187), a one-time ticket from a SAML sign-in at the REST listener's `/auth/saml/login` (`saml idp_entity=... idp_sso=... idp_certificate=<pem> sp_entity=... acs=...`, D1188), a RADIUS server (`radius radiusservers=host radiussecrets=secret`), the operating system's name for the client (`peer` on the local socket, `ident` over the network), or never. The file may be a PostgreSQL `pg_hba.conf` instead ([below](#sign-in-rules-as-pg_hbaconf)); LDAP, RADIUS and tokens only over TLS or the local socket ([sql.md](sql.md#roles-and-privileges), D185) |
+| `--user-maps <file>` | the maps that `map=` in the rules names, as PostgreSQL's `pg_ident.conf` writes them: which database users a certificate's, Kerberos', `peer` or `ident` name may sign in as |
 | `--metrics-listen <address>` | serves Prometheus metrics at `http://<address>/metrics` (default port 9187) over our own HTTP/1.1: sessions open, statements, errors, commits and rollbacks, and per database the file size, free pages, cache pages, cache hits and misses and the log since the last checkpoint, and the syslog messages dropped (`eggdb_syslog_messages_dropped_total`: too long, badly framed, or refused by the `syslog` table). A database whose change archive ships to a bucket also has `eggdb_change_archive_shipped_commit_seconds` (when the newest commit known to be there was made), `eggdb_change_archive_shipping_age_seconds` (how long ago the bucket last held every commit), `eggdb_change_archive_shipping_failing` and `eggdb_change_archive_shipping_failures_total`. The metrics hold no data, but put the address where only your monitoring can reach it |
 | `--mcp-listen <address>`, `--mcp-token-file <file>` | serves MCP over Streamable HTTP at `http://<address>/mcp` (default port 8765), read-only, to agents that send the file's token as a Bearer token; each line is `[role] token [time_limit=<seconds>] [calls_per_minute=<n>] [writes=confirmed|none] [keys=<prefixes>]` (a call time limit up to 300 s, default 5, and a quota answered 429 with `Retry-After` when spent, D491); loopback addresses only for now ([mcp.md](mcp.md), D189); `writes=confirmed` also offers that agent the write tools, each destructive statement confirmed by the agent's `confirm: true`, since an HTTP call cannot ask the user in the middle of a call (D522); `keys=session:,cart:` (comma-separated, `0x..` for hex) grants that agent the key tools on keys under those prefixes only, even when it acts as a role, and with `writes=confirmed` the key writes too, as `eggdb mcp --keys` does (D1359) |
 | `--mcp-tables <names>` | limits every session of the MCP endpoint to these tables and views, with the names, column lists and filter of `eggdb mcp --tables`, and without the key-value tools; each name must exist when the server starts ([mcp.md](mcp.md), D328) |
@@ -1795,6 +1796,30 @@ last 3 of 41 calls, 2 errors, by claude-code 2.1.0 (the name the client gave)
   name and version, the protocol version, the SQLSTATE and the result's size.
 - No audit file: `no MCP calls yet` on stderr, exit 0. A line that is not a record is reported
   and skipped.
+
+## Sign-in rules as `pg_hba.conf`
+
+`--auth-rules` reads PostgreSQL's own rule file unchanged, for every protocol:
+
+```
+# TYPE    DATABASE   USER        ADDRESS        METHOD
+local     all        postgres                   peer map=admins
+hostssl   shop       +staff      10.0.0.0/8     scram-sha-256
+host      all        /^app_      10.1.0.0/16    radius radiusservers="r1,r2" radiussecrets="s3cret"
+hostssl   all        all         0.0.0.0/0      cert clientcert=verify-full map=certs
+```
+
+- The first line that fits the connection, the database, the user and the address decides. When none does, the client
+  is refused, as in PostgreSQL; a file in EggDB's own form (`user method name=value ...`) falls back to the stored password.
+- Databases and users take lists, quoted names, `all`, `sameuser`, `samerole`, `+role`, `/pattern` and `@file`; addresses take
+  a range, an address with a mask, a machine's name, `all` and `samehost`. `include`, `include_if_exists`, `include_dir` and a
+  backslash at a line's end work too.
+- Methods: `scram-sha-256` (and `md5`, which asks for the same), `password`, `trust`, `reject`, `peer`, `ident`, `ldap`, `radius`,
+  `cert`, `gss` (with `keytab=<file>`), and EggDB's `jwt`, `oauth`, `saml`, `apikey` and `password+totp`. `sspi`, `pam`, `bsd`,
+  `samenet` and names of whole domains are refused when the file is read. `ldaptls` and `ldaps` need `ca=<file>`.
+- `--user-maps` reads `pg_ident.conf`: `map name-from-outside database-user`, with `/pattern` and `\1`, `all` and `+role`.
+- `SELECT * FROM pg_hba_file_rules` and `pg_ident_file_mappings` show what was read, without secrets.
+- A RADIUS answer counts only with a valid Message-Authenticator (RFC 3579), so set the server to send one.
 
 ## Where the database key comes from: `--key-source`
 

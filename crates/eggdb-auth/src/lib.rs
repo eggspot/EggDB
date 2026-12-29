@@ -7,11 +7,13 @@
 //! AWS-compatible endpoints, with S3's Signature Version 2 presigned URLs.
 
 mod ber;
+pub mod ident;
 mod json;
 pub mod jwt;
 pub mod kerberos;
 pub mod ldap;
 pub mod oauthbearer;
+pub mod radius;
 pub mod rules;
 pub mod saml;
 /// SCRAM-SHA-256 (RFC 5802, RFC 7677): verifiers, the server's side of the exchange and
@@ -26,4 +28,6 @@ pub use eggdb_tls as tls;
 pub use eggdb_tls::SessionInfo as TlsSession;
 pub use jwt::{JwtError, JwtKeys, JwtPolicy};
 pub use ldap::{LdapConfig, LdapError, LdapSearch, LdapSecurity};
-pub use rules::{AuthMethod, AuthRules, DescribedRule, RulesError};
+pub use rules::{
+    AuthMethod, AuthRules, ChosenRule, ClientCertificate, DescribedRule, RulesError, SignIn,
+};

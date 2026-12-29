@@ -57,6 +57,25 @@ impl ServerConnection {
         matches!(self, Self::Local(_))
     }
 
+    /// The operating system's name for the user at the other end of the local socket.
+    ///
+    /// # Errors
+    /// When the connection is no local socket, or the system does not say.
+    pub fn local_user(&self) -> std::io::Result<String> {
+        match self {
+            Self::Local(stream) => eggdb_platform::peer_user::peer_user(stream),
+            _ => Err(std::io::Error::other(
+                "the connection is not over the local socket",
+            )),
+        }
+    }
+
+    /// Both ends of the TCP connection: the client's address and this server's.
+    pub fn ends(&self) -> Option<(std::net::SocketAddr, std::net::SocketAddr)> {
+        let stream = self.tcp()?;
+        Some((stream.peer_addr().ok()?, stream.local_addr().ok()?))
+    }
+
     /// The peer, for logs: its address, or `local socket`.
     pub fn peer_text(&self) -> String {
         match self {
@@ -72,7 +91,10 @@ impl ServerConnection {
     pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
         match self {
             Self::Local(_) => None,
-            _ => self.tcp().and_then(|stream| stream.peer_addr().ok()).map(|peer| peer.ip()),
+            _ => self
+                .tcp()
+                .and_then(|stream| stream.peer_addr().ok())
+                .map(|peer| peer.ip()),
         }
     }
 

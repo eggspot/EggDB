@@ -237,6 +237,18 @@ impl<'a> Wire<'a> {
         self.stream.peer_is_loopback()
     }
 
+    /// What the outside calls the client, for `peer` and `ident` rules.
+    pub(crate) fn outside_name(
+        &self,
+        method: &eggdb_auth::AuthMethod,
+    ) -> Option<Result<String, String>> {
+        eggdb_sql::sign_in_rules::outside_name(
+            method,
+            || self.stream.local_user(),
+            self.stream.ends(),
+        )
+    }
+
     pub(crate) fn peer_ip(&self) -> Option<std::net::IpAddr> {
         self.stream.peer_ip()
     }

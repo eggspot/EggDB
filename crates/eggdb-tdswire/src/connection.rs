@@ -542,15 +542,37 @@ fn check_login<D: DatabaseDirectory>(
         } else {
             login.database.as_str()
         };
-        let method =
-            config
-                .auth_rules
-                .as_ref()
-                .map_or(eggdb_auth::AuthMethod::ScramSha256, |rules| {
-                    rules
-                        .method_for_connection(&user, Some(wanted), wire.peer_ip())
-                        .clone()
-                });
+        let attached = served
+            .matching_name(wanted)
+            .and_then(|name| served.attach(&name));
+        let reader = attached
+            .as_ref()
+            .and_then(|attached| attached.begin_read().ok());
+        let mut meets_rule = true;
+        let method = match (&config.auth_rules, &reader) {
+            (Some(rules), Some(reader)) => {
+                let choice = eggdb_sql::sign_in_rules::choice(
+                    rules,
+                    reader,
+                    &user,
+                    wanted,
+                    wire.peer_ip(),
+                    wire.tls().is_some(),
+                );
+                meets_rule = choice
+                    .certificate_refused(rules, reader, wire.tls(), &user)
+                    .is_none()
+                    && wire.outside_name(&choice.method).is_none_or(|outside| {
+                        outside.is_ok_and(|outside| choice.allows(rules, reader, &outside, &user))
+                    });
+                choice.method
+            }
+            (Some(rules), None) => rules
+                .method_for_connection(&user, Some(wanted), wire.peer_ip())
+                .clone(),
+            (None, _) => eggdb_auth::AuthMethod::ScramSha256,
+        };
+        drop(reader);
         let may_log_in = || {
             served
                 .matching_name(wanted)
@@ -564,43 +586,42 @@ fn check_login<D: DatabaseDirectory>(
         shared
             .throttle
             .wait_at_least(failed_sign_in_delay(served, wanted));
-        match (&method, &login.password) {
-            (eggdb_auth::AuthMethod::ScramSha256, Some(password)) => {
-                stored_role_verifier(served, wanted, &user)
-                    .is_some_and(|verifier| verifier.matches_password(password.bytes()))
+        meets_rule
+            && match (&method, &login.password) {
+                (
+                    eggdb_auth::AuthMethod::ScramSha256 | eggdb_auth::AuthMethod::Password,
+                    Some(password),
+                ) => stored_role_verifier(served, wanted, &user)
+                    .is_some_and(|verifier| verifier.matches_password(password.bytes())),
+                (
+                    eggdb_auth::AuthMethod::Certificate
+                    | eggdb_auth::AuthMethod::Trust
+                    | eggdb_auth::AuthMethod::Peer
+                    | eggdb_auth::AuthMethod::Ident,
+                    _,
+                ) => may_log_in(),
+                (
+                    eggdb_auth::AuthMethod::Ldap(_)
+                    | eggdb_auth::AuthMethod::Jwt { .. }
+                    | eggdb_auth::AuthMethod::ApiKey
+                    | eggdb_auth::AuthMethod::Radius(_)
+                    | eggdb_auth::AuthMethod::Saml(_),
+                    Some(password),
+                ) => {
+                    let api_key_ok = |key: &str| {
+                        served
+                            .matching_name(wanted)
+                            .and_then(|name| served.attach(&name))
+                            .is_some_and(|attached| {
+                                eggdb_sql::api_keys::check_api_key(&attached, &user, key)
+                            })
+                    };
+                    std::str::from_utf8(password.bytes())
+                        .is_ok_and(|secret| method.check_secret(&user, secret, &api_key_ok).is_ok())
+                        && may_log_in()
+                }
+                _ => false,
             }
-            (eggdb_auth::AuthMethod::Certificate, _) => {
-                wire.tls()
-                    .and_then(|info| info.peer_certificates.first())
-                    .is_some_and(|leaf| {
-                        leaf.subject()
-                            .common_names()
-                            .iter()
-                            .any(|name| name == &user)
-                    })
-                    && may_log_in()
-            }
-            (
-                eggdb_auth::AuthMethod::Ldap(_)
-                | eggdb_auth::AuthMethod::Jwt { .. }
-                | eggdb_auth::AuthMethod::ApiKey
-                | eggdb_auth::AuthMethod::Saml(_),
-                Some(password),
-            ) => {
-                let api_key_ok = |key: &str| {
-                    served
-                        .matching_name(wanted)
-                        .and_then(|name| served.attach(&name))
-                        .is_some_and(|attached| {
-                            eggdb_sql::api_keys::check_api_key(&attached, &user, key)
-                        })
-                };
-                std::str::from_utf8(password.bytes())
-                    .is_ok_and(|secret| method.check_secret(&user, secret, &api_key_ok).is_ok())
-                    && may_log_in()
-            }
-            _ => false,
-        }
     } else {
         match &login.password {
             Some(password) => credentials.verify(password.bytes()),

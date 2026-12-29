@@ -460,9 +460,28 @@ impl<'a> Wire<'a> {
 
     pub(crate) fn watched(&self) -> Option<crate::attention::Watched> {
         match &self.stream {
-            TdsStream::Local(stream) => stream.try_clone().ok().map(crate::attention::Watched::Local),
+            TdsStream::Local(stream) => stream
+                .try_clone()
+                .ok()
+                .map(crate::attention::Watched::Local),
             _ => self.socket().map(crate::attention::Watched::Tcp),
         }
+    }
+
+    /// What the outside calls the client, for `peer` and `ident` rules.
+    pub(crate) fn outside_name(
+        &self,
+        method: &eggdb_auth::AuthMethod,
+    ) -> Option<Result<String, String>> {
+        let local_user = || match &self.stream {
+            TdsStream::Local(stream) => eggdb_platform::peer_user::peer_user(stream),
+            _ => Err(broken()),
+        };
+        let ends = self
+            .stream
+            .tcp()
+            .and_then(|stream| Some((stream.peer_addr().ok()?, stream.local_addr().ok()?)));
+        eggdb_sql::sign_in_rules::outside_name(method, local_user, ends)
     }
 
     pub(crate) fn peer_ip(&self) -> Option<std::net::IpAddr> {
@@ -565,7 +584,9 @@ mod tests {
         assert_eq!(packet[0], 0x04);
         assert_eq!(&packet[8..], b"hello");
         client
-            .write_all(&[0x12, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x01, 0x00, b'a', b'b', b'c'])
+            .write_all(&[
+                0x12, 0x01, 0x00, 0x0B, 0x00, 0x00, 0x01, 0x00, b'a', b'b', b'c',
+            ])
             .unwrap();
         let message = wire.read_message(1024).unwrap();
         assert_eq!(message.kind, 0x12);

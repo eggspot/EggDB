@@ -593,34 +593,54 @@ fn may_log_in<S: KeyValueStore>(store: &S, user: &str) -> bool {
         .is_some_and(|role| role.login)
 }
 
+/// Whether the one the outside calls `outside` may sign in as `user` under the rule `choice` is from.
+fn is_allowed<S: KeyValueStore>(
+    shared: &Shared<'_>,
+    choice: &eggdb_sql::sign_in_rules::SignInChoice,
+    store: &S,
+    outside: &str,
+    user: &str,
+) -> bool {
+    let Some(rules) = &shared.config.auth_rules else {
+        return outside == user;
+    };
+    store
+        .begin_read()
+        .is_ok_and(|reader| choice.allows(rules, &reader, outside, user))
+}
+
 fn authenticate_externally<S: KeyValueStore>(
     wire: &mut Wire<'_>,
     shared: &Shared<'_>,
     user: &str,
     method: &eggdb_auth::AuthMethod,
+    choice: &eggdb_sql::sign_in_rules::SignInChoice,
     store: &S,
 ) -> AuthenticationOutcome {
     if matches!(method, eggdb_auth::AuthMethod::Reject) {
         return refuse_login(wire, shared, user, "the rule file rejects the user");
     }
-    if matches!(method, eggdb_auth::AuthMethod::Certificate) {
-        let named = wire
-            .tls()
-            .and_then(|info| info.peer_certificates.first())
-            .map(|leaf| {
-                leaf.subject()
-                    .common_names()
-                    .iter()
-                    .any(|name| name == user)
-            });
-        let why = match named {
-            None => Some("the client sent no TLS certificate"),
-            Some(false) => Some("the client certificate's common name is not the user name"),
-            Some(true) => None,
+    if let Some(outside) = wire.outside_name(method) {
+        let outside = match outside {
+            Ok(name) => name,
+            Err(why) => return refuse_login(wire, shared, user, &why),
         };
-        if let Some(why) = why {
-            return refuse_login(wire, shared, user, why);
+        if !is_allowed(shared, choice, store, &outside, user) {
+            let why = format!(
+                "{} says the client is \"{}\"",
+                method.name(),
+                printable(&outside)
+            );
+            return refuse_login(wire, shared, user, &why);
         }
+    }
+    if matches!(
+        method,
+        eggdb_auth::AuthMethod::Certificate
+            | eggdb_auth::AuthMethod::Trust
+            | eggdb_auth::AuthMethod::Peer
+            | eggdb_auth::AuthMethod::Ident
+    ) {
         if !may_log_in(store, user) {
             return refuse_login(
                 wire,
@@ -633,7 +653,7 @@ fn authenticate_externally<S: KeyValueStore>(
         return AuthenticationOutcome::Authenticated;
     }
     if let eggdb_auth::AuthMethod::Gss(config) = method {
-        return authenticate_gss(wire, shared, user, config, store);
+        return authenticate_gss(wire, shared, user, config, choice, store);
     }
     if method.sends_secret_in_clear() && wire.tls().is_none() && !wire.is_local() {
         fatal(
@@ -713,9 +733,17 @@ fn authenticate_externally<S: KeyValueStore>(
                 Err("the API key is not a live key of this role".to_owned())
             }
         }
+        eggdb_auth::AuthMethod::Password => match stored_role_verifier(store, user) {
+            Some(verifier) if verifier.matches_password(secret.as_bytes()) => Ok(()),
+            _ => Err("the password is not the role's".to_owned()),
+        },
+        eggdb_auth::AuthMethod::Radius(_) => method.check_secret(user, &secret, &|_| false),
         eggdb_auth::AuthMethod::ScramSha256
         | eggdb_auth::AuthMethod::Reject
         | eggdb_auth::AuthMethod::Certificate
+        | eggdb_auth::AuthMethod::Trust
+        | eggdb_auth::AuthMethod::Peer
+        | eggdb_auth::AuthMethod::Ident
         | eggdb_auth::AuthMethod::Gss(_)
         | eggdb_auth::AuthMethod::OAuthBearer { .. } => Err("no external method".to_owned()),
         eggdb_auth::AuthMethod::Saml(_) => method.check_secret(user, &secret, &|_| false),
@@ -740,6 +768,7 @@ fn authenticate_gss<S: KeyValueStore>(
     shared: &Shared<'_>,
     user: &str,
     config: &eggdb_auth::kerberos::KerberosConfig,
+    choice: &eggdb_sql::sign_in_rules::SignInChoice,
     store: &S,
 ) -> AuthenticationOutcome {
     wire.outbox.authentication_gss();
@@ -764,7 +793,7 @@ fn authenticate_gss<S: KeyValueStore>(
         Err(error) => return refuse_login(wire, shared, user, &error.to_string()),
     };
     let named = config.user_of(&accepted);
-    if named != user {
+    if !is_allowed(shared, choice, store, &named, user) {
         return refuse_login(
             wire,
             shared,
@@ -1216,12 +1245,27 @@ pub(crate) fn log_in<'a, D: DatabaseDirectory>(
     };
     let roles_store = chosen.as_ref().or(fallback.as_ref())?;
     let own_user = startup.user == shared.config.user;
-    let method = match (&shared.config.auth_rules, own_user) {
-        (Some(rules), false) => rules
-            .method_for_connection(&startup.user, Some(&startup.database), wire.peer_ip())
-            .clone(),
-        _ => eggdb_auth::AuthMethod::ScramSha256,
+    let choice = match (&shared.config.auth_rules, own_user) {
+        (Some(rules), false) => {
+            let reader = roles_store.begin_read().ok()?;
+            let choice = eggdb_sql::sign_in_rules::choice(
+                rules,
+                &reader,
+                &startup.user,
+                &startup.database,
+                wire.peer_ip(),
+                wire.tls().is_some(),
+            );
+            if let Some(why) = choice.certificate_refused(rules, &reader, wire.tls(), &startup.user)
+            {
+                refuse_login(&mut wire, shared, &startup.user, why);
+                return None;
+            }
+            choice
+        }
+        _ => eggdb_sql::sign_in_rules::SignInChoice::stored_password(),
     };
+    let method = choice.method.clone();
     let is_stored_role = !own_user;
     let method_name = method.name();
     let outcome = match method {
@@ -1236,9 +1280,14 @@ pub(crate) fn log_in<'a, D: DatabaseDirectory>(
                 .flatten();
             authenticate(&mut wire, shared, &startup.user, stored_role)
         }
-        external => {
-            authenticate_externally(&mut wire, shared, &startup.user, &external, roles_store)
-        }
+        external => authenticate_externally(
+            &mut wire,
+            shared,
+            &startup.user,
+            &external,
+            &choice,
+            roles_store,
+        ),
     };
     let accepted = matches!(outcome, AuthenticationOutcome::Authenticated);
     if !own_user {
